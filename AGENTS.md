@@ -11,7 +11,7 @@
 | --- | --- |
 | `extensions/ocrc/` | **面板扩展**：`panel/`（服务器列表）、`status/`（右侧只读读数）、`service/`（宿主上那个能跑 ssh 的进程，两条路由 `/health` + `/remote-instance`）。产物提交进仓库（零构建 folder 安装）。 |
 | `src/core/` | 实例线核心：`remote-instance*`（arg 构造 / 门禁 / 桥接 / 推送 / 出网代理）、`remote-instances`（store）、`remote-instance-bootstrap`（一条命令的步骤序列）、`instance-config` + `config-merge`（配置同步）、`components`（通用组件装配：读 `provision.json`、装插件/工件/扩展）、`forward-ownership`（转发持有者标记）、`ssh-askpass`、`bin-cache`（工件缓存）。 |
-| 组件源 | 控制端 `~/.config/opencode/opencode.json(c)` 的 `plugins` 数组（§2.1）。`--with-components` 读它：带 `provision.json` 的条目带包安装（对端写目录条目）、npm 串不带则只同步条目、本地路径/URL 不写入或原样同步；同包判定按 `nameOf`（npm 串去版本 scope 保留、目录条目取 `.ocrc/components/<n>`）。仓内组件清单已删（用户裁定：ocrc 看配置，不维护清单）；`--component` 显式源照旧 |
+| 组件源 | 控制端 `~/.config/opencode/opencode.json(c)` 的 `plugins` 数组（§2.1）。`--with-components` 读它：带 `provision.json` 的条目带包安装（对端写目录条目）、npm 串不带则只同步条目、本地路径/URL 不写入或原样同步；同包判定按 `nameOf`（npm 串去版本 scope 保留、目录条目取 `.ocrc/components/<n>`）。配置同步时一个组件在对端只留**一条目录条目**（§2.3）：同包的 npm 串/对象条目折并进去、options 深合并；裸 sync 的组件名从对端目录条目反推。仓内组件清单已删（用户裁定：ocrc 看配置，不维护清单）；`--component` 显式源照旧 |
 | `src/cli/remote.ts` | `ocrc remote add\|plan\|apply\|up\|down\|pairlink\|config-diff\|sync-config\|sync-auth\|peerlog\|upgrade\|prepare\|bootstrap\|offline-proof` —— 面板的 headless 等价物。`bootstrap` 只是把前七步按顺序串起来，不新增底层能力。 |
 | 引擎 pin | 不落仓（`ops/` 已随组件清单退役删除）：CI 线 = GitHub Actions repo 变量 `OCRC_V2_PIN`（`ocrc-follow.yml` 读写）；运行时线 = 被控端 `bin-cache` 自带的 `manifest.json`（仓内无生产者），两条线不相连。 |
 | `scripts/` | `accept-remote-instance.sh`（真机端到端验收）、`preflight.mjs`（提交前自检）、`check-guest-bundles.mjs`、`build-app-pack.mjs`、EL7 node-pty 重建脚本。 |

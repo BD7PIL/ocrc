@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import {
   buildArtifactProbeCommand, buildArtifactPushScript, buildComponentUnpackScript,
-  buildExtensionInstallScript, mergePeerPluginEntries, nameOf, parseComponentManifest, pluginEntryFor,
+  buildExtensionInstallScript, componentDirName, mergePeerPluginEntries, nameOf, parseComponentManifest, pluginEntryFor,
   prepareComponent, readManifestFromDir, readManifestFromTarball, resolveComponentSources, sourcesFromPlugins,
 } from '../../src/core/components.js'
 
@@ -210,6 +210,19 @@ describe('component sources from the control config (§2.1)', () => {
       stale,
     )
     expect(merged).toEqual(['reeve-tools@1.0.0', '@other/reeve@1.0.0', '/home/u/.ocrc/components/reeve/package'])
+  })
+
+  it('④b componentDirName：只有目录条目形态才反推出组件名（§2.3 裸 sync 的组件名来源）', () => {
+    expect(componentDirName('/home/u/.ocrc/components/reeve/package')).toBe('reeve')
+    expect(componentDirName(' /home/u/.ocrc/components/opencode-deep-memory/package/ ')).toBe('opencode-deep-memory')
+    // npm 串、URL、本地路径都不是"对端有该组件目录"的证据。
+    expect(componentDirName('@bd7pil/reeve@0.5.0')).toBeNull()
+    expect(componentDirName('reeve@1.0.0')).toBeNull()
+    expect(componentDirName('https://example.com/x.git')).toBeNull()
+    expect(componentDirName('./reeve/package')).toBeNull()
+    expect(componentDirName('/home/u/.ocrc/components/reeve/package/package.json')).toBeNull()
+    // nameOf 的目录分支走同一个函数。
+    expect(nameOf('/home/u/.ocrc/components/reeve/package/')).toBe('reeve')
   })
 
   it('⑤ 无 plugins 段：空列表', async () => {

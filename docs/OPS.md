@@ -102,6 +102,14 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
   `--component <目录>` 不带旗标）；对 `config-diff`/`sync-config`/面板只提示、该条目原样不动。
   同包判定按 `nameOf`（npm 串去版本、scope 保留；目录条目取 `.ocrc/components/<n>`）——
   组件的 npm 串不再随配置同步到对端（目录条目替代），`reeve-tools`/`@other/reeve` 这类不同包不匹配、不删。
+- **存活规则（§2.3）**：一个组件在对端只留**一条** `plugins` 条目，且是目录条目。前提是对端有该组件目录、
+  或本次会安装它；成立时同包的其它形态（本地 npm 串、`{package, options}` 对象、本次生成的目录条目）都
+  不单独成条，options 深合并进那条目录条目（对端独有的键保留、新来的同名键赢），对端那条原位存活；
+  不成立（对端没有该目录）时本地 npm 串原样同步。**裸 sync**（不带 `--with-components`/`--component`）
+  的组件名从对端 `plugins` 里的目录条目反推——只有目录条目才算"对端有该组件目录"。裸 sync 手里没有
+  manifest，带 scope 的 npm 名按"去 scope 同名"判同包（只影响本地条目是否单独成条，对端条目一条不删；
+  同名的 scoped 名不止一个时判不出，都原样同步并在提示里说明）；要精确判定带 `--with-components`。
+  每次 plan 的提示里会点名折并了哪些条目。本地路径形态的条目永远不写给对端（对端解析不了）。
 
 **接进 openchamber 桌面版（多机聚合，2026-10-17 真机实测）**
 

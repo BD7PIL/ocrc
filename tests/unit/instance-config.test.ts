@@ -10,7 +10,9 @@ import {
   diffConfig,
   findShadowedKeys, planConfigSync, readLocalConfig, stageConfigFiles, syncEntrySources,
 } from '../../src/core/instance-config.js'
+import type { LocalConfigState } from '../../src/core/instance-config.js'
 import { mergeSticky, renderConfig, stripLiteralSecrets } from '../../src/core/config-merge.js'
+import { nameOf, pluginEntryPackage } from '../../src/core/components.js'
 import { compileIgnoreMatcher, sanitizeIgnorePaths } from '../../src/utils/ignore-patterns.js'
 
 /**
@@ -18,10 +20,26 @@ import { compileIgnoreMatcher, sanitizeIgnorePaths } from '../../src/utils/ignor
  * be checked without a peer:
  *   · the peer's own keys survive (deep merge, never a whole-file overwrite);
  *   · v2 `plugins` is a union of peer + local + component entries, while the v1
- *     `plugin` key stays exactly as the peer's own openchamber left it;
+ *     `plugin` key stays exactly as the peer's own openchamber left it — and
+ *     (§2.3) a component keeps exactly ONE entry on the peer, its directory
+ *     entry: same-package npm specs and object entries fold into it;
  *   · deletions happen only when named, and are reversible (`.ocrc-bak`);
  *   · a hash we could not compute is "cannot tell", never "identical".
  */
+
+type PlanOpts = Parameters<typeof planConfigSync>[2]
+
+/** §2.3 夹具：组件 reeve 在对端的目录条目。 */
+const REEVE_DIR = '/home/demo/.ocrc/components/reeve/package'
+/** 组件 reeve 的同包身份：目录条目取组件名、npm 串去版本（scope 保留）。 */
+const isReeve = (entry: unknown): boolean => {
+  const pkg = pluginEntryPackage(entry)
+  const n = pkg === null ? null : nameOf(pkg)
+  return n === 'reeve' || n === '@bd7pil/reeve'
+}
+/** "解析到 @bd7pil/reeve 的条目数"——按包名计数，不按条目同一性（advisor 残留 1）：
+ *  §4.5 登记的对象条目与 componentPlugins 生成的对象条目同值不同引用，Set 去不掉。 */
+const reeveCount = (plugins: unknown): number => (Array.isArray(plugins) ? plugins.filter(isReeve) : []).length
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'ocrc-cfg-'))
 
@@ -266,23 +284,258 @@ describe('sync plan', () => {
     expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到对端')
   })
 
-  it('without componentNames the local package specs travel untouched (the dedupe is opt-in)', () => {
+  // ── §2.3 存活规则（计划 v2.7 §2.3，验收 ①–⑥）──────────────────────────────
+  // 一个组件在对端只留**一条** plugins 条目，且是目录条目（…/.ocrc/components/<n>/
+  // package）。前提：对端有该组件目录，或本次会安装它。前提成立时同包的其它形态
+  // （本地 npm 串、{package, options} 对象、本次生成的目录条目）不单独成条，options
+  // 深合并进那条；不成立（对端没有该目录）时本地 npm 串原样同步。
+  // 旧断言"名单为空 = 一个条目都不动"已反转：名单为空 = 裸 sync，组件名从对端
+  // plugins 里的目录条目按 nameOf 反推（见 ③）。
+  it('① 对端含对象条目、裸 sync 后仍在（v1-B1）', () => {
+    const peerObject = { package: 'some-npm-plugin@1.0.0', options: { a: 1, nested: { b: 2 } } }
+    const reeveObject = { package: REEVE_DIR, options: { gate: { port: 18080 } } }
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: ['@bd7pil/reeve@0.5.0', 'plain@2.0.0'] }) })
+    const local = readLocalConfig({ dir, authPath })
+    const peer = () => peerRead({ json: JSON.stringify({ plugins: [peerObject, reeveObject] }) })
+    // 两种裸 sync 的调用形态都要成立：没跑推导（localPluginDrops 未传）与推导一无所获
+    // （CLI/面板实际传的是空名单）。
+    for (const opts of [{}, { localPluginDrops: [] }]) {
+      const plan = planConfigSync(local, peer(), opts)
+      const plugins = (plan.merged as Record<string, unknown>).plugins
+      // 对端两条对象条目一字不差地原位存活；本地同包的 npm 串不单独成条（reeve 恰一条）；
+      // 无关的 npm 串照常并进来。
+      expect(plugins).toEqual([peerObject, reeveObject, 'plain@2.0.0'])
+      expect(reeveCount(plugins)).toBe(1)
+    }
+  })
+
+  it('② 跨形态去重：对端=对象条目+本地=npm 串，--with-components 合并后按包名恰一条（advisor B1）', () => {
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: ['@bd7pil/reeve@0.5.0', 'plain@2.0.0'] }) })
+    const local = readLocalConfig({ dir, authPath })
+    // §4.5 的 apply 登记进对端的对象条目：带一枚对端部署事实键。
+    const peer = peerRead({ json: JSON.stringify({ plugins: [{ package: REEVE_DIR, options: { gate: { port: 18080 } } }] }) })
+    // 本次 componentPlugins 生成的对象条目：同包、同路径、不同引用，值也不同（包级默认键）。
+    // 按 JSON 同值去重挡不住这一对——必须按包名只留一条。
+    const componentEntry = { package: REEVE_DIR, options: { agents: { hideBuiltins: true } } }
+    const plan = planConfigSync(local, peer, {
+      componentPlugins: [componentEntry],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    })
+    const plugins = (plan.merged as Record<string, unknown>).plugins as unknown[]
+    // 按"解析到 @bd7pil/reeve 的条目数"计数（npm 串解析名、对象条目按 package 路径），
+    // 不按条目同一性去重——advisor 残留 1：同值不同引用，Set 去不掉。
+    expect(reeveCount(plugins)).toBe(1)
+    expect(plugins).toEqual([
+      // 对端的目录条目存活（原位、同路径）；options 深合并：对端独有的键保留、新来的键并入。
+      { package: REEVE_DIR, options: { gate: { port: 18080 }, agents: { hideBuiltins: true } } },
+      'plain@2.0.0',
+    ])
+    expect(plan.managedPlugins).toEqual([componentEntry])
+    // 带 manifest 身份的判定是精确的——提示里不该出现"没有 manifest"的免责说明。
+    expect(plan.notes.join('\n')).toContain('只留一条目录条目')
+    expect(plan.notes.join('\n')).not.toContain('去 scope 同名')
+    // 同名键新来的赢（与安装通道 mergePeerPluginEntries 同一语义）；对端的字符串形态目录
+    // 条目遇到 options 升为对象——仍然恰一条。
+    const upgraded = planConfigSync(local, peerRead({ json: JSON.stringify({ plugins: [REEVE_DIR] }) }), {
+      componentPlugins: [{ package: REEVE_DIR, options: { foo: 'component' } }],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    })
+    const upgradedPlugins = (upgraded.merged as Record<string, unknown>).plugins
+    expect(upgradedPlugins).toEqual([{ package: REEVE_DIR, options: { foo: 'component' } }, 'plain@2.0.0'])
+    const wins = planConfigSync(local, peerRead({ json: JSON.stringify({ plugins: [{ package: REEVE_DIR, options: { foo: 'peer', only: 1 } }] }) }), {
+      componentPlugins: [{ package: REEVE_DIR, options: { foo: 'component' } }],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    })
+    expect(reeveCount((wins.merged as Record<string, unknown>).plugins)).toBe(1)
+    expect(((wins.merged as Record<string, unknown>).plugins as unknown[])[0]).toEqual({ package: REEVE_DIR, options: { foo: 'component', only: 1 } })
+  })
+
+  it('③ 不带 --with-components（componentNames 为空）时同样只剩目录条目（反转：旧断言"名单为空=一个条目都不动"）', () => {
     const { dir, authPath } = localTree({
       'opencode.json': JSON.stringify({ plugins: ['@bd7pil/reeve@0.1.2', 'plain@2.0.0'] }),
     })
     const local = readLocalConfig({ dir, authPath })
-    const peer = peerRead({ json: JSON.stringify({ plugins: ['/home/dev/.ocrc/components/reeve/package'] }) })
-    const plan = planConfigSync(local, peer, {
-      componentPlugins: ['/home/dev/.ocrc/components/reeve/package'],
-    })
-    const merged = plan.merged as Record<string, unknown>
-    // 名单为空 = 不知道对端会从目录加载什么 → 一个条目都不动。
-    // 过滤必须是调用方显式给的（否则本机自己的包规格会被悄悄丢掉）。
-    expect(merged.plugins).toEqual([
-      '/home/dev/.ocrc/components/reeve/package',
-      '@bd7pil/reeve@0.1.2',
-      'plain@2.0.0',
+    const peer = () => peerRead({ json: JSON.stringify({ plugins: [REEVE_DIR] }) })
+    // 名单为空 = 调用方没带组件（CLI 裸 sync / 面板推导一无所获）。对端 plugins 里有
+    // reeve 的目录条目 = "对端有该组件目录"，存活规则的前提成立：组件名从目录条目按
+    // nameOf 反推，本地同包的 npm 串不单独成条，对端那条目录条目存活。
+    // 旧断言（"过滤必须是调用方显式给的，否则本机自己的包规格会被悄悄丢掉"）把
+    // "对端装的是目录、对端又多出一条 npm 串"的双 reeve 钉成了正确行为。
+    for (const opts of [{}, { componentPlugins: [REEVE_DIR] }, { localPluginDrops: [] }]) {
+      const plan = planConfigSync(local, peer(), opts)
+      const plugins = (plan.merged as Record<string, unknown>).plugins
+      expect(plugins).toEqual([REEVE_DIR, 'plain@2.0.0'])
+      expect(reeveCount(plugins)).toBe(1)
+      // 折并要说出来：本地的 npm 串为什么没出现在对端——并注明这是没有 manifest 的
+      // "去 scope 同名"判定（裸 sync 手里只有对端的目录条目）。
+      expect(plan.notes.join('\n')).toContain('`@bd7pil/reeve@0.1.2`')
+      expect(plan.notes.join('\n')).toContain('要精确判定请带 --with-components')
+    }
+  })
+
+  it('④ 幂等：以合并结果为新对端再 plan 一次，configChanged=false', () => {
+    const make = (plugins: unknown[]) => readLocalConfig(localTree({ 'opencode.json': JSON.stringify({ theme: 'dark', plugins }) }))
+    const withComponents = {
+      componentPlugins: [{ package: REEVE_DIR, options: { agents: { hideBuiltins: true } } }],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    }
+    const cases: Array<{ label: string; local: LocalConfigState; first: unknown; opts: PlanOpts }> = [
+      {
+        label: '带 --with-components：对端对象条目 + 本地 npm 串 + 本次生成的目录条目',
+        local: make(['@bd7pil/reeve@0.5.0', 'plain@2.0.0']),
+        first: { plugins: [{ package: REEVE_DIR, options: { gate: { port: 18080 } } }] },
+        opts: withComponents,
+      },
+      {
+        label: '裸 sync：本地对象条目的 options 并进对端目录条目',
+        local: make([{ package: '@bd7pil/reeve@0.5.0', options: { foo: { a: 1 } } }, 'plain@2.0.0']),
+        first: { plugins: [{ package: REEVE_DIR, options: { gate: { port: 18080 } } }] },
+        opts: { localPluginDrops: [] },
+      },
+    ]
+    for (const c of cases) {
+      const first = planConfigSync(c.local, peerRead({ json: JSON.stringify(c.first) }), c.opts)
+      expect(first.configChanged, c.label).toBe(true)
+      // 把合并结果写成对端的新配置，再 plan 一次：什么都不该再改（否则每次 sync 都重写
+      // 对端文件、留一个无意义的 .ocrc-bak）。
+      const second = planConfigSync(c.local, peerRead({ json: JSON.stringify(first.merged) }), c.opts)
+      expect(second.configChanged, c.label).toBe(false)
+      expect(second.files, c.label).toEqual([])
+      expect(reeveCount((second.merged as Record<string, unknown>).plugins), c.label).toBe(1)
+    }
+  })
+
+  it('⑤ 对端没有该组件目录时 npm 串保留', () => {
+    const make = (plugins: unknown[]) => readLocalConfig(localTree({ 'opencode.json': JSON.stringify({ plugins }) }))
+    // (a) 裸 sync、对端 plugins 里没有 reeve 的目录条目 → 前提不成立，npm 串原样同步。
+    const bare = planConfigSync(make(['@bd7pil/reeve@0.5.0']), peerRead({ json: JSON.stringify({ plugins: ['unrelated@1.0.0'] }) }), {})
+    expect((bare.merged as Record<string, unknown>).plugins).toEqual(['unrelated@1.0.0', '@bd7pil/reeve@0.5.0'])
+    // 对端一条 npm 串（哪怕同包同 scope）证明不了组件目录在对端——只有目录条目才算。
+    const npmOnly = planConfigSync(make(['@bd7pil/reeve@0.5.0']), peerRead({ json: JSON.stringify({ plugins: ['@bd7pil/reeve@0.1.0'] }) }), {})
+    expect((npmOnly.merged as Record<string, unknown>).plugins).toEqual(['@bd7pil/reeve@0.1.0', '@bd7pil/reeve@0.5.0'])
+    // (b) 带 --with-components、探对端不中：调用方不给 reeve 的名单（§2.1 的对端探测），
+    //     npm 串保留；同批探中的 widget 照常只剩目录条目。
+    const probed = planConfigSync(
+      make(['@bd7pil/reeve@0.5.0', '@acme/widget@1.0.0']),
+      peerRead(),
+      {
+        componentPlugins: ['/home/demo/.ocrc/components/widget/package'],
+        componentNames: ['widget'],
+        componentSpecNames: ['@acme/widget'],
+      },
+    )
+    expect((probed.merged as Record<string, unknown>).plugins).toEqual([
+      '@bd7pil/reeve@0.5.0',
+      '/home/demo/.ocrc/components/widget/package',
     ])
+  })
+
+  it('⑥ 本地对象条目被同步（package 不是组件的，原样并入 merged.plugins）', () => {
+    const object = { package: 'some-npm-plugin@1.0.0', options: { a: 1, nested: { b: 2 } } }
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: [object, 'plain@2.0.0'] }) })
+    const local = readLocalConfig({ dir, authPath })
+    for (const opts of [{}, { localPluginDrops: [] }]) {
+      const plan = planConfigSync(local, peerRead(), opts)
+      // asStrings 曾把对象条目整条丢掉——"已同步"必须是真话。
+      expect((plan.merged as Record<string, unknown>).plugins).toEqual([object, 'plain@2.0.0'])
+      expect(plan.configChanged).toBe(true)
+    }
+  })
+
+  it('§2.3 裸 sync：本地对象条目的 options 并进对端目录条目；对端字符串目录条目升为对象', () => {
+    const { dir, authPath } = localTree({
+      'opencode.json': JSON.stringify({ plugins: [{ package: '@bd7pil/reeve@0.5.0', options: { foo: { a: 1 } } }] }),
+    })
+    const local = readLocalConfig({ dir, authPath })
+    const fromObject = planConfigSync(local, peerRead({ json: JSON.stringify({ plugins: [{ package: REEVE_DIR, options: { gate: { port: 18080 } } }] }) }), {})
+    expect((fromObject.merged as Record<string, unknown>).plugins).toEqual([
+      { package: REEVE_DIR, options: { gate: { port: 18080 }, foo: { a: 1 } } },
+    ])
+    // 对端独有的键保留、新来的同名键赢；字符串形态升为对象。
+    const fromString = planConfigSync(local, peerRead({ json: JSON.stringify({ plugins: [REEVE_DIR] }) }), {})
+    expect((fromString.merged as Record<string, unknown>).plugins).toEqual([{ package: REEVE_DIR, options: { foo: { a: 1 } } }])
+    const wins = planConfigSync(local, peerRead({ json: JSON.stringify({ plugins: [{ package: REEVE_DIR, options: { foo: { a: 0 }, only: 1 } }] }) }), {})
+    expect((wins.merged as Record<string, unknown>).plugins).toEqual([{ package: REEVE_DIR, options: { foo: { a: 1 }, only: 1 } }])
+  })
+
+  it('§2.3 对端还没有目录条目时：本次写入的目录条目带上本地 options（先攒后并），且不改调用方传入的对象', () => {
+    const { dir, authPath } = localTree({
+      'opencode.json': JSON.stringify({ plugins: [{ package: '@bd7pil/reeve@0.5.0', options: { foo: { a: 1 } } }] }),
+    })
+    const local = readLocalConfig({ dir, authPath })
+    const componentEntry = { package: REEVE_DIR, options: { agents: { hideBuiltins: true } } }
+    const plan = planConfigSync(local, peerRead(), {
+      componentPlugins: [componentEntry],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    })
+    // "本次会安装它"同样是前提：本地 npm 串折并进**本次**写入的目录条目（本地条目排在
+    // 组件条目前面，options 先攒着、目录条目出现时再并）。
+    expect((plan.merged as Record<string, unknown>).plugins).toEqual([
+      { package: REEVE_DIR, options: { agents: { hideBuiltins: true }, foo: { a: 1 } } },
+    ])
+    expect(plan.notes.join('\n')).toContain('options 已深合并进目录条目')
+    // 调用方传入的组件条目对象本体不被改（managedPlugins 报告的就是它）。
+    expect(componentEntry).toEqual({ package: REEVE_DIR, options: { agents: { hideBuiltins: true } } })
+    expect(plan.managedPlugins).toEqual([componentEntry])
+  })
+
+  it('§2.3 同包判定的边界：裸 sync 手里没有 manifest（去 scope 同名、候选不唯一不猜）；带组件时按 manifest 身份精确', () => {
+    const make = (plugins: unknown[]) => readLocalConfig(localTree({ 'opencode.json': JSON.stringify({ plugins }) }))
+    const withDir = () => peerRead({ json: JSON.stringify({ plugins: [REEVE_DIR] }) })
+    // reeve-tools 与组件 reeve 不同末段：任何路径都不折并。
+    const tools = planConfigSync(make(['reeve-tools@1.0.0']), withDir(), {})
+    expect((tools.merged as Record<string, unknown>).plugins).toEqual([REEVE_DIR, 'reeve-tools@1.0.0'])
+    // 带 --with-components：manifest 身份是 `reeve` + `@bd7pil/reeve`，`@other/reeve` 不在
+    // 名单里就不匹配（§2.1 负例在对端条目上照旧成立——它原样同步，对端条目一条不删）。
+    const exact = planConfigSync(make(['@other/reeve@1.0.0', '@bd7pil/reeve@0.5.0']), withDir(), {
+      componentPlugins: [REEVE_DIR], componentNames: ['reeve'], componentSpecNames: ['@bd7pil/reeve'],
+    })
+    expect((exact.merged as Record<string, unknown>).plugins).toEqual([REEVE_DIR, '@other/reeve@1.0.0'])
+    // 裸 sync：组件名只能从目录条目反推，带 scope 的 npm 名去 scope 后同名即视为同包
+    // （计划 §2.1 的同包判定字面：取末段）。它只决定"本地条目是否单独成条"—— lone 的
+    // `@other/reeve` 会被折并，并明说这是没有 manifest 的判定；要精确带 --with-components。
+    const lone = planConfigSync(make(['@other/reeve@1.0.0']), withDir(), {})
+    expect((lone.merged as Record<string, unknown>).plugins).toEqual([REEVE_DIR])
+    expect(lone.notes.join('\n')).toContain('按"去 scope 同名"判同包')
+    // 去 scope 同名的不止一个 → 判不出哪条是组件的 npm 名：都原样同步并说明。
+    const ambiguous = planConfigSync(make(['@bd7pil/reeve@0.5.0', '@other/reeve@1.0.0']), withDir(), {})
+    expect((ambiguous.merged as Record<string, unknown>).plugins).toEqual([REEVE_DIR, '@bd7pil/reeve@0.5.0', '@other/reeve@1.0.0'])
+    expect(ambiguous.notes.join('\n')).toContain('判不出哪条是组件 `reeve` 的 npm 名')
+  })
+
+  it('§2.3 本地路径条目不写给对端——即使调用方传的是空名单（CLI 裸 sync 的真实形态）', () => {
+    const { dir, authPath } = localTree({
+      'opencode.json': JSON.stringify({ plugins: ['./local/plugin', { package: '/abs/thing', options: { a: 1 } }, 'plain@2.0.0'] }),
+    })
+    const local = readLocalConfig({ dir, authPath })
+    // CLI 的 sync-config 不带 --with-components 时推导一无所获，桥端照样传 localPluginDrops
+    // （空数组）——语法兜底不能因为"调用方跑过推导"就让步：本地路径对端永远解析不了。
+    for (const opts of [{}, { localPluginDrops: [] }]) {
+      const plan = planConfigSync(local, peerRead(), opts)
+      expect((plan.merged as Record<string, unknown>).plugins).toEqual(['plain@2.0.0'])
+      expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到对端')
+      expect(plan.notes.join('\n')).toContain('./local/plugin')
+    }
+  })
+
+  it('§2.3 折并不改对端与本地配置对象本体（peer.effective 还要参与 hasChanges 比较）', () => {
+    const peerEntry = { package: REEVE_DIR, options: { gate: { port: 18080 } } }
+    const localEntry = { package: '@bd7pil/reeve@0.5.0', options: { foo: { a: 1 } } }
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: [localEntry] }) })
+    const local = readLocalConfig({ dir, authPath })
+    const peer = peerRead({ json: JSON.stringify({ plugins: [peerEntry] }) })
+    const before = structuredClone({ peer: peer.effective.plugins, local: local.effective.plugins })
+    const plan = planConfigSync(local, peer, { localPluginDrops: [] })
+    // 合并结果里幸存条目带了并进来的 options，但两侧读进来的配置对象一个键都没被改。
+    expect((plan.merged as Record<string, unknown>).plugins).toEqual([
+      { package: REEVE_DIR, options: { gate: { port: 18080 }, foo: { a: 1 } } },
+    ])
+    expect({ peer: peer.effective.plugins, local: local.effective.plugins }).toEqual(before)
   })
 
   it('rewrites MCP env secrets to {env:…} and leaves provider keys alone', () => {

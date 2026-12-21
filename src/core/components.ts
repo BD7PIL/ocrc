@@ -604,6 +604,15 @@ export function defaultComponentSources(opts: { dir?: string } = {}): string[] {
 // 引擎侧语义对照 opencode 2.6.4 core/src/config/plugin/source.ts：字符串条目是
 // 目标；`-x` 是移除算子；对象形态 {package, options} 的 options 随条目走。
 
+/** 目录条目 → 组件名：`…/.ocrc/components/<n>/package`（尾斜杠可有）取 `<n>`；
+ *  不是目录条目返回 null。nameOf 的目录分支与 §2.3 裸 sync 的组件名反推共用
+ *  这一条正则——反推只认这一种形态：对端 plugins 里的一条 npm 串证明不了
+ *  组件目录在对端。 */
+export function componentDirName(entry: string): string | null {
+  const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(entry.trim())
+  return dir ? dir[1]! : null
+}
+
 /** 同包判定（§2.1 写死）。npm 串去版本取名字——**scope 保留**：`@bd7pil/reeve`
  *  → `@bd7pil/reeve`；对端目录条目 `…/.ocrc/components/<n>/package` 取 `<n>`。
  *  为什么不像计划字面那样把 scope 剥掉（`@bd7pil/reeve` → `reeve`）：那样
@@ -615,8 +624,8 @@ export function defaultComponentSources(opts: { dir?: string } = {}): string[] {
 export function nameOf(entry: string): string | null {
   const s = entry.trim()
   if (!s || s.startsWith('-')) return null
-  const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(s)
-  if (dir) return dir[1]!
+  const dirName = componentDirName(s)
+  if (dirName !== null) return dirName
   if (/^opencode\./.test(s) || /^https?:\/\//i.test(s) || /^git(\+|@|:)/i.test(s) || /^ssh:\/\//i.test(s)) return null
   // npm 串去版本：最后一个 @ 之后是版本（@bd7pil/reeve@0.5.0 → @bd7pil/reeve）。
   const at = s.lastIndexOf('@')

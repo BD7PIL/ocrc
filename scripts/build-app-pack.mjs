@@ -177,13 +177,10 @@ copyFileSync(lockFile, join(out, lockAsset))
 const lockSha512Hex = createHash('sha512').update(readFileSync(lockFile)).digest('hex')
 
 // 6. Tier manifest; the publish job merges these into the release manifest.
-const pinManifest = join(repoRoot, 'ops', 'v2-pin-manifest.json')
-const opencodePin = existsSync(pinManifest) ? (JSON.parse(readFileSync(pinManifest, 'utf8')).opencodePin ?? '') : ''
 const manifest = {
   openchamberVersion: version,
   tier,
   glibcFloor,
-  opencodePin,
   nodeRuntime: process.env.OCRC_NODE_RUNTIME ?? 'v24.22.0',
   asset,
   sha512Base64,

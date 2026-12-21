@@ -48,6 +48,7 @@ import {
   buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, isSafeConfigRel,
   parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
   diffConfig, discardStaging, planConfigSync, readLocalConfig, stageConfigFiles, MAX_PULL_BYTES,
+  syncEntryCovering, syncEntrySources,
   type AuthSyncState, type LocalConfigState, type PeerConfigState,
 } from './instance-config.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
@@ -2143,6 +2144,10 @@ async probe(id) {
           sourceDir: local.dir,
           destDir: staging,
           files: plan.files,
+          // 方案 A source map: source-mapped entries (skills) stage from their
+          // localSource root, not from the config dir — which keeps zero links
+          // and zero shadow copies.
+          sources: syncEntrySources(),
           mergedConfig: content ? { basename: plan.basename, content } : undefined,
         })
         if (staged.length === 0 && plan.deletes.length === 0) {
@@ -2174,6 +2179,16 @@ async probe(id) {
       const instance = need(id)
       const paths = [...new Set((pullOpts.paths ?? []).filter(isSafeConfigRel))]
       if (paths.length === 0) return { ok: false, detail: '拉取列表为空（没有可接受的路径）' }
+      // 方案 A source map: entries with a localSource (skills → ~/.agents/skills)
+      // are control-authoritative — pulling them back would recreate a shadow
+      // copy in the config dir and restart the multi-copy drift this map exists
+      // to kill. Refuse up front, with the way out: edit the control side, sync.
+      const sourceMapped = paths.filter((p) => syncEntryCovering(p)?.localSource !== undefined)
+      if (sourceMapped.length > 0) {
+        const detail = `技能以控制端为源头，以下条目不拉回：${sourceMapped.join('、')}（控制端实体在 ~/.agents/skills）——改控制端后 sync 下发`
+        pushLog(id, detail)
+        return { ok: false, detail }
+      }
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath })
       // The pull list has to come from a live diff: only「只在远程机器」(zero
       // conflict, plain create) and「两边不同」(overwrite, snapshot first) are
@@ -2255,8 +2270,9 @@ async probe(id) {
         return { ok: false, detail, skipped: extracted.skipped }
       }
       // Overwrites snapshot first: the pulled tree lands in the control side's
-      // config dir, which (after the link fix) IS the git working tree — but
-      // "git can get it back" is only true for committed content.
+      // config dir — since 方案 A a plain directory (zero links, source-mapped
+      // skills refused above and never landing here), no longer a git working
+      // tree — so the ~/.ocrc/pull-backup snapshot is the only way back.
       const ts = new Date().toISOString().replace(/[:.]/g, '-')
       const backupRoot = join(opts.home ?? ocrcHome(), `pull-backup-${ts}`, instance.id)
       const backedUp: string[] = []

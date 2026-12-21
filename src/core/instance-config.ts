@@ -37,16 +37,56 @@ export const PEER_CONFIG_DIR = '$HOME/.config/opencode'
 /** opencode keeps provider credentials here, not in the config file. */
 export const PEER_AUTH_PATH = '$HOME/.local/share/opencode/auth.json'
 
-/** What travels. `plugin/` stays out on purpose: the peer's own openchamber owns
- *  its plugin layer, and pushing ours would fight it. */
-export const INSTANCE_SYNC_ENTRIES = [
-  'opencode.json', 'opencode.jsonc', 'AGENTS.md', 'CLAUDE.md',
-  'command', 'agent', 'skill', 'agents', 'skills', 'oh-my-opencode-slim.json',
-  'reeve.jsonc',
-  // GATE 代理层配置目录（`~/.config/opencode/reeve/`，里面是 fallback.jsonc）：链/策略/供应商。
-  // 它是两端应当同值的"声明"（面板编辑的就是它）→ 进 sync；台账/快照/pid 那些运行态不进。
-  'reeve',
-] as const
+/** One whitelisted sync entry. `localSource` is the 方案 A source map: where the
+ *  bytes actually live on the control side when that is not the config dir. The
+ *  peer always sees the config-relative name (`skills/…`) — only the READ side
+ *  is remapped; nothing is ever linked (the control side keeps zero links). */
+export interface InstanceSyncEntry {
+  entry: string
+  localSource?: string
+}
+
+/** What travels — exactly six entries since the v1-B5 prune. `plugin/` stays
+ *  out on purpose: the peer's own openchamber owns its plugin layer, and
+ *  pushing ours would fight it. Pruned on purpose: `agent`/`skill`/`agents`
+ *  (superseded names), `oh-my-opencode-slim.json`, `reeve.jsonc` and `reeve/`
+ *  (Bifrost-era GATE declarations) no longer travel. */
+export const INSTANCE_SYNC_ENTRIES: readonly InstanceSyncEntry[] = [
+  { entry: 'opencode.json' },
+  { entry: 'opencode.jsonc' },
+  { entry: 'AGENTS.md' },
+  { entry: 'CLAUDE.md' },
+  { entry: 'command' },
+  // 技能本体在控制端是 ~/.agents/skills 的实体目录（方案 A：清单明写来源，配置目录零链接、
+  // 零影子副本）。localSource 只作用于本机读取；对端仍是相对名 `skills/`，目标路径不变。
+  { entry: 'skills', localSource: '~/.agents/skills' },
+]
+
+/** `~` → the user's home, `HOME` first with the Windows fallback (`USERPROFILE`)
+ *  — the same fallback `readLocalConfig` uses for the config dir itself. */
+function expandTilde(p: string): string {
+  if (p !== '~' && !p.startsWith('~/') && !p.startsWith(`~${sep}`)) return p
+  return join(process.env.HOME ?? process.env.USERPROFILE ?? '', p.slice(1))
+}
+
+/** The whitelist entry a config-relative path belongs to (`skills/x.md` → the
+ *  `skills` entry) — used to tell source-mapped entries apart when staging and
+ *  when refusing a pull. */
+export function syncEntryCovering(rel: string): InstanceSyncEntry | undefined {
+  return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`))
+}
+
+/** Absolute source roots for the mapped whitelist entries (方案 A): a mapped
+ *  root is listed even when it does not exist — a missing dir is staged as
+ *  nothing (the caller was already warned), never silently re-read from the
+ *  config dir, because the config dir must not grow a shadow copy. That is the
+ *  whole point of 方案 A. Plain entries are absent from this map and keep
+ *  reading the config dir. */
+export function syncEntrySources(): Array<{ entry: string; root: string }> {
+  return INSTANCE_SYNC_ENTRIES
+    .filter((e) => e.localSource !== undefined)
+    .map((e) => ({ entry: e.entry, root: expandTilde(e.localSource!) }))
+}
 
 const CONFIG_CANDIDATES = ['opencode.json', 'opencode.jsonc'] as const
 
@@ -105,6 +145,10 @@ export interface LocalConfigState {
   /** Both layers merged the way the engine merges them. */
   effective: Record<string, unknown>
   layerErrors: string[]
+  /** Source-map alarms (方案 A): a whitelisted entry whose `localSource` does
+   *  not exist. Surfaced into every plan's notes — the whitelist must tell the
+   *  truth, including about what it could not read. */
+  warnings: string[]
   files: FileFingerprint[]
 }
 
@@ -127,22 +171,27 @@ function toPosix(p: string): string {
   return sep === '/' ? p : p.split(sep).join('/')
 }
 
-/** Every file under one whitelisted entry, as a path relative to the config dir. */
-function walkEntry(dir: string, entry: string, out: FileFingerprint[]): void {
-  const abs = join(dir, entry)
+/** Every file under one whitelisted entry, as a path relative to the config dir.
+ *  `root` is where the bytes actually live; `emit` is always the config-relative
+ *  name, because that is all the peer will ever see. Plain entries live under
+ *  the config dir (`root = dir`, `sub = emit = entry name`); a mapped entry's
+ *  root IS the entry — there `sub` starts empty and only `emit` carries the
+ *  `skills/` prefix (方案 A: the peer's relative name never changes). */
+function walkEntry(root: string, emit: string, sub: string, out: FileFingerprint[]): void {
+  const abs = sub === '' ? root : join(root, sub)
   if (!existsSync(abs)) return
   const st = statSync(abs)
   if (st.isFile()) {
-    out.push({ rel: toPosix(entry), hash: shortHash(readFileSync(abs)) })
+    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync(abs)) })
     return
   }
   if (!st.isDirectory()) return
   for (const name of readdirSync(abs)) {
-    const child = `${entry}/${name}`
-    const childAbs = join(dir, entry, name)
+    const child = sub === '' ? name : `${sub}/${name}`
+    const childAbs = join(root, child)
     const childStat = statSync(childAbs)
-    if (childStat.isDirectory()) walkEntry(dir, child, out)
-    else if (childStat.isFile()) out.push({ rel: toPosix(child), hash: shortHash(readFileSync(childAbs)) })
+    if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out)
+    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync(childAbs)) })
   }
 }
 
@@ -169,9 +218,22 @@ export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}):
   }
   const { effective, errors } = mergeConfigLayers(layers)
   const files: FileFingerprint[] = []
-  for (const entry of INSTANCE_SYNC_ENTRIES) walkEntry(dir, entry, files)
+  const warnings: string[] = []
+  for (const entry of INSTANCE_SYNC_ENTRIES) {
+    // 方案 A source map: a mapped entry's bytes live at `localSource`, never in
+    // the config dir. A missing source is an explicit alarm, not a silent skip
+    // (walkEntry's old behavior) — "the config tells the truth" runs all the
+    // way down.
+    const root = entry.localSource === undefined ? dir : expandTilde(entry.localSource)
+    if (entry.localSource !== undefined && !existsSync(root)) {
+      warnings.push(`同步条目 ${entry.entry} 的本地源 ${entry.localSource} 不存在：该条目按空处理，不会向对端推送 ${entry.entry}/ 下的任何文件`)
+      continue
+    }
+    if (entry.localSource === undefined) walkEntry(dir, entry.entry, entry.entry, files)
+    else walkEntry(root, entry.entry, '', files) // 映射条目：root 就是条目本体，条目名只作 rel 前缀
+  }
   files.sort((a, b) => a.rel.localeCompare(b.rel))
-  return { dir, authPath, authPresent: existsSync(authPath), layers, effective, layerErrors: errors, files }
+  return { dir, authPath, authPresent: existsSync(authPath), layers, effective, layerErrors: errors, warnings, files }
 }
 
 /**
@@ -181,7 +243,10 @@ export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}):
  * rather than "identical" — a wrong "same" would silently skip a real change.
  */
 export function buildPeerConfigReadScript(): string {
-  const list = INSTANCE_SYNC_ENTRIES.join(' ')
+  // Entries are objects now (方案 A source map): the peer only ever sees names,
+  // so the join must map to `entry` — a bare join would silently emit
+  // `[object Object] …` (TS cannot catch it; the peer's find would all fail).
+  const list = INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(' ')
   return [
     `D="${PEER_CONFIG_DIR}"`,
     'echo "B64_JSON_BEGIN"',
@@ -505,6 +570,8 @@ export function planConfigSync(
     notes,
   }
   for (const err of local.layerErrors) notes.push(`本地 ${err}——该层未参与合并`)
+  // 方案 A 源映射报警跟着进 plan：面板/CLI 显示的 notes 必须包含"本地源缺失"这类真相。
+  for (const w of local.warnings) notes.push(w)
   for (const err of peer.layerErrors) notes.push(`对端 ${err}——该层未参与合并`)
 
   // The config file is never "just another file": it is merged, and the merged
@@ -643,12 +710,19 @@ export function isSafeConfigRel(rel: string): boolean {
 /** Stage exactly the files the plan will push (per file: the ignore table and
  *  the tree's checkboxes can both carve holes a whole-directory copy would
  *  fill back in). Links are dereferenced on purpose: the peer is another
- *  machine — a link's target does not exist there. */
+ *  machine — a link's target does not exist there.
+ *
+ *  方案 A source map: `sources` names per-entry absolute roots for entries whose
+ *  bytes live outside the config dir (`skills` → ~/.agents/skills). A rel under
+ *  a mapped entry is read from its root — NEVER from `sourceDir`, which must
+ *  not grow a shadow copy; a mapped rel whose source file is missing is simply
+ *  not staged. Unmapped rels keep reading `sourceDir` (behavior unchanged). */
 export function stageConfigFiles(opts: {
   sourceDir: string
   destDir: string
   files: readonly string[]
   mergedConfig?: { basename: string; content: string }
+  sources?: readonly { entry: string; root: string }[]
 }): string[] {
   mkdirSync(opts.destDir, { recursive: true })
   const staged: string[] = []
@@ -657,7 +731,9 @@ export function stageConfigFiles(opts: {
     // The config doc travels as the MERGED document (mergedConfig below), never
     // as a byte copy of ours.
     if ((CONFIG_CANDIDATES as readonly string[]).includes(rel)) continue
-    const src = join(opts.sourceDir, rel)
+    const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`))
+    const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel
+    const src = join(mapped ? mapped.root : opts.sourceDir, sub)
     if (!existsSync(src)) continue
     const dest = join(opts.destDir, rel)
     mkdirSync(dirname(dest), { recursive: true })

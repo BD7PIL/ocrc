@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import {
   buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
-  buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, isSafeConfigRel,
+  buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, INSTANCE_SYNC_ENTRIES, isSafeConfigRel,
   parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
   diffConfig,
-  findShadowedKeys, planConfigSync, readLocalConfig, stageConfigFiles,
+  findShadowedKeys, planConfigSync, readLocalConfig, stageConfigFiles, syncEntrySources,
 } from '../../src/core/instance-config.js'
 import { mergeSticky, renderConfig, stripLiteralSecrets } from '../../src/core/config-merge.js'
 import { compileIgnoreMatcher, sanitizeIgnorePaths } from '../../src/utils/ignore-patterns.js'
@@ -24,6 +24,19 @@ import { compileIgnoreMatcher, sanitizeIgnorePaths } from '../../src/utils/ignor
  */
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'ocrc-cfg-'))
+
+/** 方案 A：`~` 按 HOME/USERPROFILE 展开 —— 测试把 HOME 指到夹具目录，用完恢复。
+ *  vitest 每个测试文件在独立 worker 里跑，这里的手工保存/恢复只管本文件内的顺序执行。 */
+function withHome<T>(home: string, fn: () => T): T {
+  const prev = process.env.HOME
+  process.env.HOME = home
+  try {
+    return fn()
+  } finally {
+    if (prev === undefined) delete process.env.HOME
+    else process.env.HOME = prev
+  }
+}
 
 function localTree(files: Record<string, string>): { dir: string; authPath: string } {
   const dir = tmp()
@@ -120,7 +133,7 @@ describe('peer config read', () => {
 describe('diff', () => {
   const local = {
     dir: '/l', authPath: '/l/auth.json', authPresent: true,
-    layers: [], effective: {}, layerErrors: [],
+    layers: [], effective: {}, layerErrors: [], warnings: [],
     files: [
       { rel: 'opencode.json', hash: '1111111111111111' },
       { rel: 'skill/new.md', hash: '2222222222222222' },
@@ -132,12 +145,12 @@ describe('diff', () => {
     const d = diffConfig(local, peerPlain([
       ['9999999999999999', 'opencode.json'],
       ['3333333333333333', 'skill/same.md'],
-      ['4444444444444444', 'agent/old.md'],
+      ['4444444444444444', 'command/old.md'],
     ]))
     expect(d.add).toEqual(['skill/new.md'])
     expect(d.change).toEqual(['opencode.json'])
     expect(d.same).toEqual(['skill/same.md'])
-    expect(d.peerOnly).toEqual(['agent/old.md'])
+    expect(d.peerOnly).toEqual(['command/old.md'])
     expect(d.auth).toEqual({ local: true, peer: false })
   })
 
@@ -332,59 +345,76 @@ describe('sync plan', () => {
     expect(merged.providers.reeve).toBeDefined()
   })
 
-  it('syncs the GATE config directory (~/.config/opencode/reeve/) as a declaration', () => {
-    // 拆 Bifrost 之后，reeve 的链/策略在 ~/.config/opencode/reeve/fallback.jsonc —— 它必须随 sync 走，
-    // 否则对端的 GATE 只能落回打包默认（两端行为不同）。台账/快照在 ~/.reeve/，**不进** sync。
+  it('prunes the whitelist: superseded names and Bifrost-era declarations do not travel (v1-B5)', () => {
+    // §2.5 修剪：agent/skill/agents（被 skills/command 取代的旧名）、oh-my-opencode-slim.json、
+    // reeve.jsonc 与 reeve/（Bifrost 时代 GATE 声明，reeve 0.5.0 内容插件后无此层）——
+    // 即使还躺在配置目录里也不进 sync。运行态（~/.reeve/）从来不进，不变。
     const { dir, authPath } = localTree({
       'reeve/fallback.jsonc': '{ "schema": 1 }',
+      'reeve.jsonc': '{}',
+      'agent/a.md': 'a',
+      'skill/s.md': 's',
+      'agents/ag.md': 'ag',
+      'oh-my-opencode-slim.json': '{}',
       '.reeve/gate.jsonl': '{"ts":"x"}',
     })
     const local = readLocalConfig({ dir, authPath })
-    const rels = local.files.map((f) => f.rel).sort()
-    expect(rels).toContain('reeve/fallback.jsonc')
-    expect(rels).not.toContain('.reeve/gate.jsonl')
+    expect(local.files).toEqual([])
   })
 
-  it('stages through links: a junctioned entry travels as real files (dereference)', () => {
-    // 本机把 `reeve/` 软链到仓库（junction）时的形状：对端拿到必须是**真目录** ——
-    // 对端没有这个链接目标，而 Windows 上照搬符号链接还要提权（EPERM，实测踩到）。
-    const { dir, authPath } = localTree({ 'real-reeve/fallback.jsonc': '{ "schema": 1 }' })
+  it('stages through links: a junctioned localSource travels as real files (dereference)', () => {
+    // 方案 A 之后链接只可能出现在 localSource 一侧（如时代残留/§3.7 回退形态下
+    // ~/.agents/skills 是链接）：walkEntry 走 statSync、stage 走 copyFileSync，
+    // 都穿透链接 —— 对端拿到的必须是真目录内容，而 Windows 上照搬符号链接还要
+    // 提权（EPERM，实测踩到）。
+    const home = tmp()
+    const cfg = tmp()
+    const realDir = join(home, 'real-skills')
+    mkdirSync(realDir, { recursive: true })
+    writeFileSync(join(realDir, 'SKILL.md'), '{ real content }')
+    mkdirSync(join(home, '.agents'), { recursive: true })
     try {
-      symlinkSync(join(dir, 'real-reeve'), join(dir, 'reeve'), 'junction')
+      symlinkSync(realDir, join(home, '.agents', 'skills'), 'junction')
     } catch (err) {
       // 少数环境（无权限/容器）建不了链接：跳过而不是红
       if ((err as NodeJS.ErrnoException).code === 'EPERM') return
       throw err
     }
-    const local = readLocalConfig({ dir, authPath })
-    const staging = mkdtempSync(join(tmpdir(), 'ocrc-stage-'))
-    const staged = stageConfigFiles({ sourceDir: dir, destDir: staging, files: local.files.map((f) => f.rel) })
-    expect(staged).toContain('reeve/fallback.jsonc')
-    const copied = join(staging, 'reeve', 'fallback.jsonc')
-    expect(existsSync(copied)).toBe(true)
-    expect(readFileSync(copied, 'utf8')).toContain('schema')
+    withHome(home, () => {
+      const local = readLocalConfig({ dir: cfg, authPath: join(cfg, 'auth.json') })
+      expect(local.files.map((f) => f.rel)).toEqual(['skills/SKILL.md'])
+      const staging = mkdtempSync(join(tmpdir(), 'ocrc-stage-'))
+      const staged = stageConfigFiles({
+        sourceDir: local.dir,
+        destDir: staging,
+        files: local.files.map((f) => f.rel),
+        sources: syncEntrySources(),
+      })
+      expect(staged).toEqual(['skills/SKILL.md'])
+      expect(readFileSync(join(staging, 'skills', 'SKILL.md'), 'utf-8')).toBe('{ real content }')
+    })
   })
 
   it('only deletes peer-only files that were explicitly named', () => {
-    const { dir, authPath } = localTree({ 'skill/keep.md': 'k' })
+    const { dir, authPath } = localTree({ 'command/keep.md': 'k' })
     const local = readLocalConfig({ dir, authPath })
-    const peer = peerPlain([['x', 'agent/gone.md'], [local.files[0]!.hash, 'skill/keep.md']])
+    const peer = peerPlain([['x', 'command/gone.md'], [local.files[0]!.hash, 'command/keep.md']])
     const planned = planConfigSync(local, peer)
     expect(planned.deletes).toEqual([])
     expect(planned.notes.join('\n')).toContain('不会被动')
 
-    const withDelete = planConfigSync(local, peer, { deletes: ['agent/gone.md', 'agent/never-existed.md'] })
-    expect(withDelete.deletes).toEqual(['agent/gone.md'])
+    const withDelete = planConfigSync(local, peer, { deletes: ['command/gone.md', 'command/never-existed.md'] })
+    expect(withDelete.deletes).toEqual(['command/gone.md'])
   })
 
   it('says nothing will happen when the peer already matches', () => {
-    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ model: 'a/b' }), 'skill/x.md': 'x' })
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ model: 'a/b' }), 'command/x.md': 'x' })
     const local = readLocalConfig({ dir, authPath })
     const peer = peerRead({
       json: JSON.stringify({ model: 'a/b' }),
       files: [
         [local.files.find((f) => f.rel === 'opencode.json')!.hash, 'opencode.json'],
-        [local.files.find((f) => f.rel === 'skill/x.md')!.hash, 'skill/x.md'],
+        [local.files.find((f) => f.rel === 'command/x.md')!.hash, 'command/x.md'],
       ],
     })
     const plan = planConfigSync(local, peer)
@@ -509,6 +539,106 @@ describe('sync plan', () => {
     expect(plan.files).toEqual(['opencode.jsonc'])
     expect(plan.merged).toMatchObject({ model: 'local', permission: { edit: 'ask' }, theme: 'dark' })
     expect(plan.notes.join('\n')).toContain('低优先级层')
+  })
+})
+
+// ── §2.5：白名单修剪 + 源映射（方案 A）────────────────────────────────────────
+
+describe('sync whitelist: prune + source map (方案 A, 计划 §2.5)', () => {
+  it('① 白名单快照：恰六项，仅 skills 带 localSource', () => {
+    // 修剪是行为变更的锚点：多一项=修剪回流，少一项=误伤。skills 的源映射是
+    // 方案 A 的全部机制（控制端零链接，清单明写来源）。
+    expect(INSTANCE_SYNC_ENTRIES).toEqual([
+      { entry: 'opencode.json' },
+      { entry: 'opencode.jsonc' },
+      { entry: 'AGENTS.md' },
+      { entry: 'CLAUDE.md' },
+      { entry: 'command' },
+      { entry: 'skills', localSource: '~/.agents/skills' },
+    ])
+  })
+
+  it('② skills 的字节在配置目录之外（localSource）：仍以 skills/… 进 plan.files', () => {
+    const home = tmp()
+    const cfg = tmp() // 配置目录里故意不放 skills/ —— 下面的断言只能来自源映射
+    const skillMd = join(home, '.agents', 'skills', 'demo', 'SKILL.md')
+    mkdirSync(dirname(skillMd), { recursive: true })
+    writeFileSync(skillMd, 'outside body')
+    writeFileSync(join(cfg, 'opencode.json'), JSON.stringify({ model: 'a/b' }))
+    withHome(home, () => {
+      const local = readLocalConfig({ dir: cfg, authPath: join(cfg, 'auth.json') })
+      expect(existsSync(join(cfg, 'skills'))).toBe(false)
+      expect(local.warnings).toEqual([])
+      expect(local.files.map((f) => f.rel)).toEqual(['opencode.json', 'skills/demo/SKILL.md'])
+      const plan = planConfigSync(local, peerPlain([]))
+      expect(plan.files).toContain('skills/demo/SKILL.md')
+    })
+  })
+
+  it('③ 全管线：readLocalConfig(源映射) → plan → stage 落盘 9 件且与外部源一致；apply 远端路径仍是相对 skills/', () => {
+    const home = tmp()
+    const cfg = tmp()
+    const srcRoot = join(home, '.agents', 'skills')
+    const wanted: string[] = []
+    for (const skill of ['pdf', 'ppt-master', 'xlsx']) {
+      for (const rel of [`${skill}/SKILL.md`, `${skill}/reference.md`, `${skill}/scripts/run.sh`]) {
+        mkdirSync(dirname(join(srcRoot, rel)), { recursive: true })
+        writeFileSync(join(srcRoot, rel), `body of ${rel}\n`)
+        wanted.push(`skills/${rel}`)
+      }
+    }
+    expect(wanted).toHaveLength(9)
+    withHome(home, () => {
+      const local = readLocalConfig({ dir: cfg, authPath: join(cfg, 'auth.json') })
+      expect(local.files.map((f) => f.rel).sort()).toEqual([...wanted].sort())
+      const plan = planConfigSync(local, peerPlain([]))
+      expect(plan.files.sort()).toEqual([...wanted].sort())
+      const staging = mkdtempSync(join(tmpdir(), 'ocrc-stage-'))
+      const staged = stageConfigFiles({
+        sourceDir: local.dir,
+        destDir: staging,
+        files: plan.files,
+        sources: syncEntrySources(),
+      })
+      expect(staged.sort()).toEqual([...wanted].sort())
+      // 内容与外部源逐字节一致（读的是 ~/.agents/skills，不是配置目录里的影子）
+      for (const rel of wanted) {
+        expect(readFileSync(join(staging, rel)))
+          .toEqual(readFileSync(join(srcRoot, rel.slice('skills/'.length))))
+      }
+      // 远端路径不变：apply 脚本把 tar 里的相对名安到对端配置目录 $D 下；
+      // 源路径（.agents）绝不进 apply 脚本 —— 对端只认相对名 skills/。
+      const apply = buildConfigApplyScript()
+      expect(apply).toContain('cd "$S"')
+      expect(apply).toContain('tgt="$D/$rel"')
+      expect(apply).not.toContain('.agents')
+    })
+  })
+
+  it('④ 读取脚本内嵌名称清单：两条构建行都展开为 entry 名，绝无 [object Object]', () => {
+    // 触点 :184 的兜底测试：条目是对象后，漏 .map(e => e.entry) 会静默产出
+    // `[object Object] …`（TS 不报错）—— 对端 find 全失败、config-diff 永不零差异。
+    const script = buildPeerConfigReadScript()
+    const line = `for e in opencode.json opencode.jsonc AGENTS.md CLAUDE.md command skills; do`
+    expect(script).toContain(line)
+    expect(script.split(line)).toHaveLength(3) // 恰两处（快路径 + 兜底路径）
+    expect(script).not.toContain('[object Object]')
+  })
+
+  it('⑤ localSource 缺目录 → 显式报警（readLocalConfig.warnings，并随 plan.notes 露出）', () => {
+    const home = tmp() // 没有 .agents
+    const cfg = tmp()
+    withHome(home, () => {
+      const local = readLocalConfig({ dir: cfg, authPath: join(cfg, 'auth.json') })
+      expect(local.warnings).toHaveLength(1)
+      expect(local.warnings[0]).toContain('skills')
+      expect(local.warnings[0]).toContain('~/.agents/skills')
+      // 报警不是空话：该条目确实没进比对面
+      expect(local.files.every((f) => !f.rel.startsWith('skills/'))).toBe(true)
+      const plan = planConfigSync(local, peerPlain([['aaaaaaaaaaaaaaaa', 'skills/peer-only.md']]))
+      expect(plan.notes.join('\n')).toContain('~/.agents/skills')
+      expect(plan.files).toEqual([])
+    })
   })
 })
 

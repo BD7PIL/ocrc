@@ -160,12 +160,24 @@ __export(instance_config_exports, {
   parsePullSize: () => parsePullSize,
   planConfigSync: () => planConfigSync,
   readLocalConfig: () => readLocalConfig,
-  stageConfigFiles: () => stageConfigFiles
+  stageConfigFiles: () => stageConfigFiles,
+  syncEntryCovering: () => syncEntryCovering,
+  syncEntrySources: () => syncEntrySources
 });
 import { copyFileSync as copyFileSync2, existsSync as existsSync5, mkdirSync as mkdirSync6, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import { createHash as createHash3 } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { dirname as dirname3, join as join8, relative, sep } from "node:path";
+function expandTilde(p) {
+  if (p !== "~" && !p.startsWith("~/") && !p.startsWith(`~${sep}`)) return p;
+  return join8(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
+}
+function syncEntryCovering(rel) {
+  return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`));
+}
+function syncEntrySources() {
+  return INSTANCE_SYNC_ENTRIES.filter((e) => e.localSource !== void 0).map((e) => ({ entry: e.entry, root: expandTilde(e.localSource) }));
+}
 function mergeConfigLayers(layers) {
   let effective = {};
   const errors = [];
@@ -184,21 +196,21 @@ function shortHash(data) {
 function toPosix(p) {
   return sep === "/" ? p : p.split(sep).join("/");
 }
-function walkEntry(dir, entry, out) {
-  const abs = join8(dir, entry);
+function walkEntry(root, emit, sub, out) {
+  const abs = sub === "" ? root : join8(root, sub);
   if (!existsSync5(abs)) return;
   const st = statSync3(abs);
   if (st.isFile()) {
-    out.push({ rel: toPosix(entry), hash: shortHash(readFileSync4(abs)) });
+    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync4(abs)) });
     return;
   }
   if (!st.isDirectory()) return;
   for (const name of readdirSync(abs)) {
-    const child = `${entry}/${name}`;
-    const childAbs = join8(dir, entry, name);
+    const child = sub === "" ? name : `${sub}/${name}`;
+    const childAbs = join8(root, child);
     const childStat = statSync3(childAbs);
-    if (childStat.isDirectory()) walkEntry(dir, child, out);
-    else if (childStat.isFile()) out.push({ rel: toPosix(child), hash: shortHash(readFileSync4(childAbs)) });
+    if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out);
+    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync4(childAbs)) });
   }
 }
 function parseLayer(basename2, raw) {
@@ -221,12 +233,21 @@ function readLocalConfig(opts = {}) {
   }
   const { effective, errors } = mergeConfigLayers(layers);
   const files = [];
-  for (const entry of INSTANCE_SYNC_ENTRIES) walkEntry(dir, entry, files);
+  const warnings = [];
+  for (const entry of INSTANCE_SYNC_ENTRIES) {
+    const root = entry.localSource === void 0 ? dir : expandTilde(entry.localSource);
+    if (entry.localSource !== void 0 && !existsSync5(root)) {
+      warnings.push(`\u540C\u6B65\u6761\u76EE ${entry.entry} \u7684\u672C\u5730\u6E90 ${entry.localSource} \u4E0D\u5B58\u5728\uFF1A\u8BE5\u6761\u76EE\u6309\u7A7A\u5904\u7406\uFF0C\u4E0D\u4F1A\u5411\u5BF9\u7AEF\u63A8\u9001 ${entry.entry}/ \u4E0B\u7684\u4EFB\u4F55\u6587\u4EF6`);
+      continue;
+    }
+    if (entry.localSource === void 0) walkEntry(dir, entry.entry, entry.entry, files);
+    else walkEntry(root, entry.entry, "", files);
+  }
   files.sort((a, b) => a.rel.localeCompare(b.rel));
-  return { dir, authPath, authPresent: existsSync5(authPath), layers, effective, layerErrors: errors, files };
+  return { dir, authPath, authPresent: existsSync5(authPath), layers, effective, layerErrors: errors, warnings, files };
 }
 function buildPeerConfigReadScript() {
-  const list = INSTANCE_SYNC_ENTRIES.join(" ");
+  const list = INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(" ");
   return [
     `D="${PEER_CONFIG_DIR}"`,
     'echo "B64_JSON_BEGIN"',
@@ -413,6 +434,7 @@ function planConfigSync(local, peer, opts = {}) {
     notes
   };
   for (const err of local.layerErrors) notes.push(`\u672C\u5730 ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
+  for (const w of local.warnings) notes.push(w);
   for (const err of peer.layerErrors) notes.push(`\u5BF9\u7AEF ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
   const otherLayers = CONFIG_CANDIDATES.filter((name) => name !== plan.basename && peer.layers.some((l) => l.basename === name));
   plan.files = [...diff.add, ...diff.change].filter((rel) => !CONFIG_CANDIDATES.includes(rel));
@@ -521,7 +543,9 @@ function stageConfigFiles(opts) {
   for (const rel of opts.files) {
     if (!isSafeConfigRel(rel)) continue;
     if (CONFIG_CANDIDATES.includes(rel)) continue;
-    const src = join8(opts.sourceDir, rel);
+    const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`));
+    const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel;
+    const src = join8(mapped ? mapped.root : opts.sourceDir, sub);
     if (!existsSync5(src)) continue;
     const dest = join8(opts.destDir, rel);
     mkdirSync6(dirname3(dest), { recursive: true });
@@ -841,20 +865,14 @@ var init_instance_config = __esm({
     PEER_CONFIG_DIR = "$HOME/.config/opencode";
     PEER_AUTH_PATH = "$HOME/.local/share/opencode/auth.json";
     INSTANCE_SYNC_ENTRIES = [
-      "opencode.json",
-      "opencode.jsonc",
-      "AGENTS.md",
-      "CLAUDE.md",
-      "command",
-      "agent",
-      "skill",
-      "agents",
-      "skills",
-      "oh-my-opencode-slim.json",
-      "reeve.jsonc",
-      // GATE 代理层配置目录（`~/.config/opencode/reeve/`，里面是 fallback.jsonc）：链/策略/供应商。
-      // 它是两端应当同值的"声明"（面板编辑的就是它）→ 进 sync；台账/快照/pid 那些运行态不进。
-      "reeve"
+      { entry: "opencode.json" },
+      { entry: "opencode.jsonc" },
+      { entry: "AGENTS.md" },
+      { entry: "CLAUDE.md" },
+      { entry: "command" },
+      // 技能本体在控制端是 ~/.agents/skills 的实体目录（方案 A：清单明写来源，配置目录零链接、
+      // 零影子副本）。localSource 只作用于本机读取；对端仍是相对名 `skills/`，目标路径不变。
+      { entry: "skills", localSource: "~/.agents/skills" }
     ];
     CONFIG_CANDIDATES = ["opencode.json", "opencode.jsonc"];
     MANAGED_COLLECTIONS = [
@@ -4897,6 +4915,10 @@ ${err.message}` }));
           sourceDir: local.dir,
           destDir: staging,
           files: plan.files,
+          // 方案 A source map: source-mapped entries (skills) stage from their
+          // localSource root, not from the config dir — which keeps zero links
+          // and zero shadow copies.
+          sources: syncEntrySources(),
           mergedConfig: content ? { basename: plan.basename, content } : void 0
         });
         if (staged.length === 0 && plan.deletes.length === 0) {
@@ -4926,6 +4948,12 @@ ${err.message}` }));
       const instance = need(id);
       const paths = [...new Set((pullOpts.paths ?? []).filter(isSafeConfigRel))];
       if (paths.length === 0) return { ok: false, detail: "\u62C9\u53D6\u5217\u8868\u4E3A\u7A7A\uFF08\u6CA1\u6709\u53EF\u63A5\u53D7\u7684\u8DEF\u5F84\uFF09" };
+      const sourceMapped = paths.filter((p) => syncEntryCovering(p)?.localSource !== void 0);
+      if (sourceMapped.length > 0) {
+        const detail2 = `\u6280\u80FD\u4EE5\u63A7\u5236\u7AEF\u4E3A\u6E90\u5934\uFF0C\u4EE5\u4E0B\u6761\u76EE\u4E0D\u62C9\u56DE\uFF1A${sourceMapped.join("\u3001")}\uFF08\u63A7\u5236\u7AEF\u5B9E\u4F53\u5728 ~/.agents/skills\uFF09\u2014\u2014\u6539\u63A7\u5236\u7AEF\u540E sync \u4E0B\u53D1`;
+        pushLog(id, detail2);
+        return { ok: false, detail: detail2 };
+      }
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
       const read = await ssh(instance, buildPeerConfigReadScript(), 45e3);
       if (read.code !== 0) {

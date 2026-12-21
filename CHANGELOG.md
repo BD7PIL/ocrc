@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.0.0-alpha.24 — 计划 §2.5/§2.1/§2.3/§2.4 行为变更落账（2026-12-21，扩展 0.11.8）
+
+- **sync 白名单收敛六项 + 源映射（计划 §2.5，方案 A）**：`INSTANCE_SYNC_ENTRIES` 从 12 项
+  `string[]` 收敛为 6 项 `{entry, localSource?}`（删 agent/skill/agents/
+  oh-my-opencode-slim.json/reeve.jsonc/reeve）；skills 条目带
+  `localSource=~/.agents/skills`——控制端直读技能实体，零链接、零影子副本；
+  localSource 缺目录显式报警（进 plan.notes，不再静默跳过）；config-pull 对源映射条目
+  显式拒绝回写（技能以控制端为源头，改控制端后 sync）；远端目标路径不变
+  （对端仍是相对名 `skills/`），routing.json 不进白名单。
+- **组件源改读控制端配置（计划 §2.1，用户裁定"我需要它看，而不是维护自己的
+  components.json"）**：`--with-components` 的取件源 = 控制端 `opencode.json(c)` 两层合并后的
+  `plugins` 数组；`ops/components.json` 删除，npm 串钉确切版本，`OCRC_<NAME>_PIN` 退役。
+  两步分类：语法分类（`-x`/`opencode.*` 原样同步；本地路径不带 `provision.json` 不写入
+  对端；git/http URL 只同步条目；npm spec 进取件；对象条目 `{package, options}` 随条目走，
+  修掉 `asStrings` 整条丢弃）；取件判定（A 类带 `provision.json` 走安装通道；B 类只同步
+  条目并提示"对端有网或经中继连着控制端时引擎自装"；D 类取件失败对
+  `apply`/`prepare`/`bootstrap` 致命、对 `config-diff`/`sync-config`/面板只提示条目原样
+  不动）。npm spec 精确版本缓存短路，面板"配置差异"页签不再每次 `npm pack`。
+- **组件存活规则（计划 §2.3）**：一个组件在对端只留**一条** `plugins` 条目——前提（对端有
+  该组件目录或本次会安装）成立时，同包的本地 npm 串/对象条目/本次生成的目录条目折并进
+  对端那条目录条目，options 深合并（对端部署事实键保留）——治 advisor B1 的"双 reeve"
+  （apply 登记的对象条目与本次生成的同包不同值，JSON 并集会留两条）；裸 sync（不带
+  `--with-components`/`--component`）的组件名从对端目录条目按 `nameOf` 反推，对端条目
+  一条不删。修后对 §4.5 登记的对端，裸 `config-diff` 显示零差异（修前 configChanged=true
+  且对端多出一条 npm 串）。
+- **升级保留旧版 + rollback/prune（计划 §2.4，解互斥）**：upgrade 只写目标版自己的目录
+  （app 按版本分目录 `openchamber/<版本>`），健康检查（up 的 waitHealthy）通过前不删任何
+  旧目录，检查不过返回失败并点名 `rollback`；新命令 `ocrc remote rollback <id>`（对端槽位
+  里挑严格低于当前 pin 的最高版、验证能自报版本后回翻 pin，在线时重启+健康检查；无可回
+  旧版明确报错不动任何东西）与 `ocrc remote prune <id> [--dry-run]`（只删版本形状旧槽位，
+  在跑版本与其 `.ocrc-bak` 修复备份永远不动，认不出的名字不碰）。
+- **K7a 结论（发布前门，probes/k7a，2026-12-21）**：控制端引擎 2.6.4 干净环境实测，裸
+  npm 名 `opencode-models-discovery@2.6.0` 由引擎进程内自装并加载（日志 `loading plugin`、
+  落盘 `~/.cache/opencode/npm/<name>@<spec>/<代次>/`，两跑判据全过、无 Failed to install /
+  failed to load plugin）——"只同步条目"的 B 类在对端有网（或经中继连着控制端）时可自装
+  成立；对端走中继的 K7b 留 §4.7c。
+- **扩展 0.11.8**：面板无独立功能变更；service 随 src 重建（白名单/组件源/存活规则/
+  rollback 面板路径的落地件），随发布通道走（dispatch `ocrc-extension.yml` 重建 zip +
+  镜像分支）；README 台账同步（CLI alpha.24、扩展 0.11.8）。
+
 ## 2.0.0-alpha.23 — reeve 0.4.1：v4.3 轮落地（2026-11-26，扩展 0.11.7）
 
 - **reeve pin 0.4.0 → 0.4.1**（`ops/components.json` 双写 version+spec）。上游 v4.3 轮

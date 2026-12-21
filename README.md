@@ -22,8 +22,8 @@ npm `@bd7pil/ocrc@next` · CLI `ocrc` · state `~/.ocrc/` · extension `extensio
 
 | Artifact | Current |
 |---|---|
-| CLI / npm (`next`) | `2.0.0-alpha.23` |
-| OpenChamber extension | `0.11.7` |
+| CLI / npm (`next`) | `2.0.0-alpha.24` |
+| OpenChamber extension | `0.11.8` |
 | OpenChamber pack | `2.5.3` |
 | Components | whatever the control side's `opencode.json(c)` `plugins` lists (`--with-components`); entries with a `provision.json` ship as packages |
 

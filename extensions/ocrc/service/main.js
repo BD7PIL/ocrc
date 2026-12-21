@@ -1936,11 +1936,15 @@ async function resolveComponentSources(opts = {}) {
   }
   return out;
 }
+function componentDirName(entry) {
+  const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(entry.trim());
+  return dir ? dir[1] : null;
+}
 function nameOf(entry) {
   const s = entry.trim();
   if (!s || s.startsWith("-")) return null;
-  const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(s);
-  if (dir) return dir[1];
+  const dirName = componentDirName(s);
+  if (dirName !== null) return dirName;
   if (/^opencode\./.test(s) || /^https?:\/\//i.test(s) || /^git(\+|@|:)/i.test(s) || /^ssh:\/\//i.test(s)) return null;
   const at = s.lastIndexOf("@");
   const name = at > 0 ? s.slice(0, at) : s;
@@ -2735,37 +2739,133 @@ function planConfigSync(local, peer, opts = {}) {
       }
       return out;
     };
-    const names = opts.componentNames ?? [];
-    const specNames = opts.componentSpecNames ?? [];
-    const stripsComponent = (entry) => {
-      if (names.length === 0 && specNames.length === 0) return false;
-      const n = nameOf(pluginEntryPackage(entry) ?? "");
-      return n !== null && (names.includes(n) || specNames.includes(n));
+    const callerNames = opts.componentNames ?? [];
+    const callerSpecNames = opts.componentSpecNames ?? [];
+    const bareSync = callerNames.length === 0 && callerSpecNames.length === 0;
+    const unscoped = (n) => n.replace(/^@[^/]+\//, "");
+    const entryOptions2 = (entry) => {
+      const o = typeof entry === "string" ? void 0 : entry.options;
+      return o && typeof o === "object" && !Array.isArray(o) ? o : void 0;
     };
+    const plugins = [];
+    const seen = /* @__PURE__ */ new Set();
+    const push = (entry) => {
+      const key = pluginEntryKey(entry);
+      if (seen.has(key)) return void 0;
+      seen.add(key);
+      plugins.push(entry);
+      return plugins.length - 1;
+    };
+    const owners = /* @__PURE__ */ new Map();
+    const stash = /* @__PURE__ */ new Map();
+    const folded = /* @__PURE__ */ new Map();
+    const foldedOptions = /* @__PURE__ */ new Set();
+    const mergeInto = (owner, idx, options) => {
+      const current = plugins[idx];
+      if (current === void 0) return;
+      foldedOptions.add(owner);
+      const currentOptions = entryOptions2(current);
+      const base = typeof current === "string" ? { package: current } : { ...current };
+      const merged2 = {
+        ...base,
+        options: currentOptions ? mergeOptionsDeep(currentOptions, options) : structuredClone(options)
+      };
+      plugins[idx] = merged2;
+      seen.add(pluginEntryKey(merged2));
+    };
+    const fold = (owner, entry, label) => {
+      folded.set(owner, [...folded.get(owner) ?? [], label]);
+      const options = entryOptions2(entry);
+      if (!options) return;
+      const idx = owners.get(owner);
+      if (idx === void 0) stash.set(owner, [...stash.get(owner) ?? [], options]);
+      else mergeInto(owner, idx, options);
+    };
+    for (const entry of asEntries(peer.effective.plugins)) {
+      const idx = push(entry);
+      if (idx === void 0) continue;
+      const name = componentDirName(pluginEntryPackage(entry) ?? "");
+      if (name !== null && !owners.has(name)) owners.set(name, idx);
+    }
+    const peerDirNames = new Set(owners.keys());
+    const survivorNames = new Set(peerDirNames);
+    for (const entry of opts.componentPlugins ?? []) {
+      const name = componentDirName(pluginEntryPackage(entry) ?? "");
+      if (name !== null) survivorNames.add(name);
+    }
     const drops = opts.localPluginDrops === void 0 ? void 0 : new Set(opts.localPluginDrops.map(pluginEntryKey));
     const barePathDropped = [];
     const localPlugins = asEntries(local.effective.plugins).filter((entry) => {
-      if (drops !== void 0) {
-        if (drops.has(pluginEntryKey(entry))) return false;
-      } else {
-        const pkg = pluginEntryPackage(entry);
-        if (pkg !== null && isLocalPathSpec(pkg)) {
+      if (drops?.has(pluginEntryKey(entry))) return false;
+      const pkg = pluginEntryPackage(entry);
+      if (pkg !== null && isLocalPathSpec(pkg)) {
+        const name = componentDirName(pkg);
+        if (name === null || !survivorNames.has(name)) {
           barePathDropped.push(pluginEntryRaw(entry));
           return false;
         }
       }
-      return !stripsComponent(entry);
+      return true;
     });
-    const plugins = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const entry of [...asEntries(peer.effective.plugins), ...localPlugins, ...opts.componentPlugins ?? []]) {
-      const key = pluginEntryKey(entry);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      plugins.push(entry);
+    const looseCandidates = /* @__PURE__ */ new Map();
+    if (bareSync) {
+      for (const entry of [...localPlugins, ...opts.componentPlugins ?? []]) {
+        const n = nameOf(pluginEntryPackage(entry) ?? "");
+        if (n === null) continue;
+        const bare = unscoped(n);
+        if (bare === n || !peerDirNames.has(bare)) continue;
+        const set = looseCandidates.get(bare) ?? /* @__PURE__ */ new Set();
+        set.add(n);
+        looseCandidates.set(bare, set);
+      }
     }
+    const looseOwners = /* @__PURE__ */ new Set();
+    const componentOf = (entry) => {
+      const n = nameOf(pluginEntryPackage(entry) ?? "");
+      if (n === null) return null;
+      if (!bareSync) {
+        if (callerNames.includes(n)) return n;
+        return callerSpecNames.includes(n) ? unscoped(n) : null;
+      }
+      if (peerDirNames.has(n)) return n;
+      const bare = unscoped(n);
+      if (bare === n || !peerDirNames.has(bare) || looseCandidates.get(bare)?.size !== 1) return null;
+      looseOwners.add(bare);
+      return bare;
+    };
+    const incoming = (entry, fromComponent) => {
+      const dir = componentDirName(pluginEntryPackage(entry) ?? "");
+      if (dir !== null) {
+        if (owners.has(dir) || !fromComponent) {
+          fold(dir, entry, fromComponent ? "\u7EC4\u4EF6\u58F0\u660E\u7684\u76EE\u5F55\u6761\u76EE" : `\`${pluginEntryRaw(entry)}\``);
+          return;
+        }
+      } else {
+        const owner = componentOf(entry);
+        if (owner !== null) {
+          fold(owner, entry, `\`${pluginEntryRaw(entry)}\``);
+          return;
+        }
+      }
+      const idx = push(entry);
+      if (idx === void 0 || dir === null) return;
+      if (!owners.has(dir)) owners.set(dir, idx);
+      for (const options of stash.get(dir) ?? []) mergeInto(dir, idx, options);
+      stash.delete(dir);
+    };
+    for (const entry of localPlugins) incoming(entry, false);
+    for (const entry of opts.componentPlugins ?? []) incoming(entry, true);
     if (barePathDropped.length > 0) {
       notes.push(`\u672C\u5730\u8DEF\u5F84\u63D2\u4EF6\u6761\u76EE\u4E0D\u4F1A\u540C\u6B65\u5230\u5BF9\u7AEF\uFF1A${barePathDropped.map((r) => `\`${r}\``).join("\u3001")}\uFF08\u5BF9\u7AEF\u6CA1\u6709\u63A7\u5236\u7AEF\u7684\u6587\u4EF6\u7CFB\u7EDF\u8DEF\u5F84\uFF1B\u79BB\u7EBF\u643A\u5E26\u7528 apply --with-components\uFF09`);
+    }
+    for (const [owner, labels] of folded) {
+      const loose = looseOwners.has(owner) ? '\uFF1B\u88F8 sync \u624B\u91CC\u6CA1\u6709\u7EC4\u4EF6 manifest\uFF0C\u5E26 scope \u7684 npm \u540D\u6309"\u53BB scope \u540C\u540D"\u5224\u540C\u5305\uFF08\u8981\u7CBE\u786E\u5224\u5B9A\u8BF7\u5E26 --with-components\uFF09' : "";
+      notes.push(`\u7EC4\u4EF6 \`${owner}\` \u53EA\u7559\u4E00\u6761\u76EE\u5F55\u6761\u76EE\uFF1A${labels.join("\u3001")} \u4E0D\u5355\u72EC\u6210\u6761${foldedOptions.has(owner) ? "\uFF08options \u5DF2\u6DF1\u5408\u5E76\u8FDB\u76EE\u5F55\u6761\u76EE\uFF09" : ""}${loose}`);
+    }
+    for (const [owner, candidates] of looseCandidates) {
+      if (candidates.size > 1) {
+        notes.push(`\u5224\u4E0D\u51FA\u54EA\u6761\u662F\u7EC4\u4EF6 \`${owner}\` \u7684 npm \u540D\uFF08\u53BB scope \u540C\u540D\uFF1A${[...candidates].map((c) => `\`${c}\``).join("\u3001")}\uFF09\u2014\u2014\u8FD9\u4E9B\u6761\u76EE\u539F\u6837\u540C\u6B65\uFF1B\u8981\u7CBE\u786E\u5224\u5B9A\u8BF7\u5E26 --with-components`);
+      }
     }
     if (plugins.length > 0) merged.plugins = plugins;
     else delete merged.plugins;

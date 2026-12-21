@@ -32,7 +32,9 @@ import { parseConfig, stripJsonc } from '../utils/jsonc.js'
 import { hasChanges, mergeSticky, stripLiteralSecrets } from './config-merge.js'
 // 与 components.ts 存在模块环（它静态引用本模块的 readLocalEffectiveConfig）：
 // 两边互相引用都只发生在函数调用期、模块求值期互不调用，ESM 循环安全。
-import { isLocalPathSpec, nameOf, pluginEntryKey, pluginEntryPackage, pluginEntryRaw } from './components.js'
+import {
+  componentDirName, isLocalPathSpec, mergeOptionsDeep, nameOf, pluginEntryKey, pluginEntryPackage, pluginEntryRaw,
+} from './components.js'
 import type { PeerPluginEntry } from './components.js'
 
 /** The peer's user-level config dir — the one the instance's engine reads. */
@@ -556,18 +558,22 @@ export function planConfigSync(
     /** `provider:acc-provider` / `mcp.servers:acc` — explicit config-key removals. */
     keyDeletes?: readonly string[]
     providerBaseUrl?: Record<string, string>
-    /** v2 `plugins` entries required by the components being installed. */
+    /** v2 `plugins` entries the components being installed declare. Each one is a
+     *  directory entry (`…/.ocrc/components/<n>/package`) — the form the peer can
+     *  actually load. §2.3：与对端同组件的目录条目**不重复登记**，options 深合并进
+     *  对端那条（见 planConfigSync 里的存活规则）。 */
     componentPlugins?: readonly PeerPluginEntry[]
-    /** Component names whose local plugin entries must not travel as package
-     *  specs: the peer loads them from the directory this sync installs
-     *  （只传"目录条目确实会写"的那些——探对端不中的保留 npm 串）。 */
+    /** Component names whose directory entry will be on the peer after this sync
+     *  （只传"目录条目确实会写"的那些——探对端不中的保留 npm 串）。§2.3：名单与
+     *  specNames 都为空 = 裸 sync，组件名改从对端 plugins 里的目录条目反推。 */
     componentNames?: readonly string[]
     /** 组件的 npm 名（去版本、scope 保留，如 `@bd7pil/reeve`）：本地 npm 串与
      *  目录条目的同包判定靠它（§2.1 的 nameOf 规则，取代写死的 `@bd7pil/`）。 */
     componentSpecNames?: readonly string[]
     /** §2.1 分类判「不写入对端」的本地条目（本地路径、取件失败、坏对象）：
-     *  合并时按原样排除。undefined = 调用方没跑组件源推导（裸 sync）——此时
-     *  走本地路径形态的语法兜底（仍然不把本地路径写给对端）。 */
+     *  合并时按原样排除。undefined = 调用方没跑组件源推导（裸 sync）。§2.3 起
+     *  本地路径形态的语法兜底两个分支都走（传空名单的裸 sync 同样不把本地路径
+     *  写给对端）。 */
     localPluginDrops?: readonly PeerPluginEntry[]
     diff?: ConfigDiff
     /** Write the commented override layer anyway (comments are lost). Off by
@@ -668,8 +674,19 @@ export function planConfigSync(
     // package spec to an air-gapped peer adds a plugin that can never resolve.
     //
     // §2.1：字符串与 {package, options} 对象条目都保留（asStrings 曾把对象条目
-    // 整条丢掉，"已同步"是假话）；同名剥离改按 nameOf 同包判定（scope 保留，
-    // 取代写死的 `@bd7pil/`）；组件源分类判「不写入对端」的本地条目按原样排除。
+    // 整条丢掉，"已同步"是假话）；组件源分类判「不写入对端」的本地条目按原样排除。
+    //
+    // §2.3 存活规则：一个组件在对端只留**一条**条目，且是目录条目
+    // （…/.ocrc/components/<n>/package）。前提：对端有该组件目录，或本次会安装它。
+    // 前提成立时，同包的其它形态（本地 npm 串、{package, options} 对象、本次生成
+    // 的目录条目）都不单独成条，options 深合并进那条目录条目；对端那条原位存活
+    // （字符串形态遇到 options 升为对象）。前提不成立——对端没有该目录——时本地
+    // npm 串原样同步：带组件的路径上这是调用方探对端的结论（名单里没有它），裸
+    // sync 上是对端 plugins 里没有它的目录条目。
+    //
+    // 为什么不能靠同值去重：§4.5 的 apply 登记进对端的对象条目与本次生成的对象
+    // 条目同包、同路径、不同值（对端多一枚部署键），JSON 键不一样，并集会留下
+    // 两条 → 引擎加载两次（advisor B1 的"双 reeve"）。
     const asEntries = (v: unknown): PeerPluginEntry[] => {
       if (!Array.isArray(v)) return []
       const out: PeerPluginEntry[] = []
@@ -679,39 +696,169 @@ export function planConfigSync(
       }
       return out
     }
-    const names = opts.componentNames ?? []
-    const specNames = opts.componentSpecNames ?? []
-    const stripsComponent = (entry: PeerPluginEntry): boolean => {
-      if (names.length === 0 && specNames.length === 0) return false
-      const n = nameOf(pluginEntryPackage(entry) ?? '')
-      return n !== null && (names.includes(n) || specNames.includes(n))
+    const callerNames = opts.componentNames ?? []
+    const callerSpecNames = opts.componentSpecNames ?? []
+    /** 裸 sync：调用方没给任何组件身份——CLI 不带 --with-components/--component，
+     *  或推导一无所获（取件失败、条目为非组件）。 */
+    const bareSync = callerNames.length === 0 && callerSpecNames.length === 0
+    /** npm 名去 scope（`@bd7pil/reeve` → `reeve`）。只用于"折并进哪条目录条目"的
+     *  定位与裸 sync 的同包判定，不进 nameOf（§2.1 负例守的是删对端条目）。 */
+    const unscoped = (n: string): string => n.replace(/^@[^/]+\//, '')
+    const entryOptions = (entry: PeerPluginEntry): Record<string, unknown> | undefined => {
+      const o = typeof entry === 'string' ? undefined : (entry as { options?: unknown }).options
+      return o && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>) : undefined
     }
-    // 裸 sync（调用方没跑组件源推导）的兜底：本地路径形态的条目对端永远解析
-    // 不了（引擎 source.ts 对本地路径 stat），不写、给一句提示。
+    const plugins: PeerPluginEntry[] = []
+    const seen = new Set<string>()
+    /** 并集里推入一条（同值去重）；已在并集里返回 undefined。 */
+    const push = (entry: PeerPluginEntry): number | undefined => {
+      const key = pluginEntryKey(entry)
+      if (seen.has(key)) return undefined
+      seen.add(key)
+      plugins.push(entry)
+      return plugins.length - 1
+    }
+    /** 组件名 → 幸存目录条目在 plugins 里的下标。对端的优先；本次生成的目录条目
+     *  在对端没有时补位。本地的目录形态永远不当幸存者（那是控制端的路径）。 */
+    const owners = new Map<string, number>()
+    /** 幸存目录条目还没出现时先攒着的 options（本地条目排在组件条目前面）。 */
+    const stash = new Map<string, Record<string, unknown>[]>()
+    /** 组件名 → 折并进来的条目（提示用）。 */
+    const folded = new Map<string, string[]>()
+    /** 真有 options 并进去的组件（提示里才说"options 已深合并"）。 */
+    const foldedOptions = new Set<string>()
+    /** 把 options 深合并进幸存条目：新来的同名键赢、对端独有的键保留——与安装通道
+     *  mergePeerPluginEntries 同一个 mergeOptionsDeep 语义。不碰对端对象本体
+     *  （peer.effective 还要参与 hasChanges 比较）。 */
+    const mergeInto = (owner: string, idx: number, options: Record<string, unknown>): void => {
+      const current = plugins[idx]
+      if (current === undefined) return
+      foldedOptions.add(owner)
+      const currentOptions = entryOptions(current)
+      const base = typeof current === 'string' ? { package: current } : { ...current }
+      const merged: PeerPluginEntry = {
+        ...base,
+        options: currentOptions ? (mergeOptionsDeep(currentOptions, options) as Record<string, unknown>) : structuredClone(options),
+      }
+      plugins[idx] = merged
+      seen.add(pluginEntryKey(merged))
+    }
+    const fold = (owner: string, entry: PeerPluginEntry, label: string): void => {
+      folded.set(owner, [...(folded.get(owner) ?? []), label])
+      const options = entryOptions(entry)
+      if (!options) return
+      const idx = owners.get(owner)
+      if (idx === undefined) stash.set(owner, [...(stash.get(owner) ?? []), options])
+      else mergeInto(owner, idx, options)
+    }
+    for (const entry of asEntries(peer.effective.plugins)) {
+      const idx = push(entry)
+      if (idx === undefined) continue
+      const name = componentDirName(pluginEntryPackage(entry) ?? '')
+      if (name !== null && !owners.has(name)) owners.set(name, idx)
+    }
+    /** 对端 plugins 里的目录条目反推出的组件名——每一条都证明"对端有该组件目录"。 */
+    const peerDirNames = new Set(owners.keys())
+    /** 幸存目录条目的组件名全集：对端的 + 本次 componentPlugins 将写入的。 */
+    const survivorNames = new Set(peerDirNames)
+    for (const entry of opts.componentPlugins ?? []) {
+      const name = componentDirName(pluginEntryPackage(entry) ?? '')
+      if (name !== null) survivorNames.add(name)
+    }
     const drops = opts.localPluginDrops === undefined ? undefined : new Set(opts.localPluginDrops.map(pluginEntryKey))
     const barePathDropped: string[] = []
     const localPlugins = asEntries(local.effective.plugins).filter((entry) => {
-      if (drops !== undefined) {
-        if (drops.has(pluginEntryKey(entry))) return false
-      } else {
-        const pkg = pluginEntryPackage(entry)
-        if (pkg !== null && isLocalPathSpec(pkg)) {
+      if (drops?.has(pluginEntryKey(entry))) return false
+      const pkg = pluginEntryPackage(entry)
+      // 本地路径形态的条目对端永远解析不了（引擎 source.ts 对本地路径 stat）：不写、
+      // 给一句提示。推导分支与裸分支一视同仁——调用方没分类到的本地路径（CLI 裸 sync
+      // 传的是空名单）与 A 类组件源的原路径条目（对端写的是目录条目）都不该上对端。
+      // 唯一的例外：本身就是组件目录条目形态、且该组件有幸存目录条目——它走下面的
+      // 折并（options 并进幸存那条），路径同样不写。
+      if (pkg !== null && isLocalPathSpec(pkg)) {
+        const name = componentDirName(pkg)
+        if (name === null || !survivorNames.has(name)) {
           barePathDropped.push(pluginEntryRaw(entry))
           return false
         }
       }
-      return !stripsComponent(entry)
+      return true
     })
-    const plugins: PeerPluginEntry[] = []
-    const seen = new Set<string>()
-    for (const entry of [...asEntries(peer.effective.plugins), ...localPlugins, ...(opts.componentPlugins ?? [])]) {
-      const key = pluginEntryKey(entry)
-      if (seen.has(key)) continue
-      seen.add(key)
-      plugins.push(entry)
+    /** 裸 sync 的宽松判定（带 scope 的 npm 名去 scope 后与目录条目的组件名同名）只在
+     *  该组件名下候选唯一时成立：`@bd7pil/reeve` 与 `@other/reeve` 同时在场就判不出
+     *  哪条是组件的 npm 名——都原样同步并说明，不猜。 */
+    const looseCandidates = new Map<string, Set<string>>()
+    if (bareSync) {
+      for (const entry of [...localPlugins, ...(opts.componentPlugins ?? [])]) {
+        const n = nameOf(pluginEntryPackage(entry) ?? '')
+        if (n === null) continue
+        const bare = unscoped(n)
+        if (bare === n || !peerDirNames.has(bare)) continue
+        const set = looseCandidates.get(bare) ?? new Set<string>()
+        set.add(n)
+        looseCandidates.set(bare, set)
+      }
     }
+    /** 靠宽松判定折并进来的组件（提示里注明这是没有 manifest 的判定）。 */
+    const looseOwners = new Set<string>()
+    /** 这条条目是哪个组件的 npm 串（该组件目录在对端，或本次会装）→ 组件名；不是 → null。 */
+    const componentOf = (entry: PeerPluginEntry): string | null => {
+      const n = nameOf(pluginEntryPackage(entry) ?? '')
+      if (n === null) return null
+      if (!bareSync) {
+        // 调用方带着 manifest 身份：精确按 nameOf——§2.1 负例照旧，`reeve-tools`、
+        // `@other/reeve` 不在名单里就不匹配。经 npm 名命中的，折并目标按去 scope
+        // 同名的组件目录条目定位。
+        if (callerNames.includes(n)) return n
+        return callerSpecNames.includes(n) ? unscoped(n) : null
+      }
+      // 裸 sync：组件名只能从对端 plugins 里的目录条目按 nameOf 反推。不带 scope 的
+      // npm 名精确相等；带 scope 的去 scope 后同名——裸 sync 手里没有 manifest，这是
+      // 能拿到的全部证据。它只决定"这条是否单独成条"，对端条目一条不删。
+      if (peerDirNames.has(n)) return n
+      const bare = unscoped(n)
+      if (bare === n || !peerDirNames.has(bare) || looseCandidates.get(bare)?.size !== 1) return null
+      looseOwners.add(bare)
+      return bare
+    }
+    const incoming = (entry: PeerPluginEntry, fromComponent: boolean): void => {
+      const dir = componentDirName(pluginEntryPackage(entry) ?? '')
+      if (dir !== null) {
+        // 目录条目：该组件已有幸存条目 → 并进那条；本次生成的目录条目在对端没有时
+        // 自己当幸存者。本地的目录形态到这儿时必有幸存组件名（否则上面已按本地
+        // 路径丢弃），只折并、不当幸存者——那是控制端的路径。
+        if (owners.has(dir) || !fromComponent) {
+          fold(dir, entry, fromComponent ? '组件声明的目录条目' : `\`${pluginEntryRaw(entry)}\``)
+          return
+        }
+      } else {
+        const owner = componentOf(entry)
+        if (owner !== null) {
+          fold(owner, entry, `\`${pluginEntryRaw(entry)}\``)
+          return
+        }
+      }
+      const idx = push(entry)
+      if (idx === undefined || dir === null) return
+      if (!owners.has(dir)) owners.set(dir, idx)
+      for (const options of stash.get(dir) ?? []) mergeInto(dir, idx, options)
+      stash.delete(dir)
+    }
+    for (const entry of localPlugins) incoming(entry, false)
+    for (const entry of opts.componentPlugins ?? []) incoming(entry, true)
     if (barePathDropped.length > 0) {
       notes.push(`本地路径插件条目不会同步到对端：${barePathDropped.map((r) => `\`${r}\``).join('、')}（对端没有控制端的文件系统路径；离线携带用 apply --with-components）`)
+    }
+    for (const [owner, labels] of folded) {
+      const loose = looseOwners.has(owner)
+        ? '；裸 sync 手里没有组件 manifest，带 scope 的 npm 名按"去 scope 同名"判同包（要精确判定请带 --with-components）'
+        : ''
+      notes.push(`组件 \`${owner}\` 只留一条目录条目：${labels.join('、')} 不单独成条${foldedOptions.has(owner) ? '（options 已深合并进目录条目）' : ''}${loose}`)
+    }
+    for (const [owner, candidates] of looseCandidates) {
+      if (candidates.size > 1) {
+        notes.push(`判不出哪条是组件 \`${owner}\` 的 npm 名（去 scope 同名：${[...candidates].map((c) => `\`${c}\``).join('、')}）——这些条目原样同步；要精确判定请带 --with-components`)
+      }
     }
     if (plugins.length > 0) merged.plugins = plugins
     else delete merged.plugins

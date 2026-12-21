@@ -5,7 +5,7 @@ import { createRemoteInstancesStore, redactInstance, remoteInstancesPath } from 
 import { createRemoteInstanceManager, cleanSshNoise, proxyConfig, type InstanceStatus } from '../core/remote-instance-bridge.js'
 import { DEFAULT_APP_VERSION, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, PROXY_DEFAULTS, RECONNECT_DEFAULTS, buildDesktopHandoff, instanceIdFor, type RemoteInstance } from '../core/remote-instance.js'
 import { appPayloadPath, buildOfflineGuardExports, ensureAppPayload, ensureEngineBinary, ensureRuntimePayload, runtimePayloadPath, sha512Base64, sha256Hex, appTreeDir } from '../core/remote-instance-push.js'
-import { defaultComponentSources, prepareComponent } from '../core/components.js'
+import { resolveComponentSources } from '../core/components.js'
 import { bootstrapRemoteInstance, type BootstrapRecordInput, type BootstrapStep } from '../core/remote-instance-bootstrap.js'
 import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import net from 'node:net'
@@ -87,7 +87,9 @@ USAGE:
   ocrc remote apply <id> [--force] 推运行时 + 引擎(v2 pin) + 应用（控制端备件，对端零联网）
                   [--engine-version V] [--offline-guard] [--trace <远端前缀>]
                   [--component <dir|tgz|npm-spec>]... [--with-components]
-                                   组件（reeve / deep-memory）：读 provision.json，装插件/工件/扩展
+                                   组件：--with-components 读控制端 opencode.json(c) 的 plugins 数组
+                                   （带 provision.json 的带包安装，其余只同步条目；取件失败硬失败）；
+                                   --component 显式源照旧
   ocrc remote up <id> [--offline-guard] [--no-proxy] [--open]   启动/复用实例 + 转发 + 出网中继
   ocrc remote relay-status <id>    中继端口与日志尾（R9 证据）
   ocrc remote down <id>            停实例 + 撤转发（保留档案）
@@ -445,7 +447,7 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
       input,
       opts: {
         components: flagAll(argv, 'component'),
-        componentsFromPins: flags.has('with-components'),
+        componentsFromConfig: flags.has('with-components'),
         syncAuth: !flags.has('no-sync-auth'),
         syncConfig: !flags.has('no-sync-config'),
         pairlink: !flags.has('no-pairlink'),
@@ -549,15 +551,17 @@ export async function main(argv: string[]): Promise<void> {
     // `apply`, because the peer cannot fetch it (that is the whole point).
     const engine = await ensureEngineBinary({ version: flagStr(flags, 'engine-version'), force, onLog: say })
     console.log(`  engine:  ${engine.file} opencode v${engine.version} ${(engine.bytes / 1e6).toFixed(1)}MB sha256 ${engine.sha.slice(0, 16)}…${engine.prepared ? '（新取件）' : '（缓存命中）'} → ${engine.target}`)
-    const componentSources = [
-      ...flagAll(argv, 'component'),
-      ...(flags.has('with-components') ? defaultComponentSources() : []),
-    ]
-    for (const source of componentSources) {
-      const c = await prepareComponent(source)
-      const size = statSync(c.tarball).size / 1e6
-      console.log(`  component: ${c.manifest.name} ${c.manifest.version} ${size.toFixed(1)}MB sha256 ${c.sha256.slice(0, 16)}… → ${c.tarball}`)
+    // §2.1：组件源 = 显式 --component + 控制端 opencode.json(c) 的 plugins（--with-components）。
+    // strict 解析：配置读不出来/取件失败 → 抛（prepare 带 --with-components 时致命）。
+    const resolution = await resolveComponentSources({
+      components: flagAll(argv, 'component'),
+      componentsFromConfig: flags.has('with-components'),
+    })
+    for (const c of resolution.components) {
+      const size = statSync(c.prepared.tarball).size / 1e6
+      console.log(`  component: ${c.prepared.manifest.name} ${c.prepared.manifest.version} ${size.toFixed(1)}MB sha256 ${c.prepared.sha256.slice(0, 16)}… → ${c.prepared.tarball}`)
     }
+    for (const n of resolution.notes) console.log(`  · ${n}`)
     console.log('  备件齐了：离线 apply 不会再半路缺件（远程机器全程零联网）。')
     return
   }
@@ -679,7 +683,7 @@ export async function main(argv: string[]): Promise<void> {
       guard: flags.has('offline-guard'),
       trace: flagStr(flags, 'trace'),
       components: flagAll(argv, 'component'),
-      componentsFromPins: flags.has('with-components'),
+      componentsFromConfig: flags.has('with-components'),
       onLog: (line) => console.log(`  ${line}`),
     })
     console.log(`${r.ok ? 'OK' : 'FAIL'}: ${r.detail}`)
@@ -789,9 +793,14 @@ export async function main(argv: string[]): Promise<void> {
     // C5 的终端形态：先把差异摆出来（两个方向），再决定推不推。
     const instance = resolveInstance(args.slice(1), flags)
     const m = manager()
-    const d = await m.configDiff(instance.id, {
-      components: [...flagAll(argv, 'component'), ...(flags.has('with-components') ? defaultComponentSources() : [])],
+    // §2.1：组件源在这里解析一次（只做同步路径——不因推导失败拖垮），连同显式
+    // --component 喂给桥端；提示经 plan.notes 打出。
+    const resolution = await resolveComponentSources({
+      components: flagAll(argv, 'component'),
+      componentsFromConfig: flags.has('with-components'),
+      syncOnly: true,
     })
+    const d = await m.configDiff(instance.id, { componentResolution: resolution })
     m.dispose()
     console.log(`本地配置 ${d.localDir}`)
     if (d.peerError) console.error(`  FAIL 读远程机器失败：${d.peerError}`)
@@ -819,6 +828,13 @@ export async function main(argv: string[]): Promise<void> {
     const keyDeletes = (flagStr(flags, 'delete-key') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
     const only = flagAll(argv, 'only').map((s) => s.trim()).filter(Boolean)
     const m = manager()
+    // §2.1：组件源在这里解析一次（只做同步路径），连同显式 --component 喂给桥端；
+    // 提示经桥端写进 detail 与 pushLog。
+    const resolution = await resolveComponentSources({
+      components: flagAll(argv, 'component'),
+      componentsFromConfig: flags.has('with-components'),
+      syncOnly: true,
+    })
     const r = await m.syncConfig(instance.id, {
       deletes,
       keyDeletes,
@@ -826,7 +842,7 @@ export async function main(argv: string[]): Promise<void> {
       dryRun: flags.has('dry-run'),
       // 显式允许重写带注释的对端配置（注释会丢）——默认不碰用户的文档。
       preferCommentedTarget: flags.has('prefer-commented-target'),
-      components: [...flagAll(argv, 'component'), ...(flags.has('with-components') ? defaultComponentSources() : [])],
+      componentResolution: resolution,
     })
     m.dispose()
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)

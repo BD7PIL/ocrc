@@ -86,7 +86,9 @@ preflight 就红）。面板只做一条动线：**添加服务器 → 检查并
   openchamber 扩展 zip、需要同步的配置、装完的验证项。
 - ocrc 的流程固定：**读清单 → 取件（控制端）→ 校验 → 推送到对端 → 登记 `plugins`（并集）→
   装扩展（失败不阻断）→ 逐项验证**。加一个组件 = 加一份清单，不改 ocrc 代码。
-- 版本 pin 在 `ops/components.json`；`OCRC_<NAME>_PIN` 可覆盖。
+- 组件源 = 控制端 `opencode.json(c)` 的 `plugins` 数组（§2.1，用户裁定"ocrc 看配置，不维护清单"，
+  仓内组件清单已删）。npm 串**钉确切版本**——引擎对 `@latest`/范围写法会自动升级；
+  `OCRC_<NAME>_PIN` 环境覆盖已随清单退役。
 - **禁止**：ocrc import 组件源码、vendor 组件、在代码里出现组件内部概念（如组件自己代理层的路由规则）；
   组件也不得依赖 ocrc 才能运行——它们的 README 必须给出按 `provision.json` 手动安装的等价步骤。
 - 单写者规则不变：`plugins` 由 ocrc 并集写入；`agents.*.model` 与组件自己的链/台账由组件写。

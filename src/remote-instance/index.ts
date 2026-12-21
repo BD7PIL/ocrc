@@ -35,9 +35,12 @@ export { createInstanceProxy } from '../core/remote-instance-proxy.js'
 export type { InstanceProxy } from '../core/remote-instance-proxy.js'
 
 export {
-  defaultComponentSources, installPreparedComponent, pluginEntryFor, prepareComponent, registerPeerPlugins,
+  defaultComponentSources, installPreparedComponent, nameOf, pluginEntryFor, prepareComponent, registerPeerPlugins,
+  resolveComponentSources, sourcesFromPlugins,
 } from '../core/components.js'
-export type { ComponentManifest, PreparedComponent } from '../core/components.js'
+export type {
+  ComponentManifest, ComponentSourceResolution, DerivedComponent, PreparedComponent,
+} from '../core/components.js'
 
 export {
   appPackManifestUrl, appPackName, appPackPath, appPackTierForGlibc,

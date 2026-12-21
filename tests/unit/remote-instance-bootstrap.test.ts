@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bootstrapRemoteInstance, mergeBootstrapRecord, type BootstrapStepName } from '../../src/core/remote-instance-bootstrap.js'
@@ -254,14 +255,89 @@ describe('bootstrap sequence', () => {
     const { store, dir } = tempStore()
     try {
       const { manager, seen } = fakeManager()
-      await bootstrapRemoteInstance({
+      // §2.1：显式 --component 源在 bootstrap 里就取件（解析 = 取件），所以要给一个
+      // 真的 provision tgz；组件缓存指进夹具，绝不碰真实 ~/.ocrc。
+      const staging = join(dir, 'stage', 'package')
+      mkdirSync(staging, { recursive: true })
+      writeFileSync(join(staging, 'provision.json'), JSON.stringify({
+        schema: 1, name: 'reeve', version: '0.1.2',
+        enginePlugin: { spec: '@bd7pil/reeve@0.1.2', kind: 'package' },
+      }))
+      const tar = process.platform === 'win32'
+        ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+        : 'tar'
+      const tgz = join(dir, 'reeve-0.1.2.tgz')
+      execFileSync(tar, ['-czf', tgz, '-C', join(dir, 'stage'), 'package'])
+      const prevHome = process.env.OCRC_HOME
+      process.env.OCRC_HOME = join(dir, 'ocrc-home')
+      try {
+        await bootstrapRemoteInstance({ store, manager, input, opts: { components: [tgz] } })
+      } finally {
+        if (prevHome === undefined) delete process.env.OCRC_HOME
+        else process.env.OCRC_HOME = prevHome
+      }
+      expect(seen.apply?.components).toEqual([tgz])
+      const resolution = seen.config?.componentResolution as { components: Array<{ explicit: boolean; prepared: { manifest: { name: string } } }> } | undefined
+      expect(resolution?.components).toHaveLength(1)
+      expect(resolution?.components[0]?.explicit).toBe(true)
+      expect(resolution?.components[0]?.prepared.manifest.name).toBe('reeve')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('dry run surfaces the component-source notes and failures (§2.1 提示落点)', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager()
+      // 组件源读控制端配置（§2.1）：HOME 指进夹具，配置落在 <夹具>/.config/opencode。
+      const home = join(dir, 'home')
+      const configDir = join(home, '.config', 'opencode')
+      mkdirSync(configDir, { recursive: true })
+      writeFileSync(join(configDir, 'opencode.json'), JSON.stringify({
+        plugins: ['https://example.com/x.git', './broken.tgz'],
+      }))
+      writeFileSync(join(configDir, 'broken.tgz'), 'not a tarball')
+      const logs: string[] = []
+      const prevHome = process.env.HOME
+      process.env.HOME = home
+      try {
+        const result = await bootstrapRemoteInstance({
+          store,
+          manager,
+          input,
+          opts: { dryRun: true, componentsFromConfig: true, onLog: (l) => logs.push(l) },
+        })
+        expect(result.ok).toBe(true)
+        expect(result.steps.find((s) => s.name === 'apply')?.status).toBe('skipped')
+        expect(logs.join('\n')).toContain('git/URL 插件未携带包')
+        expect(logs.join('\n')).toContain('取件失败')
+        expect(logs.join('\n')).toContain('真跑 apply 时会硬失败')
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME
+        else process.env.HOME = prevHome
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('dry run reports a failed explicit component source without dying (§2.1 预演语义)', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager()
+      const bad = join(dir, 'bad.tgz')
+      writeFileSync(bad, 'garbage, not a tarball')
+      const logs: string[] = []
+      const result = await bootstrapRemoteInstance({
         store,
         manager,
         input,
-        opts: { components: ['/tmp/reeve-0.1.2.tgz'] },
+        opts: { dryRun: true, components: [bad], onLog: (l) => logs.push(l) },
       })
-      expect(seen.apply?.components).toEqual(['/tmp/reeve-0.1.2.tgz'])
-      expect(seen.config?.components).toEqual(['/tmp/reeve-0.1.2.tgz'])
+      expect(result.ok).toBe(true)
+      expect(logs.join('\n')).toContain('组件源解析失败')
+      expect(result.steps.find((s) => s.name === 'apply')?.status).toBe('skipped')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

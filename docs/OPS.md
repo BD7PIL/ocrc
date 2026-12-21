@@ -95,8 +95,13 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
   打印 `WARN` 后继续，终态仍为 0。
 - `--dry-run` 只做本地记录合并 + `plan`，不写远程机器；`--yes` 之外的非交互调用会被拒绝（退出 2）。
 - 不碰对端已 adopt 的引擎：实例、运行时、引擎都在 `~/.ocrc` 下，v1 `:4096` 原样不动。
-- 组件来源：`--component <dir|tgz|npm-spec>` 或 `--with-components`（读 `ops/components.json` 的 pin）。
-  对端插件按**目录条目**注册，控制端配置里的 `@bd7pil/<name>` 包名不会随配置同步过去。
+- 组件来源（§2.1）：`--component <dir|tgz|npm-spec>` 显式源，或 `--with-components`——读**控制端**
+  `opencode.json(c)` 的 `plugins` 数组，逐条分类：带 `provision.json` 的带包安装（对端写**目录条目**）；
+  npm 串不带则只同步条目、由对端引擎自装（对端不通网且不经中继时该插件不会出现）；本地路径不写入对端；
+  git/URL 原样同步。取件失败对 `apply`/`prepare`/`bootstrap` 致命（点名条目序号与原文，兜底
+  `--component <目录>` 不带旗标）；对 `config-diff`/`sync-config`/面板只提示、该条目原样不动。
+  同包判定按 `nameOf`（npm 串去版本、scope 保留；目录条目取 `.ocrc/components/<n>`）——
+  组件的 npm 串不再随配置同步到对端（目录条目替代），`reeve-tools`/`@other/reeve` 这类不同包不匹配、不删。
 
 **接进 openchamber 桌面版（多机聚合，2026-10-17 真机实测）**
 

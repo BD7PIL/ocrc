@@ -29,7 +29,6 @@
   },
   "files": [
     "dist",
-    "ops",
     "NOTICE"
   ],
   "devDependencies": {

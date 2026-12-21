@@ -52,7 +52,8 @@ import {
   type AuthSyncState, type LocalConfigState, type PeerConfigState,
 } from './instance-config.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
-import { defaultComponentSources, installPreparedComponent, pluginEntryFor, prepareComponent, registerPeerPlugins } from './components.js'
+import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, pluginEntryFor, registerPeerPlugins, resolveComponentSources } from './components.js'
+import type { ComponentSourceResolution } from './components.js'
 import type { PeerPluginEntry } from './components.js'
 import { renderConfig } from './config-merge.js'
 import { askpassEnv } from './ssh-askpass.js'
@@ -196,8 +197,10 @@ export interface InstancePullOutcome {
 
 export interface RemoteInstanceManager {
   plan(id: string): Promise<InstancePlan>
-  /** P2: push runtime + engine + app (offline path) — the engine gate runs first. */
-  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromPins?: boolean }): Promise<InstanceOutcome>
+  /** P2: push runtime + engine + app (offline path) — the engine gate runs first.
+   *  `componentsFromConfig`（§2.1，原 componentsFromPins 语义已变）：组件源读控制端
+   *  opencode.json(c) 的 plugins 数组；不新增字段，读取走 manager 级 localConfigDir。 */
+  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean }): Promise<InstanceOutcome>
   /** D5 + 裁决 2026-10-24：把这台服务器挪到**渠道最新已发布的 pack**
    *  （`--to`/`payload.to` 可钉死指定版本）。目标没有包就明说，不写任何东西；
    *  升级前在线的实例升级后自动重启装载新版。 */
@@ -234,13 +237,17 @@ export interface RemoteInstanceManager {
    *  结论进缓存与 store.observed；status 只读缓存。凭据内容与哈希都不外发。 */
   authSyncState(id: string): Promise<{ sync: AuthSyncState; reason?: string; at: number }>
   /** C1: local-vs-peer config diff, both directions. Read-only.
-   *  `components` adds their plugin entries to the "what a sync would write" view. */
-  configDiff(id: string, opts?: { components?: string[] }): Promise<InstanceConfigDiff>
+   *  `componentResolution`（§2.1）带来组件源的两步分类结果：A 类组件在对端已有
+   *  字节（探对端命中）时把目录条目并进"一次同步会写什么"，其余条目的提示进
+   *  plan.notes。未传（面板路径）时按 syncOnly 语义就地推导。 */
+  configDiff(id: string, opts?: { componentResolution?: ComponentSourceResolution }): Promise<InstanceConfigDiff>
   /** C1–C4: one explicit push of the whitelisted config (+ explicit deletions).
    *  `dryRun` computes everything and writes nothing. `only` narrows the push to
    *  the named files (the tree's checkboxes); the merged config doc is not a
-   *  selectable file and always travels when the merge changed. */
-  syncConfig(id: string, opts?: { deletes?: string[]; keyDeletes?: string[]; dryRun?: boolean; preferCommentedTarget?: boolean; components?: string[]; only?: string[] }): Promise<InstanceConfigOutcome>
+   *  selectable file and always travels when the merge changed.
+   *  `componentResolution` 同 configDiff；未传（面板路径）时按 syncOnly 推导，
+   *  提示同时进 detail 与 pushLog。 */
+  syncConfig(id: string, opts?: { deletes?: string[]; keyDeletes?: string[]; dryRun?: boolean; preferCommentedTarget?: boolean; componentResolution?: ComponentSourceResolution; only?: string[] }): Promise<InstanceConfigOutcome>
   /** 0.11: pull peer-side paths back into the control tree. peerOnly paths must
    *  not exist locally (zero conflict); 「两边不同」 paths overwrite after a
    *  snapshot. `dryRun` reports the size preview only. */
@@ -719,25 +726,22 @@ export function createRemoteInstanceManager(opts: {
     return { ok: true, detail: r.stdout.trim().split('\n').pop() || '已停' }
   }
 
-  // ── components (reeve / deep-memory / anything with provision.json) ─────────
+  // ── components (§2.1：源 = 控制端 opencode 配置的 plugins 数组) ──────────────
 
   /**
-   * Install components declared by `provision.json` and register their engine
-   * plugin entries. ocrc knows nothing about what the components do; it only
-   * reads their contract. Every step is idempotent, and the extension install is
-   * explicitly non-blocking (a missing console must not stop the instance).
+   * Install A-class components (provision.json) and register their engine plugin
+   * entries — plus the B/URL/pass-through entries the config carries ("只同步
+   * 条目"). ocrc knows nothing about what the components do; it only reads their
+   * contract. Every step is idempotent, and the extension install is explicitly
+   * non-blocking (a missing console must not stop the instance).
    */
   async function installComponents(
     instance: RemoteInstance,
-    sources: readonly string[],
+    resolution: ComponentSourceResolution,
     onLog?: (line: string) => void,
   ): Promise<{ ok: boolean; details: string[]; plugins: PeerPluginEntry[] }> {
     const log = (line: string) => { pushLog(instance.id, line); onLog?.(line) }
-    const prepared = []
-    for (const source of sources) {
-      log(`组件：准备 ${source}`)
-      prepared.push(await prepareComponent(source))
-    }
+    for (const note of resolution.notes) log(note)
     const home = (await ssh(instance, 'printf %s "$HOME"', 20_000)).stdout.trim()
     if (!home) return { ok: false, details: ['读不到对端的 $HOME'], plugins: [] }
     const running = (await remoteHealth(instance)) === '200'
@@ -745,7 +749,8 @@ export function createRemoteInstanceManager(opts: {
     const plugins: PeerPluginEntry[] = []
     let ok = true
     let extensionInstalled = false
-    for (const component of prepared) {
+    for (const derived of resolution.components) {
+      const component = derived.prepared
       log(`组件：安装 ${component.manifest.name} ${component.manifest.version}`)
       const result = await installPreparedComponent(instance, component, {
         log,
@@ -753,22 +758,26 @@ export function createRemoteInstanceManager(opts: {
         instancePort: instance.instancePort,
         remoteHome: home,
         instanceRunning: running,
+        entryOptions: derived.options,
       })
       details.push(...result.details)
       plugins.push(...result.plugins)
       extensionInstalled = extensionInstalled || result.extensionInstalled
       if (!result.ok) ok = false
     }
-    if (plugins.length > 0) {
-      const registered = await registerPeerPlugins(instance, plugins, {
+    const entries = [...plugins, ...resolution.syncEntries]
+    if (entries.length > 0) {
+      const identities = [...new Set(resolution.components.flatMap((c) => componentIdentity(c.prepared.manifest)))]
+      const registered = await registerPeerPlugins(instance, entries, {
         readScript: buildPeerConfigReadScript(),
         log,
-        componentNames: prepared.map((c) => c.manifest.name),
+        identities,
       })
       details.push(registered.detail)
       if (!registered.ok) ok = false
     }
-    for (const component of prepared) {
+    for (const derived of resolution.components) {
+      const component = derived.prepared
       for (const check of component.manifest.verify ?? []) {
         if (check.kind === 'file') {
           if (check.when === 'directory' && component.manifest.enginePlugin?.kind !== 'directory') continue
@@ -807,35 +816,78 @@ export function createRemoteInstanceManager(opts: {
 
   async function installComponentsIfRequested(
     instance: RemoteInstance,
-    applyOpts: { components?: string[]; componentsFromPins?: boolean; onLog?: (line: string) => void },
+    applyOpts: { components?: string[]; componentsFromConfig?: boolean; onLog?: (line: string) => void },
   ): Promise<{ ok: boolean; details: string[]; plugins: PeerPluginEntry[] } | undefined> {
-    const sources = [
-      ...(applyOpts.components ?? []),
-      ...(applyOpts.componentsFromPins ? defaultComponentSources() : []),
-    ]
-    if (sources.length === 0) return undefined
-    return installComponents(instance, sources, applyOpts.onLog)
+    // strict 解析：配置读不出来/取件失败 → 抛（apply 带 --with-components 时致命）。
+    // 显式 --component 源的错误照旧硬失败（resolveComponentSources 内不做包装）。
+    const resolution = await resolveComponentSources({
+      components: applyOpts.components,
+      componentsFromConfig: applyOpts.componentsFromConfig,
+      configDir: opts.localConfigDir,
+    })
+    if (resolution.components.length === 0 && resolution.syncEntries.length === 0 && resolution.notes.length === 0) {
+      return undefined
+    }
+    return installComponents(instance, resolution, applyOpts.onLog)
   }
 
   /** Plugin entries for a config-only operation (diff/sync) without installing.
-   *  Returns the manifest names too: they tell `planConfigSync` which local
-   *  package specs are replaced by the installed directory entries. */
+   *  §2.1：派生的 A 类组件**先探对端** `<home>/.ocrc/components/<n>/package/package.json`
+   *  ——在才写目录条目（字节已在对端）；不在则保留本地 npm 串（对端引擎自装）并提示。
+   *  显式 `--component` 源行为不变：无条件写目录条目。names/specNames 只收"目录条目
+   *  会写"的组件——planConfigSync 据此剥本地 npm 串。 */
   async function componentPluginsFor(
     instance: RemoteInstance,
-    sources: readonly string[] | undefined,
-  ): Promise<{ plugins: PeerPluginEntry[]; names: string[] }> {
-    if (!sources || sources.length === 0) return { plugins: [], names: [] }
-    const home = (await ssh(instance, 'printf %s "$HOME"', 20_000)).stdout.trim()
-    if (!home) throw new Error('读不到对端的 $HOME')
+    resolution: ComponentSourceResolution,
+  ): Promise<{ plugins: PeerPluginEntry[]; names: string[]; specNames: string[]; notes: string[] }> {
     const plugins: PeerPluginEntry[] = []
     const names: string[] = []
-    for (const source of sources) {
-      const prepared = await prepareComponent(source)
-      const entry = pluginEntryFor(prepared.manifest, home, 'directory')
-      if (entry) plugins.push(prepared.manifest.pluginOptions ? { package: entry, options: prepared.manifest.pluginOptions } : entry)
-      names.push(prepared.manifest.name)
+    const specNames: string[] = []
+    const notes: string[] = [...resolution.notes]
+    if (resolution.components.length === 0) return { plugins, names, specNames, notes }
+    const home = (await ssh(instance, 'printf %s "$HOME"', 20_000)).stdout.trim()
+    if (!home) throw new Error('读不到对端的 $HOME')
+    const entryFor = (derived: (typeof resolution.components)[number]): PeerPluginEntry | undefined => {
+      const entry = pluginEntryFor(derived.prepared.manifest, home, 'directory')
+      if (!entry) return undefined
+      const finalOptions: Record<string, unknown> | undefined = derived.prepared.manifest.pluginOptions && derived.options
+        ? mergeOptionsDeep(derived.prepared.manifest.pluginOptions, derived.options) as Record<string, unknown>
+        : (derived.prepared.manifest.pluginOptions ?? derived.options)
+      return finalOptions ? { package: entry, options: finalOptions } : entry
     }
-    return { plugins, names }
+    for (const derived of resolution.components.filter((c) => c.explicit)) {
+      const entry = entryFor(derived)
+      if (entry) plugins.push(entry)
+      names.push(derived.prepared.manifest.name)
+      const spec = derived.prepared.manifest.enginePlugin ? nameOf(derived.prepared.manifest.enginePlugin.spec) : null
+      if (spec) specNames.push(spec)
+    }
+    const derived = resolution.components.filter((c) => !c.explicit)
+    if (derived.length > 0) {
+      // 一次 ssh 批量探对端：目录条目写不写以探到的为准。
+      const list = [...new Set(derived.map((c) => c.prepared.manifest.name))]
+      const probe = await ssh(
+        instance,
+        `for n in ${list.map((n) => `'${n.replaceAll(`'`, `'\\''`)}'`).join(' ')}; do if [ -f "$HOME/.ocrc/components/$n/package/package.json" ]; then echo "$n"; fi; done`,
+        30_000,
+      )
+      const present = new Set(probe.stdout.trim().split('\n').filter(Boolean))
+      for (const item of derived) {
+        const name = item.prepared.manifest.name
+        if (present.has(name)) {
+          const entry = entryFor(item)
+          if (entry) plugins.push(entry)
+          names.push(name)
+          const spec = item.prepared.manifest.enginePlugin ? nameOf(item.prepared.manifest.enginePlugin.spec) : null
+          if (spec) specNames.push(spec)
+        } else if (item.sourceKind === 'npm') {
+          notes.push(`组件 \`${name}\` 未装到对端：保留 npm 串 \`${item.raw}\`，由对端引擎自装；离线携带请跑 \`apply --with-components\``)
+        } else {
+          notes.push(`组件 \`${name}\` 未装到对端（对端没有 ~/.ocrc/components/${name}/package）：本次不写条目；离线携带请跑 \`apply --with-components\``)
+        }
+      }
+    }
+    return { plugins, names, specNames, notes }
   }
 
   // ── egress relay (R9) ───────────────────────────────────────────────────────
@@ -2051,13 +2103,19 @@ async probe(id) {
       const ignore = applyInstanceIgnore(instance, local, peer)
       const peerError = read.code === 0 ? undefined : cleanSshNoise(read.stderr || read.stdout).trim().split('\n').pop()
       const diff = diffConfig(local, peer)
-      const component = await componentPluginsFor(instance, diffOpts.components)
+      // 面板路径（未传组件）按 §2.1 就地推导（syncOnly：不因配置读不出/取件失败拖垮）。
+      const resolution = diffOpts.componentResolution
+        ?? await resolveComponentSources({ syncOnly: true, configDir: opts.localConfigDir })
+      const component = await componentPluginsFor(instance, resolution)
       const plan = planConfigSync(local, peer, {
         diff,
         providerBaseUrl: instance.providerBaseUrl,
         componentPlugins: component.plugins,
         componentNames: component.names,
+        componentSpecNames: component.specNames,
+        localPluginDrops: resolution.excludedLocal,
       })
+      plan.notes.push(...component.notes)
       // The config files are merged, not copied: leaving them in the file lists
       // would show "opencode.jsonc 会推过去" for a file we never send.
       const notConfig = (rel: string) => rel !== 'opencode.json' && rel !== 'opencode.jsonc'
@@ -2101,7 +2159,10 @@ async probe(id) {
       const peer = parsePeerConfigRead(read.stdout)
       applyInstanceIgnore(instance, local, peer)
       const diff = diffConfig(local, peer)
-      const component = await componentPluginsFor(instance, syncOpts.components)
+      // 面板路径（未传组件）按 §2.1 就地推导；提示要同时进 detail 与 pushLog。
+      const resolution = syncOpts.componentResolution
+        ?? await resolveComponentSources({ syncOnly: true, configDir: opts.localConfigDir })
+      const component = await componentPluginsFor(instance, resolution)
       const plan = planConfigSync(local, peer, {
         diff,
         deletes: syncOpts.deletes,
@@ -2110,7 +2171,13 @@ async probe(id) {
         preferCommentedTarget: syncOpts.preferCommentedTarget,
         componentPlugins: component.plugins,
         componentNames: component.names,
+        componentSpecNames: component.specNames,
+        localPluginDrops: resolution.excludedLocal,
       })
+      plan.notes.push(...component.notes)
+      // 提示落点（§2.1）：sync-config 只回 detail——提示同时写进 detail 与 pushLog。
+      const notes = [...new Set(component.notes)]
+      const withNotes = (detail: string): string => (notes.length > 0 ? `${detail}；${notes.join('；')}` : detail)
       // The tree's checkboxes: narrow the push to the named entries — a file
       // path matches exactly, a directory path covers its subtree (the tree's
       // minimal cover sends whole directories when every file under them is
@@ -2125,7 +2192,8 @@ async probe(id) {
       const nothing = plan.files.length === 0 && plan.deletes.length === 0
       if (nothing) {
         pushLog(id, 'sync-config: 无差异，未写远程机器')
-        return { ok: true, detail: '无差异：远程机器已经和本地一致（未写任何文件）' }
+        for (const note of notes) pushLog(id, note)
+        return { ok: true, detail: withNotes('无差异：远程机器已经和本地一致（未写任何文件）') }
       }
       if (syncOpts.dryRun) {
         return {
@@ -2165,9 +2233,10 @@ async probe(id) {
         const written = result.stdout.split('\n').filter((l) => l.startsWith('new:') || l.startsWith('backup:')).length
         const backedUp = result.stdout.split('\n').filter((l) => l.startsWith('backup:')).length
         const deleted = result.stdout.split('\n').filter((l) => l.startsWith('deleted:')).length
-        const detail = `同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧件留 .ocrc-bak）` : ''}${deleted ? `，删 ${deleted} 个（也留 .ocrc-bak）` : ''}`
-          + (plan.droppedManagedKeys.length ? `；跳过 ${plan.droppedManagedKeys.join('/')}（远程机器自己的插件层）` : '')
+        const detail = withNotes(`同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧件留 .ocrc-bak）` : ''}${deleted ? `，删 ${deleted} 个（也留 .ocrc-bak）` : ''}`
+          + (plan.droppedManagedKeys.length ? `；跳过 ${plan.droppedManagedKeys.join('/')}（远程机器自己的插件层）` : ''))
         pushLog(id, detail)
+        for (const note of notes) pushLog(id, note)
         if (plan.secretsReplaced.length > 0) pushLog(id, `密钥改写为 {env:…}：${plan.secretsReplaced.map((s) => s.env).join(', ')}（值不落远程机器文件）`)
         return { ok: true, detail }
       } finally {

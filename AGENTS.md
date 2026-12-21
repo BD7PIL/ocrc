@@ -13,7 +13,7 @@
 | `src/core/` | 实例线核心：`remote-instance*`（arg 构造 / 门禁 / 桥接 / 推送 / 出网代理）、`remote-instances`（store）、`remote-instance-bootstrap`（一条命令的步骤序列）、`instance-config` + `config-merge`（配置同步）、`components`（通用组件装配：读 `provision.json`、装插件/工件/扩展）、`forward-ownership`（转发持有者标记）、`ssh-askpass`、`bin-cache`（工件缓存）。 |
 | `ops/components.json` | 组件版本 pin（reeve / opencode-deep-memory）。`ocrc remote apply --with-components` 用它；`OCRC_<NAME>_PIN` 可覆盖。 |
 | `src/cli/remote.ts` | `ocrc remote add\|plan\|apply\|up\|down\|pairlink\|config-diff\|sync-config\|sync-auth\|peerlog\|upgrade\|prepare\|bootstrap\|offline-proof` —— 面板的 headless 等价物。`bootstrap` 只是把前七步按顺序串起来，不新增底层能力。 |
-| `ops/` | 引擎 pin manifest（`ocrc-follow.yml` 跟着上游写，`bin-cache` 读）。 |
+| `ops/` | 组件版本 pin（上行 `ops/components.json`）。引擎 pin 不落仓：CI 线 = GitHub Actions repo 变量 `OCRC_V2_PIN`（`ocrc-follow.yml` 读写）；运行时线 = 被控端 `bin-cache` 自带的 `manifest.json`（仓内无生产者），两条线不相连。 |
 | `scripts/` | `accept-remote-instance.sh`（真机端到端验收）、`preflight.mjs`（提交前自检）、`check-guest-bundles.mjs`、`build-app-pack.mjs`、EL7 node-pty 重建脚本。 |
 | `docs/` | [PRODUCT](docs/PRODUCT.md)（边界，新需求先过）· [ARCHITECTURE](docs/ARCHITECTURE.md) · [OPS](docs/OPS.md) · `decisions/`（裁决）· `handoff/` 与 `research/`（历史记录，多数已加"已过时"banner）。 |
 

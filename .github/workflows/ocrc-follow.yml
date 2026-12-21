@@ -6,7 +6,10 @@
 #
 # Iron rule: the PANEL moves first; this workflow checks that a new
 # openchamber release's MINIMUM_OPENCODE_VERSION does not cross our pin
-# before producing offline bundles. If it does, a bump PR opens instead.
+# before producing offline bundles. If it does, the bump-pin job raises the
+# OCRC_V2_PIN repo variable (no PR, no in-repo file — the pin lives only as
+# a GitHub Actions variable; the runtime chain reads the bin-cache's own
+# manifest.json, which nothing in this repo produces).
 #
 # Daily cron + manual dispatch. Smoke tests run on GitHub runners (the EL7
 # dev box cannot host Node 24 — resource-constrained, no Docker).
@@ -19,22 +22,22 @@ on:
   workflow_dispatch:
     inputs:
       opencode_pin:
-        description: 'Force an opencode V2 pin (default: current manifest/env)'
+        description: 'Not consumed by any step (declared only) — the pin source is the OCRC_V2_PIN repo variable'
         required: false
         type: string
 
+# Only `gh variable set` in bump-pin needs the Actions scope — nothing here
+# pushes commits or opens PRs anymore.
 permissions:
-  contents: write
-  pull-requests: write
-  # `gh variable set` in bump-pin needs the Actions scope, not contents.
   actions: write
 
 env:
-  # Declarative source of truth: ops/v2-pin-manifest.json (repo file, rewritten
-  # by the bump-pin job together with the repo variable). The env var is the
-  # override layer — runtime precedence in src/core/bin-cache.ts is
-  # manifest > OCRC_V2_PIN > dynamic-follow.
-  OCRC_V2_PIN: ${{ vars.OCRC_V2_PIN || '2.0.27' }}
+  # CI line only: the pin lives solely as this GitHub Actions repo variable.
+  # (The runtime line reads <OCRC_HOME>/bin-cache/manifest.json — see
+  # src/core/bin-cache.ts readManifest() — and nothing in this repo produces
+  # it.) No fallback literal: an empty variable must fail loudly, and the
+  # guard step in upstream-check names the command to set it.
+  OCRC_V2_PIN: ${{ vars.OCRC_V2_PIN }}
 
 jobs:
   upstream-check:
@@ -45,6 +48,15 @@ jobs:
       min_engine_crossed: ${{ steps.compatibility.outputs.crossed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Guard — the OCRC_V2_PIN repo variable must be set
+        run: |
+          if [ -z "$OCRC_V2_PIN" ]; then
+            echo "::error::repo variable OCRC_V2_PIN is empty — the pin gate cannot evaluate. Set it, then re-run this workflow:"
+            echo "::error::gh variable set OCRC_V2_PIN --body <engine-version> --repo ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          echo "pin (repo variable): $OCRC_V2_PIN"
 
       - name: Resolve upstream openchamber latest
         id: upstream
@@ -169,31 +181,14 @@ jobs:
     if: needs.upstream-check.outputs.min_engine_crossed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Open pin-bump PR
+      # No branch, no commit, no PR: the pin has no in-repo footprint to move,
+      # so the whole bump is this one variable write (the run-log line below is
+      # the only audit trail of old -> new).
+      - name: Raise the OCRC_V2_PIN repo variable to the upstream minimum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN: ${{ needs.upstream-check.outputs.min_engine }}
         run: |
-          BRANCH="follow/bump-opencode-${MIN}"
-          git config user.name "ocrc-follow"
-          git config user.email "noreply@github.com"
-          git checkout -b "$BRANCH"
-          # Declarative layer: rewrite the in-repo manifest...
-          node --input-type=module -e '
-            const fs = await import("node:fs");
-            const p = "ops/v2-pin-manifest.json";
-            const m = JSON.parse(fs.readFileSync(p, "utf8"));
-            m.opencodePin = process.env.MIN;
-            m.minOpenCodeVersion = process.env.MIN;
-            fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
-          '
-          git add ops/v2-pin-manifest.json
-          # Repo variable write FIRST, before the idempotency early-exit below.
-          # The repo variable — not this manifest — is what the bundle job
-          # reads (process.env.OCRC_V2_PIN); the manifest is the declarative
-          # passenger. The old order (early-exit in front of the write) kept
-          # the variable at 2.2.0 for good: the manifest landed at 2.2.4 by
-          # hand on 2026-11-12, so every crossed run early-exited and the
-          # write never fired — 7 days of gated bundles on green runs.
-          #
           # A failed write is a HARD failure: the variable gates the offline
           # bundle line, and "green run with the gate stuck shut" is exactly
           # the blind window this workflow exists to prevent. GitHub sends
@@ -206,40 +201,6 @@ jobs:
             exit 1
           fi
           echo "OCRC_V2_PIN $OCRC_V2_PIN -> $MIN"
-          # Idempotency: when the manifest already carries MIN (e.g. the bump
-          # landed on main manually before this job ran), commit is a no-op —
-          # treat "nothing to commit" as success, not a red run. The variable
-          # write above has already happened by the time we get here, so an
-          # early-exit can no longer leave the variable behind the manifest.
-          if git diff --cached --quiet -- ops/v2-pin-manifest.json; then
-            echo "::notice::manifest already at $MIN — nothing to bump"
-            exit 0
-          fi
-          git commit -m "follow: upstream MINIMUM_OPENCODE_VERSION=$MIN exceeds pin ${{ env.OCRC_V2_PIN }} — pin bumped (bundle rerun required)"
-          # Idempotency (2): the branch is machine-generated and can survive from
-          # an earlier run whose PR never landed. Real incident 2026-11-01:
-          # follow/bump-opencode-2.2.4 was pushed once, then every daily run died
-          # on a non-fast-forward push — the pin stayed at 2.2.0 and bundles were
-          # gated for 11 straight days. Overwriting a follow/* branch is safe by
-          # construction: its content is derived from main + MIN every run.
-          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-            echo "::notice::branch $BRANCH already exists upstream — refreshing it"
-            git push --force origin "$BRANCH"
-          else
-            git push origin "$BRANCH"
-          fi
-          # Idempotency (3): don't rely on `gh pr create` failing for an already
-          # open PR — check first, and never let a PR hiccup mask the push.
-          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' 2>/dev/null)" ]; then
-            echo "::notice::PR for $BRANCH is already open"
-          else
-            gh pr create --title "follow: bump opencode pin to $MIN" \
-              --body "Upstream openchamber ${{ needs.upstream-check.outputs.openchamber_latest }} requires OpenCode >= $MIN. Bundles are gated until this pin lands." \
-              || echo "::warning::gh pr create failed — branch $BRANCH is pushed, open the PR manually"
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MIN: ${{ needs.upstream-check.outputs.min_engine }}
 
   bundle:
     needs: upstream-check
@@ -292,9 +253,6 @@ jobs:
               createdAt: new Date().toISOString(),
             }, null, 2));
           '
-          # Ship the declarative manifest in the bundle too (offline hosts get
-          # the pin statement, not just the artifacts).
-          cp ops/v2-pin-manifest.json bundle/pin-manifest.json
 
       - name: Build ocrc CLI tarball
         run: |

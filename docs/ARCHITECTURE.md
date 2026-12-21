@@ -104,10 +104,13 @@ logs / peerlog / url / pairlink / defaults / uipassword / configdiff / syncconfi
 | --- | --- |
 | `ci.yml` | typecheck（CLI + 测试树）· CLI 测试 · 两个扩展的 typecheck/test/build · 扩展产物一致性 · guest bundle 不变量 |
 | `ocrc-extension.yml` | 手动 dispatch：发布扩展 zip（`ocrc-<ver>` 钉 / `ocrc-latest` 通道）+ 把扩展子树推成 `ocrc` 分支（git 装法才能自更新） |
-| `ocrc-follow.yml` | 跟着上游 openchamber 写引擎 pin（`ops/v2-pin-manifest.json`） |
+| `ocrc-follow.yml` | CI 线跟上游 openchamber：引擎 pin 只存 GitHub Actions repo 变量 `OCRC_V2_PIN`，上游 MIN 越限时 bump-pin 直接改写该变量（无 PR、无仓内文件）；不越限则产出离线 bundle |
 | `ocrc-pack.yml` | 构建两档兼容包（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` + `.sha512` + manifest） |
 
-pin 优先级：`ops/v2-pin-manifest.json` > `OCRC_V2_PIN` > 动态跟随。被控端**不做自更新**——
+引擎 pin 是两条互不相通的线：**CI 线** = GitHub Actions repo 变量 `OCRC_V2_PIN`（只存在于
+Actions，`ocrc-follow.yml` 跟上游 MIN 读写它）；**运行时线** = 被控端
+`<OCRC_HOME>/bin-cache/manifest.json`（仓内无生产者）> 同名环境变量 `OCRC_V2_PIN` >
+动态跟随（`src/core/bin-cache.ts` resolveV2Pin）。被控端**不做自更新**——
 版本源是控制端（我们 pin 什么，它就装什么）。
 
 ## 七、有意为之（不要"顺手修"）

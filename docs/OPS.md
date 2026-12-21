@@ -514,7 +514,7 @@ Host airgapped-01
 | `OCRC_HOME` | `~/.ocrc` | 状态目录（实例记录、工件缓存、转发标记、日志） |
 | `OCRC_PACK_DIR` | — | 平铺镜像目录：离线部署时从这里取 `ocrc-openchamber-pack-*` 而不是去 registry |
 | `OCRC_REGISTRY` / `OCRC_CACHE_DIR` | — | 验收脚本用的 fixture registry / 缓存目录（产品路径不设） |
-| `OCRC_V2_PIN` | 见 `ops/v2-pin-manifest.json` | 引擎 pin 的覆盖（pin 优先级：manifest > 这个变量 > 动态跟随） |
+| `OCRC_V2_PIN` | —（未设则动态跟随） | 运行时线引擎 pin 覆盖（优先级：`<OCRC_HOME>/bin-cache/manifest.json` > 这个变量 > 动态跟随）。GitHub Actions 里的同名 repo 变量只作用于 CI 线（`ocrc-follow.yml`），与本变量不相通 |
 | `OPENCODE_SERVER_PASSWORD` | — | 被控端引擎开了 Basic 认证时，转发/探活带它 |
 | `LOG_LEVEL` | `warn` | `debug` 更细；只写文件，stdout 会污染 TUI |
 

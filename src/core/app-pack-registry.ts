@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { compareSemver } from './remote-common.js'
 import { appPackManifestUrl, appPackName, appPackPath, parseAppPackManifest, type AppPackTier } from './remote-instance-push.js'
 
 /**
@@ -33,15 +34,9 @@ export function packReleaseAssets(version: string): string[] {
   return out
 }
 
-/** `1.2.3` 语义比较：-1/0/1（解析失败按 0，调用方只对已过 PACK_TAG 的版本用）。 */
-export function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map(Number)
-  const pb = b.split('.').map(Number)
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return (pa[i] ?? 0) < (pb[i] ?? 0) ? -1 : 1
-  }
-  return 0
-}
+/** `1.2.3` 语义比较：正主在 remote-common（叶子），这里按原路径再导出——
+ *  remote-instance/index 与既有测试的 import 路径不变。 */
+export { compareSemver } from './remote-common.js'
 
 /** 纯函数：GitHub releases API 的 JSON → 完整 pack 的升序列表。 */
 export function parsePackReleases(raw: unknown): PublishedPack[] {

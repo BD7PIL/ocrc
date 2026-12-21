@@ -128,7 +128,7 @@ export function provisionActions(f: ProvisionFacts): string[] {
   }
   const out: string[] = []
   if (!f.runtime) out.push(`推送运行时 node v${f.runtime ?? NODE_RUNTIME.version}（控制端已备件，离线）`)
-  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（旧树留 .ocrc-bak）`)
+  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；旧版槽位原样保留，可 rollback）`)
   if (f.runtime && appOk) out.push('运行时与 OpenChamber 都在位，推送会跳过')
   if (!f.engineOk) {
     out.push(`安装我们 pin 的 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)

@@ -141,7 +141,7 @@ describe('落点与安装脚本（我们的命名空间，绝不碰用户既有�
     // 对端无出网（R6），所以远程脚本必须零联网命令。清单即真相。
     const { offlineScriptInventory, assertOfflineSafe } = await import('../../src/core/remote-instance-push.js')
     const inventory = offlineScriptInventory('2.3.3')
-    expect(inventory.map((i) => i.what)).toEqual(['runtime-probe', 'app-probe', 'engine-probe', 'runtime-push', 'engine-push', 'app-push'])
+    expect(inventory.map((i) => i.what)).toEqual(['runtime-probe', 'app-probe', 'engine-probe', 'runtime-push', 'engine-push', 'app-push', 'app-slots-list', 'app-slots-prune'])
     for (const { what, script } of inventory) expect(() => assertOfflineSafe(script, what)).not.toThrow()
   })
 })

@@ -159,6 +159,24 @@ describe('cli remote — offline read paths (no ssh, no network)', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  it('rollback / prune（§2.4）的 id 门同样在碰 ssh 之前拒绝', async () => {
+    const home = tempHome()
+    const saved = process.env.OCRC_HOME
+    process.env.OCRC_HOME = home
+    try {
+      capture()
+      await expect(run(['rollback'])).rejects.toThrow('需要实例 id 或 --target')
+      await expect(run(['rollback', 'ghost@nowhere'])).rejects.toThrow('没有这台服务器：ghost@nowhere')
+      await expect(run(['prune'])).rejects.toThrow('需要实例 id 或 --target')
+      await expect(run(['prune', 'ghost@nowhere'])).rejects.toThrow('没有这台服务器：ghost@nowhere')
+      expect(existsSync(storePath(home))).toBe(false)
+    } finally {
+      process.env.OCRC_HOME = saved
+      restore()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('cli remote — bootstrap dry run', () => {

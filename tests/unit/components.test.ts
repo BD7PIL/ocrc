@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
   buildArtifactProbeCommand, buildArtifactPushScript, buildComponentUnpackScript,
-  buildExtensionInstallScript, defaultComponentSources, mergePeerPluginEntries, parseComponentManifest, pluginEntryFor,
-  prepareComponent, readManifestFromDir, readManifestFromTarball, sourcesFromPins,
+  buildExtensionInstallScript, mergePeerPluginEntries, nameOf, parseComponentManifest, pluginEntryFor,
+  prepareComponent, readManifestFromDir, readManifestFromTarball, resolveComponentSources, sourcesFromPlugins,
 } from '../../src/core/components.js'
 
 const base = {
@@ -103,73 +104,257 @@ describe('remote scripts', () => {
   })
 })
 
-describe('component pins', () => {
-  it('keeps version and spec in sync in ops/components.json', () => {
-    // 只改 version 不改 spec 会静默装旧版（sourcesFromPins 的优先级是 tarball > spec > version，
-    // 见 components.ts 的 sourcesFromPins）。这条钉住两者一致。
-    const pins = JSON.parse(readFileSync(new URL('../../ops/components.json', import.meta.url), 'utf-8')) as {
-      components: Record<string, { version?: string; spec?: string; tarball?: string }>
-    }
-    for (const [name, pin] of Object.entries(pins.components)) {
-      if (!pin.version || !pin.spec) continue
-      const at = pin.spec.lastIndexOf('@')
-      const specVersion = at > 0 ? pin.spec.slice(at + 1) : ''
-      expect(specVersion, `${name}: version ${pin.version} vs spec ${pin.spec}`).toBe(pin.version)
-    }
+// ── §2.1：组件源 = 控制端 opencode.json(c) 的 plugins 数组 ──────────────────────
+// ── §2.1：组件源 = 控制端 opencode.json(c) 的 plugins 数组 ──────────────────────
+// 夹具目录测两步分类：第一步语法分类（sourcesFromPlugins，不联网），第二步
+// 取件时判定（resolveComponentSources：A 带包 / B 只同步条目 / D 取件失败）。
+// 带包与缓存类测试把 OCRC_HOME 指进夹具——绝不真连 npm registry（②的教训：
+// 用 npm 串做"不带 provision.json"的夹具会真的联网；B 类离线化 = 预置缓存 tgz）。
+
+function writeComponentDir(dir: string, manifest: Record<string, unknown> | null, pkg?: Record<string, unknown>): void {
+  mkdirSync(dir, { recursive: true })
+  if (manifest !== null) writeFileSync(join(dir, 'provision.json'), JSON.stringify(manifest))
+  if (pkg !== undefined) writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg))
+}
+
+/** npm pack 布局的 tgz：staging 里是 package/ 前缀。 */
+function packStaging(staging: Record<string, string>, out: string): string {
+  const work = mkdtempSync(join(tmpdir(), 'ocrc-src21-stage-'))
+  for (const [rel, content] of Object.entries(staging)) {
+    const abs = join(work, 'package', rel)
+    mkdirSync(join(abs, '..'), { recursive: true })
+    writeFileSync(abs, content)
+  }
+  const tar = process.platform === 'win32'
+    ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+    : 'tar'
+  execFileSync(tar, ['-czf', out, '-C', work, 'package'])
+  rmSync(work, { recursive: true, force: true })
+  return out
+}
+
+describe('component sources from the control config (§2.1)', () => {
+  let root: string
+  let configDir: string
+  const savedHome = process.env.OCRC_HOME
+
+  const writeConfig = (files: Record<string, string>): void => {
+    for (const [name, content] of Object.entries(files)) writeFileSync(join(configDir, name), content)
+  }
+  const resolve = async (extra: Record<string, unknown> = {}) =>
+    resolveComponentSources({ componentsFromConfig: true, configDir, ...extra })
+  // 每个用例独立的 OCRC_HOME：取件写缓存只落夹具。
+  const fresh = (): void => {
+    root = mkdtempSync(join(tmpdir(), 'ocrc-src21-'))
+    configDir = join(root, 'config')
+    mkdirSync(configDir, { recursive: true })
+    process.env.OCRC_HOME = mkdtempSync(join(tmpdir(), 'ocrc-src21-home-'))
+  }
+  const restore = (): void => {
+    if (savedHome === undefined) delete process.env.OCRC_HOME
+    else process.env.OCRC_HOME = savedHome
+  }
+
+  it('① 两条带 provision.json 的目录条目：源列表两件、顺序一致', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./comp-a', './comp-b'] }) })
+      writeComponentDir(join(configDir, 'comp-a'), { schema: 1, name: 'reeve', version: '0.5.0', enginePlugin: { spec: '@bd7pil/reeve@0.5.0', kind: 'package' } }, { name: 'reeve', version: '0.5.0' })
+      writeComponentDir(join(configDir, 'comp-b'), { schema: 1, name: 'widget', version: '1.0.0', enginePlugin: { spec: '@acme/widget@1.0.0', kind: 'package' } }, { name: 'widget', version: '1.0.0' })
+      const r = await resolve()
+      expect(r.components.map((c) => c.prepared.manifest.name)).toEqual(['reeve', 'widget'])
+      expect(r.components.map((c) => c.sourceKind)).toEqual(['directory', 'directory'])
+      expect(r.failures).toHaveLength(0)
+    } finally { restore() }
   })
 
-  it('reads ops/components.json and lets OCRC_<NAME>_PIN win', () => {
-    // Derive the expectation from the pin file: bumping a component version
-    // must not require touching this test.
-    const pins = JSON.parse(readFileSync(new URL('../../ops/components.json', import.meta.url), 'utf-8')) as {
-      components: Record<string, { spec: string }>
-    }
-    const expected = Object.values(pins.components).map((pin) => pin.spec)
-    expect(expected.length).toBeGreaterThan(0)
-    expect(defaultComponentSources({})).toEqual(expected)
-    expect(defaultComponentSources({ OCRC_REEVE_PIN: '/tmp/reeve.tgz' })[0]).toBe('/tmp/reeve.tgz')
+  it('② 目录夹具有 package.json、无 provision.json：不致命、不进源列表、提示含条目原文', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./no-prov'] }) })
+      writeComponentDir(join(configDir, 'no-prov'), null, { name: 'no-prov', version: '1.0.0' })
+      const r = await resolve({ syncOnly: true })
+      expect(r.components).toHaveLength(0)
+      expect(r.excludedLocal).toContain('./no-prov')
+      expect(r.notes.join('\n')).toContain('./no-prov')
+      expect(r.failures).toHaveLength(0)
+    } finally { restore() }
   })
 
-  it('prefers pin.tarball over pin.spec, and pin.spec over name@version', () => {
-    // 优先级逐分支（sourcesFromPins 是 defaultComponentSources 的解释规则本体）：
-    const pins = {
-      components: {
-        mixed: { tarball: '/cache/mixed-1.0.0.tgz', spec: '@bd7pil/mixed@1.0.0' },
-        pkg: { spec: '@bd7pil/pkg@2.0.0' },
-        named: { version: '3.0.0' },
-      },
-    }
-    expect(sourcesFromPins(pins, {})).toEqual([
-      '/cache/mixed-1.0.0.tgz',
-      '@bd7pil/pkg@2.0.0',
-      'named@3.0.0',
-    ])
+  it('③ 非 @bd7pil scope 的组件：恰好一条目录条目', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./widget'] }) })
+      writeComponentDir(join(configDir, 'widget'), { schema: 1, name: 'widget', version: '1.0.0', enginePlugin: { spec: '@acme/widget@1.0.0', kind: 'package' } }, { name: 'widget', version: '1.0.0' })
+      const r = await resolve()
+      expect(r.components).toHaveLength(1)
+      expect(r.names).toEqual(['widget'])
+      expect(pluginEntryFor(r.components[0]!.prepared.manifest, '/home/u', 'directory')).toBe('/home/u/.ocrc/components/widget/package')
+    } finally { restore() }
   })
 
-  it('reads ops/components.json and lets OCRC_<NAME>_PIN win', () => {
-    // Derive the expectation from the pin file: bumping a component version
-    // must not require touching this test.
-    const pins = JSON.parse(readFileSync(new URL('../../ops/components.json', import.meta.url), 'utf-8')) as {
-      components: Record<string, { spec: string }>
-    }
-    const expected = Object.values(pins.components).map((pin) => pin.spec)
-    expect(expected.length).toBeGreaterThan(0)
-    expect(defaultComponentSources({})).toEqual(expected)
-    expect(defaultComponentSources({ OCRC_REEVE_PIN: '/tmp/reeve.tgz' })[0]).toBe('/tmp/reeve.tgz')
+  it('④ nameOf 同包判定与负例：reeve-tools / @other/reeve 不与组件 reeve 同包、不被删', () => {
+    expect(nameOf('@bd7pil/reeve@0.5.0')).toBe('@bd7pil/reeve')
+    expect(nameOf('reeve@1.0.0')).toBe('reeve')
+    expect(nameOf('/home/u/.ocrc/components/reeve/package')).toBe('reeve')
+    expect(nameOf('reeve-tools@1.0.0')).toBe('reeve-tools')
+    expect(nameOf('@other/reeve@1.0.0')).toBe('@other/reeve')
+    expect(nameOf('-opencode-deep-memory')).toBeNull()
+    expect(nameOf('https://example.com/x.git')).toBeNull()
+    // 合并侧负例：mergePeerPluginEntries 对"我们的旧条目且无新条目"是删除——
+    // 判定写宽会把对端用户自己的插件删掉。
+    const stale = (pkg: string) => ['reeve', '@bd7pil/reeve'].includes(nameOf(pkg) ?? '')
+    const { merged } = mergePeerPluginEntries(
+      ['reeve-tools@1.0.0', '@other/reeve@1.0.0', '/home/u/.ocrc/components/reeve/package'],
+      ['/home/u/.ocrc/components/reeve/package'],
+      stale,
+    )
+    expect(merged).toEqual(['reeve-tools@1.0.0', '@other/reeve@1.0.0', '/home/u/.ocrc/components/reeve/package'])
   })
 
-  it('an env override wins over any pin shape, and a whitespace-only override is not an override', () => {
-    const pins = { components: { mixed: { tarball: '/cache/mixed.tgz' } } }
-    expect(sourcesFromPins(pins, { OCRC_MIXED_PIN: '  /tmp/override.tgz  ' })).toEqual(['/tmp/override.tgz'])
-    expect(sourcesFromPins(pins, { OCRC_MIXED_PIN: '   ' })).toEqual(['/cache/mixed.tgz'])
+  it('⑤ 无 plugins 段：空列表', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ model: 'x' }) })
+      const r = await resolve()
+      expect(r.components).toHaveLength(0)
+      expect(r.syncEntries).toHaveLength(0)
+      expect(r.excludedLocal).toHaveLength(0)
+    } finally { restore() }
   })
 
-  it('a pin with no source at all contributes nothing (not a broken empty entry)', () => {
-    expect(sourcesFromPins({ components: { hollow: {} } }, {})).toEqual([])
-    expect(sourcesFromPins({}, {})).toEqual([])
-    expect(defaultComponentSources({})[0]).toBeTruthy()
+  it('⑥ 坏 jsonc：strict 抛错含层名；syncOnly 只提示不杀整次操作', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.jsonc': '{ "plugins": [ BAD' })
+      await expect(resolve()).rejects.toThrow(/opencode\.jsonc/)
+      const r = await resolve({ syncOnly: true })
+      expect(r.notes.join('\n')).toContain('opencode.jsonc')
+      expect(r.components).toHaveLength(0)
+    } finally { restore() }
+  })
+
+  it('⑥b 一层都没有：strict 抛错点名、syncOnly 提示未带组件（§2.1 致命类）', async () => {
+    fresh()
+    try {
+      const empty = join(root, 'empty')
+      mkdirSync(empty, { recursive: true })
+      await expect(resolveComponentSources({ componentsFromConfig: true, configDir: empty })).rejects.toThrow(/没有 opencode\.json\/jsonc/)
+      const r = await resolveComponentSources({ componentsFromConfig: true, configDir: empty, syncOnly: true })
+      expect(r.notes.join('\n')).toContain('未带组件')
+    } finally { restore() }
+  })
+
+  it('⑦ 本地路径不存在/不带 provision.json（含对象条目）：不写入对端、有提示', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./gone', { package: './no-prov', options: { a: 1 } }] }) })
+      writeComponentDir(join(configDir, 'no-prov'), null, { name: 'no-prov', version: '1.0.0' })
+      const r = await resolve({ syncOnly: true })
+      expect(r.excludedLocal).toEqual(['./gone', { package: './no-prov', options: { a: 1 } }])
+      expect(r.notes.join('\n')).toContain('本地路径不存在')
+      expect(r.notes.join('\n')).toContain('对端无此路径')
+      expect(r.syncEntries).toHaveLength(0)
+    } finally { restore() }
+  })
+
+  it('⑧ 一条 A 加一条 B（B 用预置缓存的无 provision tgz，离线）：只装 A', async () => {
+    fresh()
+    try {
+      const cache = join(process.env.OCRC_HOME!, 'component-cache')
+      mkdirSync(cache, { recursive: true })
+      packStaging({ 'package.json': JSON.stringify({ name: 'plain', version: '1.0.0' }) }, join(cache, 'plain-1.0.0.tgz'))
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./comp-a', '@ocrc-test/plain@1.0.0'] }) })
+      writeComponentDir(join(configDir, 'comp-a'), { schema: 1, name: 'reeve', version: '0.5.0', enginePlugin: { spec: '@bd7pil/reeve@0.5.0', kind: 'package' } }, { name: 'reeve', version: '0.5.0' })
+      const r = await resolve({ syncOnly: true })
+      expect(r.components.map((c) => c.prepared.manifest.name)).toEqual(['reeve'])
+      expect(r.syncEntries).toEqual(['@ocrc-test/plain@1.0.0'])
+      expect(r.notes.join('\n')).toContain('只同步了条目，未带包')
+    } finally { restore() }
+  })
+
+  it('⑨ 取件失败（tgz 损坏）不得判为 B：strict 抛错点名序号与原文，syncOnly 收集并排除条目', async () => {
+    fresh()
+    try {
+      writeFileSync(join(configDir, 'broken.tgz'), 'not a tarball at all')
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['./broken.tgz'] }) })
+      await expect(resolve()).rejects.toThrow(/第 1 条/)
+      await expect(resolve()).rejects.toThrow(/broken\.tgz/)
+      const r = await resolve({ syncOnly: true })
+      expect(r.failures).toHaveLength(1)
+      expect(r.syncEntries).toHaveLength(0)
+      expect(r.excludedLocal).toContain('./broken.tgz')
+      expect(r.notes.join('\n')).toContain('取件失败')
+    } finally { restore() }
+  })
+
+  it('⑩ 显式 --component 源路径不受影响：无 provision.json 照旧硬失败，好源照常', async () => {
+    fresh()
+    try {
+      const empty = join(root, 'empty-comp')
+      mkdirSync(empty, { recursive: true })
+      await expect(resolveComponentSources({ components: [empty] })).rejects.toThrow(/provision\.json/)
+      const good = join(configDir, 'good-comp')
+      writeComponentDir(good, { schema: 1, name: 'reeve', version: '0.5.0', enginePlugin: { spec: '@bd7pil/reeve@0.5.0', kind: 'package' } }, { name: 'reeve', version: '0.5.0' })
+      const r = await resolveComponentSources({ components: [good] })
+      expect(r.components).toHaveLength(1)
+      expect(r.components[0]!.explicit).toBe(true)
+      expect(r.names).toEqual(['reeve'])
+    } finally { restore() }
+  })
+
+  it('⑪ npm spec 精确版本缓存短路：预置缓存直接用（离线不 pack）', async () => {
+    fresh()
+    try {
+      const cache = join(process.env.OCRC_HOME!, 'component-cache')
+      mkdirSync(cache, { recursive: true })
+      const cached = packStaging({
+        'provision.json': JSON.stringify({ schema: 1, name: 'cached-comp', version: '9.9.9', enginePlugin: { spec: '@ocrc-test/cached-comp@9.9.9', kind: 'package' } }),
+        'package.json': JSON.stringify({ name: '@ocrc-test/cached-comp', version: '9.9.9' }),
+      }, join(cache, 'cached-comp-9.9.9.tgz'))
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: ['@ocrc-test/cached-comp@9.9.9'] }) })
+      const r = await resolve({ syncOnly: true })
+      expect(r.components).toHaveLength(1)
+      expect(r.components[0]!.sourceKind).toBe('npm')
+      expect(r.components[0]!.prepared.tarball).toBe(cached)
+      expect(r.components[0]!.prepared.manifest.name).toBe('cached-comp')
+    } finally { restore() }
+  })
+
+  it('⑫ 对象条目 {package, options}：按 package 分类、options 随条目走、不再被丢', async () => {
+    fresh()
+    try {
+      writeConfig({ 'opencode.json': JSON.stringify({ plugins: [{ package: './comp-a', options: { agents: { hideBuiltins: false } } }] }) })
+      writeComponentDir(join(configDir, 'comp-a'), {
+        schema: 1, name: 'reeve', version: '0.5.0',
+        enginePlugin: { spec: '@bd7pil/reeve@0.5.0', kind: 'package' },
+        pluginOptions: { agents: { hideBuiltins: true } },
+      }, { name: 'reeve', version: '0.5.0' })
+      const r = await resolve({ syncOnly: true })
+      expect(r.components).toHaveLength(1)
+      expect(r.components[0]!.options).toEqual({ agents: { hideBuiltins: false } })
+      // pass-through / URL 的对象条目原样保留（options 随条目走，①③口径）
+      expect(sourcesFromPlugins([{ package: 'git+https://x/y.git', options: { z: 1 } }], { configDir }).keep)
+        .toEqual([{ package: 'git+https://x/y.git', options: { z: 1 } }])
+    } finally { restore() }
+  })
+
+  it('两层都有 plugins：以 jsonc 为准（叶级覆盖）并显式提示', async () => {
+    fresh()
+    try {
+      writeConfig({
+        'opencode.json': JSON.stringify({ plugins: ['./comp-a'] }),
+        'opencode.jsonc': JSON.stringify({ plugins: ['./comp-b'] }),
+      })
+      writeComponentDir(join(configDir, 'comp-a'), { schema: 1, name: 'reeve', version: '0.5.0', enginePlugin: { spec: '@bd7pil/reeve@0.5.0', kind: 'package' } }, { name: 'reeve', version: '0.5.0' })
+      writeComponentDir(join(configDir, 'comp-b'), { schema: 1, name: 'widget', version: '1.0.0', enginePlugin: { spec: '@acme/widget@1.0.0', kind: 'package' } }, { name: 'widget', version: '1.0.0' })
+      const r = await resolve()
+      expect(r.components.map((c) => c.prepared.manifest.name)).toEqual(['widget'])
+      expect(r.notes.join('\n')).toContain('都有 plugins')
+    } finally { restore() }
   })
 })
+
 
 describe('manifest version authority', () => {
   // 真实事故：reeve 0.2.9 的 provision.json 还写 0.2.8，ocrc 报"安装 0.2.8"而实际推

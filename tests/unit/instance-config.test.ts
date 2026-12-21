@@ -191,14 +191,14 @@ describe('sync plan', () => {
 
   it('unions v2 plugins (peer + local + component) and preserves the peer v1 plugin key', () => {
     const managedPlugin = { '@openchamber/managed-tools': [{ tools: ['websearch'] }] }
-    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: ['/ours'], theme: 'dark' }) })
+    const { dir, authPath } = localTree({ 'opencode.json': JSON.stringify({ plugins: ['ours-npm@1.0.0'], theme: 'dark' }) })
     const local = readLocalConfig({ dir, authPath })
     const peer = peerRead({ json: JSON.stringify({ plugins: ['/peer'], plugin: managedPlugin, model: 'peer-model' }) })
     const plan = planConfigSync(local, peer, { componentPlugins: ['/component'] })
     const merged = plan.merged as Record<string, unknown>
     expect(plan.preservedPluginKey).toBe(true)
     expect(plan.managedPlugins).toEqual(['/component'])
-    expect(merged.plugins).toEqual(['/peer', '/ours', '/component'])
+    expect(merged.plugins).toEqual(['/peer', 'ours-npm@1.0.0', '/component'])
     expect(merged.plugin).toEqual(managedPlugin)
     expect(merged.theme).toBe('dark')
     expect(plan.notes.join('\n')).toContain('v1 plugin')
@@ -211,7 +211,7 @@ describe('sync plan', () => {
           '@bd7pil/reeve@0.1.2',
           '@bd7pil/opencode-deep-memory',
           '/home/dev/.ocrc/components/reeve/package',
-          '/ours/other',
+          'plain@2.0.0',
         ],
       }),
     })
@@ -220,16 +220,55 @@ describe('sync plan', () => {
     const plan = planConfigSync(local, peer, {
       componentPlugins: ['/home/dev/.ocrc/components/reeve/package'],
       componentNames: ['reeve', 'opencode-deep-memory'],
+      // §2.1：npm 串的同包剥离按 nameOf（scope 保留）——npm 名由调用方随组件身份
+      // 一起给（manifest.enginePlugin.spec 去版本名），不再写死 `@bd7pil/`。
+      componentSpecNames: ['@bd7pil/reeve', '@bd7pil/opencode-deep-memory'],
     })
     const merged = plan.merged as Record<string, unknown>
     // The peer can only resolve the directory entry: the package spec would be a
     // plugin that can never load on an air-gapped machine.
-    expect(merged.plugins).toEqual(['/home/dev/.ocrc/components/reeve/package', '/ours/other'])
+    expect(merged.plugins).toEqual(['/home/dev/.ocrc/components/reeve/package', 'plain@2.0.0'])
+  })
+
+  it('keeps object entries ({package, options}) in the merge (§2.1: asStrings used to drop them)', () => {
+    const { dir, authPath } = localTree({
+      'opencode.json': JSON.stringify({
+        plugins: [{ package: 'some-npm-plugin@1.0.0', options: { a: 1 } }, 'plain@2.0.0'],
+      }),
+    })
+    const local = readLocalConfig({ dir, authPath })
+    const peer = peerRead({ json: JSON.stringify({ plugins: ['/home/dev/.ocrc/components/reeve/package'] }) })
+    const plan = planConfigSync(local, peer, {
+      componentPlugins: ['/home/dev/.ocrc/components/reeve/package'],
+      componentNames: ['reeve'],
+      componentSpecNames: ['@bd7pil/reeve'],
+    })
+    const merged = plan.merged as Record<string, unknown>
+    // 本地对象条目（package 不是组件的）原样并入 merged.plugins——"已同步"必须
+    // 是真话（§2.1⑤：asStrings 曾把对象条目整条丢掉）。
+    expect(merged.plugins).toEqual([
+      '/home/dev/.ocrc/components/reeve/package',
+      { package: 'some-npm-plugin@1.0.0', options: { a: 1 } },
+      'plain@2.0.0',
+    ])
+  })
+
+  it('drops local-path shaped plugin entries even on a bare sync (the peer cannot stat them)', () => {
+    const { dir, authPath } = localTree({
+      'opencode.json': JSON.stringify({ plugins: ['./local/plugin', '/ours/other'] }),
+    })
+    const local = readLocalConfig({ dir, authPath })
+    const peer = peerRead({ json: JSON.stringify({ plugins: ['/ours/other'] }) })
+    // 裸 sync（没跑组件源推导，localPluginDrops 未传）：语法兜底仍不把本地路径写给对端。
+    const plan = planConfigSync(local, peer, {})
+    const merged = plan.merged as Record<string, unknown>
+    expect(merged.plugins).toEqual(['/ours/other'])
+    expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到对端')
   })
 
   it('without componentNames the local package specs travel untouched (the dedupe is opt-in)', () => {
     const { dir, authPath } = localTree({
-      'opencode.json': JSON.stringify({ plugins: ['@bd7pil/reeve@0.1.2', '/ours/other'] }),
+      'opencode.json': JSON.stringify({ plugins: ['@bd7pil/reeve@0.1.2', 'plain@2.0.0'] }),
     })
     const local = readLocalConfig({ dir, authPath })
     const peer = peerRead({ json: JSON.stringify({ plugins: ['/home/dev/.ocrc/components/reeve/package'] }) })
@@ -242,7 +281,7 @@ describe('sync plan', () => {
     expect(merged.plugins).toEqual([
       '/home/dev/.ocrc/components/reeve/package',
       '@bd7pil/reeve@0.1.2',
-      '/ours/other',
+      'plain@2.0.0',
     ])
   })
 

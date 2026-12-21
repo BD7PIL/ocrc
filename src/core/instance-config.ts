@@ -30,6 +30,9 @@ import { gunzipSync } from 'node:zlib'
 import { dirname, join, relative, sep } from 'node:path'
 import { parseConfig, stripJsonc } from '../utils/jsonc.js'
 import { hasChanges, mergeSticky, stripLiteralSecrets } from './config-merge.js'
+// 与 components.ts 存在模块环（它静态引用本模块的 readLocalEffectiveConfig）：
+// 两边互相引用都只发生在函数调用期、模块求值期互不调用，ESM 循环安全。
+import { isLocalPathSpec, nameOf, pluginEntryKey, pluginEntryPackage, pluginEntryRaw } from './components.js'
 import type { PeerPluginEntry } from './components.js'
 
 /** The peer's user-level config dir — the one the instance's engine reads. */
@@ -206,10 +209,21 @@ function parseLayer(basename: string, raw: string): ConfigFileState {
   return file
 }
 
-/** The control side's config, read the way the peer's will be compared. */
-export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}): LocalConfigState {
+/** 只读两层 opencode 配置的结果（不做白名单指纹）。 */
+export interface LocalEffectiveConfig {
+  dir: string
+  /** Every config layer present, in load order (`.jsonc` last = overrides). */
+  layers: ConfigFileState[]
+  /** Both layers merged the way the engine merges them. */
+  effective: Record<string, unknown>
+  layerErrors: string[]
+}
+
+/** 只解析两层 opencode 配置（json + jsonc，jsonc 后读、键级覆盖）并合并生效值。
+ *  §2.1：--with-components 的组件源看这里——**不做**白名单指纹（readLocalConfig
+ *  会给 skills 树约 1.4 万个文件算哈希，组件源用不着）。 */
+export function readLocalEffectiveConfig(opts: { dir?: string } = {}): LocalEffectiveConfig {
   const dir = opts.dir ?? join(process.env.HOME ?? process.env.USERPROFILE ?? '', '.config', 'opencode')
-  const authPath = opts.authPath ?? join(process.env.HOME ?? process.env.USERPROFILE ?? '', '.local', 'share', 'opencode', 'auth.json')
   const layers: ConfigFileState[] = []
   for (const name of CONFIG_CANDIDATES) {
     const abs = join(dir, name)
@@ -217,6 +231,14 @@ export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}):
     layers.push(parseLayer(name, readFileSync(abs, 'utf-8')))
   }
   const { effective, errors } = mergeConfigLayers(layers)
+  return { dir, layers, effective, layerErrors: errors }
+}
+
+/** The control side's config, read the way the peer's will be compared. */
+export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}): LocalConfigState {
+  const cfg = readLocalEffectiveConfig({ dir: opts.dir })
+  const dir = cfg.dir
+  const authPath = opts.authPath ?? join(process.env.HOME ?? process.env.USERPROFILE ?? '', '.local', 'share', 'opencode', 'auth.json')
   const files: FileFingerprint[] = []
   const warnings: string[] = []
   for (const entry of INSTANCE_SYNC_ENTRIES) {
@@ -233,7 +255,7 @@ export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}):
     else walkEntry(root, entry.entry, '', files) // 映射条目：root 就是条目本体，条目名只作 rel 前缀
   }
   files.sort((a, b) => a.rel.localeCompare(b.rel))
-  return { dir, authPath, authPresent: existsSync(authPath), layers, effective, layerErrors: errors, warnings, files }
+  return { dir, authPath, authPresent: existsSync(authPath), layers: cfg.layers, effective: cfg.effective, layerErrors: cfg.layerErrors, warnings, files }
 }
 
 /**
@@ -537,8 +559,16 @@ export function planConfigSync(
     /** v2 `plugins` entries required by the components being installed. */
     componentPlugins?: readonly PeerPluginEntry[]
     /** Component names whose local plugin entries must not travel as package
-     *  specs: the peer loads them from the directory this sync installs. */
+     *  specs: the peer loads them from the directory this sync installs
+     *  （只传"目录条目确实会写"的那些——探对端不中的保留 npm 串）。 */
     componentNames?: readonly string[]
+    /** 组件的 npm 名（去版本、scope 保留，如 `@bd7pil/reeve`）：本地 npm 串与
+     *  目录条目的同包判定靠它（§2.1 的 nameOf 规则，取代写死的 `@bd7pil/`）。 */
+    componentSpecNames?: readonly string[]
+    /** §2.1 分类判「不写入对端」的本地条目（本地路径、取件失败、坏对象）：
+     *  合并时按原样排除。undefined = 调用方没跑组件源推导（裸 sync）——此时
+     *  走本地路径形态的语法兜底（仍然不把本地路径写给对端）。 */
+    localPluginDrops?: readonly PeerPluginEntry[]
     diff?: ConfigDiff
     /** Write the commented override layer anyway (comments are lost). Off by
      *  default: that file is the user's, and its comments are documentation. */
@@ -636,23 +666,53 @@ export function planConfigSync(
     // The control side may name a component by package (`@bd7pil/reeve@0.1.2`)
     // while the peer can only load it from the installed directory — copying the
     // package spec to an air-gapped peer adds a plugin that can never resolve.
-    const asStrings = (v: unknown): string[] =>
-      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
-    const componentNames = new Set(opts.componentNames ?? [])
-    const localPlugins = asStrings(local.effective.plugins).filter((entry) => {
-      if (componentNames.size === 0) return true
-      for (const name of componentNames) {
-        if (entry === `@bd7pil/${name}`) return false
-        if (entry.split('@').slice(0, -1).join('@') === `@bd7pil/${name}`) return false
-        if (entry.includes(`/.ocrc/components/${name}/`)) return false
+    //
+    // §2.1：字符串与 {package, options} 对象条目都保留（asStrings 曾把对象条目
+    // 整条丢掉，"已同步"是假话）；同名剥离改按 nameOf 同包判定（scope 保留，
+    // 取代写死的 `@bd7pil/`）；组件源分类判「不写入对端」的本地条目按原样排除。
+    const asEntries = (v: unknown): PeerPluginEntry[] => {
+      if (!Array.isArray(v)) return []
+      const out: PeerPluginEntry[] = []
+      for (const x of v) {
+        if (typeof x === 'string' && x.trim().length > 0) { out.push(x); continue }
+        if (pluginEntryPackage(x) !== null) out.push(x as PeerPluginEntry)
       }
-      return true
+      return out
+    }
+    const names = opts.componentNames ?? []
+    const specNames = opts.componentSpecNames ?? []
+    const stripsComponent = (entry: PeerPluginEntry): boolean => {
+      if (names.length === 0 && specNames.length === 0) return false
+      const n = nameOf(pluginEntryPackage(entry) ?? '')
+      return n !== null && (names.includes(n) || specNames.includes(n))
+    }
+    // 裸 sync（调用方没跑组件源推导）的兜底：本地路径形态的条目对端永远解析
+    // 不了（引擎 source.ts 对本地路径 stat），不写、给一句提示。
+    const drops = opts.localPluginDrops === undefined ? undefined : new Set(opts.localPluginDrops.map(pluginEntryKey))
+    const barePathDropped: string[] = []
+    const localPlugins = asEntries(local.effective.plugins).filter((entry) => {
+      if (drops !== undefined) {
+        if (drops.has(pluginEntryKey(entry))) return false
+      } else {
+        const pkg = pluginEntryPackage(entry)
+        if (pkg !== null && isLocalPathSpec(pkg)) {
+          barePathDropped.push(pluginEntryRaw(entry))
+          return false
+        }
+      }
+      return !stripsComponent(entry)
     })
-    const plugins = [...new Set([
-      ...asStrings(peer.effective.plugins),
-      ...localPlugins,
-      ...(opts.componentPlugins ?? []),
-    ])]
+    const plugins: PeerPluginEntry[] = []
+    const seen = new Set<string>()
+    for (const entry of [...asEntries(peer.effective.plugins), ...localPlugins, ...(opts.componentPlugins ?? [])]) {
+      const key = pluginEntryKey(entry)
+      if (seen.has(key)) continue
+      seen.add(key)
+      plugins.push(entry)
+    }
+    if (barePathDropped.length > 0) {
+      notes.push(`本地路径插件条目不会同步到对端：${barePathDropped.map((r) => `\`${r}\``).join('、')}（对端没有控制端的文件系统路径；离线携带用 apply --with-components）`)
+    }
     if (plugins.length > 0) merged.plugins = plugins
     else delete merged.plugins
     plan.managedPlugins = [...(opts.componentPlugins ?? [])]

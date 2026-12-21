@@ -1,4 +1,5 @@
-import { defaultComponentSources } from './components.js'
+import { resolveComponentSources } from './components.js'
+import type { ComponentSourceResolution } from './components.js'
 import { instanceIdFor, type RemoteInstance } from './remote-instance.js'
 import type { InstancePlan, RemoteInstanceManager } from './remote-instance-bridge.js'
 import type { RemoteInstancesStore } from './remote-instances.js'
@@ -36,7 +37,9 @@ export interface BootstrapRecordInput extends Partial<Omit<RemoteInstance, 'id'>
 
 export interface BootstrapOptions {
   components?: string[]
-  componentsFromPins?: boolean
+  /** §2.1（原 componentsFromPins 语义已变）：组件源读控制端 opencode.json(c) 的
+   *  plugins 数组。apply 步骤里是致命语义；sync-config 步骤与 --dry-run 只提示。 */
+  componentsFromConfig?: boolean
   /** Default true: push the control side's provider credentials. */
   syncAuth?: boolean
   /** Default true: merge the whitelisted config onto the peer. */
@@ -105,12 +108,15 @@ export function mergeBootstrapRecord(store: RemoteInstancesStore, input: Bootstr
   return store.upsert({ ...explicit, host, id: existing?.id ?? id })
 }
 
-/** Component sources for the config steps: the explicit ones plus the pins. */
-function componentSources(opts: BootstrapOptions): string[] {
-  return [
-    ...(opts.components ?? []),
-    ...(opts.componentsFromPins ? defaultComponentSources() : []),
-  ]
+/** §2.1：bootstrap 的组件源解析（syncOnly 语义——不致命，收集提示）。
+ *  `--dry-run` 用它出预演提示；真跑时喂给 sync-config 步骤。apply 步骤的致命
+ *  语义由 manager.apply 自己的 strict 解析承担（installComponentsIfRequested）。 */
+function componentSources(opts: BootstrapOptions): Promise<ComponentSourceResolution> {
+  return resolveComponentSources({
+    components: opts.components,
+    componentsFromConfig: opts.componentsFromConfig,
+    syncOnly: true,
+  })
 }
 
 export async function bootstrapRemoteInstance(args: {
@@ -162,6 +168,17 @@ export async function bootstrapRemoteInstance(args: {
   }
   record({ name: 'plan', status: 'ok', fatal: true, detail: `可达：${plan.target}（${plan.actions.length} 项动作）` })
   if (dryRun) {
+    // §2.1 提示落点：bootstrap --dry-run 也把组件源分类的提示摆出来（不致命；
+    // 取件失败在真跑的 apply 步骤会硬失败）。显式 --component 源在这里只准备不写对端。
+    if (opts.componentsFromConfig || (opts.components?.length ?? 0) > 0) {
+      try {
+        const sources = await componentSources(opts)
+        for (const note of sources.notes) opts.onLog?.(note)
+        for (const f of sources.failures) opts.onLog?.(`第 ${f.index} 条 \`${f.raw}\` 取件失败：${f.message}（真跑 apply 时会硬失败）`)
+      } catch (err) {
+        opts.onLog?.(`组件源解析失败：${(err as Error).message}`)
+      }
+    }
     skipRest('apply', '--dry-run：只预演，未写远程机器')
     return { ok: true, id, record: merged, plan, steps, dryRun: true }
   }
@@ -190,7 +207,7 @@ export async function bootstrapRemoteInstance(args: {
   try {
     applied = await manager.apply(id, {
       components: opts.components,
-      componentsFromPins: opts.componentsFromPins,
+      componentsFromConfig: opts.componentsFromConfig,
       force: opts.force,
       engineVersion: opts.engineVersion,
       onLog: opts.onLog,
@@ -216,12 +233,14 @@ export async function bootstrapRemoteInstance(args: {
     }
   }
 
-  const sources = componentSources(opts)
   if (opts.syncConfig === false) {
     skipped('sync-config', false, '按 --no-sync-config 跳过')
   } else {
     try {
-      const config = await manager.syncConfig(id, sources.length > 0 ? { components: sources } : {})
+      // §2.1：组件源在这里解析一次（syncOnly），连同显式 --component 一起喂给
+      // sync-config——桥端就不再重复推导。
+      const sources = await componentSources(opts)
+      const config = await manager.syncConfig(id, { componentResolution: sources })
       record({ name: 'sync-config', status: config.ok ? 'ok' : 'warn', fatal: false, detail: config.detail })
     } catch (err) {
       record({ name: 'sync-config', status: 'warn', fatal: false, detail: (err as Error).message })

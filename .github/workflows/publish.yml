@@ -69,10 +69,10 @@ jobs:
           T="$(npm pack --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);console.log(Array.isArray(j)?j[0].filename:Object.values(j)[0].filename)})')"
           echo "tarball: $T"
           tar -tzf "$T" > /tmp/tar-list.txt
-          for f in package/dist/index.js package/dist/index.d.ts package/dist/cli/index.js package/ops/components.json package/NOTICE; do
+          for f in package/dist/index.js package/dist/index.d.ts package/dist/cli/index.js package/NOTICE; do
             grep -qx "$f" /tmp/tar-list.txt || { echo "::error::missing $f"; exit 1; }
           done
-          echo "tarball carries index + declarations + bin + component pins + NOTICE"
+          echo "tarball carries index + declarations + bin + NOTICE"
 
       - name: Publish (retry-safe)
         if: steps.registry.outputs.published == 'true'

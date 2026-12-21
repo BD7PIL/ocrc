@@ -25,7 +25,7 @@ npm `@bd7pil/ocrc@next` · CLI `ocrc` · state `~/.ocrc/` · extension `extensio
 | CLI / npm (`next`) | `2.0.0-alpha.23` |
 | OpenChamber extension | `0.11.7` |
 | OpenChamber pack | `2.5.3` |
-| Bundled components | reeve `0.4.1`, opencode-deep-memory `0.16.14` |
+| Components | whatever the control side's `opencode.json(c)` `plugins` lists (`--with-components`); entries with a `provision.json` ship as packages |
 
 ## What it does
 
@@ -42,10 +42,13 @@ npm `@bd7pil/ocrc@next` · CLI `ocrc` · state `~/.ocrc/` · extension `extensio
 - **Keeps config and credentials in sync.** Diff this machine's `~/.config/opencode` against the
   remote's, push files, deep-merge the config document, ship `auth.json` over stdin at 0600 —
   with deletions opt-in per item and `.ocrc-bak` backups.
-- **Assembles components it does not know.** `--with-components` reads each component's own
-  `provision.json` (engine plugin, optional artifacts, console extension), installs it, and adds its
-  entry to the engine's `plugins` union. Adding reeve or deep-memory is a manifest, not an ocrc
-  change; the versions are pinned in `ops/components.json`.
+- **Assembles components it does not know.** `--with-components` reads the control side's own
+  `opencode.json(c)` `plugins` array — there is no ocrc-maintained component list. Entries whose
+  bytes carry a `provision.json` (engine plugin, optional artifacts, console extension) are fetched,
+  pushed and installed, and their peer entry becomes the installed directory; npm specs without a
+  `provision.json` are only synced as entries for the peer's engine to self-install; control-side
+  local paths are never written to the peer. Adding a component is a manifest, not an ocrc change;
+  pin exact versions in the config (the engine auto-upgrades `@latest`/range specs).
 - **One name, one repo.** Brand `OCRC`; machine identifiers are just `ocrc` — extension
   directory, `panel.id`, release asset, tags, mirror branch. Why, and what it cost existing
   installs: [`docs/decisions/2026-10-18-rename-to-ocrc.md`](docs/decisions/2026-10-18-rename-to-ocrc.md).

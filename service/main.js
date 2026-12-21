@@ -13,941 +13,6 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// ../../src/utils/jsonc.ts
-function stripJsonc(text) {
-  let out = "";
-  let i = 0;
-  let inStr = false;
-  let strCh = "";
-  while (i < text.length) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (inStr) {
-      out += ch;
-      if (ch === "\\") {
-        out += next ?? "";
-        i += 2;
-        continue;
-      }
-      if (ch === strCh) inStr = false;
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inStr = true;
-      strCh = ch;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out.replace(/,(\s*[}\]])/g, "$1");
-}
-function parseConfig(raw) {
-  try {
-    const parsed = JSON.parse(stripJsonc(raw));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, error: "\u9876\u5C42\u4E0D\u662F\u5BF9\u8C61" };
-    }
-    return { ok: true, parsed };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
-  }
-}
-var init_jsonc = __esm({
-  "../../src/utils/jsonc.ts"() {
-    "use strict";
-  }
-});
-
-// ../../src/core/config-merge.ts
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-function mergeSticky(remote, incoming) {
-  const out = { ...remote };
-  for (const [key, value] of Object.entries(incoming)) {
-    if (value === void 0) continue;
-    const current = out[key];
-    if (isPlainObject(value) && isPlainObject(current)) {
-      out[key] = mergeSticky(current, value);
-    } else {
-      out[key] = value;
-    }
-  }
-  return out;
-}
-function hasChanges(before, after) {
-  return JSON.stringify(sortKeys(before)) !== JSON.stringify(sortKeys(after));
-}
-function sortKeys(value) {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (!isPlainObject(value)) return value;
-  const out = {};
-  for (const key of Object.keys(value).sort()) out[key] = sortKeys(value[key]);
-  return out;
-}
-function stripLiteralSecrets(config) {
-  const next = structuredClone(config);
-  const replaced = [];
-  const servers = next.mcp?.servers;
-  if (!servers) return { config: next, replaced };
-  for (const [name, raw] of Object.entries(servers)) {
-    if (!raw || typeof raw !== "object") continue;
-    const declaration = raw;
-    for (const [key, value] of Object.entries(declaration.environment ?? {})) {
-      if (typeof value !== "string" || /^\{.*\}$/.test(value)) continue;
-      if (!/(key|token|secret|password|passwd|credential|apikey)/i.test(key)) continue;
-      declaration.environment[key] = `{env:${key}}`;
-      replaced.push({ path: `mcp.servers.${name}.environment.${key}`, env: key });
-    }
-  }
-  return { config: next, replaced };
-}
-function renderConfig(doc) {
-  return `${JSON.stringify(doc, null, 2)}
-`;
-}
-var init_config_merge = __esm({
-  "../../src/core/config-merge.ts"() {
-    "use strict";
-    init_jsonc();
-  }
-});
-
-// ../../src/core/instance-config.ts
-var instance_config_exports = {};
-__export(instance_config_exports, {
-  INSTANCE_SYNC_ENTRIES: () => INSTANCE_SYNC_ENTRIES,
-  MANAGED_COLLECTIONS: () => MANAGED_COLLECTIONS,
-  MAX_PULL_BYTES: () => MAX_PULL_BYTES,
-  PEER_AUTH_PATH: () => PEER_AUTH_PATH,
-  PEER_CONFIG_DIR: () => PEER_CONFIG_DIR,
-  applyKeyDeletes: () => applyKeyDeletes,
-  buildAuthPushScript: () => buildAuthPushScript,
-  buildAuthSyncProbeScript: () => buildAuthSyncProbeScript,
-  buildConfigApplyScript: () => buildConfigApplyScript,
-  buildEngineCredentialPushScript: () => buildEngineCredentialPushScript,
-  buildPeerConfigReadScript: () => buildPeerConfigReadScript,
-  buildPeerPullScript: () => buildPeerPullScript,
-  decideAuthSyncV2: () => decideAuthSyncV2,
-  diffConfig: () => diffConfig,
-  discardStaging: () => discardStaging,
-  enginePushEntries: () => enginePushEntries,
-  extractConfigTar: () => extractConfigTar,
-  findPeerOnlyKeys: () => findPeerOnlyKeys,
-  findShadowedKeys: () => findShadowedKeys,
-  gunzipCapped: () => gunzipCapped,
-  isSafeConfigRel: () => isSafeConfigRel,
-  listStaged: () => listStaged,
-  mergeConfigLayers: () => mergeConfigLayers,
-  parseAuthSyncProbe: () => parseAuthSyncProbe,
-  parseEngineCredentialPush: () => parseEngineCredentialPush,
-  parsePeerConfigRead: () => parsePeerConfigRead,
-  parsePullFailures: () => parsePullFailures,
-  parsePullSize: () => parsePullSize,
-  planConfigSync: () => planConfigSync,
-  readLocalConfig: () => readLocalConfig,
-  stageConfigFiles: () => stageConfigFiles,
-  syncEntryCovering: () => syncEntryCovering,
-  syncEntrySources: () => syncEntrySources
-});
-import { copyFileSync as copyFileSync2, existsSync as existsSync5, mkdirSync as mkdirSync6, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
-import { createHash as createHash3 } from "node:crypto";
-import { gunzipSync } from "node:zlib";
-import { dirname as dirname3, join as join8, relative, sep } from "node:path";
-function expandTilde(p) {
-  if (p !== "~" && !p.startsWith("~/") && !p.startsWith(`~${sep}`)) return p;
-  return join8(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
-}
-function syncEntryCovering(rel) {
-  return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`));
-}
-function syncEntrySources() {
-  return INSTANCE_SYNC_ENTRIES.filter((e) => e.localSource !== void 0).map((e) => ({ entry: e.entry, root: expandTilde(e.localSource) }));
-}
-function mergeConfigLayers(layers) {
-  let effective = {};
-  const errors = [];
-  for (const layer of layers) {
-    if (layer.parseError) {
-      errors.push(`${layer.basename} \u89E3\u6790\u5931\u8D25\uFF1A${layer.parseError}`);
-      continue;
-    }
-    if (layer.parsed) effective = mergeSticky(effective, layer.parsed);
-  }
-  return { effective, errors };
-}
-function shortHash(data) {
-  return createHash3("sha256").update(data).digest("hex").slice(0, 16);
-}
-function toPosix(p) {
-  return sep === "/" ? p : p.split(sep).join("/");
-}
-function walkEntry(root, emit, sub, out) {
-  const abs = sub === "" ? root : join8(root, sub);
-  if (!existsSync5(abs)) return;
-  const st = statSync3(abs);
-  if (st.isFile()) {
-    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync4(abs)) });
-    return;
-  }
-  if (!st.isDirectory()) return;
-  for (const name of readdirSync(abs)) {
-    const child = sub === "" ? name : `${sub}/${name}`;
-    const childAbs = join8(root, child);
-    const childStat = statSync3(childAbs);
-    if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out);
-    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync4(childAbs)) });
-  }
-}
-function parseLayer(basename2, raw) {
-  const format2 = basename2.endsWith(".jsonc") ? "jsonc" : "json";
-  const file = { basename: basename2, raw };
-  if (format2 === "jsonc" && /(^|\n)\s*(\/\/|\/\*)/.test(raw)) file.commentsWillBeLost = true;
-  const parsed = parseConfig(format2 === "jsonc" ? stripJsonc(raw) : raw);
-  if (parsed.ok) file.parsed = parsed.parsed;
-  else file.parseError = parsed.error;
-  return file;
-}
-function readLocalConfig(opts = {}) {
-  const dir = opts.dir ?? join8(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
-  const authPath = opts.authPath ?? join8(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
-  const layers = [];
-  for (const name of CONFIG_CANDIDATES) {
-    const abs = join8(dir, name);
-    if (!existsSync5(abs)) continue;
-    layers.push(parseLayer(name, readFileSync4(abs, "utf-8")));
-  }
-  const { effective, errors } = mergeConfigLayers(layers);
-  const files = [];
-  const warnings = [];
-  for (const entry of INSTANCE_SYNC_ENTRIES) {
-    const root = entry.localSource === void 0 ? dir : expandTilde(entry.localSource);
-    if (entry.localSource !== void 0 && !existsSync5(root)) {
-      warnings.push(`\u540C\u6B65\u6761\u76EE ${entry.entry} \u7684\u672C\u5730\u6E90 ${entry.localSource} \u4E0D\u5B58\u5728\uFF1A\u8BE5\u6761\u76EE\u6309\u7A7A\u5904\u7406\uFF0C\u4E0D\u4F1A\u5411\u5BF9\u7AEF\u63A8\u9001 ${entry.entry}/ \u4E0B\u7684\u4EFB\u4F55\u6587\u4EF6`);
-      continue;
-    }
-    if (entry.localSource === void 0) walkEntry(dir, entry.entry, entry.entry, files);
-    else walkEntry(root, entry.entry, "", files);
-  }
-  files.sort((a, b) => a.rel.localeCompare(b.rel));
-  return { dir, authPath, authPresent: existsSync5(authPath), layers, effective, layerErrors: errors, warnings, files };
-}
-function buildPeerConfigReadScript() {
-  const list = INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(" ");
-  return [
-    `D="${PEER_CONFIG_DIR}"`,
-    'echo "B64_JSON_BEGIN"',
-    '[ -f "$D/opencode.json" ] && base64 < "$D/opencode.json"',
-    'echo "B64_JSON_END"',
-    'echo "B64_JSONC_BEGIN"',
-    '[ -f "$D/opencode.jsonc" ] && base64 < "$D/opencode.jsonc"',
-    'echo "B64_JSONC_END"',
-    `if [ -f "${PEER_AUTH_PATH}" ]; then echo "AUTH=present"; else echo "AUTH=missing"; fi`,
-    'echo "LIST_BEGIN"',
-    // Batched + parallel hashing: one sha256sum per 50 files, 4 at a time —
-    // the per-file spawn loop cost ~minutes on EL7-class CPUs once the skills
-    // tree (~14k files) entered the whitelist. The find list is joined with the
-    // hash output so a file that fails to hash still emits `?` ("cannot tell",
-    // never "same"); without the join it would vanish and read as "peer lacks
-    // it", which turns into a wrong push.
-    "F=$(mktemp /tmp/.ocrc-f.XXXXXX 2>/dev/null); H=$(mktemp /tmp/.ocrc-h.XXXXXX 2>/dev/null)",
-    'if [ -n "$F" ] && [ -n "$H" ] && cd "$D" 2>/dev/null; then',
-    `  for e in ${list}; do [ -e "$e" ] || continue; find "$e" -type f 2>/dev/null; done | sort -u > "$F"`,
-    `  tr '\\n' '\\0' < "$F" | xargs -0 -r -n50 -P4 sha256sum 2>/dev/null > "$H"`,
-    // sha256sum prints `<64hex>␣␣<name>` (text mode) — name starts at col 67.
-    `  awk 'NR==FNR { if (length($0) > 66) h[substr($0,67)] = substr($0,1,16); next } { print (($0 in h) ? h[$0] : "?") " " $0 }' "$H" "$F"`,
-    "else",
-    // Floor fallback (no mktemp / unwritable /tmp): the original per-file loop.
-    `  cd "$D" 2>/dev/null && for e in ${list}; do [ -e "$e" ] || continue; find "$e" -type f 2>/dev/null; done | sort -u | while IFS= read -r rel; do`,
-    '    h=$(sha256sum "$rel" 2>/dev/null | cut -c1-16)',
-    '    echo "${h:-?} $rel"',
-    "  done",
-    "fi",
-    'rm -f "$F" "$H" 2>/dev/null',
-    'echo "LIST_END"'
-  ].join("\n");
-}
-function decodeBlock(stdout, name) {
-  const re = new RegExp(`${name}_BEGIN\\r?\\n([\\s\\S]*?)\\r?\\n${name}_END`);
-  const block = re.exec(stdout);
-  if (!block) return void 0;
-  const body = block[1].replace(/[\r\n]/g, "");
-  if (!body.trim()) return void 0;
-  return Buffer.from(body, "base64").toString("utf-8");
-}
-function parsePeerConfigRead(stdout) {
-  const layers = [];
-  const json2 = decodeBlock(stdout, "B64_JSON");
-  const jsonc = decodeBlock(stdout, "B64_JSONC");
-  if (json2 !== void 0) layers.push(parseLayer("opencode.json", json2));
-  if (jsonc !== void 0) layers.push(parseLayer("opencode.jsonc", jsonc));
-  const { effective, errors } = mergeConfigLayers(layers);
-  const files = [];
-  const list = /LIST_BEGIN\r?\n([\s\S]*?)\r?\nLIST_END/.exec(stdout)?.[1] ?? "";
-  for (const line of list.split("\n")) {
-    const m = /^(\S+)\s+(.+)$/.exec(line.trim());
-    if (m) files.push({ hash: m[1], rel: m[2] });
-  }
-  files.sort((a, b) => a.rel.localeCompare(b.rel));
-  return {
-    layers,
-    effective,
-    layerErrors: errors,
-    // The `.jsonc` wins when it exists (source-verified load order), so that is
-    // where a merged document has to land to actually take effect.
-    targetBasename: jsonc !== void 0 ? "opencode.jsonc" : "opencode.json",
-    authPresent: /^AUTH=present$/m.test(stdout),
-    files
-  };
-}
-function diffConfig(local, peer) {
-  const diff = { add: [], change: [], same: [], peerOnly: [], unknown: [], auth: { local: local.authPresent, peer: peer.authPresent } };
-  const peerMap = new Map(peer.files.map((f) => [f.rel, f.hash]));
-  const localMap = new Map(local.files.map((f) => [f.rel, f.hash]));
-  for (const [rel, hash] of localMap) {
-    const remote = peerMap.get(rel);
-    if (remote === void 0) diff.add.push(rel);
-    else if (remote === "?" || hash === "?") diff.unknown.push(rel);
-    else if (remote !== hash) diff.change.push(rel);
-    else diff.same.push(rel);
-  }
-  for (const rel of peerMap.keys()) if (!localMap.has(rel)) diff.peerOnly.push(rel);
-  diff.add.sort();
-  diff.change.sort();
-  diff.same.sort();
-  diff.peerOnly.sort();
-  diff.unknown.sort();
-  return diff;
-}
-function findPeerOnlyKeys(localEffective, peerEffective) {
-  const out = [];
-  for (const { id, path } of MANAGED_COLLECTIONS) {
-    const at = (doc) => {
-      let node = doc;
-      for (const step of path) {
-        if (!node || typeof node !== "object" || Array.isArray(node)) return void 0;
-        node = node[step];
-      }
-      return node && typeof node === "object" && !Array.isArray(node) ? node : void 0;
-    };
-    const localMap = at(localEffective);
-    const peerMap = at(peerEffective);
-    if (!peerMap) continue;
-    for (const key of Object.keys(peerMap)) {
-      if (!localMap || !(key in localMap)) out.push({ collection: id, key });
-    }
-  }
-  const inManagedSubtree = (path) => MANAGED_COLLECTIONS.some((c) => c.path.length <= path.length && c.path.every((step, i) => path[i] === step));
-  const hasOutsideManaged = (node, path) => {
-    for (const [key, value] of Object.entries(node)) {
-      const here = [...path, key];
-      if (inManagedSubtree(here)) continue;
-      const child = value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-      if (!child || hasOutsideManaged(child, here)) return true;
-    }
-    return false;
-  };
-  const asRecord = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : void 0;
-  const walk = (peerNode, localNode, path) => {
-    for (const [key, value] of Object.entries(peerNode)) {
-      const here = [...path, key];
-      if (inManagedSubtree(here)) continue;
-      const localValue = asRecord(localNode)?.[key];
-      if (localValue === void 0) {
-        if (asRecord(value) && here.length < 2 && !hasOutsideManaged(asRecord(value), here)) continue;
-        out.push({ collection: path.join("."), key });
-        continue;
-      }
-      if (here.length < 2) {
-        const peerChild = asRecord(value);
-        const localChild = asRecord(localValue);
-        if (peerChild && localChild) walk(peerChild, localChild, here);
-      }
-    }
-  };
-  walk(peerEffective, localEffective, []);
-  return out.sort((a, b) => `${a.collection}:${a.key}`.localeCompare(`${b.collection}:${b.key}`));
-}
-function applyKeyDeletes(merged, deletes) {
-  const next = structuredClone(merged);
-  const removed = [];
-  for (const spec of deletes) {
-    const segments = String(spec).split(/[.:]/).filter((s) => s.length > 0);
-    if (segments.length === 0) continue;
-    const parent = segments.slice(0, -1).reduce((node, step) => {
-      const child = node?.[step];
-      return child && typeof child === "object" && !Array.isArray(child) ? child : void 0;
-    }, next);
-    const leaf = segments[segments.length - 1];
-    if (!parent || !(leaf in parent)) continue;
-    delete parent[leaf];
-    removed.push(spec);
-  }
-  return { merged: next, removed };
-}
-function findShadowedKeys(higher, merged) {
-  const out = /* @__PURE__ */ new Set();
-  const walk = (node, path) => {
-    if (!node || typeof node !== "object" || Array.isArray(node)) {
-      const current = path.reduce((acc, key) => acc && typeof acc === "object" ? acc[key] : void 0, merged);
-      if (JSON.stringify(current) !== JSON.stringify(node)) out.add(path.slice(0, 2).join("."));
-      return;
-    }
-    for (const [key, value] of Object.entries(node)) walk(value, [...path, key]);
-  };
-  for (const [key, value] of Object.entries(higher)) walk(value, [key]);
-  return [...out].sort();
-}
-function planConfigSync(local, peer, opts = {}) {
-  const diff = opts.diff ?? diffConfig(local, peer);
-  const notes = [];
-  const jsoncLayer = peer.layers.find((l) => l.basename === "opencode.jsonc");
-  const commentedTarget = !!jsoncLayer?.commentsWillBeLost;
-  const basename2 = commentedTarget && !opts.preferCommentedTarget ? "opencode.json" : peer.targetBasename;
-  const plan = {
-    basename: basename2,
-    files: [],
-    configChanged: false,
-    preservedPluginKey: false,
-    managedPlugins: [...opts.componentPlugins ?? []],
-    droppedManagedKeys: [],
-    secretsReplaced: [],
-    deletes: [...opts.deletes ?? []].filter((rel) => diff.peerOnly.includes(rel)),
-    keyDeletes: { requested: [...opts.keyDeletes ?? []], removed: [] },
-    keyDeleteCandidates: findPeerOnlyKeys(local.effective, peer.effective),
-    baseUrlRewrites: [],
-    shadowed: [],
-    notes
-  };
-  for (const err of local.layerErrors) notes.push(`\u672C\u5730 ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
-  for (const w of local.warnings) notes.push(w);
-  for (const err of peer.layerErrors) notes.push(`\u5BF9\u7AEF ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
-  const otherLayers = CONFIG_CANDIDATES.filter((name) => name !== plan.basename && peer.layers.some((l) => l.basename === name));
-  plan.files = [...diff.add, ...diff.change].filter((rel) => !CONFIG_CANDIDATES.includes(rel));
-  if (otherLayers.length > 0 && !commentedTarget) {
-    notes.push(`\u5BF9\u7AEF\u7684 ${otherLayers.join("/")} \u662F\u4F4E\u4F18\u5148\u7EA7\u5C42\uFF08\u88AB ${plan.basename} \u8986\u76D6\uFF09\uFF0C\u53EA\u53C2\u4E0E\u5408\u5E76\u3001\u4E0D\u5355\u72EC\u63A8`);
-  }
-  let merged;
-  if (Object.keys(local.effective).length > 0) {
-    merged = mergeSticky(peer.effective, local.effective);
-    for (const [provider, url] of Object.entries(opts.providerBaseUrl ?? {})) {
-      const plural = merged.providers?.[provider];
-      if (plural) {
-        if (!plural.settings || typeof plural.settings !== "object" || Array.isArray(plural.settings)) plural.settings = {};
-        const settings = plural.settings;
-        const from = typeof settings.baseURL === "string" ? settings.baseURL : void 0;
-        if (from !== url) {
-          settings.baseURL = url;
-          plan.baseUrlRewrites.push({ provider, from, to: url });
-        }
-      }
-      const entry = merged.provider?.[provider];
-      if (entry) {
-        if (!entry.options) entry.options = {};
-        const options = entry.options;
-        const from = typeof options.baseURL === "string" ? options.baseURL : void 0;
-        if (from !== url) {
-          options.baseURL = url;
-          plan.baseUrlRewrites.push({ provider, from, to: url });
-        }
-      }
-    }
-    const stripped = stripLiteralSecrets(merged);
-    merged = stripped.config;
-    plan.secretsReplaced = stripped.replaced;
-    if (plan.keyDeletes.requested.length > 0) {
-      const applied = applyKeyDeletes(merged, plan.keyDeletes.requested);
-      merged = applied.merged;
-      plan.keyDeletes.removed = applied.removed;
-      if (applied.removed.length > 0) notes.push(`\u6309\u4F60\u7684\u9009\u62E9\u5220\u9664\uFF1A${applied.removed.join("\u3001")}\uFF08\u65E7\u914D\u7F6E\u5728 .ocrc-bak \u91CC\uFF09`);
-      const missed = plan.keyDeletes.requested.filter((spec) => !applied.removed.includes(spec));
-      if (missed.length > 0) notes.push(`\u4EE5\u4E0B\u5220\u9664\u8BF7\u6C42\u6CA1\u6709\u5BF9\u5E94\u9879\uFF08\u5DF2\u5FFD\u7565\uFF09\uFF1A${missed.join("\u3001")}`);
-    }
-    plan.preservedPluginKey = "plugin" in peer.effective;
-    if (plan.preservedPluginKey) merged.plugin = peer.effective.plugin;
-    else delete merged.plugin;
-    const asStrings = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-    const componentNames = new Set(opts.componentNames ?? []);
-    const localPlugins = asStrings(local.effective.plugins).filter((entry) => {
-      if (componentNames.size === 0) return true;
-      for (const name of componentNames) {
-        if (entry === `@bd7pil/${name}`) return false;
-        if (entry.split("@").slice(0, -1).join("@") === `@bd7pil/${name}`) return false;
-        if (entry.includes(`/.ocrc/components/${name}/`)) return false;
-      }
-      return true;
-    });
-    const plugins = [.../* @__PURE__ */ new Set([
-      ...asStrings(peer.effective.plugins),
-      ...localPlugins,
-      ...opts.componentPlugins ?? []
-    ])];
-    if (plugins.length > 0) merged.plugins = plugins;
-    else delete merged.plugins;
-    plan.managedPlugins = [...opts.componentPlugins ?? []];
-    if (plan.preservedPluginKey) notes.push("\u5BF9\u7AEF\u7684 v1 plugin \u952E\u7531\u5B83\u81EA\u5DF1\u7684 openchamber \u7BA1\u7406\uFF0C\u539F\u6837\u4FDD\u7559");
-    if (plan.managedPlugins.length > 0) notes.push(`\u7EC4\u4EF6\u63D2\u4EF6\u6761\u76EE\uFF1A${plan.managedPlugins.map((e) => typeof e === "string" ? e : `${e.package}\uFF08\u5E26 options\uFF09`).join("\u3001")}`);
-    plan.merged = merged;
-    plan.configChanged = hasChanges(peer.effective, merged);
-    if (plan.configChanged) plan.files.unshift(plan.basename);
-    if (commentedTarget) {
-      if (opts.preferCommentedTarget) {
-        plan.commentsWillBeLost = true;
-        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u91CC\u6709\u6CE8\u91CA\uFF0C\u6309\u4F60\u7684\u9009\u62E9\u5199\u56DE\uFF08\u6CE8\u91CA\u4F1A\u4E22\uFF09`);
-      } else {
-        plan.shadowed = findShadowedKeys(jsoncLayer?.parsed ?? {}, merged).filter((key) => key.split(".")[0] !== "plugin" && key.split(".")[0] !== "plugins");
-        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u6709\u6CE8\u91CA\uFF0C\u4E0D\u91CD\u5199\u5B83\uFF08\u6CE8\u91CA\u662F\u4F60\u7684\u6587\u6863\uFF09\uFF1B\u672C\u6B21\u5199 opencode.json`);
-        if (plan.shadowed.length > 0) {
-          notes.push(`\u4EE5\u4E0B\u952E\u4F1A\u88AB\u5BF9\u7AEF ${peer.targetBasename} \u7684\u73B0\u503C\u8986\u76D6\uFF0C\u540C\u6B65\u540E\u4E0D\u751F\u6548\uFF1A${plan.shadowed.join("\u3001")}\u2014\u2014\u66F4\u65B0\u6216\u5220\u6389\u90A3\u4E2A\u6587\u4EF6\u624D\u751F\u6548`);
-        }
-      }
-    }
-  } else {
-    notes.push("\u672C\u5730\u6CA1\u6709 opencode.json/jsonc \u2014\u2014 \u53EA\u540C\u6B65\u76EE\u5F55\u7C7B\u6761\u76EE");
-  }
-  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} \u4E2A\u6587\u4EF6\u5BF9\u7AEF\u7B97\u4E0D\u51FA\u54C8\u5E0C\uFF08\u7F3A sha256sum\uFF09\uFF1A\u6309"\u4E0D\u53EF\u5224\u5B9A"\u5904\u7406\uFF0C\u4E0D\u5F53\u4F5C\u76F8\u540C`);
-  if (diff.peerOnly.length > 0 && plan.deletes.length === 0) {
-    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u7684 ${diff.peerOnly.length} \u4E2A\u6587\u4EF6\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09`);
-  }
-  if (plan.keyDeleteCandidates.length > 0 && plan.keyDeletes.requested.length === 0) {
-    const list = plan.keyDeleteCandidates.map((c) => c.collection ? `${c.collection}:${c.key}` : c.key);
-    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u3001\u672C\u5730\u6CA1\u6709\u7684\u914D\u7F6E\u9879\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09\uFF1A${list.join("\u3001")}`);
-  }
-  return plan;
-}
-function isSafeConfigRel(rel) {
-  if (!rel || rel.length > 512) return false;
-  if (rel.includes("\0") || rel.includes("\\")) return false;
-  if (/^[a-zA-Z]:/.test(rel)) return false;
-  if (rel.startsWith("/")) return false;
-  const segs = rel.split("/");
-  return segs.every((s) => s.length > 0 && s !== "." && s !== "..");
-}
-function stageConfigFiles(opts) {
-  mkdirSync6(opts.destDir, { recursive: true });
-  const staged = [];
-  for (const rel of opts.files) {
-    if (!isSafeConfigRel(rel)) continue;
-    if (CONFIG_CANDIDATES.includes(rel)) continue;
-    const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`));
-    const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel;
-    const src = join8(mapped ? mapped.root : opts.sourceDir, sub);
-    if (!existsSync5(src)) continue;
-    const dest = join8(opts.destDir, rel);
-    mkdirSync6(dirname3(dest), { recursive: true });
-    copyFileSync2(src, dest);
-    staged.push(rel);
-  }
-  if (opts.mergedConfig) {
-    writeFileSync5(join8(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
-    staged.push(opts.mergedConfig.basename);
-  }
-  return staged;
-}
-function buildPeerPullScript(paths, opts = {}) {
-  const qq = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
-  const list = paths.map(qq).join(" ");
-  return [
-    `D="${PEER_CONFIG_DIR}"`,
-    'cd "$D" 2>/dev/null || { echo "PULL_ERR cannot-enter-config-dir"; exit 3; }',
-    "missing=0",
-    `for p in ${list}; do [ -e "$p" ] || { echo "PULL_MISSING $p"; missing=1; }; done`,
-    '[ "$missing" = 0 ] || exit 4',
-    `echo "PULL_SIZE $(du -sb ${list} 2>/dev/null | awk '{s+=$1} END {print s+0}')"`,
-    ...opts.dryRun ? ["exit 0"] : [`tar czf - ${list}`]
-  ].join("\n");
-}
-function parsePullSize(buf) {
-  const nl = buf.indexOf(10);
-  if (nl < 0) throw new Error("\u62C9\u53D6\u8F93\u51FA\u91CC\u6CA1\u6709 PULL_SIZE \u884C");
-  const line = buf.subarray(0, nl).toString("utf-8").trim();
-  const m = /^PULL_SIZE (\d+)$/.exec(line);
-  if (!m) throw new Error(`\u62C9\u53D6\u8F93\u51FA\u5934\u4E0D\u662F PULL_SIZE\uFF1A${line.slice(0, 80)}`);
-  return { bytes: Number(m[1]), gzip: buf.subarray(nl + 1) };
-}
-function parsePullFailures(text) {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  const missing = lines.filter((l) => l.startsWith("PULL_MISSING ")).map((l) => l.slice("PULL_MISSING ".length));
-  const errs = lines.filter((l) => l.startsWith("PULL_ERR ")).map((l) => l.slice("PULL_ERR ".length));
-  const parts = [];
-  if (missing.length > 0) parts.push(`\u5BF9\u7AEF\u5DF2\u4E0D\u5B58\u5728\uFF1A${missing.join("\u3001")}`);
-  if (errs.length > 0) parts.push(errs.join("\uFF1B"));
-  return parts.join("\uFF1B") || text.split("\n").filter(Boolean).slice(-1)[0] || "\u62C9\u53D6\u5931\u8D25";
-}
-function extractConfigTar(buf, allowedRoots) {
-  const files = [];
-  const dirs = [];
-  const skipped = [];
-  const underRoots = (rel) => allowedRoots.length === 0 || allowedRoots.some((r) => rel === r || rel.startsWith(r.endsWith("/") ? r : `${r}/`));
-  let off = 0;
-  let longName = null;
-  while (off + 512 <= buf.length) {
-    const header = buf.subarray(off, off + 512);
-    if (isZeroBlock(header)) break;
-    if (!tarChecksumOk(header)) throw new Error(`tar \u5934\u6821\u9A8C\u5931\u8D25\uFF08\u504F\u79FB ${off}\uFF09\uFF1A\u6D41\u88AB\u622A\u65AD\u6216\u635F\u574F`);
-    const rawName = fieldString(header, 0, 100);
-    const size = fieldOctal(header, 124, 12);
-    if (size < 0) throw new Error("tar \u5C3A\u5BF8\u5B57\u6BB5\u975E\u6CD5\uFF1A\u6D41\u88AB\u622A\u65AD\u6216\u635F\u574F");
-    const type = String.fromCharCode(header[156] ?? 0);
-    const prefix = fieldString(header, 345, 155);
-    const magic = fieldString(header, 257, 6);
-    let name = magic.startsWith("ustar") && prefix ? `${prefix}/${rawName}` : rawName;
-    const dataStart = off + 512;
-    const dataEnd = dataStart + size;
-    if (dataEnd > buf.length) throw new Error("tar \u6570\u636E\u6BB5\u622A\u65AD\uFF1A\u6D41\u4E0D\u5B8C\u6574");
-    const data = buf.subarray(dataStart, dataEnd);
-    off = dataStart + Math.ceil(size / 512) * 512;
-    if (type === "L") {
-      longName = data.toString("utf-8").replace(/\0+$/, "");
-      continue;
-    }
-    if (type === "K" || type === "x" || type === "g") continue;
-    if (longName !== null) {
-      name = longName;
-      longName = null;
-    }
-    const rel = name.replace(/^\.\//, "").replace(/\/+$/, "");
-    if (rel === "") continue;
-    if (type === "5") {
-      if (isSafeConfigRel(rel) && underRoots(rel)) dirs.push(rel);
-      else skipped.push({ name, type: "dir-out-of-scope" });
-      continue;
-    }
-    if (type === "0" || type === "\0") {
-      if (!isSafeConfigRel(rel)) {
-        skipped.push({ name, type: "unsafe-name" });
-        continue;
-      }
-      if (!underRoots(rel)) {
-        skipped.push({ name, type: "out-of-scope" });
-        continue;
-      }
-      files.push({ rel, content: Buffer.from(data) });
-      continue;
-    }
-    skipped.push({ name, type });
-  }
-  return { files, dirs, skipped };
-}
-function gunzipCapped(gzip) {
-  return gunzipSync(gzip, { maxOutputLength: MAX_PULL_BYTES });
-}
-function isZeroBlock(b) {
-  for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false;
-  return true;
-}
-function tarChecksumOk(h) {
-  const stored = fieldOctal(h, 148, 8);
-  let sum = 0;
-  for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
-  return sum === stored;
-}
-function fieldString(b, start, len) {
-  const slice = b.subarray(start, start + len);
-  const nul = slice.indexOf(0);
-  return slice.subarray(0, nul < 0 ? slice.length : nul).toString("utf-8");
-}
-function fieldOctal(b, start, len) {
-  const s = fieldString(b, start, len).trim();
-  if (!s) return 0;
-  const v = parseInt(s, 8);
-  return Number.isNaN(v) ? -1 : v;
-}
-function buildConfigApplyScript(deletes = []) {
-  const q2 = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
-  const lines = [
-    "set -e",
-    `D="${PEER_CONFIG_DIR}"`,
-    'S="$D/.ocrc-sync.$$"',
-    'mkdir -p "$S"',
-    'tar -xzf - -C "$S"',
-    'cd "$S"',
-    "find . -type f | sed 's#^\\./##' | while IFS= read -r rel; do",
-    '  tgt="$D/$rel"',
-    '  mkdir -p "$(dirname "$tgt")"',
-    '  if [ -f "$tgt" ]; then',
-    '    cp -p "$tgt" "$tgt.ocrc-bak"',
-    '    echo "backup: $rel"',
-    "  else",
-    '    echo "new: $rel"',
-    "  fi",
-    '  mv "$S/$rel" "$tgt"',
-    "done",
-    'rm -rf "$S"'
-  ];
-  if (deletes.length > 0) {
-    lines.push(
-      `for rel in ${deletes.map(q2).join(" ")}; do`,
-      '  tgt="$D/$rel"',
-      '  if [ -f "$tgt" ]; then cp -p "$tgt" "$tgt.ocrc-bak"; rm -f "$tgt"; echo "deleted: $rel"; fi',
-      "done"
-    );
-  }
-  lines.push('echo "sync-config: applied"');
-  return lines.join("\n");
-}
-function buildAuthPushScript() {
-  return [
-    "set -e",
-    `A="${PEER_AUTH_PATH}"`,
-    'mkdir -p "$(dirname "$A")"',
-    'T="$A.ocrc-tmp.$$"',
-    'cat > "$T"',
-    'chmod 600 "$T"',
-    'if [ -f "$A" ]; then cp -p "$A" "$A.ocrc-bak"; fi',
-    'mv "$T" "$A"',
-    'echo "sync-auth: written 0600"'
-  ].join("\n");
-}
-function buildAuthSyncProbeScript(nodeVersion) {
-  const b64 = Buffer.from(PEER_CRED_FINGERPRINTER, "utf8").toString("base64");
-  return [
-    `A="${PEER_AUTH_PATH}"`,
-    `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `curl -s -m 20 -u "opencode:$PW" "http://127.0.0.1:$PORT/api/credential" | "$N" -e "$(echo '${b64}' | base64 -d)" || echo 'CREDS parse-fail'`
-  ].join("\n");
-}
-function parseAuthSyncProbe(out) {
-  const view = { authFile: void 0, engine: "probe-fail", creds: [] };
-  for (const lineRaw of out.split("\n")) {
-    const line = lineRaw.trim();
-    if (!line) continue;
-    if (line === "AUTHFILE=MISSING") {
-      view.authFile = "missing";
-      continue;
-    }
-    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line);
-    if (af) {
-      view.authFile = { sha: af[1] };
-      continue;
-    }
-    if (/^\d{10}$/.test(line) && view.authFile && view.authFile !== "missing") {
-      ;
-      view.authFile.mtime = Number(line);
-      continue;
-    }
-    if (line.startsWith("ENGINE=")) {
-      const v = line.slice("ENGINE=".length);
-      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
-      continue;
-    }
-    if (line === "CREDS parse-fail") {
-      view.credsParseFail = true;
-      continue;
-    }
-    const m = /^CRED (\S+)(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line);
-    if (m) {
-      if (m[2]) view.creds.push({ id: m[1], fp: m[2], len: Number(m[3]), tail4: m[4] });
-      else view.creds.push({ id: m[1] });
-    }
-  }
-  return view;
-}
-function decideAuthSyncV2(o) {
-  if (o.probe.engine !== "running") {
-    const why = {
-      "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u6216\u540C\u6B65\u5373\u53EF\u6838\u5BF9\uFF09",
-      "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF1F\uFF09",
-      "runtime-missing": "\u5BF9\u7AEF\u7F3A\u6211\u4EEC\u7684 runtime node\uFF08\u5148\u88C5\u673A\uFF09",
-      "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A2\u6D4B\u5931\u8D25\uFF08ssh/\u8F93\u51FA\u5F02\u5E38\uFF09"
-    };
-    return { sync: "unknown", reason: why[o.probe.engine] };
-  }
-  if (o.probe.credsParseFail) return { sync: "unknown", reason: "\u5F15\u64CE /api/credential \u8F93\u51FA\u89E3\u6790\u5931\u8D25" };
-  const byId = new Map(o.probe.creds.map((c) => [c.id, c]));
-  const problems = [];
-  for (const want of o.local) {
-    const got = byId.get(want.id);
-    if (!got) problems.push(`${want.id}\uFF08\u5F15\u64CE\u91CC\u6CA1\u6709\uFF09`);
-    else if (!got.fp) problems.push(`${want.id}\uFF08\u5F15\u64CE\u5B58\u7684\u4E0D\u662F api key\uFF09`);
-    else if (got.fp !== want.fp) problems.push(`${want.id}\uFF08\u65E7 key\uFF0C\u5C3E\u53F7 ${got.tail4 ?? "?"}\uFF09`);
-  }
-  if (problems.length) return { sync: "drift", reason: `\u5F15\u64CE\u51ED\u636E\u4E0E\u63A7\u5236\u7AEF\u4E0D\u4E00\u81F4\uFF1A${problems.join("\u3001")}` };
-  const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length;
-  return { sync: "match", reason: extra ? `\u5F15\u64CE\u53E6\u6709 ${extra} \u4E2A\u5BF9\u7AEF\u81EA\u5EFA\u51ED\u636E\uFF08\u4E0D\u52A8\uFF09` : void 0 };
-}
-function buildEngineCredentialPushScript(nodeVersion) {
-  const b64 = Buffer.from(PEER_CRED_PUSHER, "utf8").toString("base64");
-  return [
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `OC_PW="$PW" OC_PORT="$PORT" "$N" -e "$(echo '${b64}' | base64 -d)"`
-  ].join("\n");
-}
-function parseEngineCredentialPush(out) {
-  const r = { engine: "running", updated: [], failed: [] };
-  for (const lineRaw of out.split("\n")) {
-    const line = lineRaw.trim();
-    if (line.startsWith("ENGINE=")) {
-      const v = line.slice("ENGINE=".length);
-      r.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
-      continue;
-    }
-    if (line === "PUSH parse-fail") {
-      r.failed.push({ id: "(payload)", reason: "\u63A8\u9001\u8F7D\u8377\u89E3\u6790\u5931\u8D25" });
-      continue;
-    }
-    if (line.startsWith("PUSH list-HTTP-")) {
-      r.failed.push({ id: "(list)", reason: `\u5F15\u64CE\u51ED\u636E\u5217\u8868 HTTP ${line.slice("PUSH list-HTTP-".length)}` });
-      continue;
-    }
-    if (line.startsWith("OK ")) r.updated.push(line.slice(3).trim());
-    else if (line.startsWith("ERR ")) {
-      const rest = line.slice(4).trim();
-      const sp = rest.indexOf(" ");
-      r.failed.push(sp === -1 ? { id: rest, reason: "\u672A\u77E5" } : { id: rest.slice(0, sp), reason: rest.slice(sp + 1) });
-    }
-  }
-  return r;
-}
-function enginePushEntries(authJson) {
-  const j = JSON.parse(authJson);
-  const providers = [];
-  const skippedOauth = [];
-  for (const [id, v] of Object.entries(j)) {
-    if (!v || typeof v !== "object") continue;
-    const key = v.key ?? v.api_key ?? v.apiKey;
-    if (typeof key === "string" && key && (v.type ?? "api") === "api") providers.push({ id, key });
-    else skippedOauth.push(id);
-  }
-  return { providers, skippedOauth };
-}
-function discardStaging(dir) {
-  rmSync3(dir, { recursive: true, force: true });
-}
-function listStaged(dir) {
-  const out = [];
-  const walk = (base) => {
-    for (const name of readdirSync(base)) {
-      const abs = join8(base, name);
-      const st = statSync3(abs);
-      if (st.isDirectory()) walk(abs);
-      else if (st.isFile()) out.push(toPosix(relative(dir, abs)));
-    }
-  };
-  if (existsSync5(dir)) walk(dir);
-  return out.sort();
-}
-var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, PEER_CRED_FINGERPRINTER, PEER_CRED_PUSHER;
-var init_instance_config = __esm({
-  "../../src/core/instance-config.ts"() {
-    "use strict";
-    init_jsonc();
-    init_config_merge();
-    PEER_CONFIG_DIR = "$HOME/.config/opencode";
-    PEER_AUTH_PATH = "$HOME/.local/share/opencode/auth.json";
-    INSTANCE_SYNC_ENTRIES = [
-      { entry: "opencode.json" },
-      { entry: "opencode.jsonc" },
-      { entry: "AGENTS.md" },
-      { entry: "CLAUDE.md" },
-      { entry: "command" },
-      // 技能本体在控制端是 ~/.agents/skills 的实体目录（方案 A：清单明写来源，配置目录零链接、
-      // 零影子副本）。localSource 只作用于本机读取；对端仍是相对名 `skills/`，目标路径不变。
-      { entry: "skills", localSource: "~/.agents/skills" }
-    ];
-    CONFIG_CANDIDATES = ["opencode.json", "opencode.jsonc"];
-    MANAGED_COLLECTIONS = [
-      { id: "provider", path: ["provider"] },
-      // opencode v2 的复数形状（custom provider 写这里：providers.<id>.settings.baseURL）。
-      // legacy 单数仍在列表里：老配置/老 CLI 还在用它，两边都要纳入"peer-only 报告"。
-      { id: "providers", path: ["providers"] },
-      { id: "mcp.servers", path: ["mcp", "servers"] }
-    ];
-    MAX_PULL_BYTES = 512 * 1024 * 1024;
-    PEER_CRED_FINGERPRINTER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', () => {
-  const crypto = require('node:crypto')
-  try {
-    const j = JSON.parse(raw)
-    const rows = Array.isArray(j) ? j : (j.data ?? [])
-    for (const c of rows) {
-      const key = c.value && typeof c.value === 'object' ? (c.value.key ?? c.value.access) : undefined
-      const id = c.integrationID ?? c.integration_id ?? '?'
-      if (typeof key === 'string' && key) {
-        console.log('CRED ' + id + ' ' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 12) + ' ' + key.length + ' ' + key.slice(-4))
-      } else {
-        console.log('CRED ' + id + ' no-key(' + (c.value && c.value.type ? c.value.type : '?') + ')')
-      }
-    }
-  } catch { console.log('CREDS parse-fail') }
-})
-`;
-    PEER_CRED_PUSHER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', async () => {
-  let providers
-  try { providers = JSON.parse(raw).providers } catch { console.log('PUSH parse-fail'); return }
-  const auth = 'Basic ' + Buffer.from('opencode:' + process.env.OC_PW).toString('base64')
-  const base = 'http://127.0.0.1:' + process.env.OC_PORT
-  const listRes = await fetch(base + '/api/credential', { headers: { authorization: auth } })
-  if (!listRes.ok) { console.log('PUSH list-HTTP-' + listRes.status); return }
-  const list = await listRes.json()
-  const old = new Map()
-  for (const c of (Array.isArray(list) ? list : (list.data ?? []))) {
-    const k = c.integrationID ?? c.integration_id
-    if (!k) continue
-    if (!old.has(k)) old.set(k, [])
-    old.get(k).push(c.id)
-  }
-  for (const p of providers) {
-    try {
-      const body = JSON.stringify({ integrationID: p.id, label: 'ocrc sync', value: { type: 'key', key: p.key }, activate: true })
-      let made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      if (made.status === 409) {
-        for (const oid of (old.get(p.id) ?? [])) await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => {})
-        made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      }
-      if (!made.ok) { console.log('ERR ' + p.id + ' HTTP ' + made.status); continue }
-      const created = await made.json().catch(() => ({}))
-      const newId = (created && created.data && created.data.id) || (created && created.id)
-      for (const oid of (old.get(p.id) ?? [])) {
-        if (oid === newId) continue
-        const del = await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => null)
-        if (!del || !del.ok) console.log('WARN ' + p.id + ' \u65E7\u884C\u6E05\u7406\u5931\u8D25')
-      }
-      console.log('OK ' + p.id)
-    } catch (e) { console.log('ERR ' + p.id + ' ' + String((e && e.message) || e).slice(0, 80)) }
-  }
-})
-`;
-  }
-});
-
-// src/service/main.ts
-import http2 from "node:http";
-
 // ../../src/core/remote-instance.ts
 function provisionActions(f) {
   const appOk = !!f.app && f.app === f.targetAppVersion;
@@ -968,9 +33,6 @@ function provisionActions(f) {
   }
   return out;
 }
-var PROXY_DEFAULTS = { enabled: true, localPort: 4711, remotePort: 2711, allow: [] };
-var EGRESS_DEFAULT = "auto";
-var EGRESS_PROBE_URL = "https://models.dev/api.json";
 function buildEgressProbeCommand(o) {
   const p = instancePaths(o.appVersion);
   const url = o.url ?? EGRESS_PROBE_URL;
@@ -1045,8 +107,6 @@ function resolveEgressPolicy(o) {
       return { relay: true, reason: "\u63A2\u6D4B\u672A\u6210\u529F\u2014\u2014\u4FDD\u5B88\u7ECF\u672C\u673A\u8F6C\u53D1" };
   }
 }
-var RECONNECT_DEFAULTS = { reconnect: true, restoreOnStart: true, replayQueued: false };
-var DEFAULT_APP_VERSION = "2.11.0";
 function decideUpgrade(o) {
   const to = o.to?.trim();
   if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
@@ -1062,8 +122,6 @@ function decideUpgrade(o) {
   }
   return { action: "upgrade", to: target };
 }
-var DEFAULT_INSTANCE_PORT = 2610;
-var DEFAULT_LOCAL_PORT = 4610;
 function instanceIdFor(target) {
   const raw = `${target.user ? `${target.user}@` : ""}${target.host}`;
   return raw.replace(/[^A-Za-z0-9._@-]/g, "-");
@@ -1072,17 +130,6 @@ function redactInstance(i) {
   const { uiPassword, sshPassword, ...rest } = i;
   return { ...rest, hasUiPassword: !!uiPassword, hasSshPassword: !!sshPassword };
 }
-var MIN_ENGINE_VERSION = "2.0.20";
-var ENGINE_MAJOR = 2;
-var DEFAULT_ENGINE_PIN = "2.6.4";
-var NODE_RUNTIME = {
-  version: "24.22.0",
-  /** Directory name inside the tarball. */
-  unpackedDir: "node-v24.22.0-linux-x64-glibc-217",
-  tarball: "node-v24.22.0-linux-x64-glibc-217.tar.xz",
-  base: "https://unofficial-builds.nodejs.org/download/release/v24.22.0"
-};
-var APP_CLI_REL = "lib/node_modules/@openchamber/web/bin/cli.js";
 function instancePaths(appVersion) {
   const root = "$HOME/.ocrc/remote";
   const runtimeDir = `${root}/runtime/node-v${NODE_RUNTIME.version}`;
@@ -1112,14 +159,6 @@ function isSupportedEngineVersion(version) {
   }
   return true;
 }
-var DEFAULT_ENGINE_CANDIDATES = [
-  "$HOME/.ocrc/remote/engine/opencode",
-  "$HOME/.opencode/bin/opencode",
-  "$HOME/.local/bin/opencode",
-  "/usr/local/bin/opencode",
-  "/usr/bin/opencode"
-];
-var q = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 function quoteRemotePath(path) {
   if (path === "~") return '"$HOME"';
   if (path.startsWith("~/")) return `"$HOME"${q(path.slice(1))}`;
@@ -1407,7 +446,6 @@ function buildRelayForwardArgs(spec) {
   if (i !== -1) args.splice(i, 2);
   return args;
 }
-var REQUIRED_INSTANCE_CAPABILITY = "api.runtime-url.v1";
 function judgeEngineCompat(payload) {
   if (!payload || typeof payload !== "object") return { ok: false, error: "\u5B9E\u4F8B\u6CA1\u6709\u8FD4\u56DE OpenCode \u517C\u5BB9\u6027" };
   const state = String(payload.state ?? "");
@@ -1450,14 +488,39 @@ function judgeInstanceVersion(payload) {
   if (Number(version.split(".")[0]) < 2) return { ok: false, error: `\u5B9E\u4F8B\u7248\u672C ${version} \u8FC7\u65E7\uFF08\u9700\u8981 major=2\uFF09` };
   return { ok: true, version, capabilities, serverId: payload.serverId };
 }
-
-// ../../src/core/remote-instances.ts
-import { existsSync, mkdirSync as mkdirSync2, readFileSync, renameSync as renameSync2, writeFileSync } from "node:fs";
-import { dirname, join as join3 } from "node:path";
-
-// ../../src/utils/logger.ts
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
-import { join as join2 } from "node:path";
+var PROXY_DEFAULTS, EGRESS_DEFAULT, EGRESS_PROBE_URL, RECONNECT_DEFAULTS, DEFAULT_APP_VERSION, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, MIN_ENGINE_VERSION, ENGINE_MAJOR, DEFAULT_ENGINE_PIN, NODE_RUNTIME, APP_CLI_REL, DEFAULT_ENGINE_CANDIDATES, q, REQUIRED_INSTANCE_CAPABILITY;
+var init_remote_instance = __esm({
+  "../../src/core/remote-instance.ts"() {
+    "use strict";
+    PROXY_DEFAULTS = { enabled: true, localPort: 4711, remotePort: 2711, allow: [] };
+    EGRESS_DEFAULT = "auto";
+    EGRESS_PROBE_URL = "https://models.dev/api.json";
+    RECONNECT_DEFAULTS = { reconnect: true, restoreOnStart: true, replayQueued: false };
+    DEFAULT_APP_VERSION = "2.11.0";
+    DEFAULT_INSTANCE_PORT = 2610;
+    DEFAULT_LOCAL_PORT = 4610;
+    MIN_ENGINE_VERSION = "2.0.20";
+    ENGINE_MAJOR = 2;
+    DEFAULT_ENGINE_PIN = "2.6.4";
+    NODE_RUNTIME = {
+      version: "24.22.0",
+      /** Directory name inside the tarball. */
+      unpackedDir: "node-v24.22.0-linux-x64-glibc-217",
+      tarball: "node-v24.22.0-linux-x64-glibc-217.tar.xz",
+      base: "https://unofficial-builds.nodejs.org/download/release/v24.22.0"
+    };
+    APP_CLI_REL = "lib/node_modules/@openchamber/web/bin/cli.js";
+    DEFAULT_ENGINE_CANDIDATES = [
+      "$HOME/.ocrc/remote/engine/opencode",
+      "$HOME/.opencode/bin/opencode",
+      "$HOME/.local/bin/opencode",
+      "/usr/local/bin/opencode",
+      "/usr/bin/opencode"
+    ];
+    q = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+    REQUIRED_INSTANCE_CAPABILITY = "api.runtime-url.v1";
+  }
+});
 
 // ../../src/utils/paths.ts
 import { join } from "node:path";
@@ -1465,9 +528,15 @@ import { homedir } from "node:os";
 function ocrcHome() {
   return process.env.OCRC_HOME ?? join(homedir(), ".ocrc");
 }
+var init_paths = __esm({
+  "../../src/utils/paths.ts"() {
+    "use strict";
+  }
+});
 
 // ../../src/utils/logger.ts
-var LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { join as join2 } from "node:path";
 function currentLevel() {
   const raw = (process.env.LOG_LEVEL ?? "warn").toLowerCase();
   return LEVELS[raw] ?? LEVELS.info;
@@ -1475,7 +544,6 @@ function currentLevel() {
 function logFilePath() {
   return join2(ocrcHome(), "ocrc.log");
 }
-var DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
 function maxLogBytes() {
   const raw = Number(process.env.OCRC_LOG_MAX_BYTES);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_LOG_BYTES;
@@ -1486,7 +554,6 @@ function rotateIfNeeded(fp) {
   } catch {
   }
 }
-var logFileReady = false;
 function ensureLogFile() {
   if (logFileReady) return;
   try {
@@ -1509,8 +576,6 @@ function formatExtra(e) {
     return "[unserializable]";
   }
 }
-var RING_SIZE = 500;
-var ring = [];
 function write(level, mod, msg, extra) {
   const line = format(level, mod, msg, extra);
   ring.push(line);
@@ -1540,384 +605,18 @@ function createLogger(mod) {
     }
   };
 }
-
-// ../../src/utils/secret.ts
-import { randomBytes } from "node:crypto";
-function generateSecret() {
-  return randomBytes(18).toString("base64url");
-}
-
-// ../../src/utils/ignore-patterns.ts
-var DEFAULT_IGNORE_PATHS = ["**/__pycache__/"];
-function sanitizeIgnorePaths(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const posix = item.trim().replace(/\\/g, "/");
-    if (!posix || posix.startsWith("/")) continue;
-    let segments = posix.split("/").filter((s) => s.length > 0);
-    if (segments.some((s) => s === ".." || s === ".")) continue;
-    const hadTrailingStarstar = segments.length > 1 && segments[segments.length - 1] === "**";
-    if (hadTrailingStarstar) segments = segments.slice(0, -1);
-    if (segments.filter((s) => s === "**").length > 1) continue;
-    const isDir = posix.endsWith("/") || hadTrailingStarstar;
-    const pattern = segments.join("/") + (isDir ? "/" : "");
-    if (pattern && pattern !== "/" && pattern !== "**" && !out.includes(pattern)) out.push(pattern);
+var LEVELS, DEFAULT_MAX_LOG_BYTES, logFileReady, RING_SIZE, ring;
+var init_logger = __esm({
+  "../../src/utils/logger.ts"() {
+    "use strict";
+    init_paths();
+    LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+    DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
+    logFileReady = false;
+    RING_SIZE = 500;
+    ring = [];
   }
-  return out;
-}
-function compileIgnoreMatcher(patterns) {
-  const regexes = patterns.map(compileOne).filter((r) => r !== null);
-  if (regexes.length === 0) return () => false;
-  return (rel) => regexes.some((re) => re.test(rel));
-}
-function compileOne(pattern) {
-  const dir = pattern.endsWith("/");
-  const segments = pattern.split("/").filter((s) => s.length > 0);
-  if (segments.length === 0) return null;
-  let anyDepth = !pattern.replace(/\/$/, "").includes("/");
-  if (segments[0] === "**") {
-    anyDepth = true;
-    segments.shift();
-    if (segments.length === 0) return null;
-  }
-  const body = segments.map(escapeSegment).join("/");
-  if (dir) {
-    return new RegExp(anyDepth ? `(?:^|/)${body}/` : `^${body}/`);
-  }
-  return new RegExp(anyDepth ? `^(?:[^/]+/)*${body}$` : `^${body}$`);
-}
-function escapeSegment(segment) {
-  return segment.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, "[^/]*");
-}
-
-// ../../src/core/remote-instances.ts
-var log = createLogger("remote-instances");
-function remoteInstancesPath(home) {
-  return join3(home, "remote-instances.json");
-}
-function createRemoteInstancesStore(path, opts = {}) {
-  let instances = [];
-  function load() {
-    if (!existsSync(path)) return;
-    try {
-      const raw = JSON.parse(readFileSync(path, "utf-8"));
-      if (!Array.isArray(raw.instances)) return;
-      instances = raw.instances.filter((i) => i && typeof i.id === "string" && typeof i.host === "string" && i.host);
-    } catch (err) {
-      log.warn(`failed to load ${path}: ${err.message}`);
-    }
-  }
-  let writeQueued;
-  let pending;
-  function writeNow() {
-    if (!pending) return;
-    const snapshot = pending;
-    pending = void 0;
-    try {
-      mkdirSync2(dirname(path), { recursive: true });
-      const tmp = `${path}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ instances: snapshot }, null, 2), { mode: 384 });
-      renameSync2(tmp, path);
-    } catch (err) {
-      log.warn(`persist failed: ${err.message}`);
-    }
-  }
-  function persist() {
-    pending = instances.map((i) => ({ ...i }));
-    if (writeQueued) clearTimeout(writeQueued);
-    writeQueued = setTimeout(() => {
-      writeQueued = void 0;
-      writeNow();
-    }, 100);
-    writeQueued.unref?.();
-    if (opts.flushOnExit !== false && !exitHooked) {
-      exitHooked = true;
-      process.on("exit", writeNow);
-    }
-  }
-  let exitHooked = false;
-  function normalize(i) {
-    const sshAuth = i.sshAuth === "password" ? "password" : void 0;
-    const sshPassword = sshAuth === "password" && i.sshPassword ? String(i.sshPassword) : void 0;
-    return {
-      ...i,
-      name: i.name?.trim() || void 0,
-      user: i.user?.trim() || void 0,
-      sshAuth,
-      sshPassword,
-      port: i.port > 0 ? i.port : 22,
-      instancePort: i.instancePort > 0 ? i.instancePort : DEFAULT_INSTANCE_PORT,
-      localPort: i.localPort > 0 ? i.localPort : DEFAULT_LOCAL_PORT,
-      appVersion: i.appVersion?.trim() || DEFAULT_APP_VERSION,
-      enabled: i.enabled ?? true,
-      provision: i.provision === "reuse" ? "reuse" : void 0,
-      // 出口策略是闭集：认不出来的值等于没设（= auto，由探测决定），
-      // 不能让一个拼错的值悄悄变成"总是经控制端"。
-      egress: i.egress === "relay" || i.egress === "direct" ? i.egress : void 0,
-      // 绑定面同款闭集纪律：认不出 = 未设 = loopback。lan 是显式 opt-in
-      // （对端局域网暴露），绝不能让一个拼错的值悄悄开过去。
-      bind: i.bind === "lan" ? "lan" : void 0,
-      // C2b: per-peer provider URL rewrites — only non-empty strings survive, so
-      // a half-filled form cannot write `baseURL: undefined` into the peer.
-      providerBaseUrl: (() => {
-        const src = i.providerBaseUrl;
-        if (!src || typeof src !== "object") return void 0;
-        const out = {};
-        for (const [provider, url] of Object.entries(src)) {
-          const key = provider.trim();
-          const value = typeof url === "string" ? url.trim() : "";
-          if (key && value) out[key] = value;
-        }
-        return Object.keys(out).length > 0 ? out : void 0;
-      })(),
-      reconnect: i.reconnect ?? RECONNECT_DEFAULTS.reconnect,
-      restoreOnStart: i.restoreOnStart ?? RECONNECT_DEFAULTS.restoreOnStart,
-      replayQueued: i.replayQueued ?? RECONNECT_DEFAULTS.replayQueued,
-      // undefined → 默认种子；[] 是用户显式清空，必须原样保留。
-      ignorePaths: sanitizeIgnorePaths(i.ignorePaths ?? DEFAULT_IGNORE_PATHS),
-      proxy: {
-        enabled: i.proxy?.enabled ?? PROXY_DEFAULTS.enabled,
-        localPort: i.proxy?.localPort && i.proxy.localPort > 0 ? i.proxy.localPort : PROXY_DEFAULTS.localPort,
-        remotePort: i.proxy?.remotePort && i.proxy.remotePort > 0 ? i.proxy.remotePort : PROXY_DEFAULTS.remotePort,
-        allow: Array.isArray(i.proxy?.allow) ? [...new Set(i.proxy.allow.map((a) => String(a).trim().toLowerCase()).filter(Boolean))] : []
-      }
-    };
-  }
-  load();
-  return {
-    list: () => instances.map((i) => ({ ...i })),
-    reload() {
-      if (!pending) load();
-    },
-    flush() {
-      if (writeQueued) {
-        clearTimeout(writeQueued);
-        writeQueued = void 0;
-      }
-      writeNow();
-    },
-    get: (id) => {
-      const i = instances.find((x) => x.id === id);
-      return i ? { ...i } : void 0;
-    },
-    upsert(instance) {
-      const id = instance.id?.trim() || instanceIdFor(instance);
-      const existing = instances.find((x) => x.id === id);
-      if (existing) {
-        Object.assign(existing, instance, { id });
-        Object.assign(existing, normalize(existing));
-        existing.uiPassword ??= generateSecret();
-        persist();
-        return { ...existing };
-      }
-      const fresh = normalize({
-        id,
-        host: instance.host,
-        port: instance.port ?? 22,
-        user: instance.user,
-        sshAuth: instance.sshAuth,
-        sshPassword: instance.sshPassword,
-        name: instance.name,
-        instancePort: instance.instancePort ?? DEFAULT_INSTANCE_PORT,
-        localPort: instance.localPort ?? DEFAULT_LOCAL_PORT,
-        uiPassword: instance.uiPassword || generateSecret(),
-        enginePath: instance.enginePath,
-        engineVersion: instance.engineVersion,
-        appVersion: instance.appVersion ?? DEFAULT_APP_VERSION,
-        enabled: instance.enabled ?? true,
-        provision: instance.provision,
-        egress: instance.egress,
-        bind: instance.bind,
-        providerBaseUrl: instance.providerBaseUrl,
-        reconnect: instance.reconnect,
-        restoreOnStart: instance.restoreOnStart,
-        replayQueued: instance.replayQueued,
-        proxy: instance.proxy
-      });
-      instances.push(fresh);
-      persist();
-      return { ...fresh };
-    },
-    update(id, patch) {
-      const i = instances.find((x) => x.id === id);
-      if (!i) return void 0;
-      Object.assign(i, patch);
-      Object.assign(i, normalize(i));
-      persist();
-      return { ...i };
-    },
-    remove(id) {
-      const idx = instances.findIndex((x) => x.id === id);
-      if (idx === -1) return false;
-      instances.splice(idx, 1);
-      persist();
-      return true;
-    }
-  };
-}
-
-// ../../src/core/remote-instance-bridge.ts
-import { spawn as spawn3 } from "node:child_process";
-import { createHash as createHash5 } from "node:crypto";
-import net2 from "node:net";
-import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync9, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
-import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname5, join as join11 } from "node:path";
-
-// ../../src/core/remote-common.ts
-function parseGlibcVersion(firstLine) {
-  const m = firstLine?.match(/(\d+\.\d+)/);
-  return m?.[1];
-}
-function nextRetryDelay(attempt) {
-  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
-}
-
-// ../../src/core/remote-instance-proxy.ts
-import http from "node:http";
-import net from "node:net";
-var log2 = createLogger("remote-instance-proxy");
-function parseConnectTarget(line) {
-  const m = /^CONNECT\s+(\[[0-9a-fA-F:.]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec((line ?? "").trim());
-  if (!m) return void 0;
-  const port = Number(m[2]);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return void 0;
-  return { host: m[1].replace(/^\[|\]$/g, ""), port };
-}
-function parseAbsoluteUrlTarget(url) {
-  try {
-    const u = new URL(url);
-    if (u.protocol !== "http:") return void 0;
-    return { host: u.hostname, port: Number(u.port || 80) };
-  } catch {
-    return void 0;
-  }
-}
-function isLocalTarget(host) {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h === "::1" || h === "0.0.0.0") return true;
-  if (/^127\./.test(h)) return true;
-  return false;
-}
-function isTargetAllowed(host, allow) {
-  const entries = (allow ?? []).map((raw) => raw.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean);
-  if (entries.length === 0) return true;
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  return entries.some((entry) => h === entry || h.endsWith(`.${entry}`));
-}
-function createInstanceProxy(opts = {}) {
-  const host = opts.host ?? "127.0.0.1";
-  const connects = [];
-  const say = (line) => {
-    log2.info(line);
-    opts.onLog?.(line);
-  };
-  const server2 = http.createServer((req, res) => {
-    const target = parseAbsoluteUrlTarget(req.url ?? "");
-    if (!target) {
-      res.writeHead(400, { "content-type": "text/plain" }).end("absolute-form http:// URL required\n");
-      return;
-    }
-    if (!isTargetAllowed(target.host, opts.allow)) {
-      say(`refused target ${target.host}\uFF08\u4E0D\u5728\u767D\u540D\u5355\uFF1A${(opts.allow ?? []).join(", ") || "\uFF08\u7A7A\uFF09"}\uFF09`);
-      res.writeHead(403, { "content-type": "text/plain" }).end("target not in relay allowlist\n");
-      return;
-    }
-    if (!opts.allowLocal && isLocalTarget(target.host)) {
-      say(`refused local target ${target.host}:${target.port}\uFF08\u4EE3\u7406\u662F\u7ED9\u5BF9\u7AEF\u51FA\u7F51\u7528\u7684\uFF0C\u4E0D\u662F\u901A\u5F80\u63A7\u5236\u7AEF\u7684\u95E8\uFF09`);
-      res.writeHead(403, { "content-type": "text/plain" }).end("local targets refused\n");
-      return;
-    }
-    connects.push(target);
-    opts.onConnect?.(target);
-    say(`GET ${target.host}:${target.port}${new URL(req.url).pathname}`);
-    const upstream = http.request(
-      { host: target.host, port: target.port, method: req.method, path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers },
-      (up) => {
-        res.writeHead(up.statusCode ?? 502, up.headers);
-        up.pipe(res);
-      }
-    );
-    upstream.on("error", (err) => {
-      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
-      res.end(`upstream error: ${err.message}
-`);
-    });
-    req.pipe(upstream);
-  });
-  server2.on("connect", (req, clientSocket, head) => {
-    const target = parseConnectTarget(req.url ? `CONNECT ${req.url} HTTP/1.1` : "");
-    if (!target) {
-      clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
-      return;
-    }
-    if (!isTargetAllowed(target.host, opts.allow)) {
-      say(`refused target ${target.host}\uFF08\u4E0D\u5728\u767D\u540D\u5355\uFF1A${(opts.allow ?? []).join(", ") || "\uFF08\u7A7A\uFF09"}\uFF09`);
-      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-      return;
-    }
-    if (!opts.allowLocal && isLocalTarget(target.host)) {
-      say(`refused local target ${target.host}:${target.port}`);
-      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
-      return;
-    }
-    connects.push(target);
-    opts.onConnect?.(target);
-    say(`CONNECT ${target.host}:${target.port}`);
-    const upstream = net.connect(target.port, target.host, () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head?.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
-    });
-    const drop = (err) => {
-      say(`upstream ${target.host}:${target.port} failed: ${err.message}`);
-      clientSocket.destroy();
-      upstream.destroy();
-    };
-    upstream.on("error", drop);
-    clientSocket.on("error", () => upstream.destroy());
-    clientSocket.on("end", () => upstream.end());
-  });
-  return new Promise((resolve, reject) => {
-    server2.on("error", reject);
-    server2.listen(opts.port ?? 0, host, () => {
-      const addr = server2.address();
-      if (!addr || typeof addr === "string") {
-        server2.close();
-        reject(new Error("proxy: no port"));
-        return;
-      }
-      say(`proxy listening on ${host}:${addr.port}`);
-      resolve({
-        port: addr.port,
-        connects,
-        close: () => new Promise((done) => {
-          server2.close(() => done());
-          server2.closeAllConnections?.();
-        })
-      });
-    });
-  });
-}
-
-// ../../src/core/remote-instance-push.ts
-import { createHash as createHash2 } from "node:crypto";
-import { spawn as spawn2 } from "node:child_process";
-import {
-  copyFileSync,
-  createReadStream,
-  existsSync as existsSync3,
-  mkdirSync as mkdirSync5,
-  readFileSync as readFileSync3,
-  renameSync as renameSync3,
-  rmSync as rmSync2,
-  statSync as statSync2,
-  writeFileSync as writeFileSync4
-} from "node:fs";
-import { dirname as dirname2, join as join6 } from "node:path";
+});
 
 // ../../src/core/bin-cache.ts
 import { createHash } from "node:crypto";
@@ -1925,7 +624,6 @@ import { existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as rea
 import { spawn } from "node:child_process";
 import { homedir as homedir2 } from "node:os";
 import { join as join4 } from "node:path";
-var log3 = createLogger("bin-cache");
 function bundleDir() {
   return process.env.OCRC_BUNDLE_DIR ?? join4(binCacheRoot(), "bundle");
 }
@@ -1956,7 +654,6 @@ function takeBundleArtifact(version, target, dir = bundleDir()) {
   }
   return { file, sha512: actual };
 }
-var REGISTRY = "https://registry.npmjs.org";
 function binCacheRoot() {
   const ocrcHome2 = process.env.OCRC_HOME ?? join4(homedir2(), ".ocrc");
   return join4(ocrcHome2, "bin-cache");
@@ -2021,7 +718,7 @@ function tarPath(p) {
 async function extractBinary(tgzPath, destDir) {
   mkdirSync3(destDir, { recursive: true });
   const forceLocal = process.platform === "win32" ? ["--force-local"] : [];
-  await new Promise((resolve, reject) => {
+  await new Promise((resolve2, reject) => {
     const child = spawn("tar", [...forceLocal, "-xzf", tarPath(tgzPath), "-C", tarPath(destDir), "package/bin/opencode"], {
       stdio: ["ignore", "ignore", "pipe"]
     });
@@ -2030,7 +727,7 @@ async function extractBinary(tgzPath, destDir) {
       err += d.toString();
     });
     child.on("error", (e) => reject(e));
-    child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`tar extract failed: ${err.trim()}`)));
+    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`tar extract failed: ${err.trim()}`)));
   });
   const bin = join4(destDir, "package", "bin", "opencode");
   if (!existsSync2(bin)) throw new Error(`binary missing after extract: ${bin}`);
@@ -2049,11 +746,19 @@ function readManifest() {
 function resolveV2Pin() {
   return readManifest()?.opencodePin ?? process.env.OCRC_V2_PIN ?? void 0;
 }
+var log3, REGISTRY;
+var init_bin_cache = __esm({
+  "../../src/core/bin-cache.ts"() {
+    "use strict";
+    init_logger();
+    log3 = createLogger("bin-cache");
+    REGISTRY = "https://registry.npmjs.org";
+  }
+});
 
 // ../../src/core/ssh-askpass.ts
 import { chmodSync as chmodSync2, mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join5 } from "node:path";
-var ASKPASS_VALUE_ENV = "OPENCHAMBER_SSH_ASKPASS_VALUE";
 function needsAskpass(spec) {
   return spec.sshAuth === "password" && !!spec.sshPassword;
 }
@@ -2087,7 +792,6 @@ function askpassCmdWrapper() {
 function askpassDir(home = ocrcHome()) {
   return join5(home, "ssh");
 }
-var written = /* @__PURE__ */ new Set();
 function ensureAskpassFiles(dir = askpassDir(), platform = process.platform) {
   const wrapper = platform === "win32" ? join5(dir, "askpass.cmd") : join5(dir, "askpass.sh");
   if (written.has(wrapper)) return wrapper;
@@ -2113,10 +817,31 @@ function askpassEnv(spec, opts = {}) {
     [ASKPASS_VALUE_ENV]: String(spec.sshPassword).trim()
   };
 }
+var ASKPASS_VALUE_ENV, written;
+var init_ssh_askpass = __esm({
+  "../../src/core/ssh-askpass.ts"() {
+    "use strict";
+    init_paths();
+    ASKPASS_VALUE_ENV = "OPENCHAMBER_SSH_ASKPASS_VALUE";
+    written = /* @__PURE__ */ new Set();
+  }
+});
 
 // ../../src/core/remote-instance-push.ts
-var log4 = createLogger("remote-instance-push");
-var APP_PACKAGE = "@openchamber/web";
+import { createHash as createHash2 } from "node:crypto";
+import { spawn as spawn2 } from "node:child_process";
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync as existsSync3,
+  mkdirSync as mkdirSync5,
+  readFileSync as readFileSync3,
+  renameSync as renameSync3,
+  rmSync as rmSync2,
+  statSync as statSync2,
+  writeFileSync as writeFileSync4
+} from "node:fs";
+import { dirname as dirname2, join as join6 } from "node:path";
 function appCacheDir(appVersion) {
   return join6(binCacheRoot(), "remote-app", appVersion);
 }
@@ -2325,7 +1050,6 @@ function buildAppPushScript(appVersion, sha512Base642) {
     `echo "app: pushed"`
   ].join("\n");
 }
-var ENGINE_TARGET = "linux-x64";
 function engineCacheDir(version, target = ENGINE_TARGET) {
   return join6(binCacheRoot(), "remote-engine", `${version}-${target}`);
 }
@@ -2363,24 +1087,6 @@ function buildEnginePushScript(version, sha256Hex2) {
     'echo "engine: pushed"'
   ].join("\n");
 }
-var EGRESS_PATTERNS = [
-  ["curl", /\bcurl\b/],
-  ["wget", /\bwget\b/],
-  ["npm", /\bnpm\b/],
-  ["npx", /\bnpx\b/],
-  ["yarn", /\byarn\b/],
-  ["pnpm", /\bpnpm\b/],
-  ["bun", /\bbun\b/],
-  ["git", /\bgit\b/],
-  ["pip", /\bpip3?\b/],
-  ["apt", /\bapt(-get)?\b/],
-  ["yum", /\byum\b/],
-  ["dnf", /\bdnf\b/],
-  ["ssh", /\bssh\b/],
-  ["scp/sftp", /\b(?:scp|sftp)\b/],
-  ["nc/telnet", /\b(?:nc|ncat|telnet)\b/],
-  ["upstream installer", /opencode\.ai\/install/]
-];
 function findEgressCommands(script) {
   const hits = /* @__PURE__ */ new Set();
   for (const [name, re] of EGRESS_PATTERNS) if (re.test(script)) hits.add(name);
@@ -2416,7 +1122,7 @@ function sha256Hex(file) {
   return createHash2("sha256").update(readFileSync3(file)).digest("hex");
 }
 function sshRun(target, command, opts = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const child = spawn2("ssh", buildSshExecArgs(target, command), {
       stdio: ["ignore", "pipe", "pipe"],
       env: askpassEnv(target)
@@ -2432,17 +1138,17 @@ function sshRun(target, command, opts = {}) {
     });
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
-      resolve({ code: null, stdout, stderr: `${stderr}
+      resolve2({ code: null, stdout, stderr: `${stderr}
 ${err.message}` });
     });
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
-      resolve({ code, stdout, stderr });
+      resolve2({ code, stdout, stderr });
     });
   });
 }
 function sshRunWithStdin(target, command, input, opts = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const child = spawn2("ssh", buildSshExecArgs(target, command), {
       stdio: ["pipe", "pipe", "pipe"],
       env: askpassEnv(target)
@@ -2454,7 +1160,7 @@ function sshRunWithStdin(target, command, input, opts = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(r);
+      resolve2(r);
     };
     const timer = opts.timeoutMs ? setTimeout(() => {
       child.kill("SIGKILL");
@@ -2476,7 +1182,7 @@ ${err.message}` }));
   });
 }
 function pushFileOverSsh(target, file, script, opts = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const total = statSync2(file).size;
     let sent = 0;
     const child = spawn2("ssh", buildSshExecArgs(target, script), {
@@ -2490,7 +1196,7 @@ function pushFileOverSsh(target, file, script, opts = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(r);
+      resolve2(r);
     };
     const timer = opts.timeoutMs ? setTimeout(() => {
       child.kill("SIGKILL");
@@ -2527,14 +1233,14 @@ stdin: ${err.message}`;
   });
 }
 async function runInvocation(inv, cwd) {
-  await new Promise((resolve, reject) => {
+  await new Promise((resolve2, reject) => {
     const child = inv.needsShell ? spawn2(buildWindowsCommandLine(inv.cmd, inv.args), { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] }) : spawn2(inv.cmd, inv.args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
     child.stderr?.on("data", (d) => {
       err += d.toString();
     });
     child.on("error", (e) => reject(new Error(`${inv.cmd}: ${e.message}`)));
-    child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`${inv.cmd} ${inv.args.join(" ")} \u9000\u51FA\u7801 ${code}
+    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`${inv.cmd} ${inv.args.join(" ")} \u9000\u51FA\u7801 ${code}
 ${err.trim().slice(-2e3)}`)));
   });
 }
@@ -2714,8 +1420,2186 @@ async function provisionOffline(target, appVersion, opts = {}) {
   const app = await deployAppToRemote(target, appVersion, opts);
   return { ok: runtime.ok && engine.ok && app.ok, runtime, engine, app };
 }
+var log4, APP_PACKAGE, ENGINE_TARGET, EGRESS_PATTERNS;
+var init_remote_instance_push = __esm({
+  "../../src/core/remote-instance-push.ts"() {
+    "use strict";
+    init_logger();
+    init_bin_cache();
+    init_ssh_askpass();
+    init_remote_instance();
+    log4 = createLogger("remote-instance-push");
+    APP_PACKAGE = "@openchamber/web";
+    ENGINE_TARGET = "linux-x64";
+    EGRESS_PATTERNS = [
+      ["curl", /\bcurl\b/],
+      ["wget", /\bwget\b/],
+      ["npm", /\bnpm\b/],
+      ["npx", /\bnpx\b/],
+      ["yarn", /\byarn\b/],
+      ["pnpm", /\bpnpm\b/],
+      ["bun", /\bbun\b/],
+      ["git", /\bgit\b/],
+      ["pip", /\bpip3?\b/],
+      ["apt", /\bapt(-get)?\b/],
+      ["yum", /\byum\b/],
+      ["dnf", /\bdnf\b/],
+      ["ssh", /\bssh\b/],
+      ["scp/sftp", /\b(?:scp|sftp)\b/],
+      ["nc/telnet", /\b(?:nc|ncat|telnet)\b/],
+      ["upstream installer", /opencode\.ai\/install/]
+    ];
+  }
+});
+
+// ../../src/utils/jsonc.ts
+function stripJsonc(text) {
+  let out = "";
+  let i = 0;
+  let inStr = false;
+  let strCh = "";
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "\\") {
+        out += next ?? "";
+        i += 2;
+        continue;
+      }
+      if (ch === strCh) inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      strCh = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+function parseConfig(raw) {
+  try {
+    const parsed = JSON.parse(stripJsonc(raw));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "\u9876\u5C42\u4E0D\u662F\u5BF9\u8C61" };
+    }
+    return { ok: true, parsed };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+var init_jsonc = __esm({
+  "../../src/utils/jsonc.ts"() {
+    "use strict";
+  }
+});
+
+// ../../src/core/config-merge.ts
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function mergeSticky(remote, incoming) {
+  const out = { ...remote };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value === void 0) continue;
+    const current = out[key];
+    if (isPlainObject(value) && isPlainObject(current)) {
+      out[key] = mergeSticky(current, value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+function hasChanges(before, after) {
+  return JSON.stringify(sortKeys(before)) !== JSON.stringify(sortKeys(after));
+}
+function sortKeys(value) {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  for (const key of Object.keys(value).sort()) out[key] = sortKeys(value[key]);
+  return out;
+}
+function stripLiteralSecrets(config) {
+  const next = structuredClone(config);
+  const replaced = [];
+  const servers = next.mcp?.servers;
+  if (!servers) return { config: next, replaced };
+  for (const [name, raw] of Object.entries(servers)) {
+    if (!raw || typeof raw !== "object") continue;
+    const declaration = raw;
+    for (const [key, value] of Object.entries(declaration.environment ?? {})) {
+      if (typeof value !== "string" || /^\{.*\}$/.test(value)) continue;
+      if (!/(key|token|secret|password|passwd|credential|apikey)/i.test(key)) continue;
+      declaration.environment[key] = `{env:${key}}`;
+      replaced.push({ path: `mcp.servers.${name}.environment.${key}`, env: key });
+    }
+  }
+  return { config: next, replaced };
+}
+function renderConfig(doc) {
+  return `${JSON.stringify(doc, null, 2)}
+`;
+}
+var init_config_merge = __esm({
+  "../../src/core/config-merge.ts"() {
+    "use strict";
+    init_jsonc();
+  }
+});
+
+// ../../src/core/components.ts
+import { execFileSync } from "node:child_process";
+import { createHash as createHash3 } from "node:crypto";
+import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync6, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { homedir as homedir3, tmpdir } from "node:os";
+import { basename, dirname as dirname3, isAbsolute, join as join8, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+function fail(source, message) {
+  throw new Error(`${source}: ${message}`);
+}
+function requireString(source, value, field) {
+  if (typeof value !== "string" || value.trim().length === 0) fail(source, `${field} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
+  return value;
+}
+function parseComponentManifest(raw, source = "provision.json") {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) fail(source, "\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
+  const doc = raw;
+  if (doc.schema !== COMPONENT_SCHEMA) fail(source, `schema \u5FC5\u987B\u662F ${COMPONENT_SCHEMA}\uFF08\u6536\u5230 ${String(doc.schema)}\uFF09`);
+  const manifest = {
+    schema: COMPONENT_SCHEMA,
+    name: requireString(source, doc.name, "name"),
+    version: requireString(source, doc.version, "version")
+  };
+  if (doc.license !== void 0) manifest.license = requireString(source, doc.license, "license");
+  if (doc.host !== void 0) {
+    if (typeof doc.host !== "object" || doc.host === null) fail(source, "host \u5FC5\u987B\u662F\u5BF9\u8C61");
+    const host = doc.host;
+    manifest.host = {
+      node: host.node === void 0 ? void 0 : requireString(source, host.node, "host.node"),
+      os: Array.isArray(host.os) ? host.os.map((v) => requireString(source, v, "host.os[]")) : void 0,
+      arch: Array.isArray(host.arch) ? host.arch.map((v) => requireString(source, v, "host.arch[]")) : void 0
+    };
+  }
+  if (doc.enginePlugin !== void 0) {
+    if (typeof doc.enginePlugin !== "object" || doc.enginePlugin === null) fail(source, "enginePlugin \u5FC5\u987B\u662F\u5BF9\u8C61");
+    const plugin = doc.enginePlugin;
+    const kind = plugin.kind;
+    if (kind !== "package" && kind !== "directory") fail(source, "enginePlugin.kind \u53EA\u8BA4 package | directory");
+    manifest.enginePlugin = {
+      spec: requireString(source, plugin.spec, "enginePlugin.spec"),
+      kind,
+      entry: plugin.entry === void 0 ? void 0 : requireString(source, plugin.entry, "enginePlugin.entry"),
+      requiresPeer: Array.isArray(plugin.requiresPeer) ? plugin.requiresPeer.map((v) => requireString(source, v, "enginePlugin.requiresPeer[]")) : void 0
+    };
+  }
+  if (doc.artifacts !== void 0) {
+    if (!Array.isArray(doc.artifacts)) fail(source, "artifacts \u5FC5\u987B\u662F\u6570\u7EC4");
+    manifest.artifacts = doc.artifacts.map((entry, i) => {
+      if (typeof entry !== "object" || entry === null) fail(source, `artifacts[${i}] \u5FC5\u987B\u662F\u5BF9\u8C61`);
+      const a = entry;
+      const sha256 = requireString(source, a.sha256, `artifacts[${i}].sha256`).toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(sha256)) fail(source, `artifacts[${i}].sha256 \u5FC5\u987B\u662F 64 \u4F4D\u5341\u516D\u8FDB\u5236`);
+      const dest = requireString(source, a.dest, `artifacts[${i}].dest`);
+      if (!dest.startsWith("~/") && !dest.startsWith("/")) fail(source, `artifacts[${i}].dest \u5FC5\u987B\u662F ~/ \u6216\u7EDD\u5BF9\u8DEF\u5F84`);
+      return {
+        id: requireString(source, a.id, `artifacts[${i}].id`),
+        version: requireString(source, a.version, `artifacts[${i}].version`),
+        url: requireString(source, a.url, `artifacts[${i}].url`),
+        sha256,
+        size: typeof a.size === "number" ? a.size : void 0,
+        dest,
+        mode: a.mode === void 0 ? void 0 : requireString(source, a.mode, `artifacts[${i}].mode`)
+      };
+    });
+  }
+  if (doc.extension !== void 0) {
+    if (typeof doc.extension !== "object" || doc.extension === null) fail(source, "extension \u5FC5\u987B\u662F\u5BF9\u8C61");
+    const e = doc.extension;
+    const zip = requireString(source, e.zip, "extension.zip");
+    if (!/^https:\/\//.test(zip) || !zip.endsWith(".zip")) fail(source, "extension.zip \u5FC5\u987B\u662F https .zip URL");
+    manifest.extension = {
+      apiVersion: typeof e.apiVersion === "number" ? e.apiVersion : fail(source, "extension.apiVersion \u5FC5\u987B\u662F\u6570\u5B57"),
+      id: requireString(source, e.id, "extension.id"),
+      zip,
+      tag: e.tag === void 0 ? void 0 : requireString(source, e.tag, "extension.tag"),
+      capabilities: Array.isArray(e.capabilities) ? e.capabilities.map((v) => requireString(source, v, "extension.capabilities[]")) : void 0,
+      filesystem: Array.isArray(e.filesystem) ? e.filesystem.map((v) => requireString(source, v, "extension.filesystem[]")) : void 0
+    };
+  }
+  if (doc.configSync !== void 0) {
+    if (!Array.isArray(doc.configSync)) fail(source, "configSync \u5FC5\u987B\u662F\u6570\u7EC4");
+    manifest.configSync = doc.configSync.map((v) => requireString(source, v, "configSync[]"));
+  }
+  if (doc.pluginOptions !== void 0) {
+    if (typeof doc.pluginOptions !== "object" || doc.pluginOptions === null || Array.isArray(doc.pluginOptions)) {
+      fail(source, "pluginOptions \u5FC5\u987B\u662F\u5BF9\u8C61");
+    }
+    manifest.pluginOptions = doc.pluginOptions;
+  }
+  if (doc.verify !== void 0) {
+    if (!Array.isArray(doc.verify)) fail(source, "verify \u5FC5\u987B\u662F\u6570\u7EC4");
+    manifest.verify = doc.verify.map((entry, i) => {
+      if (typeof entry !== "object" || entry === null) fail(source, `verify[${i}] \u5FC5\u987B\u662F\u5BF9\u8C61`);
+      const v = entry;
+      if (v.kind === "file") {
+        const when = v.when === "directory" ? "directory" : void 0;
+        return {
+          kind: "file",
+          path: requireString(source, v.path, `verify[${i}].path`),
+          mode: v.mode === void 0 ? void 0 : requireString(source, v.mode, `verify[${i}].mode`),
+          when
+        };
+      }
+      if (v.kind === "engine-plugin-loaded") {
+        return { kind: "engine-plugin-loaded", spec: requireString(source, v.spec, `verify[${i}].spec`) };
+      }
+      if (v.kind === "guest-installed") {
+        return { kind: "guest-installed", id: requireString(source, v.id, `verify[${i}].id`) };
+      }
+      return fail(source, `verify[${i}].kind \u8BA4\u4E0D\u51FA\uFF08${String(v.kind)}\uFF09`);
+    });
+  }
+  return manifest;
+}
+function tarBinary() {
+  return process.platform === "win32" ? join8(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+}
+function reconcileVersion(manifest, packageJsonText) {
+  if (!packageJsonText) return manifest;
+  try {
+    const v = JSON.parse(packageJsonText).version;
+    if (typeof v === "string" && v.length > 0 && v !== manifest.version) return { ...manifest, version: v };
+  } catch {
+  }
+  return manifest;
+}
+function readManifestFromDir(dir) {
+  const file = join8(dir, "provision.json");
+  if (!existsSync5(file)) throw new Error(`${dir}: \u6CA1\u6709 provision.json\uFF08\u7EC4\u4EF6\u5FC5\u987B\u81EA\u5E26\u5B89\u88C5\u5951\u7EA6\uFF09`);
+  const manifest = parseComponentManifest(JSON.parse(readFileSync4(file, "utf8")), file);
+  const pkgFile = join8(dir, "package.json");
+  return reconcileVersion(manifest, existsSync5(pkgFile) ? readFileSync4(pkgFile, "utf8") : null);
+}
+function readManifestFromTarball(tarball) {
+  let text;
+  try {
+    text = execFileSync(tarBinary(), ["-xOf", tarball, "package/provision.json"], { encoding: "utf8" });
+  } catch {
+    throw new Error(`${tarball}: \u5305\u91CC\u6CA1\u6709 package/provision.json`);
+  }
+  const manifest = parseComponentManifest(JSON.parse(text), `${tarball}:package/provision.json`);
+  let pkgText = null;
+  try {
+    pkgText = execFileSync(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8" });
+  } catch {
+  }
+  return reconcileVersion(manifest, pkgText);
+}
+function componentCacheDir() {
+  const home = process.env.OCRC_HOME ?? join8(homedir3(), ".ocrc");
+  return join8(home, "component-cache");
+}
+function sha256File(file) {
+  return createHash3("sha256").update(readFileSync4(file)).digest("hex");
+}
+function packDirectory(dir) {
+  const staging = join8(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
+  const target = join8(staging, "package");
+  mkdirSync6(target, { recursive: true });
+  cpSync(dir, target, {
+    recursive: true,
+    filter: (src) => {
+      const name = basename(src);
+      return name !== "node_modules" && name !== ".git" && name !== ".zcode";
+    }
+  });
+  const out = `${staging}.tgz`;
+  execFileSync(tarBinary(), ["-czf", out, "-C", staging, "package"]);
+  rmSync3(staging, { recursive: true, force: true });
+  return out;
+}
+function packNpmSpec(spec) {
+  const dir = join8(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
+  mkdirSync6(dir, { recursive: true });
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+  execFileSync(npm, ["pack", spec, "--silent", "--pack-destination", dir], {
+    stdio: ["ignore", "ignore", "pipe"],
+    // Node 24 on Windows refuses to spawn .cmd files without a shell.
+    shell: process.platform === "win32"
+  });
+  const tgz = readdirSync(dir).find((f) => f.endsWith(".tgz"));
+  if (!tgz) throw new Error(`npm pack ${spec}: \u6CA1\u6709\u4EA7\u51FA tgz`);
+  return join8(dir, tgz);
+}
+function probeTarball(tarball) {
+  let provision = null;
+  try {
+    provision = execFileSync(tarBinary(), ["-xOf", tarball, "package/provision.json"], { encoding: "utf8" });
+  } catch {
+  }
+  if (provision !== null) {
+    try {
+      return { kind: "component", manifest: readManifestFromTarball(tarball) };
+    } catch (err) {
+      return { kind: "corrupt", message: `provision.json \u4E0D\u5408\u6CD5\uFF1A${err.message}` };
+    }
+  }
+  try {
+    execFileSync(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8" });
+  } catch {
+    return { kind: "corrupt", message: "tgz \u635F\u574F\u6216\u4E0D\u662F npm \u6253\u5305\u5E03\u5C40\uFF08\u5E94\u6709 package/ \u524D\u7F00\uFF09" };
+  }
+  return { kind: "plain" };
+}
+function exactNpmVersion(spec) {
+  const m = /^(?:(@[^/@]+)\/)?([^/@]+)@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$/.exec(spec.trim());
+  if (!m) return null;
+  return { scopeless: m[2], version: m[3] };
+}
+function fetchNpmSpec(spec) {
+  const cache2 = componentCacheDir();
+  const exact = exactNpmVersion(spec);
+  if (exact) {
+    const cached = join8(cache2, `${exact.scopeless}-${exact.version}.tgz`);
+    if (existsSync5(cached)) {
+      const probe2 = probeTarball(cached);
+      if (probe2.kind === "component") return { kind: "component", manifest: probe2.manifest, tarball: cached, sha256: sha256File(cached) };
+      if (probe2.kind === "plain") return { kind: "plain", tarball: cached };
+    }
+  }
+  const packed = packNpmSpec(spec);
+  const probe = probeTarball(packed);
+  if (probe.kind === "corrupt") throw new Error(`${spec}: ${probe.message}`);
+  mkdirSync6(cache2, { recursive: true });
+  if (probe.kind === "component") {
+    const cached = join8(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
+    if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
+      writeFileSync5(cached, readFileSync4(packed), { mode: 420 });
+    }
+    return { kind: "component", manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) };
+  }
+  try {
+    const pkg = JSON.parse(execFileSync(tarBinary(), ["-xOf", packed, "package/package.json"], { encoding: "utf8" }));
+    const name = typeof pkg.name === "string" && pkg.name ? pkg.name.includes("/") ? pkg.name.split("/").pop() : pkg.name : void 0;
+    if (name && typeof pkg.version === "string" && pkg.version) {
+      const cached = join8(cache2, `${name}-${pkg.version}.tgz`);
+      if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
+        writeFileSync5(cached, readFileSync4(packed), { mode: 420 });
+      }
+      return { kind: "plain", tarball: cached };
+    }
+  } catch {
+  }
+  return { kind: "plain" };
+}
+async function prepareComponent(source) {
+  let tarball;
+  let temporary;
+  let directory;
+  let manifest;
+  if (existsSync5(source) && statSync3(source).isDirectory()) {
+    directory = source;
+    manifest = readManifestFromDir(source);
+    tarball = packDirectory(source);
+    temporary = tarball;
+  } else if (existsSync5(source)) {
+    manifest = readManifestFromTarball(source);
+    tarball = source;
+  } else {
+    const fetched = fetchNpmSpec(source);
+    if (fetched.kind === "plain") throw new Error(`${source}: \u5305\u91CC\u6CA1\u6709 provision.json\uFF08\u7EC4\u4EF6\u5FC5\u987B\u81EA\u5E26\u5B89\u88C5\u5951\u7EA6\uFF09`);
+    manifest = fetched.manifest;
+    tarball = fetched.tarball;
+  }
+  const cache2 = componentCacheDir();
+  mkdirSync6(cache2, { recursive: true });
+  const cached = join8(cache2, `${manifest.name}-${manifest.version}.tgz`);
+  if (!existsSync5(cached) || sha256File(cached) !== sha256File(tarball)) {
+    writeFileSync5(cached, readFileSync4(tarball), { mode: 420 });
+  }
+  if (temporary) rmSync3(temporary, { force: true });
+  return { manifest, tarball: cached, sha256: sha256File(cached), directory };
+}
+async function resolveComponentSources(opts = {}) {
+  const out = { components: [], syncEntries: [], excludedLocal: [], names: [], notes: [], failures: [] };
+  for (const source of opts.components ?? []) {
+    const prepared = await prepareComponent(source);
+    const isDir = existsSync5(source) && statSync3(source).isDirectory();
+    out.components.push({
+      prepared,
+      explicit: true,
+      index: out.components.length + 1,
+      raw: source,
+      sourceKind: isDir ? "directory" : existsSync5(source) ? "tarball" : "npm"
+    });
+    out.names.push(prepared.manifest.name);
+  }
+  if (!opts.componentsFromConfig) return out;
+  const cfg = readLocalEffectiveConfig({ dir: opts.configDir });
+  if (cfg.layers.length === 0) {
+    if (opts.syncOnly) {
+      out.notes.push(`\u63A7\u5236\u7AEF\u6CA1\u6709 opencode.json/jsonc\uFF08${cfg.dir}\uFF09\uFF0C\u672A\u5E26\u7EC4\u4EF6`);
+      return out;
+    }
+    throw new Error(`\u63A7\u5236\u7AEF\u914D\u7F6E\u8BFB\u4E0D\u51FA\u6765\uFF1A${cfg.dir} \u4E0B\u6CA1\u6709 opencode.json/jsonc\u2014\u2014--with-components \u6CA1\u6709\u53EF\u8BFB\u7684\u7EC4\u4EF6\u6E90`);
+  }
+  if (cfg.layerErrors.length > 0) {
+    const detail = cfg.layerErrors.join("\uFF1B");
+    if (opts.syncOnly) {
+      out.notes.push(`\u63A7\u5236\u7AEF\u914D\u7F6E\u6709\u89E3\u6790\u9519\u8BEF\uFF08${detail}\uFF09\uFF0C\u672A\u5E26\u7EC4\u4EF6`);
+      return out;
+    }
+    throw new Error(`\u63A7\u5236\u7AEF\u914D\u7F6E\u89E3\u6790\u5931\u8D25\uFF1A${detail}\u2014\u2014\u672A\u5E26\u7EC4\u4EF6`);
+  }
+  const plugins = cfg.effective.plugins;
+  if (plugins === void 0) return out;
+  if (!Array.isArray(plugins)) {
+    out.notes.push("\u63A7\u5236\u7AEF\u914D\u7F6E\u7684 plugins \u4E0D\u662F\u6570\u7EC4\u2014\u2014\u672A\u5E26\u7EC4\u4EF6");
+    return out;
+  }
+  const layersWithPlugins = cfg.layers.filter((l) => l.parsed && Array.isArray(l.parsed.plugins));
+  if (layersWithPlugins.length > 1) {
+    out.notes.push(`\u63A7\u5236\u7AEF opencode.json \u4E0E opencode.jsonc \u90FD\u6709 plugins\uFF1A\u4EE5 ${cfg.layers[cfg.layers.length - 1]?.basename ?? "opencode.jsonc"} \u4E3A\u51C6`);
+  }
+  const classified = sourcesFromPlugins(plugins, { configDir: cfg.dir });
+  out.notes.push(...classified.notes);
+  out.excludedLocal.push(...classified.excluded);
+  out.syncEntries.push(...classified.keep);
+  for (const fetch2 of classified.fetches) {
+    try {
+      if (fetch2.sourceKind === "npm") {
+        const fetched = fetchNpmSpec(fetch2.spec);
+        if (fetched.kind === "plain") {
+          out.syncEntries.push(fetch2.entry);
+          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\` \u4E0D\u662F ocrc \u7EC4\u4EF6\uFF1A\u53EA\u540C\u6B65\u4E86\u6761\u76EE\uFF0C\u672A\u5E26\u5305\uFF08\u5BF9\u7AEF\u6709\u7F51\u3001\u6216\u7ECF\u4E2D\u7EE7\u8FDE\u7740\u63A7\u5236\u7AEF\u65F6\u5F15\u64CE\u81EA\u88C5\uFF1B\u90FD\u4E0D\u6EE1\u8DB3\u65F6\u8BE5\u63D2\u4EF6\u4E0D\u4F1A\u51FA\u73B0\uFF09`);
+          continue;
+        }
+        out.components.push({
+          prepared: { manifest: fetched.manifest, tarball: fetched.tarball, sha256: fetched.sha256 },
+          explicit: false,
+          index: fetch2.index,
+          raw: fetch2.raw,
+          options: fetch2.options,
+          sourceKind: "npm"
+        });
+        out.names.push(fetched.manifest.name);
+        continue;
+      }
+      if (fetch2.sourceKind === "tarball") {
+        const probe = probeTarball(fetch2.spec);
+        if (probe.kind === "plain") {
+          out.excludedLocal.push(fetch2.entry);
+          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\u5305\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u5BF9\u7AEF\u65E0\u6B64\u6587\u4EF6\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          continue;
+        }
+        if (probe.kind === "corrupt") throw new Error(probe.message);
+      }
+      const prepared = await prepareComponent(fetch2.spec);
+      out.components.push({
+        prepared,
+        explicit: false,
+        index: fetch2.index,
+        raw: fetch2.raw,
+        options: fetch2.options,
+        sourceKind: fetch2.sourceKind
+      });
+      out.names.push(prepared.manifest.name);
+    } catch (err) {
+      const message = err.message;
+      if (opts.syncOnly) {
+        out.failures.push({ index: fetch2.index, raw: fetch2.raw, message });
+        out.excludedLocal.push(fetch2.entry);
+        out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\` \u53D6\u4EF6\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\uFF1A\u8BE5\u6761\u76EE\u539F\u6837\u672A\u52A8\uFF08${message}\uFF09`);
+      } else {
+        throw new Error(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\`\uFF08\u63A7\u5236\u7AEF\u914D\u7F6E plugins\uFF09\u53D6\u4EF6\u5931\u8D25\uFF1A${message}\u2014\u2014\u515C\u5E95\uFF1A\u6539\u7528\u663E\u5F0F\u6E90\uFF08\u5982 apply <id> --component <\u76EE\u5F55>\uFF09\uFF0C\u4E0D\u5E26 --with-components`);
+      }
+    }
+  }
+  return out;
+}
+function nameOf(entry) {
+  const s = entry.trim();
+  if (!s || s.startsWith("-")) return null;
+  const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(s);
+  if (dir) return dir[1];
+  if (/^opencode\./.test(s) || /^https?:\/\//i.test(s) || /^git(\+|@|:)/i.test(s) || /^ssh:\/\//i.test(s)) return null;
+  const at = s.lastIndexOf("@");
+  const name = at > 0 ? s.slice(0, at) : s;
+  return name || null;
+}
+function componentIdentity(manifest) {
+  const ids = [manifest.name];
+  const spec = manifest.enginePlugin ? nameOf(manifest.enginePlugin.spec) : null;
+  if (spec && !ids.includes(spec)) ids.push(spec);
+  return ids;
+}
+function pluginEntryPackage(v) {
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object" && !Array.isArray(v) && typeof v.package === "string") {
+    return v.package;
+  }
+  return null;
+}
+function pluginEntryKey(v) {
+  return JSON.stringify(v);
+}
+function isLocalPathSpec(spec) {
+  const s = spec.trim();
+  if (!s) return false;
+  if (s === "." || s === ".." || s.startsWith("./") || s.startsWith("../") || s.startsWith(`.${sep}`) || s.startsWith(`..${sep}`)) return true;
+  if (s.startsWith("/") || s.startsWith("\\")) return true;
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
+  if (/^file:/i.test(s)) return true;
+  if (s === "~" || s.startsWith("~/") || s.startsWith(`~${sep}`)) return true;
+  return false;
+}
+function isUrlSpec(spec) {
+  return /^https?:\/\//i.test(spec) || /^git\+/i.test(spec) || /^git@/i.test(spec) || /^git:\/\//i.test(spec) || /^ssh:\/\//i.test(spec);
+}
+function resolveLocalPathSpec(spec, configDir) {
+  const s = spec.trim();
+  if (/^file:\/\//i.test(s)) {
+    try {
+      return fileURLToPath(s);
+    } catch {
+      return s;
+    }
+  }
+  if (/^file:/i.test(s)) return s.slice("file:".length);
+  if (s === "~" || s.startsWith("~/") || s.startsWith(`~${sep}`)) {
+    return join8(process.env.HOME ?? process.env.USERPROFILE ?? "", s.slice(1));
+  }
+  if (isAbsolute(s)) return s;
+  return resolve(configDir, s);
+}
+function classifyPluginEntry(value, configDir) {
+  let entry;
+  let spec;
+  let options;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const o = value;
+    entry = value;
+    if (typeof o.package !== "string" || o.package.trim() === "") {
+      return { kind: "unusable", entry, reason: "\u5BF9\u8C61\u6761\u76EE\u7684 package \u4E0D\u662F\u975E\u7A7A\u5B57\u7B26\u4E32" };
+    }
+    if (o.options !== void 0 && (!o.options || typeof o.options !== "object" || Array.isArray(o.options))) {
+      return { kind: "unusable", entry, reason: "\u5BF9\u8C61\u6761\u76EE\u7684 options \u4E0D\u662F\u5BF9\u8C61" };
+    }
+    options = o.options;
+    spec = o.package.trim();
+  } else if (typeof value === "string" && value.trim() !== "") {
+    entry = value;
+    spec = value.trim();
+  } else {
+    return { kind: "unusable", entry: String(value), reason: "\u6761\u76EE\u4E0D\u662F\u5B57\u7B26\u4E32\u4E5F\u4E0D\u662F {package, options} \u5BF9\u8C61" };
+  }
+  if (spec === "-") return { kind: "unusable", entry, reason: "\u79FB\u9664\u7B97\u5B50\u7F3A\u76EE\u6807\uFF08\u5F15\u64CE source.ts \u8981\u6C42 - \u540E\u6709 target\uFF09" };
+  if (spec.startsWith("-")) return { kind: "pass-through", entry, pkg: spec };
+  if (spec.startsWith("opencode.")) return { kind: "pass-through", entry, pkg: spec };
+  if (isLocalPathSpec(spec)) {
+    const abs = resolveLocalPathSpec(spec, configDir);
+    const exists = existsSync5(abs);
+    const isDir = exists && statSync3(abs).isDirectory();
+    const hasProvision = isDir && existsSync5(join8(abs, "provision.json"));
+    return { kind: "local-path", entry, pkg: spec, abs, exists, isDir, hasProvision, options };
+  }
+  if (isUrlSpec(spec)) return { kind: "url", entry, pkg: spec, options };
+  return { kind: "npm-spec", entry, pkg: spec, options };
+}
+function sourcesFromPlugins(plugins, opts) {
+  const out = { fetches: [], keep: [], excluded: [], notes: [] };
+  plugins.forEach((value, i) => {
+    const index = i + 1;
+    const raw = pluginEntryRaw(value);
+    const c = classifyPluginEntry(value, opts.configDir);
+    switch (c.kind) {
+      case "pass-through":
+        out.keep.push(c.entry);
+        break;
+      case "url":
+        out.keep.push(c.entry);
+        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1Agit/URL \u63D2\u4EF6\u672A\u643A\u5E26\u5305\uFF0C\u53EA\u540C\u6B65\u6761\u76EE\uFF08\u5BF9\u7AEF\u81EA\u53D6\uFF09`);
+        break;
+      case "unusable":
+        out.excluded.push(c.entry);
+        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u8BA4\u4E0D\u51FA\u7684\u6761\u76EE\uFF08${c.reason}\uFF09\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+        break;
+      case "npm-spec":
+        out.fetches.push({ index, raw, spec: c.pkg, entry: c.entry, options: c.options, sourceKind: "npm" });
+        break;
+      case "local-path":
+        if (!c.exists) {
+          out.excluded.push(c.entry);
+          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u672C\u5730\u8DEF\u5F84\u4E0D\u5B58\u5728\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          break;
+        }
+        if (!c.isDir) {
+          out.fetches.push({ index, raw, spec: c.abs, entry: c.entry, options: c.options, sourceKind: "tarball" });
+          break;
+        }
+        if (!c.hasProvision) {
+          out.excluded.push(c.entry);
+          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u5BF9\u7AEF\u65E0\u6B64\u8DEF\u5F84\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          break;
+        }
+        out.fetches.push({ index, raw, spec: c.abs, entry: c.entry, options: c.options, sourceKind: "directory" });
+        break;
+    }
+  });
+  return out;
+}
+function componentRemoteDir(manifest) {
+  return `$HOME/.ocrc/components/${manifest.name}`;
+}
+function pluginEntryFor(manifest, remoteHome, kind = manifest.enginePlugin?.kind ?? "package") {
+  if (!manifest.enginePlugin) return void 0;
+  return kind === "directory" ? `${remoteHome}/.ocrc/components/${manifest.name}/package` : manifest.enginePlugin.spec;
+}
+function buildComponentUnpackScript(manifest, tarballName) {
+  const dir = componentRemoteDir(manifest);
+  return [
+    "set -e",
+    `D="${dir}"`,
+    `T="$D/${tarballName}"`,
+    '[ -f "$T" ] || { echo "component tarball missing" >&2; exit 1; }',
+    'rm -rf "$D.next" && mkdir -p "$D.next"',
+    'tar xzf "$T" -C "$D.next"',
+    '[ -f "$D.next/package/package.json" ] || { echo "component tree has no package.json" >&2; exit 1; }',
+    'rm -rf "$D.bak"',
+    'if [ -d "$D" ]; then mv "$D" "$D.bak"; fi',
+    'mv "$D.next" "$D"',
+    "echo component-unpacked"
+  ].join("\n");
+}
+function buildArtifactProbeCommand(dest) {
+  const f = dest.replace(/^~\//, "$HOME/");
+  return `f="${f}"; if [ -f "$f" ]; then sha256sum "$f" | cut -d" " -f1; else echo MISSING; fi`;
+}
+function buildArtifactPushScript(dest, sha256, mode = "0644") {
+  const f = dest.replace(/^~\//, "$HOME/");
+  return [
+    "set -e",
+    `D="${dirname3(f)}"`,
+    `F="${f}"`,
+    'mkdir -p "$D"',
+    'cat > "$F.part"',
+    `echo "${sha256}  $F.part" | sha256sum -c - >/dev/null`,
+    'if [ -f "$F" ]; then cp -p "$F" "$F.ocrc-bak" 2>/dev/null || true; fi',
+    'mv "$F.part" "$F"',
+    `chmod ${mode} "$F"`,
+    `echo "${sha256}  $F" | sha256sum -c - >/dev/null`,
+    "echo artifact-ok"
+  ].join("\n");
+}
+function buildExtensionInstallScript(o) {
+  const granted = o.capabilities.length > 0 ? o.capabilities.join(",") : "sessions";
+  return [
+    "set -e",
+    'PW="${OPENCHAMBER_UI_PASSWORD:-}"',
+    '[ -n "$PW" ] || { echo "no ui password in env" >&2; exit 1; }',
+    "C=$(mktemp)",
+    `trap 'rm -f "$C"' EXIT`,
+    `curl -fsS -c "$C" -X POST "http://127.0.0.1:${o.port}/auth/session" -H 'Content-Type: application/json' --data-binary "{\\"password\\":\\"$PW\\"}" >/dev/null`,
+    `curl -fsS -b "$C" -X POST "http://127.0.0.1:${o.port}/api/guests" -H 'Content-Type: application/json' --data-binary "{\\"path\\":\\"${o.zipPath}\\",\\"replace\\":true}" >/dev/null`,
+    `curl -fsS -b "$C" -X PUT "http://127.0.0.1:${o.port}/api/guests/${o.id}/capabilities" -H 'Content-Type: application/json' --data-binary '{"granted":[${granted.split(",").map((c) => `"${c}"`).join(",")}]}' >/dev/null`,
+    `curl -fsS -b "$C" "http://127.0.0.1:${o.port}/api/guests" | grep -q '"id":"${o.id}"'`,
+    "echo extension-installed"
+  ].join("\n");
+}
+async function remoteSha(target, dest) {
+  const r = await sshRun(target, buildArtifactProbeCommand(dest), { timeoutMs: 3e4 });
+  return (r.stdout.trim().split("\n").pop() ?? "").trim();
+}
+async function fetchArtifact(artifact) {
+  const cache2 = join8(componentCacheDir(), "artifacts");
+  mkdirSync6(cache2, { recursive: true });
+  const dest = join8(cache2, `${artifact.id}-${artifact.version}`);
+  if (existsSync5(dest) && sha256File(dest) === artifact.sha256) return dest;
+  const buf = /^https?:/.test(artifact.url) ? await (async () => {
+    const res = await proxyAwareFetch(artifact.url, 9e5);
+    if (!res.ok || !res.body) throw new Error(`\u4E0B\u8F7D ${artifact.id} \u5931\u8D25\uFF1AHTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  })() : readFileSync4(artifact.url);
+  if (artifact.size !== void 0 && buf.length !== artifact.size) {
+    throw new Error(`${artifact.id} \u5927\u5C0F\u4E0D\u7B26\uFF1A\u671F\u671B ${artifact.size}\uFF0C\u6536\u5230 ${buf.length}`);
+  }
+  const actual = createHash3("sha256").update(buf).digest("hex");
+  if (actual !== artifact.sha256) throw new Error(`${artifact.id} sha256 \u4E0D\u7B26\uFF1A\u671F\u671B ${artifact.sha256}\uFF0C\u6536\u5230 ${actual}`);
+  writeFileSync5(dest, buf, { mode: 420 });
+  return dest;
+}
+async function installPreparedComponent(target, component, opts) {
+  const details = [];
+  const plugins = [];
+  const { manifest } = component;
+  const dir = componentRemoteDir(manifest);
+  const tarballName = `${manifest.name}-${manifest.version}.tgz`;
+  mkdirSync6(componentCacheDir(), { recursive: true });
+  const push = await pushFileOverSsh(target, component.tarball, [
+    "set -e",
+    `mkdir -p "${dir}"`,
+    `cat > "${dir}/${tarballName}.part"`,
+    `mv "${dir}/${tarballName}.part" "${dir}/${tarballName}"`,
+    "echo tarball-ok"
+  ].join("\n"), { timeoutMs: 3e5 });
+  if (push.code !== 0) return { ok: false, details: [`${manifest.name}: \u63A8\u9001\u5B89\u88C5\u5305\u5931\u8D25\uFF08${push.stderr.trim() || `exit ${push.code}`}\uFF09`], plugins, extensionInstalled: false };
+  const unpack = await sshRun(target, buildComponentUnpackScript(manifest, tarballName), { timeoutMs: 12e4 });
+  if (unpack.code !== 0) return { ok: false, details: [`${manifest.name}: \u89E3\u5305\u5931\u8D25\uFF08${unpack.stderr.trim() || `exit ${unpack.code}`}\uFF09`], plugins, extensionInstalled: false };
+  details.push(`${manifest.name} ${manifest.version} \u2192 ${dir}/package`);
+  if (manifest.enginePlugin) {
+    const spec = pluginEntryFor(manifest, opts.remoteHome, "directory");
+    if (spec) {
+      const finalOptions = manifest.pluginOptions && opts.entryOptions ? mergeOptionsDeep(manifest.pluginOptions, opts.entryOptions) : manifest.pluginOptions ?? opts.entryOptions;
+      plugins.push(finalOptions ? { package: spec, options: finalOptions } : spec);
+      details.push(finalOptions ? `\u63D2\u4EF6\u6761\u76EE\uFF08\u5E26 options\uFF09\uFF1A${spec}` : `\u63D2\u4EF6\u6761\u76EE\uFF1A${spec}`);
+    }
+  }
+  for (const artifact of manifest.artifacts ?? []) {
+    const local = await fetchArtifact(artifact);
+    const want = artifact.sha256;
+    const have = await remoteSha(target, artifact.dest);
+    if (have === want) {
+      details.push(`${artifact.id} ${artifact.version} \u5DF2\u5728\u4F4D\uFF08sha256 \u547D\u4E2D\uFF09`);
+      continue;
+    }
+    const pushed = await pushFileOverSsh(target, local, buildArtifactPushScript(artifact.dest, want, artifact.mode), { timeoutMs: 9e5 });
+    if (pushed.code !== 0) {
+      return { ok: false, details: [...details, `${artifact.id}: \u843D\u4F4D\u5931\u8D25\uFF08${pushed.stderr.trim() || `exit ${pushed.code}`}\uFF09`], plugins, extensionInstalled: false };
+    }
+    details.push(`${artifact.id} ${artifact.version} \u2192 ${artifact.dest}`);
+  }
+  let extensionInstalled = false;
+  if (manifest.extension) {
+    const ext = manifest.extension;
+    const zipPath = `${dir}/${ext.id}.zip`;
+    const envKey = `OCRC_EXTENSION_ZIP_${ext.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`;
+    const source = process.env[envKey] ?? ext.zip;
+    let buf;
+    if (/^https?:/.test(source)) {
+      const res = await proxyAwareFetch(source, 3e5);
+      if (res.ok && res.body) buf = Buffer.from(await res.arrayBuffer());
+      else details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u4E0B\u8F7D\u5931\u8D25 HTTP ${res.status}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
+    } else {
+      try {
+        buf = readFileSync4(source);
+      } catch {
+        details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u8BFB\u4E0D\u5230 ${source}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
+      }
+    }
+    if (buf) {
+      if (buf.subarray(0, 2).toString() !== "PK") {
+        details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u62FF\u5230\u7684\u4E0D\u662F zip\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
+      } else {
+        const zipLocal = join8(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
+        writeFileSync5(zipLocal, buf);
+        const p = await pushFileOverSsh(target, zipLocal, [
+          "set -e",
+          `cat > "${zipPath}.part"`,
+          `mv "${zipPath}.part" "${zipPath}"`,
+          "echo zip-ok"
+        ].join("\n"), { timeoutMs: 3e5 });
+        if (p.code !== 0) {
+          details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u63A8\u9001\u5931\u8D25\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
+        } else if (!opts.instanceRunning) {
+          details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u5305\u5DF2\u5C31\u4F4D\uFF08${zipPath}\uFF09\uFF0C\u5B9E\u4F8B\u672A\u8FD0\u884C\uFF0C\u542F\u52A8\u540E\u518D\u88C5`);
+        } else {
+          const cmd = buildExtensionInstallScript({
+            port: opts.instancePort,
+            zipPath,
+            id: ext.id,
+            capabilities: ext.capabilities ?? ["sessions"]
+          });
+          const install = await sshRunWithStdin(
+            target,
+            `export OPENCHAMBER_UI_PASSWORD=${JSON.stringify(opts.uiPassword ?? "")}
+${cmd}`,
+            "",
+            { timeoutMs: 12e4 }
+          );
+          if (install.code === 0 && /extension-installed/.test(install.stdout)) {
+            extensionInstalled = true;
+            details.push(`\u6269\u5C55 ${ext.id} \u5DF2\u5B89\u88C5\u5E76\u6388\u6743\uFF1A${(ext.capabilities ?? ["sessions"]).join("+")}`);
+          } else {
+            details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u5B89\u88C5\u672A\u5B8C\u6210\uFF08${(install.stderr || install.stdout).trim().split("\n").pop() || `exit ${install.code}`}\uFF1B\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
+          }
+        }
+      }
+    }
+  }
+  return { ok: true, details, plugins, extensionInstalled };
+}
+function mergePeerPluginEntries(current, additions, isStale) {
+  const pending = /* @__PURE__ */ new Map();
+  for (const a of additions) {
+    const pkg = entryPackage(a);
+    if (pkg !== null && !pending.has(pkg)) pending.set(pkg, a);
+  }
+  const consumed = /* @__PURE__ */ new Set();
+  const merged = [];
+  let changed = false;
+  for (const v of current) {
+    const pkg = entryPackage(v);
+    if (pkg !== null && isStale(pkg)) {
+      const repl = pkg !== null ? pending.get(pkg) : void 0;
+      if (repl !== void 0 && !consumed.has(pkg)) {
+        const prevOpts = entryOptions(v);
+        const nextOpts = entryOptions(repl);
+        const entry = prevOpts && nextOpts ? { ...repl, options: mergeOptionsDeep(prevOpts, nextOpts) } : repl;
+        if (entryKey(entry) !== entryKey(v)) changed = true;
+        merged.push(entry);
+        consumed.add(pkg);
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    merged.push(v);
+  }
+  for (const a of additions) {
+    const pkg = entryPackage(a);
+    if (pkg !== null && consumed.has(pkg)) continue;
+    if (merged.some((v) => entryKey(v) === entryKey(a))) continue;
+    merged.push(a);
+    changed = true;
+  }
+  return { merged, changed };
+}
+async function registerPeerPlugins(target, entries, opts) {
+  const log6 = opts.log ?? (() => {
+  });
+  const { parsePeerConfigRead: parsePeerConfigRead2 } = await Promise.resolve().then(() => (init_instance_config(), instance_config_exports));
+  const read = await sshRun(target, opts.readScript, { timeoutMs: 45e3 });
+  if (read.code !== 0) return { ok: false, detail: `\u8BFB\u53D6\u5BF9\u7AEF\u914D\u7F6E\u5931\u8D25\uFF1A${read.stderr.trim() || `exit ${read.code}`}` };
+  const peer = parsePeerConfigRead2(read.stdout);
+  const file = peer.targetBasename;
+  const layer = peer.layers.find((l) => l.basename === file);
+  const doc = layer ? JSON.parse(JSON.stringify(layer.parsed ?? {})) : { $schema: "https://opencode.ai/config.json" };
+  const identities = opts.identities ?? [];
+  const stale = (pkg) => {
+    const n = nameOf(pkg);
+    return n !== null && identities.includes(n);
+  };
+  const current = Array.isArray(doc.plugins) ? doc.plugins : [];
+  const { merged, changed } = mergePeerPluginEntries(current, entries, stale);
+  if (!changed) {
+    return { ok: true, detail: `plugins \u5DF2\u662F\u5E76\u96C6\uFF08${merged.length} \u6761\uFF09` };
+  }
+  doc.plugins = merged;
+  const text = `${JSON.stringify(doc, null, 2)}
+`;
+  const path = `$HOME/.config/opencode/${file}`;
+  const written2 = await sshRunWithStdin(
+    target,
+    [
+      "set -e",
+      `F="${path}"`,
+      'mkdir -p "$(dirname "$F")"',
+      'cat > "$F.part"',
+      'if [ -f "$F" ]; then cp -p "$F" "$F.ocrc-bak"; fi',
+      'mv "$F.part" "$F"',
+      "echo config-ok"
+    ].join("\n"),
+    text,
+    { timeoutMs: 45e3 }
+  );
+  if (written2.code !== 0) return { ok: false, detail: `\u5199\u5165 ${file} \u5931\u8D25\uFF1A${written2.stderr.trim() || `exit ${written2.code}`}` };
+  log6(`\u5DF2\u767B\u8BB0 ${merged.length} \u4E2A\u63D2\u4EF6\uFF08${file}${file.endsWith(".jsonc") ? "\uFF0C\u6CE8\u91CA\u4F1A\u4E22\u5931\uFF0C\u65E7\u4EF6\u5728 .ocrc-bak" : ""}\uFF09`);
+  return {
+    ok: true,
+    detail: layer ? `plugins \u5DF2\u5E76\u96C6\u5199\u5165 ${file}` : `\u5DF2\u521B\u5EFA ${file} \u5E76\u767B\u8BB0 ${merged.length} \u4E2A\u63D2\u4EF6`
+  };
+}
+var COMPONENT_SCHEMA, pluginEntryRaw, entryKey, entryPackage, entryOptions, mergeOptionsDeep;
+var init_components = __esm({
+  "../../src/core/components.ts"() {
+    "use strict";
+    init_bin_cache();
+    init_instance_config();
+    init_remote_instance_push();
+    COMPONENT_SCHEMA = 1;
+    pluginEntryRaw = (v) => typeof v === "string" ? v : JSON.stringify(v);
+    entryKey = (v) => JSON.stringify(v);
+    entryPackage = (v) => {
+      if (typeof v === "string") return v;
+      if (v && typeof v === "object" && typeof v.package === "string") {
+        return v.package;
+      }
+      return null;
+    };
+    entryOptions = (v) => {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        const o = v.options;
+        if (o && typeof o === "object" && !Array.isArray(o)) return o;
+      }
+      return null;
+    };
+    mergeOptionsDeep = (prev, next) => {
+      if (!prev || !next || typeof prev !== "object" || typeof next !== "object") return next;
+      if (Array.isArray(prev) || Array.isArray(next)) return next;
+      const out = { ...prev };
+      for (const [k, v] of Object.entries(next)) {
+        out[k] = mergeOptionsDeep(prev[k], v);
+      }
+      return out;
+    };
+  }
+});
+
+// ../../src/core/instance-config.ts
+var instance_config_exports = {};
+__export(instance_config_exports, {
+  INSTANCE_SYNC_ENTRIES: () => INSTANCE_SYNC_ENTRIES,
+  MANAGED_COLLECTIONS: () => MANAGED_COLLECTIONS,
+  MAX_PULL_BYTES: () => MAX_PULL_BYTES,
+  PEER_AUTH_PATH: () => PEER_AUTH_PATH,
+  PEER_CONFIG_DIR: () => PEER_CONFIG_DIR,
+  applyKeyDeletes: () => applyKeyDeletes,
+  buildAuthPushScript: () => buildAuthPushScript,
+  buildAuthSyncProbeScript: () => buildAuthSyncProbeScript,
+  buildConfigApplyScript: () => buildConfigApplyScript,
+  buildEngineCredentialPushScript: () => buildEngineCredentialPushScript,
+  buildPeerConfigReadScript: () => buildPeerConfigReadScript,
+  buildPeerPullScript: () => buildPeerPullScript,
+  decideAuthSyncV2: () => decideAuthSyncV2,
+  diffConfig: () => diffConfig,
+  discardStaging: () => discardStaging,
+  enginePushEntries: () => enginePushEntries,
+  extractConfigTar: () => extractConfigTar,
+  findPeerOnlyKeys: () => findPeerOnlyKeys,
+  findShadowedKeys: () => findShadowedKeys,
+  gunzipCapped: () => gunzipCapped,
+  isSafeConfigRel: () => isSafeConfigRel,
+  listStaged: () => listStaged,
+  mergeConfigLayers: () => mergeConfigLayers,
+  parseAuthSyncProbe: () => parseAuthSyncProbe,
+  parseEngineCredentialPush: () => parseEngineCredentialPush,
+  parsePeerConfigRead: () => parsePeerConfigRead,
+  parsePullFailures: () => parsePullFailures,
+  parsePullSize: () => parsePullSize,
+  planConfigSync: () => planConfigSync,
+  readLocalConfig: () => readLocalConfig,
+  readLocalEffectiveConfig: () => readLocalEffectiveConfig,
+  stageConfigFiles: () => stageConfigFiles,
+  syncEntryCovering: () => syncEntryCovering,
+  syncEntrySources: () => syncEntrySources
+});
+import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync7, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync6 } from "node:fs";
+import { createHash as createHash4 } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { dirname as dirname4, join as join9, relative, sep as sep2 } from "node:path";
+function expandTilde(p) {
+  if (p !== "~" && !p.startsWith("~/") && !p.startsWith(`~${sep2}`)) return p;
+  return join9(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
+}
+function syncEntryCovering(rel) {
+  return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`));
+}
+function syncEntrySources() {
+  return INSTANCE_SYNC_ENTRIES.filter((e) => e.localSource !== void 0).map((e) => ({ entry: e.entry, root: expandTilde(e.localSource) }));
+}
+function mergeConfigLayers(layers) {
+  let effective = {};
+  const errors = [];
+  for (const layer of layers) {
+    if (layer.parseError) {
+      errors.push(`${layer.basename} \u89E3\u6790\u5931\u8D25\uFF1A${layer.parseError}`);
+      continue;
+    }
+    if (layer.parsed) effective = mergeSticky(effective, layer.parsed);
+  }
+  return { effective, errors };
+}
+function shortHash(data) {
+  return createHash4("sha256").update(data).digest("hex").slice(0, 16);
+}
+function toPosix(p) {
+  return sep2 === "/" ? p : p.split(sep2).join("/");
+}
+function walkEntry(root, emit, sub, out) {
+  const abs = sub === "" ? root : join9(root, sub);
+  if (!existsSync6(abs)) return;
+  const st = statSync4(abs);
+  if (st.isFile()) {
+    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync5(abs)) });
+    return;
+  }
+  if (!st.isDirectory()) return;
+  for (const name of readdirSync2(abs)) {
+    const child = sub === "" ? name : `${sub}/${name}`;
+    const childAbs = join9(root, child);
+    const childStat = statSync4(childAbs);
+    if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out);
+    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync5(childAbs)) });
+  }
+}
+function parseLayer(basename2, raw) {
+  const format2 = basename2.endsWith(".jsonc") ? "jsonc" : "json";
+  const file = { basename: basename2, raw };
+  if (format2 === "jsonc" && /(^|\n)\s*(\/\/|\/\*)/.test(raw)) file.commentsWillBeLost = true;
+  const parsed = parseConfig(format2 === "jsonc" ? stripJsonc(raw) : raw);
+  if (parsed.ok) file.parsed = parsed.parsed;
+  else file.parseError = parsed.error;
+  return file;
+}
+function readLocalEffectiveConfig(opts = {}) {
+  const dir = opts.dir ?? join9(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
+  const layers = [];
+  for (const name of CONFIG_CANDIDATES) {
+    const abs = join9(dir, name);
+    if (!existsSync6(abs)) continue;
+    layers.push(parseLayer(name, readFileSync5(abs, "utf-8")));
+  }
+  const { effective, errors } = mergeConfigLayers(layers);
+  return { dir, layers, effective, layerErrors: errors };
+}
+function readLocalConfig(opts = {}) {
+  const cfg = readLocalEffectiveConfig({ dir: opts.dir });
+  const dir = cfg.dir;
+  const authPath = opts.authPath ?? join9(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
+  const files = [];
+  const warnings = [];
+  for (const entry of INSTANCE_SYNC_ENTRIES) {
+    const root = entry.localSource === void 0 ? dir : expandTilde(entry.localSource);
+    if (entry.localSource !== void 0 && !existsSync6(root)) {
+      warnings.push(`\u540C\u6B65\u6761\u76EE ${entry.entry} \u7684\u672C\u5730\u6E90 ${entry.localSource} \u4E0D\u5B58\u5728\uFF1A\u8BE5\u6761\u76EE\u6309\u7A7A\u5904\u7406\uFF0C\u4E0D\u4F1A\u5411\u5BF9\u7AEF\u63A8\u9001 ${entry.entry}/ \u4E0B\u7684\u4EFB\u4F55\u6587\u4EF6`);
+      continue;
+    }
+    if (entry.localSource === void 0) walkEntry(dir, entry.entry, entry.entry, files);
+    else walkEntry(root, entry.entry, "", files);
+  }
+  files.sort((a, b) => a.rel.localeCompare(b.rel));
+  return { dir, authPath, authPresent: existsSync6(authPath), layers: cfg.layers, effective: cfg.effective, layerErrors: cfg.layerErrors, warnings, files };
+}
+function buildPeerConfigReadScript() {
+  const list = INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(" ");
+  return [
+    `D="${PEER_CONFIG_DIR}"`,
+    'echo "B64_JSON_BEGIN"',
+    '[ -f "$D/opencode.json" ] && base64 < "$D/opencode.json"',
+    'echo "B64_JSON_END"',
+    'echo "B64_JSONC_BEGIN"',
+    '[ -f "$D/opencode.jsonc" ] && base64 < "$D/opencode.jsonc"',
+    'echo "B64_JSONC_END"',
+    `if [ -f "${PEER_AUTH_PATH}" ]; then echo "AUTH=present"; else echo "AUTH=missing"; fi`,
+    'echo "LIST_BEGIN"',
+    // Batched + parallel hashing: one sha256sum per 50 files, 4 at a time —
+    // the per-file spawn loop cost ~minutes on EL7-class CPUs once the skills
+    // tree (~14k files) entered the whitelist. The find list is joined with the
+    // hash output so a file that fails to hash still emits `?` ("cannot tell",
+    // never "same"); without the join it would vanish and read as "peer lacks
+    // it", which turns into a wrong push.
+    "F=$(mktemp /tmp/.ocrc-f.XXXXXX 2>/dev/null); H=$(mktemp /tmp/.ocrc-h.XXXXXX 2>/dev/null)",
+    'if [ -n "$F" ] && [ -n "$H" ] && cd "$D" 2>/dev/null; then',
+    `  for e in ${list}; do [ -e "$e" ] || continue; find "$e" -type f 2>/dev/null; done | sort -u > "$F"`,
+    `  tr '\\n' '\\0' < "$F" | xargs -0 -r -n50 -P4 sha256sum 2>/dev/null > "$H"`,
+    // sha256sum prints `<64hex>␣␣<name>` (text mode) — name starts at col 67.
+    `  awk 'NR==FNR { if (length($0) > 66) h[substr($0,67)] = substr($0,1,16); next } { print (($0 in h) ? h[$0] : "?") " " $0 }' "$H" "$F"`,
+    "else",
+    // Floor fallback (no mktemp / unwritable /tmp): the original per-file loop.
+    `  cd "$D" 2>/dev/null && for e in ${list}; do [ -e "$e" ] || continue; find "$e" -type f 2>/dev/null; done | sort -u | while IFS= read -r rel; do`,
+    '    h=$(sha256sum "$rel" 2>/dev/null | cut -c1-16)',
+    '    echo "${h:-?} $rel"',
+    "  done",
+    "fi",
+    'rm -f "$F" "$H" 2>/dev/null',
+    'echo "LIST_END"'
+  ].join("\n");
+}
+function decodeBlock(stdout, name) {
+  const re = new RegExp(`${name}_BEGIN\\r?\\n([\\s\\S]*?)\\r?\\n${name}_END`);
+  const block = re.exec(stdout);
+  if (!block) return void 0;
+  const body = block[1].replace(/[\r\n]/g, "");
+  if (!body.trim()) return void 0;
+  return Buffer.from(body, "base64").toString("utf-8");
+}
+function parsePeerConfigRead(stdout) {
+  const layers = [];
+  const json2 = decodeBlock(stdout, "B64_JSON");
+  const jsonc = decodeBlock(stdout, "B64_JSONC");
+  if (json2 !== void 0) layers.push(parseLayer("opencode.json", json2));
+  if (jsonc !== void 0) layers.push(parseLayer("opencode.jsonc", jsonc));
+  const { effective, errors } = mergeConfigLayers(layers);
+  const files = [];
+  const list = /LIST_BEGIN\r?\n([\s\S]*?)\r?\nLIST_END/.exec(stdout)?.[1] ?? "";
+  for (const line of list.split("\n")) {
+    const m = /^(\S+)\s+(.+)$/.exec(line.trim());
+    if (m) files.push({ hash: m[1], rel: m[2] });
+  }
+  files.sort((a, b) => a.rel.localeCompare(b.rel));
+  return {
+    layers,
+    effective,
+    layerErrors: errors,
+    // The `.jsonc` wins when it exists (source-verified load order), so that is
+    // where a merged document has to land to actually take effect.
+    targetBasename: jsonc !== void 0 ? "opencode.jsonc" : "opencode.json",
+    authPresent: /^AUTH=present$/m.test(stdout),
+    files
+  };
+}
+function diffConfig(local, peer) {
+  const diff = { add: [], change: [], same: [], peerOnly: [], unknown: [], auth: { local: local.authPresent, peer: peer.authPresent } };
+  const peerMap = new Map(peer.files.map((f) => [f.rel, f.hash]));
+  const localMap = new Map(local.files.map((f) => [f.rel, f.hash]));
+  for (const [rel, hash] of localMap) {
+    const remote = peerMap.get(rel);
+    if (remote === void 0) diff.add.push(rel);
+    else if (remote === "?" || hash === "?") diff.unknown.push(rel);
+    else if (remote !== hash) diff.change.push(rel);
+    else diff.same.push(rel);
+  }
+  for (const rel of peerMap.keys()) if (!localMap.has(rel)) diff.peerOnly.push(rel);
+  diff.add.sort();
+  diff.change.sort();
+  diff.same.sort();
+  diff.peerOnly.sort();
+  diff.unknown.sort();
+  return diff;
+}
+function findPeerOnlyKeys(localEffective, peerEffective) {
+  const out = [];
+  for (const { id, path } of MANAGED_COLLECTIONS) {
+    const at = (doc) => {
+      let node = doc;
+      for (const step of path) {
+        if (!node || typeof node !== "object" || Array.isArray(node)) return void 0;
+        node = node[step];
+      }
+      return node && typeof node === "object" && !Array.isArray(node) ? node : void 0;
+    };
+    const localMap = at(localEffective);
+    const peerMap = at(peerEffective);
+    if (!peerMap) continue;
+    for (const key of Object.keys(peerMap)) {
+      if (!localMap || !(key in localMap)) out.push({ collection: id, key });
+    }
+  }
+  const inManagedSubtree = (path) => MANAGED_COLLECTIONS.some((c) => c.path.length <= path.length && c.path.every((step, i) => path[i] === step));
+  const hasOutsideManaged = (node, path) => {
+    for (const [key, value] of Object.entries(node)) {
+      const here = [...path, key];
+      if (inManagedSubtree(here)) continue;
+      const child = value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+      if (!child || hasOutsideManaged(child, here)) return true;
+    }
+    return false;
+  };
+  const asRecord = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : void 0;
+  const walk = (peerNode, localNode, path) => {
+    for (const [key, value] of Object.entries(peerNode)) {
+      const here = [...path, key];
+      if (inManagedSubtree(here)) continue;
+      const localValue = asRecord(localNode)?.[key];
+      if (localValue === void 0) {
+        if (asRecord(value) && here.length < 2 && !hasOutsideManaged(asRecord(value), here)) continue;
+        out.push({ collection: path.join("."), key });
+        continue;
+      }
+      if (here.length < 2) {
+        const peerChild = asRecord(value);
+        const localChild = asRecord(localValue);
+        if (peerChild && localChild) walk(peerChild, localChild, here);
+      }
+    }
+  };
+  walk(peerEffective, localEffective, []);
+  return out.sort((a, b) => `${a.collection}:${a.key}`.localeCompare(`${b.collection}:${b.key}`));
+}
+function applyKeyDeletes(merged, deletes) {
+  const next = structuredClone(merged);
+  const removed = [];
+  for (const spec of deletes) {
+    const segments = String(spec).split(/[.:]/).filter((s) => s.length > 0);
+    if (segments.length === 0) continue;
+    const parent = segments.slice(0, -1).reduce((node, step) => {
+      const child = node?.[step];
+      return child && typeof child === "object" && !Array.isArray(child) ? child : void 0;
+    }, next);
+    const leaf = segments[segments.length - 1];
+    if (!parent || !(leaf in parent)) continue;
+    delete parent[leaf];
+    removed.push(spec);
+  }
+  return { merged: next, removed };
+}
+function findShadowedKeys(higher, merged) {
+  const out = /* @__PURE__ */ new Set();
+  const walk = (node, path) => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      const current = path.reduce((acc, key) => acc && typeof acc === "object" ? acc[key] : void 0, merged);
+      if (JSON.stringify(current) !== JSON.stringify(node)) out.add(path.slice(0, 2).join("."));
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) walk(value, [...path, key]);
+  };
+  for (const [key, value] of Object.entries(higher)) walk(value, [key]);
+  return [...out].sort();
+}
+function planConfigSync(local, peer, opts = {}) {
+  const diff = opts.diff ?? diffConfig(local, peer);
+  const notes = [];
+  const jsoncLayer = peer.layers.find((l) => l.basename === "opencode.jsonc");
+  const commentedTarget = !!jsoncLayer?.commentsWillBeLost;
+  const basename2 = commentedTarget && !opts.preferCommentedTarget ? "opencode.json" : peer.targetBasename;
+  const plan = {
+    basename: basename2,
+    files: [],
+    configChanged: false,
+    preservedPluginKey: false,
+    managedPlugins: [...opts.componentPlugins ?? []],
+    droppedManagedKeys: [],
+    secretsReplaced: [],
+    deletes: [...opts.deletes ?? []].filter((rel) => diff.peerOnly.includes(rel)),
+    keyDeletes: { requested: [...opts.keyDeletes ?? []], removed: [] },
+    keyDeleteCandidates: findPeerOnlyKeys(local.effective, peer.effective),
+    baseUrlRewrites: [],
+    shadowed: [],
+    notes
+  };
+  for (const err of local.layerErrors) notes.push(`\u672C\u5730 ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
+  for (const w of local.warnings) notes.push(w);
+  for (const err of peer.layerErrors) notes.push(`\u5BF9\u7AEF ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
+  const otherLayers = CONFIG_CANDIDATES.filter((name) => name !== plan.basename && peer.layers.some((l) => l.basename === name));
+  plan.files = [...diff.add, ...diff.change].filter((rel) => !CONFIG_CANDIDATES.includes(rel));
+  if (otherLayers.length > 0 && !commentedTarget) {
+    notes.push(`\u5BF9\u7AEF\u7684 ${otherLayers.join("/")} \u662F\u4F4E\u4F18\u5148\u7EA7\u5C42\uFF08\u88AB ${plan.basename} \u8986\u76D6\uFF09\uFF0C\u53EA\u53C2\u4E0E\u5408\u5E76\u3001\u4E0D\u5355\u72EC\u63A8`);
+  }
+  let merged;
+  if (Object.keys(local.effective).length > 0) {
+    merged = mergeSticky(peer.effective, local.effective);
+    for (const [provider, url] of Object.entries(opts.providerBaseUrl ?? {})) {
+      const plural = merged.providers?.[provider];
+      if (plural) {
+        if (!plural.settings || typeof plural.settings !== "object" || Array.isArray(plural.settings)) plural.settings = {};
+        const settings = plural.settings;
+        const from = typeof settings.baseURL === "string" ? settings.baseURL : void 0;
+        if (from !== url) {
+          settings.baseURL = url;
+          plan.baseUrlRewrites.push({ provider, from, to: url });
+        }
+      }
+      const entry = merged.provider?.[provider];
+      if (entry) {
+        if (!entry.options) entry.options = {};
+        const options = entry.options;
+        const from = typeof options.baseURL === "string" ? options.baseURL : void 0;
+        if (from !== url) {
+          options.baseURL = url;
+          plan.baseUrlRewrites.push({ provider, from, to: url });
+        }
+      }
+    }
+    const stripped = stripLiteralSecrets(merged);
+    merged = stripped.config;
+    plan.secretsReplaced = stripped.replaced;
+    if (plan.keyDeletes.requested.length > 0) {
+      const applied = applyKeyDeletes(merged, plan.keyDeletes.requested);
+      merged = applied.merged;
+      plan.keyDeletes.removed = applied.removed;
+      if (applied.removed.length > 0) notes.push(`\u6309\u4F60\u7684\u9009\u62E9\u5220\u9664\uFF1A${applied.removed.join("\u3001")}\uFF08\u65E7\u914D\u7F6E\u5728 .ocrc-bak \u91CC\uFF09`);
+      const missed = plan.keyDeletes.requested.filter((spec) => !applied.removed.includes(spec));
+      if (missed.length > 0) notes.push(`\u4EE5\u4E0B\u5220\u9664\u8BF7\u6C42\u6CA1\u6709\u5BF9\u5E94\u9879\uFF08\u5DF2\u5FFD\u7565\uFF09\uFF1A${missed.join("\u3001")}`);
+    }
+    plan.preservedPluginKey = "plugin" in peer.effective;
+    if (plan.preservedPluginKey) merged.plugin = peer.effective.plugin;
+    else delete merged.plugin;
+    const asEntries = (v) => {
+      if (!Array.isArray(v)) return [];
+      const out = [];
+      for (const x of v) {
+        if (typeof x === "string" && x.trim().length > 0) {
+          out.push(x);
+          continue;
+        }
+        if (pluginEntryPackage(x) !== null) out.push(x);
+      }
+      return out;
+    };
+    const names = opts.componentNames ?? [];
+    const specNames = opts.componentSpecNames ?? [];
+    const stripsComponent = (entry) => {
+      if (names.length === 0 && specNames.length === 0) return false;
+      const n = nameOf(pluginEntryPackage(entry) ?? "");
+      return n !== null && (names.includes(n) || specNames.includes(n));
+    };
+    const drops = opts.localPluginDrops === void 0 ? void 0 : new Set(opts.localPluginDrops.map(pluginEntryKey));
+    const barePathDropped = [];
+    const localPlugins = asEntries(local.effective.plugins).filter((entry) => {
+      if (drops !== void 0) {
+        if (drops.has(pluginEntryKey(entry))) return false;
+      } else {
+        const pkg = pluginEntryPackage(entry);
+        if (pkg !== null && isLocalPathSpec(pkg)) {
+          barePathDropped.push(pluginEntryRaw(entry));
+          return false;
+        }
+      }
+      return !stripsComponent(entry);
+    });
+    const plugins = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const entry of [...asEntries(peer.effective.plugins), ...localPlugins, ...opts.componentPlugins ?? []]) {
+      const key = pluginEntryKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      plugins.push(entry);
+    }
+    if (barePathDropped.length > 0) {
+      notes.push(`\u672C\u5730\u8DEF\u5F84\u63D2\u4EF6\u6761\u76EE\u4E0D\u4F1A\u540C\u6B65\u5230\u5BF9\u7AEF\uFF1A${barePathDropped.map((r) => `\`${r}\``).join("\u3001")}\uFF08\u5BF9\u7AEF\u6CA1\u6709\u63A7\u5236\u7AEF\u7684\u6587\u4EF6\u7CFB\u7EDF\u8DEF\u5F84\uFF1B\u79BB\u7EBF\u643A\u5E26\u7528 apply --with-components\uFF09`);
+    }
+    if (plugins.length > 0) merged.plugins = plugins;
+    else delete merged.plugins;
+    plan.managedPlugins = [...opts.componentPlugins ?? []];
+    if (plan.preservedPluginKey) notes.push("\u5BF9\u7AEF\u7684 v1 plugin \u952E\u7531\u5B83\u81EA\u5DF1\u7684 openchamber \u7BA1\u7406\uFF0C\u539F\u6837\u4FDD\u7559");
+    if (plan.managedPlugins.length > 0) notes.push(`\u7EC4\u4EF6\u63D2\u4EF6\u6761\u76EE\uFF1A${plan.managedPlugins.map((e) => typeof e === "string" ? e : `${e.package}\uFF08\u5E26 options\uFF09`).join("\u3001")}`);
+    plan.merged = merged;
+    plan.configChanged = hasChanges(peer.effective, merged);
+    if (plan.configChanged) plan.files.unshift(plan.basename);
+    if (commentedTarget) {
+      if (opts.preferCommentedTarget) {
+        plan.commentsWillBeLost = true;
+        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u91CC\u6709\u6CE8\u91CA\uFF0C\u6309\u4F60\u7684\u9009\u62E9\u5199\u56DE\uFF08\u6CE8\u91CA\u4F1A\u4E22\uFF09`);
+      } else {
+        plan.shadowed = findShadowedKeys(jsoncLayer?.parsed ?? {}, merged).filter((key) => key.split(".")[0] !== "plugin" && key.split(".")[0] !== "plugins");
+        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u6709\u6CE8\u91CA\uFF0C\u4E0D\u91CD\u5199\u5B83\uFF08\u6CE8\u91CA\u662F\u4F60\u7684\u6587\u6863\uFF09\uFF1B\u672C\u6B21\u5199 opencode.json`);
+        if (plan.shadowed.length > 0) {
+          notes.push(`\u4EE5\u4E0B\u952E\u4F1A\u88AB\u5BF9\u7AEF ${peer.targetBasename} \u7684\u73B0\u503C\u8986\u76D6\uFF0C\u540C\u6B65\u540E\u4E0D\u751F\u6548\uFF1A${plan.shadowed.join("\u3001")}\u2014\u2014\u66F4\u65B0\u6216\u5220\u6389\u90A3\u4E2A\u6587\u4EF6\u624D\u751F\u6548`);
+        }
+      }
+    }
+  } else {
+    notes.push("\u672C\u5730\u6CA1\u6709 opencode.json/jsonc \u2014\u2014 \u53EA\u540C\u6B65\u76EE\u5F55\u7C7B\u6761\u76EE");
+  }
+  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} \u4E2A\u6587\u4EF6\u5BF9\u7AEF\u7B97\u4E0D\u51FA\u54C8\u5E0C\uFF08\u7F3A sha256sum\uFF09\uFF1A\u6309"\u4E0D\u53EF\u5224\u5B9A"\u5904\u7406\uFF0C\u4E0D\u5F53\u4F5C\u76F8\u540C`);
+  if (diff.peerOnly.length > 0 && plan.deletes.length === 0) {
+    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u7684 ${diff.peerOnly.length} \u4E2A\u6587\u4EF6\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09`);
+  }
+  if (plan.keyDeleteCandidates.length > 0 && plan.keyDeletes.requested.length === 0) {
+    const list = plan.keyDeleteCandidates.map((c) => c.collection ? `${c.collection}:${c.key}` : c.key);
+    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u3001\u672C\u5730\u6CA1\u6709\u7684\u914D\u7F6E\u9879\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09\uFF1A${list.join("\u3001")}`);
+  }
+  return plan;
+}
+function isSafeConfigRel(rel) {
+  if (!rel || rel.length > 512) return false;
+  if (rel.includes("\0") || rel.includes("\\")) return false;
+  if (/^[a-zA-Z]:/.test(rel)) return false;
+  if (rel.startsWith("/")) return false;
+  const segs = rel.split("/");
+  return segs.every((s) => s.length > 0 && s !== "." && s !== "..");
+}
+function stageConfigFiles(opts) {
+  mkdirSync7(opts.destDir, { recursive: true });
+  const staged = [];
+  for (const rel of opts.files) {
+    if (!isSafeConfigRel(rel)) continue;
+    if (CONFIG_CANDIDATES.includes(rel)) continue;
+    const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`));
+    const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel;
+    const src = join9(mapped ? mapped.root : opts.sourceDir, sub);
+    if (!existsSync6(src)) continue;
+    const dest = join9(opts.destDir, rel);
+    mkdirSync7(dirname4(dest), { recursive: true });
+    copyFileSync2(src, dest);
+    staged.push(rel);
+  }
+  if (opts.mergedConfig) {
+    writeFileSync6(join9(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
+    staged.push(opts.mergedConfig.basename);
+  }
+  return staged;
+}
+function buildPeerPullScript(paths, opts = {}) {
+  const qq = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+  const list = paths.map(qq).join(" ");
+  return [
+    `D="${PEER_CONFIG_DIR}"`,
+    'cd "$D" 2>/dev/null || { echo "PULL_ERR cannot-enter-config-dir"; exit 3; }',
+    "missing=0",
+    `for p in ${list}; do [ -e "$p" ] || { echo "PULL_MISSING $p"; missing=1; }; done`,
+    '[ "$missing" = 0 ] || exit 4',
+    `echo "PULL_SIZE $(du -sb ${list} 2>/dev/null | awk '{s+=$1} END {print s+0}')"`,
+    ...opts.dryRun ? ["exit 0"] : [`tar czf - ${list}`]
+  ].join("\n");
+}
+function parsePullSize(buf) {
+  const nl = buf.indexOf(10);
+  if (nl < 0) throw new Error("\u62C9\u53D6\u8F93\u51FA\u91CC\u6CA1\u6709 PULL_SIZE \u884C");
+  const line = buf.subarray(0, nl).toString("utf-8").trim();
+  const m = /^PULL_SIZE (\d+)$/.exec(line);
+  if (!m) throw new Error(`\u62C9\u53D6\u8F93\u51FA\u5934\u4E0D\u662F PULL_SIZE\uFF1A${line.slice(0, 80)}`);
+  return { bytes: Number(m[1]), gzip: buf.subarray(nl + 1) };
+}
+function parsePullFailures(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const missing = lines.filter((l) => l.startsWith("PULL_MISSING ")).map((l) => l.slice("PULL_MISSING ".length));
+  const errs = lines.filter((l) => l.startsWith("PULL_ERR ")).map((l) => l.slice("PULL_ERR ".length));
+  const parts = [];
+  if (missing.length > 0) parts.push(`\u5BF9\u7AEF\u5DF2\u4E0D\u5B58\u5728\uFF1A${missing.join("\u3001")}`);
+  if (errs.length > 0) parts.push(errs.join("\uFF1B"));
+  return parts.join("\uFF1B") || text.split("\n").filter(Boolean).slice(-1)[0] || "\u62C9\u53D6\u5931\u8D25";
+}
+function extractConfigTar(buf, allowedRoots) {
+  const files = [];
+  const dirs = [];
+  const skipped = [];
+  const underRoots = (rel) => allowedRoots.length === 0 || allowedRoots.some((r) => rel === r || rel.startsWith(r.endsWith("/") ? r : `${r}/`));
+  let off = 0;
+  let longName = null;
+  while (off + 512 <= buf.length) {
+    const header = buf.subarray(off, off + 512);
+    if (isZeroBlock(header)) break;
+    if (!tarChecksumOk(header)) throw new Error(`tar \u5934\u6821\u9A8C\u5931\u8D25\uFF08\u504F\u79FB ${off}\uFF09\uFF1A\u6D41\u88AB\u622A\u65AD\u6216\u635F\u574F`);
+    const rawName = fieldString(header, 0, 100);
+    const size = fieldOctal(header, 124, 12);
+    if (size < 0) throw new Error("tar \u5C3A\u5BF8\u5B57\u6BB5\u975E\u6CD5\uFF1A\u6D41\u88AB\u622A\u65AD\u6216\u635F\u574F");
+    const type = String.fromCharCode(header[156] ?? 0);
+    const prefix = fieldString(header, 345, 155);
+    const magic = fieldString(header, 257, 6);
+    let name = magic.startsWith("ustar") && prefix ? `${prefix}/${rawName}` : rawName;
+    const dataStart = off + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > buf.length) throw new Error("tar \u6570\u636E\u6BB5\u622A\u65AD\uFF1A\u6D41\u4E0D\u5B8C\u6574");
+    const data = buf.subarray(dataStart, dataEnd);
+    off = dataStart + Math.ceil(size / 512) * 512;
+    if (type === "L") {
+      longName = data.toString("utf-8").replace(/\0+$/, "");
+      continue;
+    }
+    if (type === "K" || type === "x" || type === "g") continue;
+    if (longName !== null) {
+      name = longName;
+      longName = null;
+    }
+    const rel = name.replace(/^\.\//, "").replace(/\/+$/, "");
+    if (rel === "") continue;
+    if (type === "5") {
+      if (isSafeConfigRel(rel) && underRoots(rel)) dirs.push(rel);
+      else skipped.push({ name, type: "dir-out-of-scope" });
+      continue;
+    }
+    if (type === "0" || type === "\0") {
+      if (!isSafeConfigRel(rel)) {
+        skipped.push({ name, type: "unsafe-name" });
+        continue;
+      }
+      if (!underRoots(rel)) {
+        skipped.push({ name, type: "out-of-scope" });
+        continue;
+      }
+      files.push({ rel, content: Buffer.from(data) });
+      continue;
+    }
+    skipped.push({ name, type });
+  }
+  return { files, dirs, skipped };
+}
+function gunzipCapped(gzip) {
+  return gunzipSync(gzip, { maxOutputLength: MAX_PULL_BYTES });
+}
+function isZeroBlock(b) {
+  for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false;
+  return true;
+}
+function tarChecksumOk(h) {
+  const stored = fieldOctal(h, 148, 8);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
+  return sum === stored;
+}
+function fieldString(b, start, len) {
+  const slice = b.subarray(start, start + len);
+  const nul = slice.indexOf(0);
+  return slice.subarray(0, nul < 0 ? slice.length : nul).toString("utf-8");
+}
+function fieldOctal(b, start, len) {
+  const s = fieldString(b, start, len).trim();
+  if (!s) return 0;
+  const v = parseInt(s, 8);
+  return Number.isNaN(v) ? -1 : v;
+}
+function buildConfigApplyScript(deletes = []) {
+  const q2 = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+  const lines = [
+    "set -e",
+    `D="${PEER_CONFIG_DIR}"`,
+    'S="$D/.ocrc-sync.$$"',
+    'mkdir -p "$S"',
+    'tar -xzf - -C "$S"',
+    'cd "$S"',
+    "find . -type f | sed 's#^\\./##' | while IFS= read -r rel; do",
+    '  tgt="$D/$rel"',
+    '  mkdir -p "$(dirname "$tgt")"',
+    '  if [ -f "$tgt" ]; then',
+    '    cp -p "$tgt" "$tgt.ocrc-bak"',
+    '    echo "backup: $rel"',
+    "  else",
+    '    echo "new: $rel"',
+    "  fi",
+    '  mv "$S/$rel" "$tgt"',
+    "done",
+    'rm -rf "$S"'
+  ];
+  if (deletes.length > 0) {
+    lines.push(
+      `for rel in ${deletes.map(q2).join(" ")}; do`,
+      '  tgt="$D/$rel"',
+      '  if [ -f "$tgt" ]; then cp -p "$tgt" "$tgt.ocrc-bak"; rm -f "$tgt"; echo "deleted: $rel"; fi',
+      "done"
+    );
+  }
+  lines.push('echo "sync-config: applied"');
+  return lines.join("\n");
+}
+function buildAuthPushScript() {
+  return [
+    "set -e",
+    `A="${PEER_AUTH_PATH}"`,
+    'mkdir -p "$(dirname "$A")"',
+    'T="$A.ocrc-tmp.$$"',
+    'cat > "$T"',
+    'chmod 600 "$T"',
+    'if [ -f "$A" ]; then cp -p "$A" "$A.ocrc-bak"; fi',
+    'mv "$T" "$A"',
+    'echo "sync-auth: written 0600"'
+  ].join("\n");
+}
+function buildAuthSyncProbeScript(nodeVersion) {
+  const b64 = Buffer.from(PEER_CRED_FINGERPRINTER, "utf8").toString("base64");
+  return [
+    `A="${PEER_AUTH_PATH}"`,
+    `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
+    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
+    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
+    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
+    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
+    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
+    `echo 'ENGINE=running'`,
+    `curl -s -m 20 -u "opencode:$PW" "http://127.0.0.1:$PORT/api/credential" | "$N" -e "$(echo '${b64}' | base64 -d)" || echo 'CREDS parse-fail'`
+  ].join("\n");
+}
+function parseAuthSyncProbe(out) {
+  const view = { authFile: void 0, engine: "probe-fail", creds: [] };
+  for (const lineRaw of out.split("\n")) {
+    const line = lineRaw.trim();
+    if (!line) continue;
+    if (line === "AUTHFILE=MISSING") {
+      view.authFile = "missing";
+      continue;
+    }
+    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line);
+    if (af) {
+      view.authFile = { sha: af[1] };
+      continue;
+    }
+    if (/^\d{10}$/.test(line) && view.authFile && view.authFile !== "missing") {
+      ;
+      view.authFile.mtime = Number(line);
+      continue;
+    }
+    if (line.startsWith("ENGINE=")) {
+      const v = line.slice("ENGINE=".length);
+      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
+      continue;
+    }
+    if (line === "CREDS parse-fail") {
+      view.credsParseFail = true;
+      continue;
+    }
+    const m = /^CRED (\S+)(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line);
+    if (m) {
+      if (m[2]) view.creds.push({ id: m[1], fp: m[2], len: Number(m[3]), tail4: m[4] });
+      else view.creds.push({ id: m[1] });
+    }
+  }
+  return view;
+}
+function decideAuthSyncV2(o) {
+  if (o.probe.engine !== "running") {
+    const why = {
+      "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u6216\u540C\u6B65\u5373\u53EF\u6838\u5BF9\uFF09",
+      "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF1F\uFF09",
+      "runtime-missing": "\u5BF9\u7AEF\u7F3A\u6211\u4EEC\u7684 runtime node\uFF08\u5148\u88C5\u673A\uFF09",
+      "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A2\u6D4B\u5931\u8D25\uFF08ssh/\u8F93\u51FA\u5F02\u5E38\uFF09"
+    };
+    return { sync: "unknown", reason: why[o.probe.engine] };
+  }
+  if (o.probe.credsParseFail) return { sync: "unknown", reason: "\u5F15\u64CE /api/credential \u8F93\u51FA\u89E3\u6790\u5931\u8D25" };
+  const byId = new Map(o.probe.creds.map((c) => [c.id, c]));
+  const problems = [];
+  for (const want of o.local) {
+    const got = byId.get(want.id);
+    if (!got) problems.push(`${want.id}\uFF08\u5F15\u64CE\u91CC\u6CA1\u6709\uFF09`);
+    else if (!got.fp) problems.push(`${want.id}\uFF08\u5F15\u64CE\u5B58\u7684\u4E0D\u662F api key\uFF09`);
+    else if (got.fp !== want.fp) problems.push(`${want.id}\uFF08\u65E7 key\uFF0C\u5C3E\u53F7 ${got.tail4 ?? "?"}\uFF09`);
+  }
+  if (problems.length) return { sync: "drift", reason: `\u5F15\u64CE\u51ED\u636E\u4E0E\u63A7\u5236\u7AEF\u4E0D\u4E00\u81F4\uFF1A${problems.join("\u3001")}` };
+  const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length;
+  return { sync: "match", reason: extra ? `\u5F15\u64CE\u53E6\u6709 ${extra} \u4E2A\u5BF9\u7AEF\u81EA\u5EFA\u51ED\u636E\uFF08\u4E0D\u52A8\uFF09` : void 0 };
+}
+function buildEngineCredentialPushScript(nodeVersion) {
+  const b64 = Buffer.from(PEER_CRED_PUSHER, "utf8").toString("base64");
+  return [
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
+    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
+    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
+    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
+    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
+    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
+    `echo 'ENGINE=running'`,
+    `OC_PW="$PW" OC_PORT="$PORT" "$N" -e "$(echo '${b64}' | base64 -d)"`
+  ].join("\n");
+}
+function parseEngineCredentialPush(out) {
+  const r = { engine: "running", updated: [], failed: [] };
+  for (const lineRaw of out.split("\n")) {
+    const line = lineRaw.trim();
+    if (line.startsWith("ENGINE=")) {
+      const v = line.slice("ENGINE=".length);
+      r.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
+      continue;
+    }
+    if (line === "PUSH parse-fail") {
+      r.failed.push({ id: "(payload)", reason: "\u63A8\u9001\u8F7D\u8377\u89E3\u6790\u5931\u8D25" });
+      continue;
+    }
+    if (line.startsWith("PUSH list-HTTP-")) {
+      r.failed.push({ id: "(list)", reason: `\u5F15\u64CE\u51ED\u636E\u5217\u8868 HTTP ${line.slice("PUSH list-HTTP-".length)}` });
+      continue;
+    }
+    if (line.startsWith("OK ")) r.updated.push(line.slice(3).trim());
+    else if (line.startsWith("ERR ")) {
+      const rest = line.slice(4).trim();
+      const sp = rest.indexOf(" ");
+      r.failed.push(sp === -1 ? { id: rest, reason: "\u672A\u77E5" } : { id: rest.slice(0, sp), reason: rest.slice(sp + 1) });
+    }
+  }
+  return r;
+}
+function enginePushEntries(authJson) {
+  const j = JSON.parse(authJson);
+  const providers = [];
+  const skippedOauth = [];
+  for (const [id, v] of Object.entries(j)) {
+    if (!v || typeof v !== "object") continue;
+    const key = v.key ?? v.api_key ?? v.apiKey;
+    if (typeof key === "string" && key && (v.type ?? "api") === "api") providers.push({ id, key });
+    else skippedOauth.push(id);
+  }
+  return { providers, skippedOauth };
+}
+function discardStaging(dir) {
+  rmSync4(dir, { recursive: true, force: true });
+}
+function listStaged(dir) {
+  const out = [];
+  const walk = (base) => {
+    for (const name of readdirSync2(base)) {
+      const abs = join9(base, name);
+      const st = statSync4(abs);
+      if (st.isDirectory()) walk(abs);
+      else if (st.isFile()) out.push(toPosix(relative(dir, abs)));
+    }
+  };
+  if (existsSync6(dir)) walk(dir);
+  return out.sort();
+}
+var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, PEER_CRED_FINGERPRINTER, PEER_CRED_PUSHER;
+var init_instance_config = __esm({
+  "../../src/core/instance-config.ts"() {
+    "use strict";
+    init_jsonc();
+    init_config_merge();
+    init_components();
+    PEER_CONFIG_DIR = "$HOME/.config/opencode";
+    PEER_AUTH_PATH = "$HOME/.local/share/opencode/auth.json";
+    INSTANCE_SYNC_ENTRIES = [
+      { entry: "opencode.json" },
+      { entry: "opencode.jsonc" },
+      { entry: "AGENTS.md" },
+      { entry: "CLAUDE.md" },
+      { entry: "command" },
+      // 技能本体在控制端是 ~/.agents/skills 的实体目录（方案 A：清单明写来源，配置目录零链接、
+      // 零影子副本）。localSource 只作用于本机读取；对端仍是相对名 `skills/`，目标路径不变。
+      { entry: "skills", localSource: "~/.agents/skills" }
+    ];
+    CONFIG_CANDIDATES = ["opencode.json", "opencode.jsonc"];
+    MANAGED_COLLECTIONS = [
+      { id: "provider", path: ["provider"] },
+      // opencode v2 的复数形状（custom provider 写这里：providers.<id>.settings.baseURL）。
+      // legacy 单数仍在列表里：老配置/老 CLI 还在用它，两边都要纳入"peer-only 报告"。
+      { id: "providers", path: ["providers"] },
+      { id: "mcp.servers", path: ["mcp", "servers"] }
+    ];
+    MAX_PULL_BYTES = 512 * 1024 * 1024;
+    PEER_CRED_FINGERPRINTER = `
+let raw = ''
+process.stdin.on('data', (d) => { raw += d })
+process.stdin.on('end', () => {
+  const crypto = require('node:crypto')
+  try {
+    const j = JSON.parse(raw)
+    const rows = Array.isArray(j) ? j : (j.data ?? [])
+    for (const c of rows) {
+      const key = c.value && typeof c.value === 'object' ? (c.value.key ?? c.value.access) : undefined
+      const id = c.integrationID ?? c.integration_id ?? '?'
+      if (typeof key === 'string' && key) {
+        console.log('CRED ' + id + ' ' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 12) + ' ' + key.length + ' ' + key.slice(-4))
+      } else {
+        console.log('CRED ' + id + ' no-key(' + (c.value && c.value.type ? c.value.type : '?') + ')')
+      }
+    }
+  } catch { console.log('CREDS parse-fail') }
+})
+`;
+    PEER_CRED_PUSHER = `
+let raw = ''
+process.stdin.on('data', (d) => { raw += d })
+process.stdin.on('end', async () => {
+  let providers
+  try { providers = JSON.parse(raw).providers } catch { console.log('PUSH parse-fail'); return }
+  const auth = 'Basic ' + Buffer.from('opencode:' + process.env.OC_PW).toString('base64')
+  const base = 'http://127.0.0.1:' + process.env.OC_PORT
+  const listRes = await fetch(base + '/api/credential', { headers: { authorization: auth } })
+  if (!listRes.ok) { console.log('PUSH list-HTTP-' + listRes.status); return }
+  const list = await listRes.json()
+  const old = new Map()
+  for (const c of (Array.isArray(list) ? list : (list.data ?? []))) {
+    const k = c.integrationID ?? c.integration_id
+    if (!k) continue
+    if (!old.has(k)) old.set(k, [])
+    old.get(k).push(c.id)
+  }
+  for (const p of providers) {
+    try {
+      const body = JSON.stringify({ integrationID: p.id, label: 'ocrc sync', value: { type: 'key', key: p.key }, activate: true })
+      let made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
+      if (made.status === 409) {
+        for (const oid of (old.get(p.id) ?? [])) await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => {})
+        made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
+      }
+      if (!made.ok) { console.log('ERR ' + p.id + ' HTTP ' + made.status); continue }
+      const created = await made.json().catch(() => ({}))
+      const newId = (created && created.data && created.data.id) || (created && created.id)
+      for (const oid of (old.get(p.id) ?? [])) {
+        if (oid === newId) continue
+        const del = await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => null)
+        if (!del || !del.ok) console.log('WARN ' + p.id + ' \u65E7\u884C\u6E05\u7406\u5931\u8D25')
+      }
+      console.log('OK ' + p.id)
+    } catch (e) { console.log('ERR ' + p.id + ' ' + String((e && e.message) || e).slice(0, 80)) }
+  }
+})
+`;
+  }
+});
+
+// src/service/main.ts
+import http2 from "node:http";
+
+// ../../src/remote-instance/index.ts
+init_remote_instance();
+
+// ../../src/core/remote-instances.ts
+init_logger();
+import { existsSync, mkdirSync as mkdirSync2, readFileSync, renameSync as renameSync2, writeFileSync } from "node:fs";
+import { dirname, join as join3 } from "node:path";
+
+// ../../src/utils/secret.ts
+import { randomBytes } from "node:crypto";
+function generateSecret() {
+  return randomBytes(18).toString("base64url");
+}
+
+// ../../src/utils/ignore-patterns.ts
+var DEFAULT_IGNORE_PATHS = ["**/__pycache__/"];
+function sanitizeIgnorePaths(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const posix = item.trim().replace(/\\/g, "/");
+    if (!posix || posix.startsWith("/")) continue;
+    let segments = posix.split("/").filter((s) => s.length > 0);
+    if (segments.some((s) => s === ".." || s === ".")) continue;
+    const hadTrailingStarstar = segments.length > 1 && segments[segments.length - 1] === "**";
+    if (hadTrailingStarstar) segments = segments.slice(0, -1);
+    if (segments.filter((s) => s === "**").length > 1) continue;
+    const isDir = posix.endsWith("/") || hadTrailingStarstar;
+    const pattern = segments.join("/") + (isDir ? "/" : "");
+    if (pattern && pattern !== "/" && pattern !== "**" && !out.includes(pattern)) out.push(pattern);
+  }
+  return out;
+}
+function compileIgnoreMatcher(patterns) {
+  const regexes = patterns.map(compileOne).filter((r) => r !== null);
+  if (regexes.length === 0) return () => false;
+  return (rel) => regexes.some((re) => re.test(rel));
+}
+function compileOne(pattern) {
+  const dir = pattern.endsWith("/");
+  const segments = pattern.split("/").filter((s) => s.length > 0);
+  if (segments.length === 0) return null;
+  let anyDepth = !pattern.replace(/\/$/, "").includes("/");
+  if (segments[0] === "**") {
+    anyDepth = true;
+    segments.shift();
+    if (segments.length === 0) return null;
+  }
+  const body = segments.map(escapeSegment).join("/");
+  if (dir) {
+    return new RegExp(anyDepth ? `(?:^|/)${body}/` : `^${body}/`);
+  }
+  return new RegExp(anyDepth ? `^(?:[^/]+/)*${body}$` : `^${body}$`);
+}
+function escapeSegment(segment) {
+  return segment.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, "[^/]*");
+}
+
+// ../../src/core/remote-instances.ts
+init_remote_instance();
+var log = createLogger("remote-instances");
+function remoteInstancesPath(home) {
+  return join3(home, "remote-instances.json");
+}
+function createRemoteInstancesStore(path, opts = {}) {
+  let instances = [];
+  function load() {
+    if (!existsSync(path)) return;
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf-8"));
+      if (!Array.isArray(raw.instances)) return;
+      instances = raw.instances.filter((i) => i && typeof i.id === "string" && typeof i.host === "string" && i.host);
+    } catch (err) {
+      log.warn(`failed to load ${path}: ${err.message}`);
+    }
+  }
+  let writeQueued;
+  let pending;
+  function writeNow() {
+    if (!pending) return;
+    const snapshot = pending;
+    pending = void 0;
+    try {
+      mkdirSync2(dirname(path), { recursive: true });
+      const tmp = `${path}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ instances: snapshot }, null, 2), { mode: 384 });
+      renameSync2(tmp, path);
+    } catch (err) {
+      log.warn(`persist failed: ${err.message}`);
+    }
+  }
+  function persist() {
+    pending = instances.map((i) => ({ ...i }));
+    if (writeQueued) clearTimeout(writeQueued);
+    writeQueued = setTimeout(() => {
+      writeQueued = void 0;
+      writeNow();
+    }, 100);
+    writeQueued.unref?.();
+    if (opts.flushOnExit !== false && !exitHooked) {
+      exitHooked = true;
+      process.on("exit", writeNow);
+    }
+  }
+  let exitHooked = false;
+  function normalize(i) {
+    const sshAuth = i.sshAuth === "password" ? "password" : void 0;
+    const sshPassword = sshAuth === "password" && i.sshPassword ? String(i.sshPassword) : void 0;
+    return {
+      ...i,
+      name: i.name?.trim() || void 0,
+      user: i.user?.trim() || void 0,
+      sshAuth,
+      sshPassword,
+      port: i.port > 0 ? i.port : 22,
+      instancePort: i.instancePort > 0 ? i.instancePort : DEFAULT_INSTANCE_PORT,
+      localPort: i.localPort > 0 ? i.localPort : DEFAULT_LOCAL_PORT,
+      appVersion: i.appVersion?.trim() || DEFAULT_APP_VERSION,
+      enabled: i.enabled ?? true,
+      provision: i.provision === "reuse" ? "reuse" : void 0,
+      // 出口策略是闭集：认不出来的值等于没设（= auto，由探测决定），
+      // 不能让一个拼错的值悄悄变成"总是经控制端"。
+      egress: i.egress === "relay" || i.egress === "direct" ? i.egress : void 0,
+      // 绑定面同款闭集纪律：认不出 = 未设 = loopback。lan 是显式 opt-in
+      // （对端局域网暴露），绝不能让一个拼错的值悄悄开过去。
+      bind: i.bind === "lan" ? "lan" : void 0,
+      // C2b: per-peer provider URL rewrites — only non-empty strings survive, so
+      // a half-filled form cannot write `baseURL: undefined` into the peer.
+      providerBaseUrl: (() => {
+        const src = i.providerBaseUrl;
+        if (!src || typeof src !== "object") return void 0;
+        const out = {};
+        for (const [provider, url] of Object.entries(src)) {
+          const key = provider.trim();
+          const value = typeof url === "string" ? url.trim() : "";
+          if (key && value) out[key] = value;
+        }
+        return Object.keys(out).length > 0 ? out : void 0;
+      })(),
+      reconnect: i.reconnect ?? RECONNECT_DEFAULTS.reconnect,
+      restoreOnStart: i.restoreOnStart ?? RECONNECT_DEFAULTS.restoreOnStart,
+      replayQueued: i.replayQueued ?? RECONNECT_DEFAULTS.replayQueued,
+      // undefined → 默认种子；[] 是用户显式清空，必须原样保留。
+      ignorePaths: sanitizeIgnorePaths(i.ignorePaths ?? DEFAULT_IGNORE_PATHS),
+      proxy: {
+        enabled: i.proxy?.enabled ?? PROXY_DEFAULTS.enabled,
+        localPort: i.proxy?.localPort && i.proxy.localPort > 0 ? i.proxy.localPort : PROXY_DEFAULTS.localPort,
+        remotePort: i.proxy?.remotePort && i.proxy.remotePort > 0 ? i.proxy.remotePort : PROXY_DEFAULTS.remotePort,
+        allow: Array.isArray(i.proxy?.allow) ? [...new Set(i.proxy.allow.map((a) => String(a).trim().toLowerCase()).filter(Boolean))] : []
+      }
+    };
+  }
+  load();
+  return {
+    list: () => instances.map((i) => ({ ...i })),
+    reload() {
+      if (!pending) load();
+    },
+    flush() {
+      if (writeQueued) {
+        clearTimeout(writeQueued);
+        writeQueued = void 0;
+      }
+      writeNow();
+    },
+    get: (id) => {
+      const i = instances.find((x) => x.id === id);
+      return i ? { ...i } : void 0;
+    },
+    upsert(instance) {
+      const id = instance.id?.trim() || instanceIdFor(instance);
+      const existing = instances.find((x) => x.id === id);
+      if (existing) {
+        Object.assign(existing, instance, { id });
+        Object.assign(existing, normalize(existing));
+        existing.uiPassword ??= generateSecret();
+        persist();
+        return { ...existing };
+      }
+      const fresh = normalize({
+        id,
+        host: instance.host,
+        port: instance.port ?? 22,
+        user: instance.user,
+        sshAuth: instance.sshAuth,
+        sshPassword: instance.sshPassword,
+        name: instance.name,
+        instancePort: instance.instancePort ?? DEFAULT_INSTANCE_PORT,
+        localPort: instance.localPort ?? DEFAULT_LOCAL_PORT,
+        uiPassword: instance.uiPassword || generateSecret(),
+        enginePath: instance.enginePath,
+        engineVersion: instance.engineVersion,
+        appVersion: instance.appVersion ?? DEFAULT_APP_VERSION,
+        enabled: instance.enabled ?? true,
+        provision: instance.provision,
+        egress: instance.egress,
+        bind: instance.bind,
+        providerBaseUrl: instance.providerBaseUrl,
+        reconnect: instance.reconnect,
+        restoreOnStart: instance.restoreOnStart,
+        replayQueued: instance.replayQueued,
+        proxy: instance.proxy
+      });
+      instances.push(fresh);
+      persist();
+      return { ...fresh };
+    },
+    update(id, patch) {
+      const i = instances.find((x) => x.id === id);
+      if (!i) return void 0;
+      Object.assign(i, patch);
+      Object.assign(i, normalize(i));
+      persist();
+      return { ...i };
+    },
+    remove(id) {
+      const idx = instances.findIndex((x) => x.id === id);
+      if (idx === -1) return false;
+      instances.splice(idx, 1);
+      persist();
+      return true;
+    }
+  };
+}
+
+// ../../src/core/remote-instance-bridge.ts
+init_paths();
+init_logger();
+import { spawn as spawn3 } from "node:child_process";
+import { createHash as createHash5 } from "node:crypto";
+import net2 from "node:net";
+import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync9, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { dirname as dirname5, join as join11 } from "node:path";
+
+// ../../src/core/remote-common.ts
+function parseGlibcVersion(firstLine) {
+  const m = firstLine?.match(/(\d+\.\d+)/);
+  return m?.[1];
+}
+function nextRetryDelay(attempt) {
+  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
+}
+
+// ../../src/core/remote-instance-proxy.ts
+init_logger();
+import http from "node:http";
+import net from "node:net";
+var log2 = createLogger("remote-instance-proxy");
+function parseConnectTarget(line) {
+  const m = /^CONNECT\s+(\[[0-9a-fA-F:.]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec((line ?? "").trim());
+  if (!m) return void 0;
+  const port = Number(m[2]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return void 0;
+  return { host: m[1].replace(/^\[|\]$/g, ""), port };
+}
+function parseAbsoluteUrlTarget(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:") return void 0;
+    return { host: u.hostname, port: Number(u.port || 80) };
+  } catch {
+    return void 0;
+  }
+}
+function isLocalTarget(host) {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h === "::1" || h === "0.0.0.0") return true;
+  if (/^127\./.test(h)) return true;
+  return false;
+}
+function isTargetAllowed(host, allow) {
+  const entries = (allow ?? []).map((raw) => raw.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean);
+  if (entries.length === 0) return true;
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return entries.some((entry) => h === entry || h.endsWith(`.${entry}`));
+}
+function createInstanceProxy(opts = {}) {
+  const host = opts.host ?? "127.0.0.1";
+  const connects = [];
+  const say = (line) => {
+    log2.info(line);
+    opts.onLog?.(line);
+  };
+  const server2 = http.createServer((req, res) => {
+    const target = parseAbsoluteUrlTarget(req.url ?? "");
+    if (!target) {
+      res.writeHead(400, { "content-type": "text/plain" }).end("absolute-form http:// URL required\n");
+      return;
+    }
+    if (!isTargetAllowed(target.host, opts.allow)) {
+      say(`refused target ${target.host}\uFF08\u4E0D\u5728\u767D\u540D\u5355\uFF1A${(opts.allow ?? []).join(", ") || "\uFF08\u7A7A\uFF09"}\uFF09`);
+      res.writeHead(403, { "content-type": "text/plain" }).end("target not in relay allowlist\n");
+      return;
+    }
+    if (!opts.allowLocal && isLocalTarget(target.host)) {
+      say(`refused local target ${target.host}:${target.port}\uFF08\u4EE3\u7406\u662F\u7ED9\u5BF9\u7AEF\u51FA\u7F51\u7528\u7684\uFF0C\u4E0D\u662F\u901A\u5F80\u63A7\u5236\u7AEF\u7684\u95E8\uFF09`);
+      res.writeHead(403, { "content-type": "text/plain" }).end("local targets refused\n");
+      return;
+    }
+    connects.push(target);
+    opts.onConnect?.(target);
+    say(`GET ${target.host}:${target.port}${new URL(req.url).pathname}`);
+    const upstream = http.request(
+      { host: target.host, port: target.port, method: req.method, path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers },
+      (up) => {
+        res.writeHead(up.statusCode ?? 502, up.headers);
+        up.pipe(res);
+      }
+    );
+    upstream.on("error", (err) => {
+      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
+      res.end(`upstream error: ${err.message}
+`);
+    });
+    req.pipe(upstream);
+  });
+  server2.on("connect", (req, clientSocket, head) => {
+    const target = parseConnectTarget(req.url ? `CONNECT ${req.url} HTTP/1.1` : "");
+    if (!target) {
+      clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      return;
+    }
+    if (!isTargetAllowed(target.host, opts.allow)) {
+      say(`refused target ${target.host}\uFF08\u4E0D\u5728\u767D\u540D\u5355\uFF1A${(opts.allow ?? []).join(", ") || "\uFF08\u7A7A\uFF09"}\uFF09`);
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    if (!opts.allowLocal && isLocalTarget(target.host)) {
+      say(`refused local target ${target.host}:${target.port}`);
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    connects.push(target);
+    opts.onConnect?.(target);
+    say(`CONNECT ${target.host}:${target.port}`);
+    const upstream = net.connect(target.port, target.host, () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    const drop = (err) => {
+      say(`upstream ${target.host}:${target.port} failed: ${err.message}`);
+      clientSocket.destroy();
+      upstream.destroy();
+    };
+    upstream.on("error", drop);
+    clientSocket.on("error", () => upstream.destroy());
+    clientSocket.on("end", () => upstream.end());
+  });
+  return new Promise((resolve2, reject) => {
+    server2.on("error", reject);
+    server2.listen(opts.port ?? 0, host, () => {
+      const addr = server2.address();
+      if (!addr || typeof addr === "string") {
+        server2.close();
+        reject(new Error("proxy: no port"));
+        return;
+      }
+      say(`proxy listening on ${host}:${addr.port}`);
+      resolve2({
+        port: addr.port,
+        connects,
+        close: () => new Promise((done) => {
+          server2.close(() => done());
+          server2.closeAllConnections?.();
+        })
+      });
+    });
+  });
+}
+
+// ../../src/core/remote-instance-bridge.ts
+init_remote_instance();
+init_remote_instance_push();
 
 // ../../src/core/app-pack-registry.ts
+init_remote_instance_push();
 import { existsSync as existsSync4 } from "node:fs";
 import { join as join7 } from "node:path";
 var PACK_TAG = /^ocrc-openchamber-pack-(\d+\.\d+\.\d+)$/;
@@ -2840,532 +3724,12 @@ async function packReleaseAvailable(version, opts = {}) {
 
 // ../../src/core/remote-instance-bridge.ts
 init_instance_config();
-
-// ../../src/core/components.ts
-import { execFileSync } from "node:child_process";
-import { createHash as createHash4 } from "node:crypto";
-import { cpSync, existsSync as existsSync6, mkdirSync as mkdirSync7, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync6 } from "node:fs";
-import { homedir as homedir3, tmpdir } from "node:os";
-import { basename, dirname as dirname4, join as join9 } from "node:path";
-import { fileURLToPath } from "node:url";
-var COMPONENT_SCHEMA = 1;
-function fail(source, message) {
-  throw new Error(`${source}: ${message}`);
-}
-function requireString(source, value, field) {
-  if (typeof value !== "string" || value.trim().length === 0) fail(source, `${field} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
-  return value;
-}
-function parseComponentManifest(raw, source = "provision.json") {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) fail(source, "\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
-  const doc = raw;
-  if (doc.schema !== COMPONENT_SCHEMA) fail(source, `schema \u5FC5\u987B\u662F ${COMPONENT_SCHEMA}\uFF08\u6536\u5230 ${String(doc.schema)}\uFF09`);
-  const manifest = {
-    schema: COMPONENT_SCHEMA,
-    name: requireString(source, doc.name, "name"),
-    version: requireString(source, doc.version, "version")
-  };
-  if (doc.license !== void 0) manifest.license = requireString(source, doc.license, "license");
-  if (doc.host !== void 0) {
-    if (typeof doc.host !== "object" || doc.host === null) fail(source, "host \u5FC5\u987B\u662F\u5BF9\u8C61");
-    const host = doc.host;
-    manifest.host = {
-      node: host.node === void 0 ? void 0 : requireString(source, host.node, "host.node"),
-      os: Array.isArray(host.os) ? host.os.map((v) => requireString(source, v, "host.os[]")) : void 0,
-      arch: Array.isArray(host.arch) ? host.arch.map((v) => requireString(source, v, "host.arch[]")) : void 0
-    };
-  }
-  if (doc.enginePlugin !== void 0) {
-    if (typeof doc.enginePlugin !== "object" || doc.enginePlugin === null) fail(source, "enginePlugin \u5FC5\u987B\u662F\u5BF9\u8C61");
-    const plugin = doc.enginePlugin;
-    const kind = plugin.kind;
-    if (kind !== "package" && kind !== "directory") fail(source, "enginePlugin.kind \u53EA\u8BA4 package | directory");
-    manifest.enginePlugin = {
-      spec: requireString(source, plugin.spec, "enginePlugin.spec"),
-      kind,
-      entry: plugin.entry === void 0 ? void 0 : requireString(source, plugin.entry, "enginePlugin.entry"),
-      requiresPeer: Array.isArray(plugin.requiresPeer) ? plugin.requiresPeer.map((v) => requireString(source, v, "enginePlugin.requiresPeer[]")) : void 0
-    };
-  }
-  if (doc.artifacts !== void 0) {
-    if (!Array.isArray(doc.artifacts)) fail(source, "artifacts \u5FC5\u987B\u662F\u6570\u7EC4");
-    manifest.artifacts = doc.artifacts.map((entry, i) => {
-      if (typeof entry !== "object" || entry === null) fail(source, `artifacts[${i}] \u5FC5\u987B\u662F\u5BF9\u8C61`);
-      const a = entry;
-      const sha256 = requireString(source, a.sha256, `artifacts[${i}].sha256`).toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(sha256)) fail(source, `artifacts[${i}].sha256 \u5FC5\u987B\u662F 64 \u4F4D\u5341\u516D\u8FDB\u5236`);
-      const dest = requireString(source, a.dest, `artifacts[${i}].dest`);
-      if (!dest.startsWith("~/") && !dest.startsWith("/")) fail(source, `artifacts[${i}].dest \u5FC5\u987B\u662F ~/ \u6216\u7EDD\u5BF9\u8DEF\u5F84`);
-      return {
-        id: requireString(source, a.id, `artifacts[${i}].id`),
-        version: requireString(source, a.version, `artifacts[${i}].version`),
-        url: requireString(source, a.url, `artifacts[${i}].url`),
-        sha256,
-        size: typeof a.size === "number" ? a.size : void 0,
-        dest,
-        mode: a.mode === void 0 ? void 0 : requireString(source, a.mode, `artifacts[${i}].mode`)
-      };
-    });
-  }
-  if (doc.extension !== void 0) {
-    if (typeof doc.extension !== "object" || doc.extension === null) fail(source, "extension \u5FC5\u987B\u662F\u5BF9\u8C61");
-    const e = doc.extension;
-    const zip = requireString(source, e.zip, "extension.zip");
-    if (!/^https:\/\//.test(zip) || !zip.endsWith(".zip")) fail(source, "extension.zip \u5FC5\u987B\u662F https .zip URL");
-    manifest.extension = {
-      apiVersion: typeof e.apiVersion === "number" ? e.apiVersion : fail(source, "extension.apiVersion \u5FC5\u987B\u662F\u6570\u5B57"),
-      id: requireString(source, e.id, "extension.id"),
-      zip,
-      tag: e.tag === void 0 ? void 0 : requireString(source, e.tag, "extension.tag"),
-      capabilities: Array.isArray(e.capabilities) ? e.capabilities.map((v) => requireString(source, v, "extension.capabilities[]")) : void 0,
-      filesystem: Array.isArray(e.filesystem) ? e.filesystem.map((v) => requireString(source, v, "extension.filesystem[]")) : void 0
-    };
-  }
-  if (doc.configSync !== void 0) {
-    if (!Array.isArray(doc.configSync)) fail(source, "configSync \u5FC5\u987B\u662F\u6570\u7EC4");
-    manifest.configSync = doc.configSync.map((v) => requireString(source, v, "configSync[]"));
-  }
-  if (doc.pluginOptions !== void 0) {
-    if (typeof doc.pluginOptions !== "object" || doc.pluginOptions === null || Array.isArray(doc.pluginOptions)) {
-      fail(source, "pluginOptions \u5FC5\u987B\u662F\u5BF9\u8C61");
-    }
-    manifest.pluginOptions = doc.pluginOptions;
-  }
-  if (doc.verify !== void 0) {
-    if (!Array.isArray(doc.verify)) fail(source, "verify \u5FC5\u987B\u662F\u6570\u7EC4");
-    manifest.verify = doc.verify.map((entry, i) => {
-      if (typeof entry !== "object" || entry === null) fail(source, `verify[${i}] \u5FC5\u987B\u662F\u5BF9\u8C61`);
-      const v = entry;
-      if (v.kind === "file") {
-        const when = v.when === "directory" ? "directory" : void 0;
-        return {
-          kind: "file",
-          path: requireString(source, v.path, `verify[${i}].path`),
-          mode: v.mode === void 0 ? void 0 : requireString(source, v.mode, `verify[${i}].mode`),
-          when
-        };
-      }
-      if (v.kind === "engine-plugin-loaded") {
-        return { kind: "engine-plugin-loaded", spec: requireString(source, v.spec, `verify[${i}].spec`) };
-      }
-      if (v.kind === "guest-installed") {
-        return { kind: "guest-installed", id: requireString(source, v.id, `verify[${i}].id`) };
-      }
-      return fail(source, `verify[${i}].kind \u8BA4\u4E0D\u51FA\uFF08${String(v.kind)}\uFF09`);
-    });
-  }
-  return manifest;
-}
-function tarBinary() {
-  return process.platform === "win32" ? join9(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
-}
-function reconcileVersion(manifest, packageJsonText) {
-  if (!packageJsonText) return manifest;
-  try {
-    const v = JSON.parse(packageJsonText).version;
-    if (typeof v === "string" && v.length > 0 && v !== manifest.version) return { ...manifest, version: v };
-  } catch {
-  }
-  return manifest;
-}
-function readManifestFromDir(dir) {
-  const file = join9(dir, "provision.json");
-  if (!existsSync6(file)) throw new Error(`${dir}: \u6CA1\u6709 provision.json\uFF08\u7EC4\u4EF6\u5FC5\u987B\u81EA\u5E26\u5B89\u88C5\u5951\u7EA6\uFF09`);
-  const manifest = parseComponentManifest(JSON.parse(readFileSync5(file, "utf8")), file);
-  const pkgFile = join9(dir, "package.json");
-  return reconcileVersion(manifest, existsSync6(pkgFile) ? readFileSync5(pkgFile, "utf8") : null);
-}
-function readManifestFromTarball(tarball) {
-  let text;
-  try {
-    text = execFileSync(tarBinary(), ["-xOf", tarball, "package/provision.json"], { encoding: "utf8" });
-  } catch {
-    throw new Error(`${tarball}: \u5305\u91CC\u6CA1\u6709 package/provision.json`);
-  }
-  const manifest = parseComponentManifest(JSON.parse(text), `${tarball}:package/provision.json`);
-  let pkgText = null;
-  try {
-    pkgText = execFileSync(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8" });
-  } catch {
-  }
-  return reconcileVersion(manifest, pkgText);
-}
-function componentCacheDir() {
-  const home = process.env.OCRC_HOME ?? join9(homedir3(), ".ocrc");
-  return join9(home, "component-cache");
-}
-function sha256File(file) {
-  return createHash4("sha256").update(readFileSync5(file)).digest("hex");
-}
-function packDirectory(dir) {
-  const staging = join9(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
-  const target = join9(staging, "package");
-  mkdirSync7(target, { recursive: true });
-  cpSync(dir, target, {
-    recursive: true,
-    filter: (src) => {
-      const name = basename(src);
-      return name !== "node_modules" && name !== ".git" && name !== ".zcode";
-    }
-  });
-  const out = `${staging}.tgz`;
-  execFileSync(tarBinary(), ["-czf", out, "-C", staging, "package"]);
-  rmSync4(staging, { recursive: true, force: true });
-  return out;
-}
-function packNpmSpec(spec) {
-  const dir = join9(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
-  mkdirSync7(dir, { recursive: true });
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  execFileSync(npm, ["pack", spec, "--silent", "--pack-destination", dir], {
-    stdio: ["ignore", "ignore", "pipe"],
-    // Node 24 on Windows refuses to spawn .cmd files without a shell.
-    shell: process.platform === "win32"
-  });
-  const tgz = readdirSync2(dir).find((f) => f.endsWith(".tgz"));
-  if (!tgz) throw new Error(`npm pack ${spec}: \u6CA1\u6709\u4EA7\u51FA tgz`);
-  return join9(dir, tgz);
-}
-async function prepareComponent(source) {
-  let tarball;
-  let temporary;
-  let directory;
-  let manifest;
-  if (existsSync6(source) && statSync4(source).isDirectory()) {
-    directory = source;
-    manifest = readManifestFromDir(source);
-    tarball = packDirectory(source);
-    temporary = tarball;
-  } else if (existsSync6(source)) {
-    manifest = readManifestFromTarball(source);
-    tarball = source;
-  } else {
-    const packed = packNpmSpec(source);
-    manifest = readManifestFromTarball(packed);
-    tarball = packed;
-    temporary = packed;
-  }
-  const cache2 = componentCacheDir();
-  mkdirSync7(cache2, { recursive: true });
-  const cached = join9(cache2, `${manifest.name}-${manifest.version}.tgz`);
-  if (!existsSync6(cached) || sha256File(cached) !== sha256File(tarball)) {
-    writeFileSync6(cached, readFileSync5(tarball), { mode: 420 });
-  }
-  if (temporary) rmSync4(temporary, { force: true });
-  return { manifest, tarball: cached, sha256: sha256File(cached), directory };
-}
-function sourcesFromPins(pins, env = {}) {
-  const out = [];
-  for (const [name, pin] of Object.entries(pins.components ?? {})) {
-    const envKey = `OCRC_${name.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_PIN`;
-    const override = env[envKey]?.trim();
-    if (override) {
-      out.push(override);
-      continue;
-    }
-    if (pin.tarball) out.push(pin.tarball);
-    else if (pin.spec) out.push(pin.spec);
-    else if (pin.version) out.push(`${name}@${pin.version}`);
-  }
-  return out;
-}
-function defaultComponentSources(env = process.env) {
-  const pinsFile = fileURLToPath(new URL("../../ops/components.json", import.meta.url));
-  if (!existsSync6(pinsFile)) return [];
-  let pins;
-  try {
-    pins = JSON.parse(readFileSync5(pinsFile, "utf8"));
-  } catch {
-    return [];
-  }
-  return sourcesFromPins(pins, env);
-}
-function componentRemoteDir(manifest) {
-  return `$HOME/.ocrc/components/${manifest.name}`;
-}
-function pluginEntryFor(manifest, remoteHome, kind = manifest.enginePlugin?.kind ?? "package") {
-  if (!manifest.enginePlugin) return void 0;
-  return kind === "directory" ? `${remoteHome}/.ocrc/components/${manifest.name}/package` : manifest.enginePlugin.spec;
-}
-function buildComponentUnpackScript(manifest, tarballName) {
-  const dir = componentRemoteDir(manifest);
-  return [
-    "set -e",
-    `D="${dir}"`,
-    `T="$D/${tarballName}"`,
-    '[ -f "$T" ] || { echo "component tarball missing" >&2; exit 1; }',
-    'rm -rf "$D.next" && mkdir -p "$D.next"',
-    'tar xzf "$T" -C "$D.next"',
-    '[ -f "$D.next/package/package.json" ] || { echo "component tree has no package.json" >&2; exit 1; }',
-    'rm -rf "$D.bak"',
-    'if [ -d "$D" ]; then mv "$D" "$D.bak"; fi',
-    'mv "$D.next" "$D"',
-    "echo component-unpacked"
-  ].join("\n");
-}
-function buildArtifactProbeCommand(dest) {
-  const f = dest.replace(/^~\//, "$HOME/");
-  return `f="${f}"; if [ -f "$f" ]; then sha256sum "$f" | cut -d" " -f1; else echo MISSING; fi`;
-}
-function buildArtifactPushScript(dest, sha256, mode = "0644") {
-  const f = dest.replace(/^~\//, "$HOME/");
-  return [
-    "set -e",
-    `D="${dirname4(f)}"`,
-    `F="${f}"`,
-    'mkdir -p "$D"',
-    'cat > "$F.part"',
-    `echo "${sha256}  $F.part" | sha256sum -c - >/dev/null`,
-    'if [ -f "$F" ]; then cp -p "$F" "$F.ocrc-bak" 2>/dev/null || true; fi',
-    'mv "$F.part" "$F"',
-    `chmod ${mode} "$F"`,
-    `echo "${sha256}  $F" | sha256sum -c - >/dev/null`,
-    "echo artifact-ok"
-  ].join("\n");
-}
-function buildExtensionInstallScript(o) {
-  const granted = o.capabilities.length > 0 ? o.capabilities.join(",") : "sessions";
-  return [
-    "set -e",
-    'PW="${OPENCHAMBER_UI_PASSWORD:-}"',
-    '[ -n "$PW" ] || { echo "no ui password in env" >&2; exit 1; }',
-    "C=$(mktemp)",
-    `trap 'rm -f "$C"' EXIT`,
-    `curl -fsS -c "$C" -X POST "http://127.0.0.1:${o.port}/auth/session" -H 'Content-Type: application/json' --data-binary "{\\"password\\":\\"$PW\\"}" >/dev/null`,
-    `curl -fsS -b "$C" -X POST "http://127.0.0.1:${o.port}/api/guests" -H 'Content-Type: application/json' --data-binary "{\\"path\\":\\"${o.zipPath}\\",\\"replace\\":true}" >/dev/null`,
-    `curl -fsS -b "$C" -X PUT "http://127.0.0.1:${o.port}/api/guests/${o.id}/capabilities" -H 'Content-Type: application/json' --data-binary '{"granted":[${granted.split(",").map((c) => `"${c}"`).join(",")}]}' >/dev/null`,
-    `curl -fsS -b "$C" "http://127.0.0.1:${o.port}/api/guests" | grep -q '"id":"${o.id}"'`,
-    "echo extension-installed"
-  ].join("\n");
-}
-async function remoteSha(target, dest) {
-  const r = await sshRun(target, buildArtifactProbeCommand(dest), { timeoutMs: 3e4 });
-  return (r.stdout.trim().split("\n").pop() ?? "").trim();
-}
-async function fetchArtifact(artifact) {
-  const cache2 = join9(componentCacheDir(), "artifacts");
-  mkdirSync7(cache2, { recursive: true });
-  const dest = join9(cache2, `${artifact.id}-${artifact.version}`);
-  if (existsSync6(dest) && sha256File(dest) === artifact.sha256) return dest;
-  const buf = /^https?:/.test(artifact.url) ? await (async () => {
-    const res = await proxyAwareFetch(artifact.url, 9e5);
-    if (!res.ok || !res.body) throw new Error(`\u4E0B\u8F7D ${artifact.id} \u5931\u8D25\uFF1AHTTP ${res.status}`);
-    return Buffer.from(await res.arrayBuffer());
-  })() : readFileSync5(artifact.url);
-  if (artifact.size !== void 0 && buf.length !== artifact.size) {
-    throw new Error(`${artifact.id} \u5927\u5C0F\u4E0D\u7B26\uFF1A\u671F\u671B ${artifact.size}\uFF0C\u6536\u5230 ${buf.length}`);
-  }
-  const actual = createHash4("sha256").update(buf).digest("hex");
-  if (actual !== artifact.sha256) throw new Error(`${artifact.id} sha256 \u4E0D\u7B26\uFF1A\u671F\u671B ${artifact.sha256}\uFF0C\u6536\u5230 ${actual}`);
-  writeFileSync6(dest, buf, { mode: 420 });
-  return dest;
-}
-async function installPreparedComponent(target, component, opts) {
-  const details = [];
-  const plugins = [];
-  const { manifest } = component;
-  const dir = componentRemoteDir(manifest);
-  const tarballName = `${manifest.name}-${manifest.version}.tgz`;
-  mkdirSync7(componentCacheDir(), { recursive: true });
-  const push = await pushFileOverSsh(target, component.tarball, [
-    "set -e",
-    `mkdir -p "${dir}"`,
-    `cat > "${dir}/${tarballName}.part"`,
-    `mv "${dir}/${tarballName}.part" "${dir}/${tarballName}"`,
-    "echo tarball-ok"
-  ].join("\n"), { timeoutMs: 3e5 });
-  if (push.code !== 0) return { ok: false, details: [`${manifest.name}: \u63A8\u9001\u5B89\u88C5\u5305\u5931\u8D25\uFF08${push.stderr.trim() || `exit ${push.code}`}\uFF09`], plugins, extensionInstalled: false };
-  const unpack = await sshRun(target, buildComponentUnpackScript(manifest, tarballName), { timeoutMs: 12e4 });
-  if (unpack.code !== 0) return { ok: false, details: [`${manifest.name}: \u89E3\u5305\u5931\u8D25\uFF08${unpack.stderr.trim() || `exit ${unpack.code}`}\uFF09`], plugins, extensionInstalled: false };
-  details.push(`${manifest.name} ${manifest.version} \u2192 ${dir}/package`);
-  if (manifest.enginePlugin) {
-    const spec = pluginEntryFor(manifest, opts.remoteHome, "directory");
-    if (spec) {
-      plugins.push(manifest.pluginOptions ? { package: spec, options: manifest.pluginOptions } : spec);
-      details.push(manifest.pluginOptions ? `\u63D2\u4EF6\u6761\u76EE\uFF08\u5E26 options\uFF09\uFF1A${spec}` : `\u63D2\u4EF6\u6761\u76EE\uFF1A${spec}`);
-    }
-  }
-  for (const artifact of manifest.artifacts ?? []) {
-    const local = await fetchArtifact(artifact);
-    const want = artifact.sha256;
-    const have = await remoteSha(target, artifact.dest);
-    if (have === want) {
-      details.push(`${artifact.id} ${artifact.version} \u5DF2\u5728\u4F4D\uFF08sha256 \u547D\u4E2D\uFF09`);
-      continue;
-    }
-    const pushed = await pushFileOverSsh(target, local, buildArtifactPushScript(artifact.dest, want, artifact.mode), { timeoutMs: 9e5 });
-    if (pushed.code !== 0) {
-      return { ok: false, details: [...details, `${artifact.id}: \u843D\u4F4D\u5931\u8D25\uFF08${pushed.stderr.trim() || `exit ${pushed.code}`}\uFF09`], plugins, extensionInstalled: false };
-    }
-    details.push(`${artifact.id} ${artifact.version} \u2192 ${artifact.dest}`);
-  }
-  let extensionInstalled = false;
-  if (manifest.extension) {
-    const ext = manifest.extension;
-    const zipPath = `${dir}/${ext.id}.zip`;
-    const envKey = `OCRC_EXTENSION_ZIP_${ext.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`;
-    const source = process.env[envKey] ?? ext.zip;
-    let buf;
-    if (/^https?:/.test(source)) {
-      const res = await proxyAwareFetch(source, 3e5);
-      if (res.ok && res.body) buf = Buffer.from(await res.arrayBuffer());
-      else details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u4E0B\u8F7D\u5931\u8D25 HTTP ${res.status}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
-    } else {
-      try {
-        buf = readFileSync5(source);
-      } catch {
-        details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u8BFB\u4E0D\u5230 ${source}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
-      }
-    }
-    if (buf) {
-      if (buf.subarray(0, 2).toString() !== "PK") {
-        details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u62FF\u5230\u7684\u4E0D\u662F zip\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
-      } else {
-        const zipLocal = join9(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
-        writeFileSync6(zipLocal, buf);
-        const p = await pushFileOverSsh(target, zipLocal, [
-          "set -e",
-          `cat > "${zipPath}.part"`,
-          `mv "${zipPath}.part" "${zipPath}"`,
-          "echo zip-ok"
-        ].join("\n"), { timeoutMs: 3e5 });
-        if (p.code !== 0) {
-          details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u63A8\u9001\u5931\u8D25\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
-        } else if (!opts.instanceRunning) {
-          details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u5305\u5DF2\u5C31\u4F4D\uFF08${zipPath}\uFF09\uFF0C\u5B9E\u4F8B\u672A\u8FD0\u884C\uFF0C\u542F\u52A8\u540E\u518D\u88C5`);
-        } else {
-          const cmd = buildExtensionInstallScript({
-            port: opts.instancePort,
-            zipPath,
-            id: ext.id,
-            capabilities: ext.capabilities ?? ["sessions"]
-          });
-          const install = await sshRunWithStdin(
-            target,
-            `export OPENCHAMBER_UI_PASSWORD=${JSON.stringify(opts.uiPassword ?? "")}
-${cmd}`,
-            "",
-            { timeoutMs: 12e4 }
-          );
-          if (install.code === 0 && /extension-installed/.test(install.stdout)) {
-            extensionInstalled = true;
-            details.push(`\u6269\u5C55 ${ext.id} \u5DF2\u5B89\u88C5\u5E76\u6388\u6743\uFF1A${(ext.capabilities ?? ["sessions"]).join("+")}`);
-          } else {
-            details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u5B89\u88C5\u672A\u5B8C\u6210\uFF08${(install.stderr || install.stdout).trim().split("\n").pop() || `exit ${install.code}`}\uFF1B\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
-          }
-        }
-      }
-    }
-  }
-  return { ok: true, details, plugins, extensionInstalled };
-}
-var entryKey = (v) => JSON.stringify(v);
-var entryPackage = (v) => {
-  if (typeof v === "string") return v;
-  if (v && typeof v === "object" && typeof v.package === "string") {
-    return v.package;
-  }
-  return null;
-};
-var entryOptions = (v) => {
-  if (v && typeof v === "object" && !Array.isArray(v)) {
-    const o = v.options;
-    if (o && typeof o === "object" && !Array.isArray(o)) return o;
-  }
-  return null;
-};
-var mergeOptionsDeep = (prev, next) => {
-  if (!prev || !next || typeof prev !== "object" || typeof next !== "object") return next;
-  if (Array.isArray(prev) || Array.isArray(next)) return next;
-  const out = { ...prev };
-  for (const [k, v] of Object.entries(next)) {
-    out[k] = mergeOptionsDeep(prev[k], v);
-  }
-  return out;
-};
-function mergePeerPluginEntries(current, additions, isStale) {
-  const pending = /* @__PURE__ */ new Map();
-  for (const a of additions) {
-    const pkg = entryPackage(a);
-    if (pkg !== null && !pending.has(pkg)) pending.set(pkg, a);
-  }
-  const consumed = /* @__PURE__ */ new Set();
-  const merged = [];
-  let changed = false;
-  for (const v of current) {
-    const pkg = entryPackage(v);
-    if (pkg !== null && isStale(pkg)) {
-      const repl = pkg !== null ? pending.get(pkg) : void 0;
-      if (repl !== void 0 && !consumed.has(pkg)) {
-        const prevOpts = entryOptions(v);
-        const nextOpts = entryOptions(repl);
-        const entry = prevOpts && nextOpts ? { ...repl, options: mergeOptionsDeep(prevOpts, nextOpts) } : repl;
-        if (entryKey(entry) !== entryKey(v)) changed = true;
-        merged.push(entry);
-        consumed.add(pkg);
-      } else {
-        changed = true;
-      }
-      continue;
-    }
-    merged.push(v);
-  }
-  for (const a of additions) {
-    const pkg = entryPackage(a);
-    if (pkg !== null && consumed.has(pkg)) continue;
-    if (merged.some((v) => entryKey(v) === entryKey(a))) continue;
-    merged.push(a);
-    changed = true;
-  }
-  return { merged, changed };
-}
-async function registerPeerPlugins(target, entries, opts) {
-  const log6 = opts.log ?? (() => {
-  });
-  const { parsePeerConfigRead: parsePeerConfigRead2 } = await Promise.resolve().then(() => (init_instance_config(), instance_config_exports));
-  const read = await sshRun(target, opts.readScript, { timeoutMs: 45e3 });
-  if (read.code !== 0) return { ok: false, detail: `\u8BFB\u53D6\u5BF9\u7AEF\u914D\u7F6E\u5931\u8D25\uFF1A${read.stderr.trim() || `exit ${read.code}`}` };
-  const peer = parsePeerConfigRead2(read.stdout);
-  const file = peer.targetBasename;
-  const layer = peer.layers.find((l) => l.basename === file);
-  const doc = layer ? JSON.parse(JSON.stringify(layer.parsed ?? {})) : { $schema: "https://opencode.ai/config.json" };
-  const names = opts.componentNames ?? [];
-  const stale = (pkg) => names.some((name) => pkg.includes(`@bd7pil/${name}`) || pkg.includes(`/.ocrc/components/${name}/`));
-  const current = Array.isArray(doc.plugins) ? doc.plugins : [];
-  const { merged, changed } = mergePeerPluginEntries(current, entries, stale);
-  if (!changed) {
-    return { ok: true, detail: `plugins \u5DF2\u662F\u5E76\u96C6\uFF08${merged.length} \u6761\uFF09` };
-  }
-  doc.plugins = merged;
-  const text = `${JSON.stringify(doc, null, 2)}
-`;
-  const path = `$HOME/.config/opencode/${file}`;
-  const written2 = await sshRunWithStdin(
-    target,
-    [
-      "set -e",
-      `F="${path}"`,
-      'mkdir -p "$(dirname "$F")"',
-      'cat > "$F.part"',
-      'if [ -f "$F" ]; then cp -p "$F" "$F.ocrc-bak"; fi',
-      'mv "$F.part" "$F"',
-      "echo config-ok"
-    ].join("\n"),
-    text,
-    { timeoutMs: 45e3 }
-  );
-  if (written2.code !== 0) return { ok: false, detail: `\u5199\u5165 ${file} \u5931\u8D25\uFF1A${written2.stderr.trim() || `exit ${written2.code}`}` };
-  log6(`\u5DF2\u767B\u8BB0 ${merged.length} \u4E2A\u63D2\u4EF6\uFF08${file}${file.endsWith(".jsonc") ? "\uFF0C\u6CE8\u91CA\u4F1A\u4E22\u5931\uFF0C\u65E7\u4EF6\u5728 .ocrc-bak" : ""}\uFF09`);
-  return {
-    ok: true,
-    detail: layer ? `plugins \u5DF2\u5E76\u96C6\u5199\u5165 ${file}` : `\u5DF2\u521B\u5EFA ${file} \u5E76\u767B\u8BB0 ${merged.length} \u4E2A\u63D2\u4EF6`
-  };
-}
-
-// ../../src/core/remote-instance-bridge.ts
+init_components();
 init_config_merge();
+init_ssh_askpass();
 
 // ../../src/core/forward-ownership.ts
+init_paths();
 import { existsSync as existsSync7, mkdirSync as mkdirSync8, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
 import { join as join10 } from "node:path";
 function forwardMarkerDir(home = ocrcHome()) {
@@ -3445,11 +3809,11 @@ function proxyConfig(instance) {
   };
 }
 function isListening(port) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const srv = net2.connect(port, "127.0.0.1");
     const done = (v) => {
       srv.destroy();
-      resolve(v);
+      resolve2(v);
     };
     srv.once("connect", () => done(true));
     srv.once("error", () => done(false));
@@ -3581,7 +3945,7 @@ function createRemoteInstanceManager(opts) {
     }, opts.home);
   }
   function pipeTarToSsh(instance, dir, script, timeoutMs = 12e4) {
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const tar = spawn3("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
       const remote = spawn3("ssh", buildSshExecArgs(instance, script), {
         stdio: ["pipe", "pipe", "pipe"],
@@ -3594,7 +3958,7 @@ function createRemoteInstanceManager(opts) {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        resolve(r);
+        resolve2(r);
       };
       const timer = setTimeout(() => {
         try {
@@ -3634,7 +3998,7 @@ tar: ${err.message}` });
     });
   }
   function sshCaptureBinary(instance, script, timeoutMs = 12e4) {
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const child = spawn3("ssh", buildSshExecArgs(instance, script), { stdio: ["ignore", "pipe", "pipe"], env: askpassEnv(instance) });
       const chunks = [];
       let stderr = "";
@@ -3644,7 +4008,7 @@ tar: ${err.message}` });
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        resolve(r);
+        resolve2(r);
       };
       const timer = setTimeout(() => {
         try {
@@ -3737,16 +4101,12 @@ ${err.message}` }));
     pushLog(instance.id, `$ instance stop :${instance.instancePort}`);
     return { ok: true, detail: r.stdout.trim().split("\n").pop() || "\u5DF2\u505C" };
   }
-  async function installComponents(instance, sources, onLog) {
+  async function installComponents(instance, resolution, onLog) {
     const log6 = (line) => {
       pushLog(instance.id, line);
       onLog?.(line);
     };
-    const prepared = [];
-    for (const source of sources) {
-      log6(`\u7EC4\u4EF6\uFF1A\u51C6\u5907 ${source}`);
-      prepared.push(await prepareComponent(source));
-    }
+    for (const note of resolution.notes) log6(note);
     const home = (await ssh(instance, 'printf %s "$HOME"', 2e4)).stdout.trim();
     if (!home) return { ok: false, details: ["\u8BFB\u4E0D\u5230\u5BF9\u7AEF\u7684 $HOME"], plugins: [] };
     const running = await remoteHealth(instance) === "200";
@@ -3754,30 +4114,35 @@ ${err.message}` }));
     const plugins = [];
     let ok = true;
     let extensionInstalled = false;
-    for (const component of prepared) {
+    for (const derived of resolution.components) {
+      const component = derived.prepared;
       log6(`\u7EC4\u4EF6\uFF1A\u5B89\u88C5 ${component.manifest.name} ${component.manifest.version}`);
       const result = await installPreparedComponent(instance, component, {
         log: log6,
         uiPassword: instance.uiPassword,
         instancePort: instance.instancePort,
         remoteHome: home,
-        instanceRunning: running
+        instanceRunning: running,
+        entryOptions: derived.options
       });
       details.push(...result.details);
       plugins.push(...result.plugins);
       extensionInstalled = extensionInstalled || result.extensionInstalled;
       if (!result.ok) ok = false;
     }
-    if (plugins.length > 0) {
-      const registered = await registerPeerPlugins(instance, plugins, {
+    const entries = [...plugins, ...resolution.syncEntries];
+    if (entries.length > 0) {
+      const identities = [...new Set(resolution.components.flatMap((c) => componentIdentity(c.prepared.manifest)))];
+      const registered = await registerPeerPlugins(instance, entries, {
         readScript: buildPeerConfigReadScript(),
         log: log6,
-        componentNames: prepared.map((c) => c.manifest.name)
+        identities
       });
       details.push(registered.detail);
       if (!registered.ok) ok = false;
     }
-    for (const component of prepared) {
+    for (const derived of resolution.components) {
+      const component = derived.prepared;
       for (const check of component.manifest.verify ?? []) {
         if (check.kind === "file") {
           if (check.when === "directory" && component.manifest.enginePlugin?.kind !== "directory") continue;
@@ -3811,26 +4176,62 @@ ${err.message}` }));
     return { ok, details, plugins };
   }
   async function installComponentsIfRequested(instance, applyOpts) {
-    const sources = [
-      ...applyOpts.components ?? [],
-      ...applyOpts.componentsFromPins ? defaultComponentSources() : []
-    ];
-    if (sources.length === 0) return void 0;
-    return installComponents(instance, sources, applyOpts.onLog);
+    const resolution = await resolveComponentSources({
+      components: applyOpts.components,
+      componentsFromConfig: applyOpts.componentsFromConfig,
+      configDir: opts.localConfigDir
+    });
+    if (resolution.components.length === 0 && resolution.syncEntries.length === 0 && resolution.notes.length === 0) {
+      return void 0;
+    }
+    return installComponents(instance, resolution, applyOpts.onLog);
   }
-  async function componentPluginsFor(instance, sources) {
-    if (!sources || sources.length === 0) return { plugins: [], names: [] };
-    const home = (await ssh(instance, 'printf %s "$HOME"', 2e4)).stdout.trim();
-    if (!home) throw new Error("\u8BFB\u4E0D\u5230\u5BF9\u7AEF\u7684 $HOME");
+  async function componentPluginsFor(instance, resolution) {
     const plugins = [];
     const names = [];
-    for (const source of sources) {
-      const prepared = await prepareComponent(source);
-      const entry = pluginEntryFor(prepared.manifest, home, "directory");
-      if (entry) plugins.push(prepared.manifest.pluginOptions ? { package: entry, options: prepared.manifest.pluginOptions } : entry);
-      names.push(prepared.manifest.name);
+    const specNames = [];
+    const notes = [...resolution.notes];
+    if (resolution.components.length === 0) return { plugins, names, specNames, notes };
+    const home = (await ssh(instance, 'printf %s "$HOME"', 2e4)).stdout.trim();
+    if (!home) throw new Error("\u8BFB\u4E0D\u5230\u5BF9\u7AEF\u7684 $HOME");
+    const entryFor = (derived2) => {
+      const entry = pluginEntryFor(derived2.prepared.manifest, home, "directory");
+      if (!entry) return void 0;
+      const finalOptions = derived2.prepared.manifest.pluginOptions && derived2.options ? mergeOptionsDeep(derived2.prepared.manifest.pluginOptions, derived2.options) : derived2.prepared.manifest.pluginOptions ?? derived2.options;
+      return finalOptions ? { package: entry, options: finalOptions } : entry;
+    };
+    for (const derived2 of resolution.components.filter((c) => c.explicit)) {
+      const entry = entryFor(derived2);
+      if (entry) plugins.push(entry);
+      names.push(derived2.prepared.manifest.name);
+      const spec = derived2.prepared.manifest.enginePlugin ? nameOf(derived2.prepared.manifest.enginePlugin.spec) : null;
+      if (spec) specNames.push(spec);
     }
-    return { plugins, names };
+    const derived = resolution.components.filter((c) => !c.explicit);
+    if (derived.length > 0) {
+      const list = [...new Set(derived.map((c) => c.prepared.manifest.name))];
+      const probe = await ssh(
+        instance,
+        `for n in ${list.map((n) => `'${n.replaceAll(`'`, `'\\''`)}'`).join(" ")}; do if [ -f "$HOME/.ocrc/components/$n/package/package.json" ]; then echo "$n"; fi; done`,
+        3e4
+      );
+      const present = new Set(probe.stdout.trim().split("\n").filter(Boolean));
+      for (const item of derived) {
+        const name = item.prepared.manifest.name;
+        if (present.has(name)) {
+          const entry = entryFor(item);
+          if (entry) plugins.push(entry);
+          names.push(name);
+          const spec = item.prepared.manifest.enginePlugin ? nameOf(item.prepared.manifest.enginePlugin.spec) : null;
+          if (spec) specNames.push(spec);
+        } else if (item.sourceKind === "npm") {
+          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u5BF9\u7AEF\uFF1A\u4FDD\u7559 npm \u4E32 \`${item.raw}\`\uFF0C\u7531\u5BF9\u7AEF\u5F15\u64CE\u81EA\u88C5\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
+        } else {
+          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u5BF9\u7AEF\uFF08\u5BF9\u7AEF\u6CA1\u6709 ~/.ocrc/components/${name}/package\uFF09\uFF1A\u672C\u6B21\u4E0D\u5199\u6761\u76EE\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
+        }
+      }
+    }
+    return { plugins, names, specNames, notes };
   }
   const proxies = /* @__PURE__ */ new Map();
   async function egressFor(instance) {
@@ -4094,13 +4495,13 @@ ${err.message}` }));
     }
   }
   async function freeLocalPort() {
-    return await new Promise((resolve, reject) => {
+    return await new Promise((resolve2, reject) => {
       const srv = net2.createServer();
       srv.once("error", reject);
       srv.listen(0, "127.0.0.1", () => {
         const addr = srv.address();
         const port = typeof addr === "object" && addr ? addr.port : 0;
-        srv.close(() => port > 0 ? resolve(port) : reject(new Error("no free loopback port")));
+        srv.close(() => port > 0 ? resolve2(port) : reject(new Error("no free loopback port")));
       });
     });
   }
@@ -4167,11 +4568,11 @@ ${err.message}` }));
     return (await probeThroughForward(instance)).ok;
   }
   async function lanReachable(address, port, timeoutMs = 4e3) {
-    return new Promise((resolve) => {
+    return new Promise((resolve2) => {
       const socket = net2.connect({ host: address, port, timeout: timeoutMs });
       const done = (ok) => {
         socket.destroy();
-        resolve(ok);
+        resolve2(ok);
       };
       socket.once("connect", () => done(true));
       socket.once("timeout", () => done(false));
@@ -4835,13 +5236,17 @@ ${err.message}` }));
       const ignore = applyInstanceIgnore(instance, local, peer);
       const peerError = read.code === 0 ? void 0 : cleanSshNoise(read.stderr || read.stdout).trim().split("\n").pop();
       const diff = diffConfig(local, peer);
-      const component = await componentPluginsFor(instance, diffOpts.components);
+      const resolution = diffOpts.componentResolution ?? await resolveComponentSources({ syncOnly: true, configDir: opts.localConfigDir });
+      const component = await componentPluginsFor(instance, resolution);
       const plan = planConfigSync(local, peer, {
         diff,
         providerBaseUrl: instance.providerBaseUrl,
         componentPlugins: component.plugins,
-        componentNames: component.names
+        componentNames: component.names,
+        componentSpecNames: component.specNames,
+        localPluginDrops: resolution.excludedLocal
       });
+      plan.notes.push(...component.notes);
       const notConfig = (rel) => rel !== "opencode.json" && rel !== "opencode.jsonc";
       return {
         localDir: local.dir,
@@ -4882,7 +5287,8 @@ ${err.message}` }));
       const peer = parsePeerConfigRead(read.stdout);
       applyInstanceIgnore(instance, local, peer);
       const diff = diffConfig(local, peer);
-      const component = await componentPluginsFor(instance, syncOpts.components);
+      const resolution = syncOpts.componentResolution ?? await resolveComponentSources({ syncOnly: true, configDir: opts.localConfigDir });
+      const component = await componentPluginsFor(instance, resolution);
       const plan = planConfigSync(local, peer, {
         diff,
         deletes: syncOpts.deletes,
@@ -4890,8 +5296,13 @@ ${err.message}` }));
         providerBaseUrl: instance.providerBaseUrl,
         preferCommentedTarget: syncOpts.preferCommentedTarget,
         componentPlugins: component.plugins,
-        componentNames: component.names
+        componentNames: component.names,
+        componentSpecNames: component.specNames,
+        localPluginDrops: resolution.excludedLocal
       });
+      plan.notes.push(...component.notes);
+      const notes = [...new Set(component.notes)];
+      const withNotes = (detail) => notes.length > 0 ? `${detail}\uFF1B${notes.join("\uFF1B")}` : detail;
       if (syncOpts.only !== void 0) {
         const only = syncOpts.only.filter(isSafeConfigRel);
         const covered = (rel) => only.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
@@ -4900,7 +5311,8 @@ ${err.message}` }));
       const nothing = plan.files.length === 0 && plan.deletes.length === 0;
       if (nothing) {
         pushLog(id, "sync-config: \u65E0\u5DEE\u5F02\uFF0C\u672A\u5199\u8FDC\u7A0B\u673A\u5668");
-        return { ok: true, detail: "\u65E0\u5DEE\u5F02\uFF1A\u8FDC\u7A0B\u673A\u5668\u5DF2\u7ECF\u548C\u672C\u5730\u4E00\u81F4\uFF08\u672A\u5199\u4EFB\u4F55\u6587\u4EF6\uFF09" };
+        for (const note of notes) pushLog(id, note);
+        return { ok: true, detail: withNotes("\u65E0\u5DEE\u5F02\uFF1A\u8FDC\u7A0B\u673A\u5668\u5DF2\u7ECF\u548C\u672C\u5730\u4E00\u81F4\uFF08\u672A\u5199\u4EFB\u4F55\u6587\u4EF6\uFF09") };
       }
       if (syncOpts.dryRun) {
         return {
@@ -4936,8 +5348,9 @@ ${err.message}` }));
         const written2 = result.stdout.split("\n").filter((l) => l.startsWith("new:") || l.startsWith("backup:")).length;
         const backedUp = result.stdout.split("\n").filter((l) => l.startsWith("backup:")).length;
         const deleted = result.stdout.split("\n").filter((l) => l.startsWith("deleted:")).length;
-        const detail = `\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u4EF6\u7559 .ocrc-bak\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u4E5F\u7559 .ocrc-bak\uFF09` : ""}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : "");
+        const detail = withNotes(`\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u4EF6\u7559 .ocrc-bak\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u4E5F\u7559 .ocrc-bak\uFF09` : ""}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : ""));
         pushLog(id, detail);
+        for (const note of notes) pushLog(id, note);
         if (plan.secretsReplaced.length > 0) pushLog(id, `\u5BC6\u94A5\u6539\u5199\u4E3A {env:\u2026}\uFF1A${plan.secretsReplaced.map((s) => s.env).join(", ")}\uFF08\u503C\u4E0D\u843D\u8FDC\u7A0B\u673A\u5668\u6587\u4EF6\uFF09`);
         return { ok: true, detail };
       } finally {
@@ -5156,6 +5569,13 @@ ${err.message}` }));
   return manager;
 }
 
+// ../../src/remote-instance/index.ts
+init_components();
+init_remote_instance_push();
+
+// src/service/main.ts
+init_paths();
+
 // src/service/remote-instance-ops.ts
 import { randomUUID } from "node:crypto";
 import net3 from "node:net";
@@ -5166,11 +5586,11 @@ async function firstFreeLocalPort(from = DEFAULT_LOCAL_PORT, window = 40) {
   return from;
 }
 function isPortListening(port) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     const socket = net3.connect(port, "127.0.0.1");
     const done = (listening) => {
       socket.destroy();
-      resolve(listening);
+      resolve2(listening);
     };
     socket.once("connect", () => done(true));
     socket.once("error", () => done(false));

@@ -361,7 +361,10 @@ export function engineBinaryPath(version: string, target: string = ENGINE_TARGET
  *  declared default pin. Never "latest" — the pin is the contract (R12).
  *  裁决之二（2026-10-24）：在 upgrade 的语境里，这条链整体只是**兜底**——
  *  它上面还有一层「npm 渠道发现」（app-pack-registry 的 latestEngineVersion，
- *  只升不降），兜底值本身由 follow CI 的 bump-pin job 自动更新，人不手改。 */
+ *  只升不降）。末位的 `DEFAULT_ENGINE_PIN` 是**末位兜底，人工随大版本对齐**：
+ *  follow CI 的 bump-pin job 只写 GitHub repo 变量 `OCRC_V2_PIN`，从不改这个
+ *  常量，且 repo 变量与本函数经 resolveV2Pin 读到的运行时同名环境变量并不
+ *  相通——常量不会自动更新（2026-12-21 订正此处失实注释）。 */
 export function resolveEnginePin(explicit?: string): string {
   return explicit?.trim() || resolveV2Pin() || DEFAULT_ENGINE_PIN
 }

@@ -1028,7 +1028,7 @@ function resolveEgressPolicy(o) {
   }
 }
 var RECONNECT_DEFAULTS = { reconnect: true, restoreOnStart: true, replayQueued: false };
-var DEFAULT_APP_VERSION = "2.3.3";
+var DEFAULT_APP_VERSION = "2.11.0";
 function decideUpgrade(o) {
   const to = o.to?.trim();
   if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
@@ -1056,7 +1056,7 @@ function redactInstance(i) {
 }
 var MIN_ENGINE_VERSION = "2.0.20";
 var ENGINE_MAJOR = 2;
-var DEFAULT_ENGINE_PIN = "2.1.4";
+var DEFAULT_ENGINE_PIN = "2.6.4";
 var NODE_RUNTIME = {
   version: "24.22.0",
   /** Directory name inside the tarball. */

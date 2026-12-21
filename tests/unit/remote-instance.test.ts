@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  DEFAULT_APP_VERSION,
   DEFAULT_ENGINE_CANDIDATES,
+  DEFAULT_ENGINE_PIN,
   MIN_ENGINE_VERSION,
   NODE_RUNTIME,
   RECONNECT_DEFAULTS,
@@ -429,5 +431,20 @@ describe('冷状态识别（0.11）', () => {
     expect(coldProbeDue(now - 4 * 60_000, now)).toBe(false)
     expect(coldProbeDue(now - 5 * 60_000 - 1, now)).toBe(true)
     expect(COLD_PROBE_COOLDOWN_MS).toBe(5 * 60_000)
+  })
+})
+
+describe('版本常量（计划 §2.2：末位兜底，人工随大版本对齐）', () => {
+  // 钉**确切值**而不只钉形状：这两个常量没有任何自动更新者——follow CI 的
+  // bump-pin job 只写 GitHub repo 变量 `OCRC_V2_PIN`，从不改这里（repo 变量
+  // 与运行时同名环境变量也不相通）。漂移只能靠这条断言在人眼前响。
+  it('DEFAULT_APP_VERSION 钉在 2.11.0（离线/发现失败时的兜底，不决定升级能到哪）', () => {
+    expect(DEFAULT_APP_VERSION).toBe('2.11.0')
+    expect(DEFAULT_APP_VERSION).toMatch(/^\d+\.\d+\.\d+$/)
+  })
+
+  it('DEFAULT_ENGINE_PIN 钉在 2.6.4（resolveEnginePin 的末位兜底，不是 latest）', () => {
+    expect(DEFAULT_ENGINE_PIN).toBe('2.6.4')
+    expect(DEFAULT_ENGINE_PIN).not.toBe('latest')
   })
 })

@@ -326,7 +326,7 @@ export const RECONNECT_DEFAULTS = { reconnect: true, restoreOnStart: true, repla
  *  and an instance on different majors is the failure this pin removes).
  *  裁决 2026-10-24：这是**下限与离线兜底**——新增/升级的缺省目标改为「渠道
  *  最新已发布的 pack」（app-pack-registry），常量不再决定升级能到哪一版。 */
-export const DEFAULT_APP_VERSION = '2.3.3'
+export const DEFAULT_APP_VERSION = '2.11.0'
 
 /** 升级目标的纯决策（裁决 2026-10-24）。三道闸任何一道不过都不写远程机器：
  *  版本串不合法 / 渠道查不到 / 已是目标版。 */
@@ -387,16 +387,18 @@ export const MIN_ENGINE_VERSION = '2.0.20'
 export const ENGINE_MAJOR = 2
 
 /** Engine version we deploy to a controlled host (R12: a **pin**, never
- *  "latest"). 2.1.4 是 openchamber 2.5.1 的硬要求之下的最新版：上游
- *  `MINIMUM_OPENCODE_VERSION = '2.1.0'`（2.1.0 加了 `archived` 语义），我们钉过的
- *  2.0.32 被它判 incompatible（2026-10-24 实测，门禁正确拦截）。组件适配器
- *  （deep-memory）此前对 2.0.32 验证过，2.1.x 待组件仓跟随验证。
- *  裁决之二（2026-10-24）之后的完整优先级链：**渠道发现（upgrade 时查 npm
- *  dist-tags.latest，只升不降）> manifest/OCRC_V2_PIN > 本常量**——本常量与
- *  manifest 只是「今天的正确兜底」，今后的更新归 follow CI 的 bump-pin job，
- *  人不再手改。A bin-cache manifest or `OCRC_V2_PIN` overrides it, and the CLI
- *  can name one explicitly. */
-export const DEFAULT_ENGINE_PIN = '2.1.4'
+ *  "latest"). 优先级链（resolveEnginePin）：**显式指定（CLI 可点名）>
+ *  bin-cache manifest.json（`<OCRC_HOME>/bin-cache/manifest.json` 的
+ *  opencodePin，仓内无生产者）/ 运行时环境变量 `OCRC_V2_PIN` > 本常量**。
+ *  本常量是**末位兜底，人工随大版本对齐**：follow CI 的 bump-pin job 只写
+ *  GitHub repo 变量 `OCRC_V2_PIN`，从不触碰这个常量（本值曾长期停在
+ *  '2.1.4' 即为证），且 repo 变量与运行时同名环境变量并不相通——指望
+ *  CI 代改是错的（2026-12-21 订正此处失实注释）。
+ *  历史对齐：'2.1.4' ↔ openchamber 2.5.1（上游 `MINIMUM_OPENCODE_VERSION`
+ *  = '2.1.0'，2.1.0 加了 `archived` 语义，钉过的 2.0.32 被判 incompatible，
+ *  2026-10-24 实测，门禁正确拦截）；'2.6.4' ↔ 当前代（K8：RHEL7 实测
+ *  `--version` 与 serve HTTP 200 通过）。 */
+export const DEFAULT_ENGINE_PIN = '2.6.4'
 
 /** The runtime we ship to the controlled host (verdict §二): unofficial
  *  glibc-2.17 build — the ONLY 24.x line variant that runs on EL7. 24.14.0 has

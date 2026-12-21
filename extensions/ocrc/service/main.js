@@ -26,7 +26,7 @@ function provisionActions(f) {
   }
   const out = [];
   if (!f.runtime) out.push(`\u63A8\u9001\u8FD0\u884C\u65F6 node v${f.runtime ?? NODE_RUNTIME.version}\uFF08\u63A7\u5236\u7AEF\u5DF2\u5907\u4EF6\uFF0C\u79BB\u7EBF\uFF09`);
-  if (!appOk) out.push(`\u63A8\u9001 OpenChamber ${f.targetAppVersion} \u5230 ~/.ocrc/remote/openchamber/${f.targetAppVersion}\uFF08\u65E7\u6811\u7559 .ocrc-bak\uFF09`);
+  if (!appOk) out.push(`\u63A8\u9001 OpenChamber ${f.targetAppVersion} \u5230 ~/.ocrc/remote/openchamber/${f.targetAppVersion}\uFF08\u6309\u7248\u672C\u5206\u76EE\u5F55\uFF1B\u65E7\u7248\u69FD\u4F4D\u539F\u6837\u4FDD\u7559\uFF0C\u53EF rollback\uFF09`);
   if (f.runtime && appOk) out.push("\u8FD0\u884C\u65F6\u4E0E OpenChamber \u90FD\u5728\u4F4D\uFF0C\u63A8\u9001\u4F1A\u8DF3\u8FC7");
   if (!f.engineOk) {
     out.push(`\u5B89\u88C5\u6211\u4EEC pin \u7684 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} \u5230 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
@@ -618,6 +618,28 @@ var init_logger = __esm({
   }
 });
 
+// ../../src/core/remote-common.ts
+function parseGlibcVersion(firstLine) {
+  const m = firstLine?.match(/(\d+\.\d+)/);
+  return m?.[1];
+}
+function nextRetryDelay(attempt) {
+  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
+}
+function compareSemver(a, b) {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return (pa[i] ?? 0) < (pb[i] ?? 0) ? -1 : 1;
+  }
+  return 0;
+}
+var init_remote_common = __esm({
+  "../../src/core/remote-common.ts"() {
+    "use strict";
+  }
+});
+
 // ../../src/core/bin-cache.ts
 import { createHash } from "node:crypto";
 import { existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync2, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
@@ -1050,6 +1072,28 @@ function buildAppPushScript(appVersion, sha512Base642) {
     `echo "app: pushed"`
   ].join("\n");
 }
+function parseAppSlots(lsOutput) {
+  return (lsOutput ?? "").split("\n").map((l) => l.trim()).filter((l) => APP_SLOT_NAME.test(l));
+}
+function pickRollbackTarget(slots, current) {
+  const versions = [...new Set(slots)].filter((s) => /^\d+\.\d+\.\d+$/.test(s) && compareSemver(s, current) < 0).sort(compareSemver);
+  return versions[versions.length - 1];
+}
+function pruneVictims(slots, keep) {
+  return slots.filter((s) => APP_SLOT_NAME.test(s) && s !== keep && s !== `${keep}.ocrc-bak`);
+}
+function buildListAppSlotsCommand() {
+  return `ls -1 "${instancePaths("x").root}/openchamber" 2>/dev/null || true`;
+}
+function buildPruneAppSlotsCommand(victims) {
+  const dir = `${instancePaths("x").root}/openchamber`;
+  return [
+    "set -e",
+    ...victims.map((v) => `rm -rf -- "${dir}/${v}"`),
+    ...victims.map((v) => `echo "pruned: ${v}"`),
+    'echo "PRUNE_DONE"'
+  ].join("\n");
+}
 function engineCacheDir(version, target = ENGINE_TARGET) {
   return join6(binCacheRoot(), "remote-engine", `${version}-${target}`);
 }
@@ -1420,16 +1464,18 @@ async function provisionOffline(target, appVersion, opts = {}) {
   const app = await deployAppToRemote(target, appVersion, opts);
   return { ok: runtime.ok && engine.ok && app.ok, runtime, engine, app };
 }
-var log4, APP_PACKAGE, ENGINE_TARGET, EGRESS_PATTERNS;
+var log4, APP_PACKAGE, APP_SLOT_NAME, ENGINE_TARGET, EGRESS_PATTERNS;
 var init_remote_instance_push = __esm({
   "../../src/core/remote-instance-push.ts"() {
     "use strict";
     init_logger();
     init_bin_cache();
+    init_remote_common();
     init_ssh_askpass();
     init_remote_instance();
     log4 = createLogger("remote-instance-push");
     APP_PACKAGE = "@openchamber/web";
+    APP_SLOT_NAME = /^(\d+\.\d+\.\d+)(\.ocrc-bak)?$/;
     ENGINE_TARGET = "linux-x64";
     EGRESS_PATTERNS = [
       ["curl", /\bcurl\b/],
@@ -3549,21 +3595,13 @@ function createRemoteInstancesStore(path, opts = {}) {
 // ../../src/core/remote-instance-bridge.ts
 init_paths();
 init_logger();
+init_remote_common();
 import { spawn as spawn3 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
 import net2 from "node:net";
 import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync9, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { dirname as dirname5, join as join11 } from "node:path";
-
-// ../../src/core/remote-common.ts
-function parseGlibcVersion(firstLine) {
-  const m = firstLine?.match(/(\d+\.\d+)/);
-  return m?.[1];
-}
-function nextRetryDelay(attempt) {
-  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
-}
 
 // ../../src/core/remote-instance-proxy.ts
 init_logger();
@@ -3699,7 +3737,9 @@ init_remote_instance();
 init_remote_instance_push();
 
 // ../../src/core/app-pack-registry.ts
+init_remote_common();
 init_remote_instance_push();
+init_remote_common();
 import { existsSync as existsSync4 } from "node:fs";
 import { join as join7 } from "node:path";
 var PACK_TAG = /^ocrc-openchamber-pack-(\d+\.\d+\.\d+)$/;
@@ -3713,14 +3753,6 @@ function packReleaseAssets(version) {
   }
   out.push("ocrc-openchamber-pack-manifest.json");
   return out;
-}
-function compareSemver(a, b) {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return (pa[i] ?? 0) < (pb[i] ?? 0) ? -1 : 1;
-  }
-  return 0;
 }
 function parsePackReleases(raw) {
   if (!Array.isArray(raw)) return [];
@@ -4158,7 +4190,7 @@ ${err.message}` }));
     }
     return false;
   }
-  async function startInstance(instance, enginePath, guard = false) {
+  async function startInstance(instance, enginePath, guard = false, healthTimeoutMs = 45e3) {
     const prefix = guard ? buildOfflineGuardExports() : opts.serveEnvPrefix?.(instance) ?? "";
     const eg = await egressFor(instance);
     const relay = eg.relay ? relayProxyUrl(proxyConfig(instance).remotePort) : void 0;
@@ -4178,7 +4210,7 @@ ${err.message}` }));
     pushLog(instance.id, `$ instance serve :${instance.instancePort}\uFF08engine ${enginePath}\uFF09`);
     const r = await ssh(instance, script, 6e4);
     if (r.code !== 0) return { ok: false, detail: `\u542F\u52A8\u5B9E\u4F8B\u5931\u8D25\uFF1A${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}` };
-    if (!await waitHealthy(instance)) {
+    if (!await waitHealthy(instance, healthTimeoutMs)) {
       const tail = await tailRemoteLog(instance);
       return { ok: false, detail: `\u5B9E\u4F8B\u542F\u52A8\u540E /health \u672A\u5C31\u7EEA${tail ? `\uFF1B\u8FDC\u7AEF\u65E5\u5FD7\u5C3E\uFF1A${tail}` : ""}` };
     }
@@ -5004,7 +5036,7 @@ ${err.message}` }));
         pushLog(id, `\u5F15\u64CE\u8DDF\u968F\u6E20\u9053\uFF1A${instance.engineVersion ?? "\uFF08\u672A\u5B9A\uFF09"} \u2192 ${run.engineTo}${engineLatest.ok ? "" : "\uFF08\u6E20\u9053\u63A2\u6D4B\u5931\u8D25\uFF0C\u6CBF\u7528\u751F\u6548 pin\uFF09"}`);
       }
       if (run.kind === "app" || run.kind === "app+engine") {
-        pushLog(id, `\u5347\u7EA7\uFF1A${from} \u2192 ${to}\uFF08\u65E7\u6811\u7559 .ocrc-bak\uFF0C\u4E00\u4EFD\u5C31\u591F\uFF09`);
+        pushLog(id, `\u5347\u7EA7\uFF1A${from} \u2192 ${to}\uFF08\u65E7\u7248\u69FD\u4F4D openchamber/${from} \u539F\u6837\u4FDD\u7559\uFF0C\u5065\u5EB7\u68C0\u67E5\u4E0D\u8FC7\u53EF rollback\uFF09`);
         opts.store.update(id, { appVersion: to });
       } else {
         pushLog(id, `OpenChamber \u5DF2\u662F ${to}\u2014\u2014\u53EA\u8865\u5F15\u64CE\uFF0C\u4E0D\u91CD\u88C5\u5E94\u7528`);
@@ -5016,10 +5048,89 @@ ${err.message}` }));
         pushLog(id, "\u5B9E\u4F8B\u539F\u5148\u5728\u7EBF\u2014\u2014\u91CD\u542F\u88C5\u8F7D\u65B0\u7248\u672C");
         await manager.down(id).catch(() => {
         });
-        const restarted = await manager.up(id);
-        return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}\uFF1B\u91CD\u542F\u88C5\u8F7D\uFF1A${restarted.detail}` };
+        const restarted = await manager.up(id, { healthTimeoutMs: upgradeOpts.healthTimeoutMs });
+        const hint = restarted.ok ? "" : `\u2014\u2014\u5065\u5EB7\u68C0\u67E5\u672A\u8FC7\uFF0C\u65E7\u7248\u8FD8\u5728\uFF1Aocrc remote rollback ${id} \u53EF\u56DE\u5230 ${from}`;
+        return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}\uFF1B\u91CD\u542F\u88C5\u8F7D\uFF1A${restarted.detail}${hint}` };
       }
       return { ...result, changed: true, from, to };
+    },
+    /**
+     * 计划 §2.4「升级保留旧版 + 回滚命令（解互斥）」的回滚半边。槽位机制 =
+     * 现状（app 按版本各占 `~/.ocrc/remote/openchamber/<version>` 一个目录，
+     * upgrade 从不删旧目录），这里只做消费：列出槽位、挑「严格低于当前 pin 的
+     * 最高版」、验证那棵树能自报版本、把 pin 翻回去；升级前在线的实例重启
+     * 装载并做健康检查（与 upgrade 的重启同一套 down→up）。没有旧版、或槽位
+     * 不完整时明确报错——**不动作**（pin、对端文件都不动）。
+     */
+    async rollback(id, rbOpts = {}) {
+      const instance = need(id);
+      const from = instance.appVersion;
+      const ls = await ssh(instance, buildListAppSlotsCommand(), 2e4);
+      const slots = parseAppSlots(ls.stdout);
+      const target = pickRollbackTarget(slots, from);
+      if (!target) {
+        const detail = `\u6CA1\u6709\u53EF\u56DE\u6EDA\u7684\u65E7\u7248\uFF1A\u5BF9\u7AEF openchamber/ \u69FD\u4F4D = ${slots.length ? slots.join("\u3001") : "\uFF08\u7A7A\uFF09"}\uFF0C\u5F53\u524D pin ${from}\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F`;
+        pushLog(id, detail);
+        return { ok: false, changed: false, from, detail };
+      }
+      const probe = await ssh(instance, buildAppProbeCommand(target), 6e4);
+      const probed = (probe.stdout ?? "").trim().split("\n")[0] ?? "";
+      if (probed !== target) {
+        const detail = `\u4FDD\u7559\u69FD\u4F4D openchamber/${target} \u4E0D\u5B8C\u6574\uFF08\u63A2\u6D4B ${probed || "MISSING"}\uFF09\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F\uFF1B\u8981\u91CD\u88C5\u8DD1 ocrc remote apply <id>`;
+        pushLog(id, detail);
+        return { ok: false, changed: false, from, detail };
+      }
+      const wasOnline = rt(id).state === "online" || await remoteHealth(instance).catch(() => "000") === "200";
+      opts.store.update(id, { appVersion: target });
+      pushLog(id, `\u56DE\u6EDA\uFF1A${from} \u2192 ${target}\uFF08\u69FD\u4F4D openchamber/${target}\uFF1B${from} \u7684\u76EE\u5F55\u539F\u6837\u4FDD\u7559\uFF09`);
+      if (!wasOnline) {
+        setState(id, "offline", `\u5DF2\u56DE\u6EDA\u5230 ${target}\uFF08\u5B9E\u4F8B\u672A\u5728\u8DD1\uFF0C\u672A\u91CD\u542F\uFF09`);
+        return { ok: true, changed: true, from, to: target, detail: `pin \u5DF2\u56DE\u5230 ${target}\uFF08\u5B9E\u4F8B\u672A\u5728\u8DD1\uFF0C\u6CA1\u6709\u91CD\u542F\uFF1B\u4E0B\u6B21 up \u88C5\u8F7D ${target}\uFF09` };
+      }
+      pushLog(id, "\u5B9E\u4F8B\u539F\u5148\u5728\u7EBF\u2014\u2014\u91CD\u542F\u88C5\u8F7D\u56DE\u6EDA\u7248\u672C");
+      await manager.down(id).catch(() => {
+      });
+      const restarted = await manager.up(id, { healthTimeoutMs: rbOpts.healthTimeoutMs });
+      return {
+        ok: restarted.ok,
+        changed: true,
+        from,
+        to: target,
+        detail: `\u56DE\u6EDA ${from} \u2192 ${target}\uFF1B\u91CD\u542F\u88C5\u8F7D\uFF1A${restarted.detail}`
+      };
+    },
+    /**
+     * 计划 §2.4 的清尾半边（§4.10 的「只剩当前版」由它落地）：升级验收过了
+     * 之后清掉保留的旧版槽位。只删版本形状的槽位（`parseAppSlots` 的闭集），
+     * 在跑版本本身与它的 `.ocrc-bak` 修复备份永远保留，认不出的名字一律不碰；
+     * `--dry-run` 只报清单，一个字节都不删。
+     */
+    async prune(id, pruneOpts = {}) {
+      const instance = need(id);
+      const ls = await ssh(instance, buildListAppSlotsCommand(), 2e4);
+      const slots = parseAppSlots(ls.stdout);
+      const victims = pruneVictims(slots, instance.appVersion);
+      const kept = slots.filter((s) => !victims.includes(s));
+      if (!victims.length) {
+        const detail2 = `\u6CA1\u6709\u8981\u6E05\u7684\u65E7\u7248\u69FD\u4F4D\uFF08openchamber/ \u53EA\u6709\uFF1A${kept.join("\u3001") || "\u7A7A"}\uFF09`;
+        pushLog(id, detail2);
+        return { ok: true, removed: [], kept, detail: detail2 };
+      }
+      if (pruneOpts.dryRun) {
+        const detail2 = `--dry-run\uFF1A\u4F1A\u5220 ${victims.join("\u3001")}\uFF1B\u4FDD\u7559 ${kept.join("\u3001")}\uFF08\u5728\u8DD1\u7248\u672C ${instance.appVersion} \u4E0D\u52A8\uFF09\u2014\u2014\u4EC0\u4E48\u90FD\u6CA1\u5220`;
+        pushLog(id, detail2);
+        return { ok: true, removed: [], kept, dryRun: true, detail: detail2 };
+      }
+      const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 6e4);
+      if (r.code !== 0) {
+        const detail2 = `\u6E05\u69FD\u4F4D\u5931\u8D25\uFF1A${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}`;
+        pushLog(id, detail2);
+        return { ok: false, removed: [], kept, detail: detail2 };
+      }
+      const removed = victims.filter((v) => r.stdout.includes(`pruned: ${v}`));
+      const detail = `\u5DF2\u6E05 ${removed.join("\u3001")}\uFF1B\u4FDD\u7559 ${kept.join("\u3001")}\uFF08\u5728\u8DD1\u7248\u672C ${instance.appVersion} \u4E0D\u52A8\uFF09`;
+      pushLog(id, detail);
+      return { ok: true, removed, kept, detail };
     },
     async apply(id, applyOpts = {}) {
       const instance = need(id);
@@ -5113,7 +5224,7 @@ ${err.message}` }));
         const relay = await ensureProxy(instance);
         if (relay !== "off") pushLog(instance.id, `\u51FA\u7F51\u8F6C\u53D1\uFF1A${relay}`);
         if (externalTunnel) ensureExternalRelay(instance);
-        const started = await startInstance(instance, pick.candidate.path, upOpts.guard);
+        const started = await startInstance(instance, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs);
         if (!started.ok) {
           setState(id, "error", started.detail);
           return started;
@@ -5138,7 +5249,7 @@ ${err.message}` }));
           const relay = await ensureProxy(instance);
           if (relay !== "off") pushLog(instance.id, `\u51FA\u7F51\u8F6C\u53D1\uFF1A${relay}`);
           if (externalTunnel) ensureExternalRelay(instance);
-          const restarted = await startInstance(instance, pick.candidate.path, upOpts.guard);
+          const restarted = await startInstance(instance, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs);
           if (!restarted.ok) {
             setState(id, "error", restarted.detail);
             return restarted;

@@ -41,7 +41,7 @@ import {
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
-import { appPackTierForGlibc, buildAppProbeCommand, buildOfflineGuardExports, buildRuntimeProbeCommand, provisionOffline, resolveEnginePin, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
+import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, parseAppSlots, pickRollbackTarget, provisionOffline, pruneVictims, resolveEnginePin, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
 import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
 import {
   buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
@@ -203,11 +203,22 @@ export interface RemoteInstanceManager {
   apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean }): Promise<InstanceOutcome>
   /** D5 + 裁决 2026-10-24：把这台服务器挪到**渠道最新已发布的 pack**
    *  （`--to`/`payload.to` 可钉死指定版本）。目标没有包就明说，不写任何东西；
-   *  升级前在线的实例升级后自动重启装载新版。 */
-  upgrade(id: string, opts?: { to?: string }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
+   *  升级前在线的实例升级后自动重启装载新版。
+   *  计划 §2.4：健康检查（up 的 waitHealthy）通过前旧版槽位不删（现状本就
+   *  不删——app 按版本分目录）；重启后健康检查不过时，返回失败并点名 rollback。
+   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s）。 */
+  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
+  /** 计划 §2.4：回退到保留的旧版槽位（`openchamber/<旧版本>`）——pin 翻回去，
+   *  升级前在线的实例重启装载并做健康检查。没有可回的旧版（或槽位不完整）
+   *  时明确报错、不动任何东西。 */
+  rollback(id: string, opts?: { healthTimeoutMs?: number }): Promise<InstanceOutcome & { from: string; to?: string; changed: boolean }>
+  /** 计划 §2.4：清掉保留的旧版槽位。只删版本形状的槽位；在跑版本本身与它的
+   *  同版修复备份（`<version>.ocrc-bak`）永远不动。`--dry-run` 只报清单。 */
+  prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; kept: string[]; dryRun?: boolean }>
   /** Ensure the instance is serving on the far side and the tunnel is up.
-   *  `guard` starts it under the poisoned-egress env (§5.3 offline proof). */
-  up(id: string, opts?: { guard?: boolean }): Promise<InstanceOutcome>
+   *  `guard` starts it under the poisoned-egress env (§5.3 offline proof).
+   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s 的 waitHealthy 上限）。 */
+  up(id: string, opts?: { guard?: boolean; healthTimeoutMs?: number }): Promise<InstanceOutcome>
   /** Stop the instance and tear the tunnel down (records are kept). */
   down(id: string): Promise<InstanceOutcome>
   /** 实测（不是读内存状态）：隧道能不能通 + 实例自己报的版本。
@@ -666,7 +677,9 @@ export function createRemoteInstanceManager(opts: {
 
   // ── instance process (remote) ───────────────────────────────────────────────
 
-  async function startInstance(instance: RemoteInstance, enginePath: string, guard = false): Promise<InstanceOutcome> {
+  /** `healthTimeoutMs` is a test seam (upgrade/rollback pass it through; real
+   *  callers keep the 45s default) — the deadline given to `waitHealthy`. */
+  async function startInstance(instance: RemoteInstance, enginePath: string, guard = false, healthTimeoutMs = 45_000): Promise<InstanceOutcome> {
     const prefix = guard ? buildOfflineGuardExports() : opts.serveEnvPrefix?.(instance) ?? ''
     // R9: the engine's egress goes to its own loopback, which the reverse
     // forward brings back to the control side's relay. Loopback stays out of it
@@ -695,7 +708,7 @@ export function createRemoteInstanceManager(opts: {
     pushLog(instance.id, `$ instance serve :${instance.instancePort}（engine ${enginePath}）`)
     const r = await ssh(instance, script, 60_000)
     if (r.code !== 0) return { ok: false, detail: `启动实例失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}` }
-    if (!(await waitHealthy(instance))) {
+    if (!(await waitHealthy(instance, healthTimeoutMs))) {
       const tail = await tailRemoteLog(instance)
       return { ok: false, detail: `实例启动后 /health 未就绪${tail ? `；远端日志尾：${tail}` : ''}` }
     }
@@ -1716,7 +1729,7 @@ export function createRemoteInstanceManager(opts: {
         pushLog(id, `引擎跟随渠道：${instance.engineVersion ?? '（未定）'} → ${run.engineTo}${engineLatest.ok ? '' : '（渠道探测失败，沿用生效 pin）'}`)
       }
       if (run.kind === 'app' || run.kind === 'app+engine') {
-        pushLog(id, `升级：${from} → ${to}（旧树留 .ocrc-bak，一份就够）`)
+        pushLog(id, `升级：${from} → ${to}（旧版槽位 openchamber/${from} 原样保留，健康检查不过可 rollback）`)
         opts.store.update(id, { appVersion: to })
       } else {
         pushLog(id, `OpenChamber 已是 ${to}——只补引擎，不重装应用`)
@@ -1727,12 +1740,99 @@ export function createRemoteInstanceManager(opts: {
       if (!result.ok) return { ...result, changed: false, from, to }
       if (wasOnline) {
         // 升级前在线 → 必须重启装载新版；"在线但跑旧版"就是撒谎（PRODUCT 零点四）。
+        // 计划 §2.4：up 的 waitHealthy 就是这里的健康检查——它通过之前**没有任何
+        // 步骤删除旧版槽位**（app 按版本分目录，推送只写新版的目录），所以检查
+        // 不过时旧版还在，明说回滚的路，不悄悄假装升级成功。
         pushLog(id, '实例原先在线——重启装载新版本')
         await manager.down(id).catch(() => { /* 停不下来也得试着起回来 */ })
-        const restarted = await manager.up(id)
-        return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}` }
+        const restarted = await manager.up(id, { healthTimeoutMs: upgradeOpts.healthTimeoutMs })
+        const hint = restarted.ok ? '' : `——健康检查未过，旧版还在：ocrc remote rollback ${id} 可回到 ${from}`
+        return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}${hint}` }
       }
       return { ...result, changed: true, from, to }
+    },
+
+    /**
+     * 计划 §2.4「升级保留旧版 + 回滚命令（解互斥）」的回滚半边。槽位机制 =
+     * 现状（app 按版本各占 `~/.ocrc/remote/openchamber/<version>` 一个目录，
+     * upgrade 从不删旧目录），这里只做消费：列出槽位、挑「严格低于当前 pin 的
+     * 最高版」、验证那棵树能自报版本、把 pin 翻回去；升级前在线的实例重启
+     * 装载并做健康检查（与 upgrade 的重启同一套 down→up）。没有旧版、或槽位
+     * 不完整时明确报错——**不动作**（pin、对端文件都不动）。
+     */
+    async rollback(id, rbOpts = {}) {
+      const instance = need(id)
+      const from = instance.appVersion
+      const ls = await ssh(instance, buildListAppSlotsCommand(), 20_000)
+      const slots = parseAppSlots(ls.stdout)
+      const target = pickRollbackTarget(slots, from)
+      if (!target) {
+        const detail = `没有可回滚的旧版：对端 openchamber/ 槽位 = ${slots.length ? slots.join('、') : '（空）'}，当前 pin ${from}——不动任何东西`
+        pushLog(id, detail)
+        return { ok: false, changed: false, from, detail }
+      }
+      // 槽位必须能自报版本才算数：空目录/半截目录不许当回滚目标。
+      // （走本进程的 ssh 缝，不用 push 模块的 probeRemoteApp——那条不走桥端 ssh。）
+      const probe = await ssh(instance, buildAppProbeCommand(target), 60_000)
+      const probed = (probe.stdout ?? '').trim().split('\n')[0] ?? ''
+      if (probed !== target) {
+        const detail = `保留槽位 openchamber/${target} 不完整（探测 ${probed || 'MISSING'}）——不动任何东西；要重装跑 ocrc remote apply <id>`
+        pushLog(id, detail)
+        return { ok: false, changed: false, from, detail }
+      }
+      // 「回滚前在线」与 upgrade 同一把尺：内存表 + ssh 实测。
+      const wasOnline = rt(id).state === 'online' || (await remoteHealth(instance).catch(() => '000')) === '200'
+      opts.store.update(id, { appVersion: target })
+      pushLog(id, `回滚：${from} → ${target}（槽位 openchamber/${target}；${from} 的目录原样保留）`)
+      if (!wasOnline) {
+        setState(id, 'offline', `已回滚到 ${target}（实例未在跑，未重启）`)
+        return { ok: true, changed: true, from, to: target, detail: `pin 已回到 ${target}（实例未在跑，没有重启；下次 up 装载 ${target}）` }
+      }
+      // 在线 → 停旧进程、用保留槽位重启 + 健康检查（up 的 waitHealthy）。
+      pushLog(id, '实例原先在线——重启装载回滚版本')
+      await manager.down(id).catch(() => { /* 停不下来也得试着起回来 */ })
+      const restarted = await manager.up(id, { healthTimeoutMs: rbOpts.healthTimeoutMs })
+      return {
+        ok: restarted.ok,
+        changed: true,
+        from,
+        to: target,
+        detail: `回滚 ${from} → ${target}；重启装载：${restarted.detail}`,
+      }
+    },
+
+    /**
+     * 计划 §2.4 的清尾半边（§4.10 的「只剩当前版」由它落地）：升级验收过了
+     * 之后清掉保留的旧版槽位。只删版本形状的槽位（`parseAppSlots` 的闭集），
+     * 在跑版本本身与它的 `.ocrc-bak` 修复备份永远保留，认不出的名字一律不碰；
+     * `--dry-run` 只报清单，一个字节都不删。
+     */
+    async prune(id, pruneOpts = {}) {
+      const instance = need(id)
+      const ls = await ssh(instance, buildListAppSlotsCommand(), 20_000)
+      const slots = parseAppSlots(ls.stdout)
+      const victims = pruneVictims(slots, instance.appVersion)
+      const kept = slots.filter((s) => !victims.includes(s))
+      if (!victims.length) {
+        const detail = `没有要清的旧版槽位（openchamber/ 只有：${kept.join('、') || '空'}）`
+        pushLog(id, detail)
+        return { ok: true, removed: [], kept, detail }
+      }
+      if (pruneOpts.dryRun) {
+        const detail = `--dry-run：会删 ${victims.join('、')}；保留 ${kept.join('、')}（在跑版本 ${instance.appVersion} 不动）——什么都没删`
+        pushLog(id, detail)
+        return { ok: true, removed: [], kept, dryRun: true, detail }
+      }
+      const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 60_000)
+      if (r.code !== 0) {
+        const detail = `清槽位失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}`
+        pushLog(id, detail)
+        return { ok: false, removed: [], kept, detail }
+      }
+      const removed = victims.filter((v) => r.stdout.includes(`pruned: ${v}`))
+      const detail = `已清 ${removed.join('、')}；保留 ${kept.join('、')}（在跑版本 ${instance.appVersion} 不动）`
+      pushLog(id, detail)
+      return { ok: true, removed, kept, detail }
     },
 
     async apply(id, applyOpts = {}) {
@@ -1816,7 +1916,7 @@ export function createRemoteInstanceManager(opts: {
       return { ok: components ? components.ok : true, detail: full }
     },
 
-    async up(id, upOpts = {}) {
+    async up(id, upOpts: { guard?: boolean; healthTimeoutMs?: number } = {}) {
       const instance = need(id)
       setState(id, 'starting')
       if (externalTunnel) startExternalMonitor(id)
@@ -1836,7 +1936,7 @@ export function createRemoteInstanceManager(opts: {
         const relay = await ensureProxy(instance)
         if (relay !== 'off') pushLog(instance.id, `出网转发：${relay}`)
         if (externalTunnel) ensureExternalRelay(instance)
-        const started = await startInstance(instance, pick.candidate.path, upOpts.guard)
+        const started = await startInstance(instance, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs)
         if (!started.ok) {
           setState(id, 'error', started.detail)
           return started
@@ -1866,7 +1966,7 @@ export function createRemoteInstanceManager(opts: {
           const relay = await ensureProxy(instance)
           if (relay !== 'off') pushLog(instance.id, `出网转发：${relay}`)
           if (externalTunnel) ensureExternalRelay(instance)
-          const restarted = await startInstance(instance, pick.candidate.path, upOpts.guard)
+          const restarted = await startInstance(instance, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs)
           if (!restarted.ok) {
             setState(id, 'error', restarted.detail)
             return restarted

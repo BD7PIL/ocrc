@@ -34,6 +34,7 @@ import {
 import { dirname, join } from 'node:path'
 import { createLogger } from '../utils/logger.js'
 import { binCacheRoot, cacheArtifact, extractBinary, npmTargetFor, resolveV2Pin } from './bin-cache.js'
+import { compareSemver } from './remote-common.js'
 import { askpassEnv } from './ssh-askpass.js'
 import {
   APP_CLI_REL, DEFAULT_ENGINE_PIN, NODE_RUNTIME, buildSshExecArgs, instancePaths, type SshTargetRef,
@@ -308,9 +309,14 @@ export function buildRuntimePushScript(sha256Hex: string): string {
 }
 
 /** Remote: receive the app tree on stdin, verify sha512, unpack into staging,
- *  then swap the version prefix atomically (old tree → `.ocrc-bak`). The payload
- *  shape is asserted before anything is moved, so a bad payload cannot cost the
- *  working install. */
+ *  then land it at the version prefix. The payload shape is asserted before
+ *  anything is moved, so a bad payload cannot cost the working install.
+ *
+ *  计划 §2.4 的「升级保留旧版」在这是结构性的，不是额外步骤：每个版本各占一个
+ *  目录（`<root>/openchamber/<version>`），本脚本只写**目标版本自己的目录**；
+ *  其他版本槽位一个字节都不碰（`rm -rf` 只发生在同版本重推时对 `<P>.ocrc-bak`
+ *  修复备份的轮换）。所以升级在健康检查通过之前不可能删掉旧版——回滚槽位
+ *  （`openchamber/<旧版本>`）天然在，`rollback`/`prune` 两个命令管它的消费。 */
 export function buildAppPushScript(appVersion: string, sha512Base64: string): string {
   const p = instancePaths(appVersion)
   const cliRel = APP_CLI_REL
@@ -339,6 +345,61 @@ export function buildAppPushScript(appVersion: string, sha512Base64: string): st
     'rm -rf "$S"',
     `"$N" "$P/${cliRel}" --version`,
     `echo "app: pushed"`,
+  ].join('\n')
+}
+
+// ── version slots（计划 §2.4：升级保留旧版 + 回滚/清槽）─────────────────────
+// 槽位机制 = 现状，不是新发明：app 按版本各占一个目录（instancePaths 的版本化
+// prefix `~/.ocrc/remote/openchamber/<version>`），upgrade 从不删除旧版目录；
+// 同版本重推的修复备份沿用 buildAppPushScript 的 `<prefix>.ocrc-bak`。这里只
+// 提供三个动作：列槽位、挑回滚目标、清掉保留槽位——删除只发生在 prune。
+
+/** One entry of `~/.ocrc/remote/openchamber/`: a bare version slot, optionally
+ *  the `.ocrc-bak` repair twin of a version. Anything else in there is not ours
+ *  to name — and prune never touches it. */
+export const APP_SLOT_NAME = /^(\d+\.\d+\.\d+)(\.ocrc-bak)?$/
+
+/** `ls -1` output → our slot names, in listing order. */
+export function parseAppSlots(lsOutput: string): string[] {
+  return (lsOutput ?? '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => APP_SLOT_NAME.test(l))
+}
+
+/** Rollback target = the highest version **strictly below** the current pin,
+ *  among bare version slots (a `.ocrc-bak` twin is a repair copy, not a
+ *  version). `undefined` = nothing to roll back to — the caller must refuse
+ *  instead of guessing. */
+export function pickRollbackTarget(slots: readonly string[], current: string): string | undefined {
+  const versions = [...new Set(slots)]
+    .filter((s) => /^\d+\.\d+\.\d+$/.test(s) && compareSemver(s, current) < 0)
+    .sort(compareSemver)
+  return versions[versions.length - 1]
+}
+
+/** What prune deletes: version-shaped slots except the running version's own
+ *  slot and its `.ocrc-bak` repair twin. Unrecognized names are never touched. */
+export function pruneVictims(slots: readonly string[], keep: string): string[] {
+  return slots.filter((s) => APP_SLOT_NAME.test(s) && s !== keep && s !== `${keep}.ocrc-bak`)
+}
+
+/** Remote: list the app version slots (`2>/dev/null || true` — a fresh host with
+ *  no `openchamber/` yet answers an empty list, not an error). */
+export function buildListAppSlotsCommand(): string {
+  return `ls -1 "${instancePaths('x').root}/openchamber" 2>/dev/null || true`
+}
+
+/** Remote: delete exactly the named victims, echo one line per removal so the
+ *  caller can report what actually went. Never called with a name that failed
+ *  APP_SLOT_NAME — the bridge filters through parseAppSlots first. */
+export function buildPruneAppSlotsCommand(victims: readonly string[]): string {
+  const dir = `${instancePaths('x').root}/openchamber`
+  return [
+    'set -e',
+    ...victims.map((v) => `rm -rf -- "${dir}/${v}"`),
+    ...victims.map((v) => `echo "pruned: ${v}"`),
+    'echo "PRUNE_DONE"',
   ].join('\n')
 }
 
@@ -897,6 +958,8 @@ export function offlineScriptInventory(appVersion: string, engineVersion: string
     { what: 'runtime-push', script: buildRuntimePushScript('0'.repeat(64)) },
     { what: 'engine-push', script: buildEnginePushScript(engineVersion, '0'.repeat(64)) },
     { what: 'app-push', script: buildAppPushScript(appVersion, 'ZGVhZGJlZWY=') },
+    { what: 'app-slots-list', script: buildListAppSlotsCommand() },
+    { what: 'app-slots-prune', script: buildPruneAppSlotsCommand([appVersion, '1.0.0.ocrc-bak']) },
   ]
 }
 

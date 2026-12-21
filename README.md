@@ -104,6 +104,8 @@ ocrc remote up|down <id>             # start / stop (relay leg + forwards come w
 ocrc remote pairlink <id>            # one-time pairing link
 ocrc remote config-diff|sync-config|sync-auth <id>
 ocrc remote peerlog <id> | logs <id> | upgrade <id> | remove <id>
+ocrc remote rollback <id>             # back to the retained previous version slot + restart + health check
+ocrc remote prune <id> [--dry-run]    # drop retained old version slots; the running version is never touched
 ocrc remote prepare [--app-version V]        # pre-fetch packs on the control side
 ocrc remote bootstrap <id> --with-components --yes   # the whole takeover, in order
 ocrc remote offline-proof | trace-check F    # prove an install made no outbound calls

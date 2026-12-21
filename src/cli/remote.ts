@@ -121,6 +121,12 @@ USAGE:
                                    ~/.ocrc/pull-backup-<时间戳>/；512MB 上限；路径相对 ~/.config/opencode）
   ocrc remote sync-auth <id>       把本机 auth.json（provider 凭据）写到对端（0600，不回显）
   ocrc remote upgrade <id>         升到控制端的 app pin（已在 pin 上就什么都不做）
+  ocrc remote rollback <id>        回退到保留的旧版槽位（openchamber/<旧版本>）并重启+健康检查；
+                                   升级健康检查不过时的回退路；没有可回的旧版就明确报错、不动任何东西
+  ocrc remote prune <id> [--dry-run]
+                                   清掉保留的旧版槽位（升级验收过之后的清尾）；
+                                   只删槽位——在跑版本与其同版修复备份不动
+                                   --dry-run：只列出会删什么，什么都不删
   ocrc remote open <id>            打印 URL（并尝试用系统浏览器打开）
   ocrc remote logs <id>            本端隧道/隧道重连日志尾
   ocrc remote peerlog <id> [--lines N]  对端日志尾（我们的 instance.log + 对端 openchamber 日志）
@@ -985,6 +991,33 @@ export async function main(argv: string[]): Promise<void> {
     const m = manager()
     console.log(`升级 ${instance.id}：${instance.appVersion} → ${to || '渠道最新'}`)
     const r = await m.upgrade(instance.id, to ? { to } : {})
+    m.dispose()
+    console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
+    if (!r.ok) process.exitCode = 1
+    return
+  }
+
+  if (sub === 'rollback') {
+    // 计划 §2.4：升级健康检查不过时的回退路——pin 翻回保留槽位并重启装载。
+    // 与 upgrade 同一退出纪律（exitCode 而非 process.exit）。
+    const instance = resolveInstance(args.slice(1), flags)
+    const m = manager()
+    console.log(`回滚 ${instance.id}：${instance.appVersion} → 保留的旧版槽位`)
+    const r = await m.rollback(instance.id)
+    m.dispose()
+    console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
+    if (!r.ok) process.exitCode = 1
+    return
+  }
+
+  if (sub === 'prune') {
+    // 计划 §2.4：升级验收过之后的清尾——删保留的旧版槽位，在跑版本不动。
+    // --dry-run 只报清单（面板路径要二次确认，CLI 显式命令即确认，与 upgrade 同）。
+    const instance = resolveInstance(args.slice(1), flags)
+    const dryRun = flags.has('dry-run')
+    const m = manager()
+    if (dryRun) console.log(`预演 prune ${instance.id}（--dry-run，不删任何东西）`)
+    const r = await m.prune(instance.id, dryRun ? { dryRun: true } : {})
     m.dispose()
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
     if (!r.ok) process.exitCode = 1

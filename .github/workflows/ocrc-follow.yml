@@ -57,23 +57,61 @@ jobs:
 
       - name: Diff MINIMUM_OPENCODE_VERSION
         id: compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Upstream's compatibility gate is public source: packages/web/server/lib/opencode/compatibility.js
-          curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/web/server/lib/opencode/compatibility.js" -o compatibility.js
-          MIN=$(grep -oE "MINIMUM_OPENCODE_VERSION = '[0-9.]+'" compatibility.js | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "")
-          echo "min_engine=$MIN" >> "$GITHUB_OUTPUT"
+          # Upstream's compatibility gate is public source under
+          # packages/web/server/lib/opencode/. The FILE NAME is not stable:
+          # on 2026-11-19 upstream converted that dir to TypeScript and
+          # compatibility.js became compatibility.ts — the hardcoded raw URL
+          # here started 404ing and kept this workflow red for 31 days
+          # (2026-11-20 .. 2026-12-20). Discover the file instead: take
+          # compatibility.ts or compatibility.js, never *.test.* (the dir
+          # also carries compatibility.test.js).
+          FILE=$(gh api repos/openchamber/openchamber/contents/packages/web/server/lib/opencode \
+            --jq '.[].name' 2>/dev/null \
+            | grep -v '\.test\.' | grep -E '^compatibility\.(ts|js)$' | head -1)
+          if [ -z "$FILE" ]; then
+            echo "min_engine=" >> "$GITHUB_OUTPUT"
+            echo "crossed=unknown" >> "$GITHUB_OUTPUT"
+            {
+              echo "| pin (OCRC_V2_PIN) | upstream MIN | crossed |"
+              echo "|---|---|---|"
+              echo "| $OCRC_V2_PIN | not found (listing failed or layout changed) | unknown |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::no compatibility.ts/.js found via contents API (upstream layout changed or listing failed) — probe fails closed: no bump, no bundle, run stays red. Manual check: gh api repos/openchamber/openchamber/contents/packages/web/server/lib/opencode"
+            exit 1
+          fi
+          echo "probe file: $FILE"
+          curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/web/server/lib/opencode/$FILE" -o "$FILE"
+          MIN=$(grep -oE "MINIMUM_OPENCODE_VERSION = '[0-9.]+'" "$FILE" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "")
           PIN="$OCRC_V2_PIN"
           if [ -z "$MIN" ]; then
-            echo "crossed=unknown" >> "$GITHUB_OUTPUT"
-            echo "::warning::MINIMUM_OPENCODE_VERSION not found upstream — manual review"
+            CROSSED=unknown
           elif [ "$(printf '%s\n%s\n' "$MIN" "$PIN" | sort -V | head -1)" = "$PIN" ] && [ "$MIN" != "$PIN" ]; then
             # crossed iff MIN > PIN strictly. Equality satisfies the minimum —
             # the old test counted MIN == PIN as crossed, which skipped the
             # bundle job forever once the pin caught up (real incident).
-            echo "crossed=true" >> "$GITHUB_OUTPUT"
+            CROSSED=true
+          else
+            CROSSED=false
+          fi
+          echo "min_engine=$MIN" >> "$GITHUB_OUTPUT"
+          echo "crossed=$CROSSED" >> "$GITHUB_OUTPUT"
+          {
+            echo "| pin (OCRC_V2_PIN) | upstream MIN | crossed |"
+            echo "|---|---|---|"
+            echo "| $PIN | ${MIN:-not found} | $CROSSED |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CROSSED" = unknown ]; then
+            # Fail-closed on ANY unknown (file missing, or file found but the
+            # constant is not extractable): same gate semantics as the bundle
+            # job below — an unknown probe must stay red, never silently green.
+            echo "::error::MINIMUM_OPENCODE_VERSION not extractable from $FILE — probe unknown, run stays red (fail-closed). Manual review required"
+            exit 1
+          elif [ "$CROSSED" = true ]; then
             echo "::error::upstream MINIMUM_OPENCODE_VERSION ($MIN) exceeds our pin ($PIN) — bump the pin before the next panel update"
           else
-            echo "crossed=false" >> "$GITHUB_OUTPUT"
             echo "pin $PIN satisfies upstream minimum $MIN"
           fi
 
@@ -148,9 +186,31 @@ jobs:
             fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
           '
           git add ops/v2-pin-manifest.json
+          # Repo variable write FIRST, before the idempotency early-exit below.
+          # The repo variable — not this manifest — is what the bundle job
+          # reads (process.env.OCRC_V2_PIN); the manifest is the declarative
+          # passenger. The old order (early-exit in front of the write) kept
+          # the variable at 2.2.0 for good: the manifest landed at 2.2.4 by
+          # hand on 2026-11-12, so every crossed run early-exited and the
+          # write never fired — 7 days of gated bundles on green runs.
+          #
+          # A failed write is a HARD failure: the variable gates the offline
+          # bundle line, and "green run with the gate stuck shut" is exactly
+          # the blind window this workflow exists to prevent. GitHub sends
+          # failure notices for the red run; the error names the manual
+          # command to clear the state (transition-state alarm, not a silent
+          # warning).
+          if ! gh variable set OCRC_V2_PIN --body "$MIN"; then
+            echo "::error::gh variable set OCRC_V2_PIN failed — repo variable still gates the bundle line at its old value. Set it by hand, then re-run this workflow:"
+            echo "::error::gh variable set OCRC_V2_PIN --body $MIN --repo ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          echo "OCRC_V2_PIN $OCRC_V2_PIN -> $MIN"
           # Idempotency: when the manifest already carries MIN (e.g. the bump
           # landed on main manually before this job ran), commit is a no-op —
-          # treat "nothing to commit" as success, not a red run.
+          # treat "nothing to commit" as success, not a red run. The variable
+          # write above has already happened by the time we get here, so an
+          # early-exit can no longer leave the variable behind the manifest.
           if git diff --cached --quiet -- ops/v2-pin-manifest.json; then
             echo "::notice::manifest already at $MIN — nothing to bump"
             exit 0
@@ -177,13 +237,6 @@ jobs:
               --body "Upstream openchamber ${{ needs.upstream-check.outputs.openchamber_latest }} requires OpenCode >= $MIN. Bundles are gated until this pin lands." \
               || echo "::warning::gh pr create failed — branch $BRANCH is pushed, open the PR manually"
           fi
-          # Repo variable is the OVERRIDE layer only (runtime precedence:
-          # manifest > OCRC_V2_PIN). GITHUB_TOKEN has been observed 403ing on
-          # the Actions-variables API even with actions:write — the manifest
-          # PR above is the authority, so a failed variable write must not
-          # kill the bump (real incident: 3 days red, pin stuck at 2.1.4).
-          gh variable set OCRC_V2_PIN --body "$MIN" \
-            || echo "::warning::gh variable set failed (403) — manifest PR is authoritative; sync the variable manually"
         env:
           GH_TOKEN: ${{ github.token }}
           MIN: ${{ needs.upstream-check.outputs.min_engine }}

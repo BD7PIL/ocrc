@@ -202,6 +202,10 @@ export function createRemoteInstanceOps({
 
   return {
     async handle(op) {
+      // 终审R5#16：CLI 写盘的闭集字段（--enabled/--bind/--egress 等）对运行中的
+      // service 要可见——每个请求进来先 re-read store（store.reload 自身会保护未落盘
+      // 的本地改动：pending 时跳过）。
+      try { store.reload() } catch { /* best effort */ }
       switch (op.op) {
         case 'list':
           return { status: 200, body: { instances: store.list().map(withStatus(manager)) } }
@@ -236,12 +240,16 @@ export function createRemoteInstanceOps({
         }
 
         case 'plan': {
-          if (!store.get(op.id)) return { status: 404, body: { error: '没有这台服务器' } }
+          const inst = store.get(op.id)
+          if (!inst) return { status: 404, body: { error: '没有这台服务器' } }
+          if (inst.enabled === false) return { status: 409, body: { error: `实例已停用——先运行 ocrc remote set ${op.id} --enabled true 启用，再检查` } }
           return start(() => manager.plan(op.id), op.id)
         }
 
         case 'apply': {
-          if (!store.get(op.id)) return { status: 404, body: { error: '没有这台服务器' } }
+          const inst = store.get(op.id)
+          if (!inst) return { status: 404, body: { error: '没有这台服务器' } }
+          if (inst.enabled === false) return { status: 409, body: { error: `实例已停用——先运行 ocrc remote set ${op.id} --enabled true 启用，再安装` } }
           if (op.payload?.confirm !== true) {
             return { status: 409, body: { error: '写远程机器需要一次显式确认（confirm:true）', dryRun: true } }
           }
@@ -249,7 +257,9 @@ export function createRemoteInstanceOps({
         }
 
         case 'upgrade': {
-          if (!store.get(op.id)) return { status: 404, body: { error: '没有这台服务器' } }
+          const inst = store.get(op.id)
+          if (!inst) return { status: 404, body: { error: '没有这台服务器' } }
+          if (inst.enabled === false) return { status: 409, body: { error: `实例已停用——先运行 ocrc remote set ${op.id} --enabled true 启用，再升级` } }
           const to = typeof op.payload?.to === 'string' ? op.payload.to.trim() : ''
           if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
             return { status: 400, body: { error: `to 不合法：${to}（要 x.y.z）` } }
@@ -259,9 +269,12 @@ export function createRemoteInstanceOps({
           return start(() => manager.upgrade(op.id, to ? { to } : {}), op.id)
         }
 
-        case 'up':
-          if (!store.get(op.id)) return { status: 404, body: { error: '没有这台服务器' } }
+        case 'up': {
+          const inst = store.get(op.id)
+          if (!inst) return { status: 404, body: { error: '没有这台服务器' } }
+          if (inst.enabled === false) return { status: 409, body: { error: `实例已停用——先运行 ocrc remote set ${op.id} --enabled true 启用，再启动` } }
           return start(() => manager.up(op.id), op.id)
+        }
 
         case 'down':
           if (!store.get(op.id)) return { status: 404, body: { error: '没有这台服务器' } }
@@ -278,6 +291,11 @@ export function createRemoteInstanceOps({
           // In-memory state is not enough: the desktop shell owns the UI tunnel
           // in this deployment, so only a live probe can say "online".
           const live = await manager.probe(op.id)
+          // 终审R6#2：enabled=false 是配置事实，先于实测——即使 probe 返回 online，
+          // 停用实例也保持「已停用」，不把状态改回 online/offline。
+          if (status.state === 'disabled') {
+            return { status: 200, body: { status: { ...status, detail: live.detail ?? status.detail } } }
+          }
           if (live.online) {
             return {
               status: 200,
@@ -285,7 +303,7 @@ export function createRemoteInstanceOps({
                 status: {
                   ...status,
                   state: 'online',
-                  detail: live.version ? `openchamber ${live.version}（实测）` : (live.detail ?? status.detail),
+                  detail: live.version ? `OpenChamber ${live.version}（实测）` : (live.detail ?? status.detail),
                 },
               },
             }

@@ -75,11 +75,12 @@ describe('StatusMain — 只读读数', () => {
     expect(await screen.findByText('未添加服务器')).toBeTruthy()
   })
 
-  it('service 没在跑时如实说，不假装是空列表', async () => {
+  it('service 没在跑时如实说 + 给一句怎么拉起（H7 U3a③），不假装是空列表', async () => {
     held.host = makeHost({})
     const { StatusMain } = await import('./main.js')
     render(<StatusMain />)
-    expect(await screen.findByText(/服务未运行/)).toBeTruthy()
+    expect(await screen.findByText(/连不上 OCRC 的后台服务/)).toBeTruthy()
+    expect(screen.getByText(/重启 OpenChamber 桌面端/)).toBeTruthy()
   })
 
   it('上报自己需要的高度', async () => {
@@ -88,5 +89,24 @@ describe('StatusMain — 只读读数', () => {
     render(<StatusMain />)
     await waitFor(() => { expect(held.host.heights.length).toBeGreaterThan(0) })
     expect(held.host.heights.at(-1)).toBeGreaterThan(0)
+  })
+
+  it('状态词色调：starting(info) 用 .oc-info（status-info 蓝），不再借 oc-warn 琥珀（终审R5#18）', async () => {
+    instanceRoute([INSTANCE({ status: { state: 'starting', app: '2.3.3' } })])
+    const { StatusMain } = await import('./main.js')
+    render(<StatusMain />)
+    const word = await screen.findByText('启动中')
+    expect(word.className).toContain('oc-info')
+    expect(word.className).not.toContain('oc-warn')
+  })
+
+  it('文案标签锁定（终审R5#18）：egress 策略人话、兼容档新文案', async () => {
+    const labels = await import('../shared/instance-labels.js')
+    expect(labels.egressModeLabel('auto')).toBe('自动选择')
+    expect(labels.egressModeLabel('relay')).toBe('强制经本机转发')
+    expect(labels.egressModeLabel('direct')).toBe('强制直连')
+    expect(labels.tierLabel('legacy-glibc217')).toBe('旧系统兼容版（终端组件专门重建）')
+    expect(labels.tierLabel('modern')).toBe('常规档')
+    expect(labels.TONE_CLASS.info).toBe('oc-info')
   })
 })

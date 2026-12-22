@@ -84,7 +84,8 @@ export function StatusMain() {
 
   return (
     <div ref={wrap} className="oc-rail">
-      {offline ? <span className="oc-xs oc-err">服务未运行 —— 扩展的 service 进程没有应答</span> : null}
+      {/* H7 U3a③（H6-26~30）：不甩内部术语，一句说清发生了什么 + 怎么拉起来。 */}
+      {offline ? <span className="oc-xs oc-err">连不上 OCRC 的后台服务——重启 OpenChamber 桌面端可拉起</span> : null}
       {!offline && rows.length === 0 ? <span className="oc-xs oc-off">未添加服务器</span> : null}
       {!offline && rows.map((row) => {
         const state = stateLabel(row.status?.state)

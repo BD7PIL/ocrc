@@ -33,18 +33,29 @@ export function networkLabel(egress: { relay: boolean } | undefined | null): str
   return egress.relay ? '经本机转发' : '直连'
 }
 
-/** 兼容档是给远程机器 glibc 挑的包，不是版本号——所以给人看的是它的意思。 */
+/** 联网方式策略枚举翻成人话（终审R4#7：界面不再亮 auto/relay/direct 原始值）。 */
+export function egressModeLabel(mode: string | undefined): string {
+  if (mode === 'auto') return '自动选择'
+  if (mode === 'relay') return '强制经本机转发'
+  if (mode === 'direct') return '强制直连'
+  return mode ?? '未知'
+}
+
+/** 兼容档是给远程机器 glibc 挑的包，不是版本号——所以给人看的是它的意思。
+ *  终审R4#7：不再夹「node-pty」这类内部组件名。 */
 export function tierLabel(tier: string | undefined): string {
   if (!tier) return '未判定'
-  if (tier === 'legacy-glibc217') return '旧档（含重建的 node-pty）'
+  if (tier === 'legacy-glibc217') return '旧系统兼容版（终端组件专门重建）'
   if (tier === 'modern') return '常规档'
   return tier
 }
 
-/** 状态区用的是 CSS 类，不是 kit 的 tone 名——映射只此一处。 */
+/** 状态区用的是 CSS 类，不是 kit 的 tone 名——映射只此一处。
+ *  终审R4#6（H5§3.7#17）：info 有自己的 `.oc-info`（status-info 色），不再借用
+ *  oc-warn 琥珀——与面板 KitBadge tone=info 同一色系，两表面口径统一。 */
 export const TONE_CLASS: Record<StateTone, string> = {
   success: 'oc-ok',
-  info: 'oc-warn',
+  info: 'oc-info',
   warning: 'oc-warn',
   error: 'oc-err',
   neutral: 'oc-off',

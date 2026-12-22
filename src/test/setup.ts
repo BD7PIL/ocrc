@@ -1,6 +1,12 @@
 import { afterEach } from 'vitest'
 import { cleanup } from '@testing-library/react'
 
+// React 18+ 的 act() 要求显式声明"这是测试环境"（RTL 靠 jest 全局自动声明，
+// 这里 globals:false 声明不了）。不设它，每次 act() 都刷一条
+// "The current testing environment is not configured to support act(...)"，
+// preflight 的测试步骤 stderr 全是噪音。
+;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
 // Vitest runs without globals here, so Testing Library cannot register its own
 // auto-cleanup. Without this every render from an earlier test stays mounted and
 // queries start matching two panels.

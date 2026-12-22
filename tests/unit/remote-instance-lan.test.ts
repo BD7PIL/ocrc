@@ -139,6 +139,51 @@ describe('pairLink address flow (bridge)', () => {
     stdinCalls.length = 0
   })
 
+  it('enabled=false 先于探测：probe 不 ssh/不改 online；重新启用清库存量 disabled（终审R6#1/#2/#3）', async () => {
+    const { m, store, cleanup } = tempManager()
+    try {
+      store.upsert({ host: 'peer', user: 'demo', enabled: false })
+      m.ensureAll() // 模拟 service 启动：停用记录写成 rt.state='disabled'
+      expect(m.status('demo@peer')?.state).toBe('disabled')
+      expect(m.status('demo@peer')?.detail).toContain('已停用')
+      // 终审R9#6：停用提示里的启用命令必须是可执行的实例 id，不是 <id> 占位符
+      expect(m.status('demo@peer')?.detail).toContain('ocrc remote set demo@peer --enabled true')
+      expect(m.status('demo@peer')?.detail).not.toContain('<id>')
+      // sshScript.reply 为空：若 probe 仍去 ssh 会直接抛错
+      const live = await m.probe('demo@peer')
+      expect(live.online).toBe(false)
+      expect(live.detail).toContain('已停用')
+      expect(live.detail).toContain('ocrc remote set demo@peer --enabled true')
+      expect(live.detail).not.toContain('<id>')
+      expect(m.status('demo@peer')?.state).toBe('disabled')
+      // CLI `set --enabled true` 只改 store：status 读出时清掉存量 disabled → unknown
+      store.update('demo@peer', { enabled: true })
+      expect(m.status('demo@peer')?.state).toBe('unknown')
+      expect(m.status('demo@peer')?.detail).toBeUndefined()
+    } finally { cleanup() }
+  })
+
+  it('停用实例拒绝 up/apply/upgrade/plan——不探测不启动（终审R7#4）', async () => {
+    const { m, store, cleanup } = tempManager()
+    try {
+      store.upsert({ host: 'peer', user: 'demo', enabled: false })
+      // sshScript.reply 为空：任何真去 ssh 的路径都会抛错
+      const up = await m.up('demo@peer')
+      expect(up.ok).toBe(false)
+      expect(up.detail).toContain('已停用')
+      const apply = await m.apply('demo@peer')
+      expect(apply.ok).toBe(false)
+      expect(apply.detail).toContain('已停用')
+      const upgrade = await m.upgrade('demo@peer', { to: '2.5.0' })
+      expect(upgrade.ok).toBe(false)
+      expect(upgrade.detail).toContain('已停用')
+      const plan = await m.plan('demo@peer')
+      expect(plan.reachable).toBe(false)
+      expect(plan.sshError).toContain('已停用')
+      expect(m.status('demo@peer')?.state).toBe('disabled')
+    } finally { cleanup() }
+  })
+
   it('never picks an address on its own: address without bind=lan is refused', async () => {
     const { m, store, cleanup } = tempManager()
     try {

@@ -142,6 +142,58 @@ describe('cli remote — offline read paths (no ssh, no network)', () => {
     }
   })
 
+  it('status 对已停用（enabled=false）先报 disabled、不去探测（终审R6#2）', async () => {
+    const home = tempHome()
+    const saved = process.env.OCRC_HOME
+    process.env.OCRC_HOME = home
+    try {
+      capture()
+      await run(['add', '--host', 'peer.example', '--user', 'dev'])
+      await new Promise((r) => setTimeout(r, 250))
+      await run(['set', 'dev@peer.example', '--enabled', 'false'])
+      await new Promise((r) => setTimeout(r, 250))
+      logs = []
+      const code = await run(['status', 'dev@peer.example'])
+      expect(code).toBe(0)
+      const out = logs.join('\n')
+      expect(out).toContain('state   disabled')
+      expect(out).toContain('已停用')
+      // 终审R11#5：停用不探测——不再提示「尚未探测 / 跑一次检查或启动就会决定 / plan 会探出来」
+      expect(out).toContain('联网    已停用（不探测）')
+      expect(out).not.toContain('尚未探测')
+      expect(out).not.toContain('ocrc remote plan')
+      logs = []
+      const connCode = await run(['connect', 'dev@peer.example'])
+      expect(connCode).toBe(0)
+      expect(logs.join('\n')).toContain('状态 : 已停用——先运行 ocrc remote set dev@peer.example --enabled true 启用')
+      expect(logs.join('\n')).not.toContain('先 ocrc remote up')
+      // 终审R7#4：停用实例 CLI up 在拉中继/起转发之前就拒绝
+      logs = []
+      const upCode = await run(['up', 'dev@peer.example', '--no-proxy'])
+      expect(upCode).toBe(1)
+      expect(logs.join('\n')).toContain('FAIL: 实例已停用')
+      // 终审R8#2：--target 合成对象 enabled 恒 true，也必须复核 store 的停用记录；
+      // 门禁若绕过会先打印 --no-proxy 写入再失败。
+      logs = []
+      const targetUpCode = await run(['up', '--target', 'dev@peer.example', '--no-proxy'])
+      expect(targetUpCode).toBe(1)
+      expect(logs.join('\n')).toContain('FAIL: 实例已停用')
+      expect(logs.join('\n')).not.toContain('（--no-proxy）')
+      // 终审R8#3：重跑 add（只改名字/密码）不能把既有停用状态翻回启用
+      await run(['add', '--host', 'peer.example', '--user', 'dev', '--name', 'Renamed'])
+      await new Promise((r) => setTimeout(r, 250))
+      logs = []
+      await run(['list', '--json'])
+      const readded = JSON.parse(logs.join('\n')!) as { instances: Array<{ enabled?: boolean; name?: string }> }
+      expect(readded.instances[0]!.enabled).toBe(false)
+      expect(readded.instances[0]!.name).toBe('Renamed')
+    } finally {
+      process.env.OCRC_HOME = saved
+      restore()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('remove refuses before touching anything: no id / unknown id are honest errors', async () => {
     const home = tempHome()
     const saved = process.env.OCRC_HOME
@@ -188,11 +240,11 @@ describe('cli remote — bootstrap dry run', () => {
     process.env.OCRC_HOME = home
     try {
       capture()
-      // `peer` does not exist: plan honestly fails (exit 1, 预演失败) — the
+      // `peer` does not exist: plan honestly fails (exit 1, 试运行失败) — the
       // point here is that the record upsert has already happened and survives.
       const first = await run(['bootstrap', '--target', 'dev@peer', '--dry-run'])
       expect(first).toBe(1)
-      expect(logs.join('\n')).toContain('预演失败')
+      expect(logs.join('\n')).toContain('试运行失败')
       await waitForFile(storePath(home))
       const onDisk = JSON.parse(readFileSync(storePath(home), 'utf-8')) as {
         instances: Array<{ id: string; host: string; uiPassword: string; localPort: number }>
@@ -309,6 +361,34 @@ describe('cli remote — add / list', () => {
     }
   })
 
+  it('set --enabled false 落盘（enabled 的生产者 → disabled 态可达）；拼错拒绝', async () => {
+    const home = tempHome()
+    const saved = process.env.OCRC_HOME
+    process.env.OCRC_HOME = home
+    try {
+      capture()
+      await run(['add', '--host', 'peer.example', '--user', 'dev'])
+      await new Promise((r) => setTimeout(r, 250))
+      logs = []
+      await expect(main(['set', 'dev@peer.example', '--enabled', 'maybe'])).rejects.toThrow(/--enabled 只认 true \/ false/)
+      const code = await run(['set', 'dev@peer.example', '--enabled', 'false'])
+      expect(code).toBe(0)
+      expect(logs.join('\n')).toContain('已停用')
+      // 终审R6#4：纯 --enabled 改动是请求即生效，不再误报「重启才应用」
+      expect(logs.join('\n')).toContain('即生效')
+      expect(logs.join('\n')).not.toContain('重启才应用')
+      await new Promise((r) => setTimeout(r, 250))
+      logs = []
+      await run(['list', '--json'])
+      const after = JSON.parse(logs.join('\n')!) as { instances: Array<{ enabled?: boolean }> }
+      expect(after.instances[0]!.enabled).toBe(false)
+    } finally {
+      process.env.OCRC_HOME = saved
+      restore()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('--ssh-auth password reads one line from stdin when piped', async () => {
     const home = tempHome()
     const saved = process.env.OCRC_HOME
@@ -358,5 +438,7 @@ describe('cli remote — offline-proof and help', () => {
     expect(code).toBe(0)
     // HELP is a template literal: leading and trailing newlines are part of it.
     expect(logs.join('\n')).toBe(remoteHelp)
+    // 终审R10#4：帮助里不再夹内部编号/机制词
+    for (const bad of ['C2b', '深合并', '远端前缀', 'R9 证据', 'R9，落盘']) expect(remoteHelp).not.toContain(bad)
   })
 })

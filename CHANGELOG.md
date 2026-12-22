@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.0-alpha.25 — H7 UI 全量线 + 11 轮多角度评审清扫（2026-12-23，扩展 0.12.0）
+
+- **扩展 0.12.0 · H7 UI 全量线（U1–U4 五批）**：
+  - **U1 状态对账与安全**：`run()` 失败补刷新（finally 内独立 try/catch；job 轮询期间按
+    「本次 run 对应的 job」跳过收尾刷新——日志卡 peerlog 轮询不再误跳）；失败主按钮
+    disabled + 原因文案；写互斥只封写操作（日志/详情/打开界面豁免）；差异树
+    KitSwitch→KitCheck；双源/引擎判定/双真相/死端口 URL/失败不对账等对账
+    （H5§3.7 #3/#4/#5/#8/#9/#13/#14/#15/#16/#19）。
+  - **U2 SDK 升级 + 门禁 v2**：@openchamber/sdk devDep 2.3.2→2.11.1；令牌白名单运行时
+    从已装 SDK 推导（契约外 var(--x) 即 fail；fallback 须等于默认主题实值）；guest.css
+    清契约外令牌；卡片面层语言（surface-elevated/subtle + hairline + radius）；间距
+    rem/len() 化（盒随字涨）。
+  - **U3a 文案/行语法/状态页**：.oc-sdk-row 行语法（✓/✗/⚠ 图标，自带 Remixicon sprite）；
+    FAIL 行存在时禁写盘主按钮；品牌统一 OpenChamber；黑话改写（sha256sum/0600/store
+    pin → 人话）；状态页 3 卡同构骨架 shimmer、重试横幅、空态；安全 UX（界面密码/配对
+    token 默认遮罩+显示切换；LAN 直连暴露面提示；firewalld 规则确认块）。
+  - **U3b 动作行/表单**：每卡 ≤3 实按钮 + kebab（停止/升级/检查更新入菜单；界面密码/
+    配置差异/编辑/移除进 ···）；「详情 ▾」折叠器；表单必填 3 字段第一屏、其余收
+    「高级（可选）」、条件字段预留行位；354px 窄宽 audit 场景（54 号）。
+  - **U4 动效 v2 + 审计链路**：motion-design v2（150ms ease-out；弹层 251ms spring 进 /
+    110ms ease-in 出；布局 0.28–0.294s；只动 transform/opacity）；最小动效集；guest
+    reduced-motion kill switch；audit.mjs 等 data-phase 落地（修 23/25 竞态）+ 缺口
+    场景 + 全量重拍 55 图。
+- **11 轮多角度评审清扫（ocrc 侧全修）**：paircard 持写锁；syncAuthNow ok:false 抛错
+  落卡级横幅；pairlink 失败 detail 不重复；pin 裸词人话化；门禁七洞加固（多行 style /
+  同行 hex / TSX infinite / animationDelay 误伤 / 块注释 / @media 跨行 / margin 0）；
+  audit 隐藏标签页 rAF 挂死修复（Page.bringToFront + rAF 200ms 兜底）。
+- **CLI/核心（2.0.0-alpha.25）**：术语统一（对端→远程机器；pin→锁定版本）；
+  `ocrc remote set --enabled true|false`（停用态生产者：不 ssh、不探测）；非交互环境
+  写远程机器需 --yes；observed 合并修复（凭据结论不再被 probe 覆盖丢失）。
+- **验证**：`npm run preflight` 全绿；audit 全量 55 图重拍成功；扩展 0.12.0 随发布
+  通道走（dispatch `ocrc-extension.yml` 重建 zip + `ocrc` 分支）。
+
 ## 2.0.0-alpha.24 — 计划 §2.5/§2.1/§2.3/§2.4 行为变更落账（2026-12-21，扩展 0.11.8）
 
 - **sync 白名单收敛六项 + 源映射（计划 §2.5，方案 A）**：`INSTANCE_SYNC_ENTRIES` 从 12 项

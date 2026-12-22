@@ -179,7 +179,7 @@ export async function bootstrapRemoteInstance(args: {
         opts.onLog?.(`组件源解析失败：${(err as Error).message}`)
       }
     }
-    skipRest('apply', '--dry-run：只预演，未写远程机器')
+    skipRest('apply', '--dry-run：试运行，未写远程机器')
     return { ok: true, id, record: merged, plan, steps, dryRun: true }
   }
 

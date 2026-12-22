@@ -18,9 +18,9 @@ ocrc remote add --host 192.0.2.10 --user user --ssh-auth key
 Linux x86_64（EL7 / glibc 2.17 是支持下限）。面板扩展的安装与升级见下面「装扩展」一节。
 从源码跑：`npm install && npm run build`，CLI 入口 `node dist/cli/index.js`。
 
-## 远程 openchamber 实例（2.0.0-alpha.13，「对端能力」）
+## 远程 openchamber 实例（2.0.0-alpha.13，「远程机器能力」）
 
-在被控端跑一个 openchamber 实例，控制端只建转发并打开它——Add project 列的、中栏连的就是对端。
+在被控端跑一个 openchamber 实例，控制端只建转发并打开它——Add project 列的、中栏连的就是远程机器。
 契约见 [PRODUCT 第零点十条](PRODUCT.md)，设计/证据见
 [handoff/remote-instance-dev-and-test-plan.md](handoff/remote-instance-dev-and-test-plan.md)。
 
@@ -28,11 +28,11 @@ Linux x86_64（EL7 / glibc 2.17 是支持下限）。面板扩展的安装与升
 # 登记一台（生成 UI 密码，只落 ~/.ocrc/remote-instances.json 0600）
 ocrc remote add --host 192.0.2.10 --user user
 
-# 只读预演：ssh/环境/引擎门禁/将要做什么（不写对端）
+# 只读检查：连接/环境/引擎版本/安装步骤（不写远程机器）
 ocrc remote plan user@192.0.2.10
 
-# 装机：推运行时(node24-glibc217) + 引擎(opencode v2 pin) + 应用(@openchamber/web)
-# 控制端备件 → ssh stdin 推送 → 对端原子落位；对端**零联网命令**
+# 装机：推运行时(node24-glibc217) + 引擎(opencode v2 锁定版本) + 应用(@openchamber/web)
+# 控制端备件 → ssh stdin 推送 → 远程机器原子落位；远程机器**零联网命令**
 ocrc remote apply user@192.0.2.10
 
 # 起实例 + 转发 + 出网中继，然后打开 http://127.0.0.1:4610
@@ -41,28 +41,29 @@ ocrc remote up user@192.0.2.10 --open
 
 | 操作 | 命令 | 说明 |
 |---|---|---|
-| 状态 | `ocrc remote status [id]` | 对端引擎**路径与版本**、隧道 pid/重连次数、中继端口，以及**出口决定**（`对端直连` / `经控制端中继` + 原因）。冷进程里 status 会先探一次——出口是"决定"，不是内存里的开关 |
-| 出口策略 | `ocrc remote add … --egress auto\|relay\|direct` | `auto`（默认）探测对端：能自己出网就直连、不通才经控制端；`relay`/`direct` 强制。**有外网的对端不该被无脑拉进控制端**（2026-10-17 起为默认行为） |
-| 访问范围 | `ocrc remote add … --bind loopback\|lan`、`ocrc remote set <id> --bind …`（0.11.1） | `loopback`（默认）实例只听对端 127.0.0.1——一切访问走 ssh 隧道/官方 relay，不对外暴露；`lan` 实例听 0.0.0.0，对端局域网可直连 `http://<对端IP>:<实例端口>`。**lan = 显式 opt-in 的暴露面：单因子 UI 密码、无 TLS**，只在可信内网用；plan 会连对端地址把暴露面一次说清。改动下次 up 生效 |
-| LAN 直连链接 + 防火墙 | `ocrc remote laninfo <id>`、`ocrc remote pairlink <id> --lan <地址>`、面板配对卡每地址按钮（0.11.2） | 对端有多少个地址（`hostname -I` 全量）配对卡就列多少行（逐地址控制端实测徽章）；**选哪个地址永远是用户的按钮/参数，不自动挑**（0.11.1 的"第一段"猜测已废弃）。`--lan` 生成前先实测并放行 `地址:实例端口`：闭集探测 firewalld/ufw/none/unknown（polkit 拒绝记 unknown 不猜），只放行实例端口这一条规则；缺 sudo 回 `needsSudo`，面板收一次密码（`sudo -S` 走 ssh stdin，不进 argv/不落盘/不记住）、CLI 终端补一次不回显密码或 stdin 喂一行；修不动就不出链接。放行后的端口保持开放；不碰 ssh/22 |
-| 官方 relay（配对远程访问） | 自动（无开关） | 实例是否担任 relay host 由 openchamber 自己管：`OPENCHAMBER_RELAY_HOST=off`（不被动 hosting）**只在「探测确认对端出不了网且没有 R9 代理」时注入**（0.11.1 条件化；此前无条件注入导致在线对端每次重拉 relay 全断——2026-10-24 事故，见 decisions）。面板「创建配对链接」/ app 里 enable relay 是显式动作，任何时候都能 force-claim |
-| 装机方式 | `ocrc remote add … --provision push\|reuse` | `push`（默认）推控制端备件；`reuse` **一个字节都不推**，只检查运行时/应用/引擎并把引擎 pin 下来，缺件就明确失败 |
+| 状态 | `ocrc remote status [id]` | 远程机器引擎**路径与版本**、隧道 pid/重连次数、中继端口，以及**联网方式**（`直连` / `经本机转发` + 策略与原因）。冷进程里 status 会先探一次——出口是"决定"，不是内存里的开关 |
+| 出口策略 | `ocrc remote add … --egress auto\|relay\|direct` | `auto`（默认）探测远程机器：能自己出网就直连、不通才经控制端；`relay`/`direct` 强制。**有外网的远程机器不该被无脑拉进控制端**（2026-10-17 起为默认行为） |
+| 访问范围 | `ocrc remote add … --bind loopback\|lan`、`ocrc remote set <id> --bind …`（0.11.1） | `loopback`（默认）实例只听远程机器 127.0.0.1——一切访问走 ssh 隧道/官方 relay，不对外暴露；`lan` 实例听 0.0.0.0，远程机器局域网可直连 `http://<远程机器IP>:<实例端口>`。**lan = 显式 opt-in 的暴露面：单因子 UI 密码、无 TLS**，只在可信内网用；plan 会连远程机器地址把暴露面一次说清。改动下次 up 生效 |
+| LAN 直连链接 + 防火墙 | `ocrc remote laninfo <id>`、`ocrc remote pairlink <id> --lan <地址>`、面板配对卡每地址按钮（0.11.2） | 远程机器有多少个地址（`hostname -I` 全量）配对卡就列多少行（逐地址控制端实测徽章）；**选哪个地址永远是用户的按钮/参数，不自动挑**（0.11.1 的"第一段"猜测已废弃）。`--lan` 生成前先实测并放行 `地址:实例端口`：闭集探测 firewalld/ufw/none/unknown（polkit 拒绝记 unknown 不猜），只放行实例端口这一条规则；缺 sudo 回 `needsSudo`，面板收一次密码（`sudo -S` 走 ssh stdin，不进 argv/不落盘/不记住）、CLI 终端补一次不回显密码或 stdin 喂一行；修不动就不出链接。放行后的端口保持开放；不碰 ssh/22 |
+| 官方 relay（配对远程访问） | 自动（无开关） | 实例是否担任 relay host 由 openchamber 自己管：`OPENCHAMBER_RELAY_HOST=off`（不被动 hosting）**只在「探测确认远程机器出不了网且没有出网代理」时注入**（0.11.1 条件化；此前无条件注入导致在线远程机器每次重拉 relay 全断——2026-10-24 事故，见 decisions）。面板「创建配对链接」/ app 里 enable relay 是显式动作，任何时候都能 force-claim |
+| 装机方式 | `ocrc remote add … --provision push\|reuse` | `push`（默认）推控制端备件；`reuse` **一个字节都不推**，只检查运行时/应用/引擎并把引擎锁定到已装的那版，缺件就明确失败 |
 | 认证档 | `ocrc remote add … --ssh-auth key\|password` | `key`（默认）用本机 `~/.ssh` 与 agent；`password` 经 askpass 喂密码并**禁用公钥**（否则带口令的私钥会先被试，报的错与密码无关）。密码只落 0600 档案、接口不回显；省略 `--ssh-password` 时从终端（不回显）或 stdin 读 |
 | 日志 | `ocrc remote logs <id>` | 本端隧道/重连日志尾（受监督时同屏） |
-| 凭据 | 实例卡「同步凭据」/ `bootstrap` 串的 sync-auth | **双写**（0.10.3）：① auth.json 整体写到对端 0600（服务全新库的首次迁移）；② 控制端 type=api 凭据经引擎 `POST /api/credential` 推入 **opencode v2 的真实存储（`~/.local/share/opencode/opencode.db` 的 credential 表）**——v2 只在全新 DB 初始化时读一次 auth.json，对已迁移的库只写 auth.json 无效（EL7 实证）。**热生效**：引擎运行时推送后立即生效，无需重启；引擎未运行则如实提示启动后再同步。对端自建凭据不删只报备。漂移可见：检查/同步自证时比对引擎真实凭据（对端就地指纹化，明文不出对端），不一致亮「凭据不一致」徽章；`ocrc remote status` 打「凭据」行 |
-| 开关 | `ocrc remote switches <id> [--reconnect on\|off] [--restore on\|off] [--replay on\|off]` | R10 三级；**改完立刻对运行中的监督生效** |
-| 出网 | `ocrc remote proxy <id> on\|off` / `relay-status <id>` / `proxy-log <file>` | R9；中继日志 `~/.ocrc/remote-relay.log` 记每次 CONNECT |
+| 凭据 | 实例卡「同步凭据」/ `bootstrap` 串的 sync-auth | **双写**（0.10.3）：① auth.json 整体写到远程机器 0600（服务全新库的首次迁移）；② 控制端 type=api 凭据经引擎 `POST /api/credential` 推入 **opencode v2 的真实存储（`~/.local/share/opencode/opencode.db` 的 credential 表）**——v2 只在全新 DB 初始化时读一次 auth.json，对已迁移的库只写 auth.json 无效（EL7 实证）。**热生效**：引擎运行时推送后立即生效，无需重启；引擎未运行则如实提示启动后再同步。远程机器自建凭据不删只报备。漂移可见：检查/同步自证时比对引擎真实凭据（远程机器就地指纹化，明文不出远程机器），不一致亮「凭据不一致」徽章；`ocrc remote status` 打「凭据」行 |
+| 开关 | `ocrc remote switches <id> [--reconnect on\|off] [--restore on\|off] [--replay on\|off]` | 三个连接开关；**改完立刻对运行中的监督生效** |
+| 启用/停用 | `ocrc remote set <id> --enabled true\|false`（终审R4#6） | `--enabled false` 即落盘生效（`set` 只接受闭集字段）；停用后 status 返回 `disabled`、不自动探测/恢复，probe 短路，面板主按钮变「已停用」，CLI/服务端 `plan`/`apply`/`upgrade`/`up` 拒绝并提示先 `set --enabled true`；重跑 `add` 不会撤销停用 |
+| 出网 | `ocrc remote proxy <id> on\|off` / `relay-status <id>` / `proxy-log <file>` | 中继日志 `~/.ocrc/remote-relay.log` 记每次 CONNECT |
 | 白名单 | `ocrc remote proxy <id> allow api.deepseek.com,openai.com` / `allow-clear` | 点边界后缀匹配；**空 = 只拒回环**。收紧后必须同时放行模型 provider 与引擎基础设施域名（`models.opencode.ai` 等），否则引擎能起不能用；改完要 `down`/`up` 重启中继 |
-| 升级 | `ocrc remote upgrade <id> [--to <ver>]` | 目标 = **渠道最新已发布的 pack**（`ocrc-openchamber-pack-<semver>` 七资产齐全的最新 release；裁决见 decisions/2026-10-24）。`--to` 钉死指定版；渠道查不到/目标没包/已是目标都**不写任何东西**并说明原因。**引擎跟随渠道（裁决之二）**：升级同时把 OpenCode 升到 max(已装, npm `@opencode/cli-<target>` 最新)，只升不降；app 已最新但引擎落后时**只补引擎**并重启（不重装应用）；普通 apply 延续已装 pin 不换版本。升级前在线的实例升级后自动重启装载新版。**旧版永远保留**（计划 §2.4）：app 按版本各占 `~/.ocrc/remote/openchamber/<版本>` 一个目录，升级只写新版的目录，健康检查（重启后的 waitHealthy）通过之前没有任何步骤删旧版——检查不过时升级报失败并点名 `rollback`。镜像/代理：`OCRC_PACK_API_BASE`（API）、`OCRC_PACK_BASE`（下载）、`OCRC_NPM_REGISTRY`（引擎 npm 源） |
-| 回滚 | `ocrc remote rollback <id>`（计划 §2.4） | 升级健康检查不过时的回退路：对端 `openchamber/` 槽位里挑**严格低于当前 pin 的最高版**、验证那棵树能自报版本，把 pin 翻回去；升级前在线的实例自动重启装载并做健康检查。没有可回的旧版（或槽位不完整/探测不到 CLI）时**明确报错、不动任何东西**（pin 与对端文件都不改）。注意：只回滚 app 版本槽位；引擎保持升级后的 pin（引擎替换前的二进制按惯例留 `engine/opencode.ocrc-bak`，单槽位） |
-| 清槽位 | `ocrc remote prune <id> [--dry-run]`（计划 §2.4） | 升级验收过之后的清尾（多版并存时回收磁盘）：删 `openchamber/` 里**版本形状**的旧槽位，**在跑版本本身与其同版修复备份（`<版本>.ocrc-bak`）永远不动**，认不出的名字一律不碰。`--dry-run` 只报会删什么、什么都不删。运行时/引擎/`.staging` 不在此命令范围内 |
+| 升级 | `ocrc remote upgrade <id> [--to <ver>]` | 目标 = **渠道最新已发布的 pack**（`ocrc-openchamber-pack-<semver>` 七资产齐全的最新 release；裁决见 decisions/2026-10-24）。`--to` 钉死指定版；渠道查不到/目标没包/已是目标都**不写任何东西**并说明原因。**引擎跟随渠道（裁决之二）**：升级同时把 OpenCode 升到 max(已装, npm `@opencode/cli-<target>` 最新)，只升不降；app 已最新但引擎落后时**只补引擎**并重启（不重装应用）；普通 apply 延续已装锁定版本不换版本。升级前在线的实例升级后自动重启装载新版。**旧版永远保留**（计划 §2.4）：app 按版本各占 `~/.ocrc/remote/openchamber/<版本>` 一个目录，升级只写新版的目录，健康检查（重启后的 waitHealthy）通过之前没有任何步骤删旧版——检查不过时升级报失败并点名 `rollback`。镜像/代理：`OCRC_PACK_API_BASE`（API）、`OCRC_PACK_BASE`（下载）、`OCRC_NPM_REGISTRY`（引擎 npm 源） |
+| 回滚 | `ocrc remote rollback <id>`（计划 §2.4） | 升级健康检查不过时的回退路：远程机器 `openchamber/` 保留的旧版本目录里挑**严格低于当前锁定版本的最高版**、验证那棵树能自报版本，把锁定版本翻回去；升级前在线的实例自动重启装载并做健康检查。没有可回的旧版（或旧版本目录不完整/探测不到 CLI）时**明确报错、不动任何东西**（锁定版本与远程机器文件都不改）。注意：只回滚 app 版本目录；引擎保持升级后的锁定版本（引擎替换前的二进制按惯例留 `engine/opencode.ocrc-bak`，单份） |
+| 清旧版本目录 | `ocrc remote prune <id> [--dry-run]`（计划 §2.4） | 升级验收过之后的清尾（多版并存时回收磁盘）：删 `openchamber/` 里**版本形状**的旧版本目录，**在跑版本本身与其同版修复备份（`<版本>.ocrc-bak`）永远不动**，认不出的名字一律不碰。`--dry-run` 只报会删什么、什么都不删。运行时/引擎/`.staging` 不在此命令范围内 |
 | 一键 external | `ocrc remote connect <id> [--json] [--open]` | 桌面版 Remote Instances 要的地址/密码/端口一次给出；`--open` 直接开浏览器那档。桌面版 external 模式已实测可用（2.4.0 连自装 2.3.3）；列表由桌面外壳独占，**不自动写**（人工合并见下） |
 | 停机 | `ocrc remote down <id>` | 停实例 + 撤转发（保留档案） |
-| 删档 | `ocrc remote remove <id>` | 只删档案；对端 `~/.ocrc/remote` 不动（要清跑验收脚本 `--teardown --purge`） |
+| 删档 | `ocrc remote remove <id>` | 只删档案；远程机器 `~/.ocrc/remote` 不动（要清跑验收脚本 `--teardown --purge`） |
 | 离线证明 | `ocrc remote offline-proof` / `trace-check <file>` | 结构性零联网断言 / strace 判读 |
 | 预热备件 | `ocrc remote prepare [--app-version V]` | 只在控制端取件+打包（离线部署前预热缓存） |
-| 一键接管 | `ocrc remote bootstrap <id> [--with-components] [--dry-run] [--yes]` | 把 记录 → plan → apply → sync-auth → sync-config → up → pairlink 串成一条。**只覆盖显式给出的字段**（`uiPassword`/端口/引擎 pin/既有密码保留）；`plan`/`apply`/`up` 失败即停（退出 1），`sync-auth`/`sync-config`/`pairlink` 失败只告警（退出 0）；非 TTY 必须显式 `--yes`，否则退出 2 |
-| 监督 | `ocrc remote supervise` | 前台跑 R10 ①②（无面板机器用）；面板宿主 `ocrc start` 里是同一份实现 |
+| 一键接管 | `ocrc remote bootstrap <id> [--with-components] [--dry-run] [--yes]` | 把 记录 → plan → apply → sync-auth → sync-config → up → pairlink 串成一条。**只覆盖显式给出的字段**（`uiPassword`/端口/引擎锁定版本/既有密码保留）；`plan`/`apply`/`up` 失败即停（退出 1），`sync-auth`/`sync-config`/`pairlink` 失败只告警（退出 0）；非 TTY 必须显式 `--yes`，否则退出 2 |
+| 监督 | `ocrc remote supervise` | 前台跑连接监督（无面板机器用）；面板宿主 `ocrc start` 里是同一份实现 |
 
 > EL7 终端修复：`bash scripts/remote-node-pty-glibc217.sh <ssh-target> [--verify\|--rollback]`
 > —— 按宿主 glibc 重建 node-pty（见「排障」最后一条）。
@@ -72,11 +73,11 @@ ocrc remote up user@192.0.2.10 --open
 `confirm:true`，否则 409 + dryRun；`upgrade` 在面板走二次确认块，CLI 显式命令即确认）。
 `op:job` 轮询带 `logTail`（操作台的日志流）。密码不回显（`hasUiPassword`）。
 
-**面板 0.10.3 速览**：「检查更新」= plan 预演 + 升级入口（徽章「可升级 X」+「OpenCode 可升级 X」
-→ 写盘确认，确认文案含「引擎将跟随渠道到 X（只升不降）」→ 升级 job）；**凭据不一致亮 warning
-徽章**（引擎真实凭据比对结论；hint 说修法与「引擎运行时立即生效」）；长操作运行时卡片内自动
+**面板 0.10.3 速览**：「检查更新」= plan 只读检查 + 升级入口（徽章「可升级 X」+「OpenCode 可升级 X」
+→ 写盘确认，确认文案含「OpenCode 将跟随渠道到 X（只升不降）」→ 升级 job）；**凭据不一致亮 warning
+徽章**（OpenCode 真实凭据比对结论；hint 说修法与「OpenCode 运行时立即生效」）；长操作运行时卡片内自动
 展开**操作台**（阶段轨道 + 实时日志，失败自动展开、成功 3 秒收起成结果 chip）；版本行显示
-`实测版（pin X）`——实测来自实例自报（`store.observed`，service 重启后仍可见）；「日志」打开
+`实测版（锁定版本 X）`——实测来自实例自报（`store.observed`，service 重启后仍可见）；「日志」打开
 期间 5 秒自动轮询。视觉全部走宿主令牌（令牌表与规则见
 [design/panel-tokens-2026-10-24.md](design/panel-tokens-2026-10-24.md)）。
 
@@ -92,40 +93,40 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
 ```
 
 - 顺序固定：`record → plan → apply → sync-auth → sync-config → up → pairlink`。
-- 致命步骤：`plan`（不可达/门禁）、`apply`、`up`；失败即停，退出 1。
+- 致命步骤：`plan`（不可达/引擎版本）、`apply`、`up`；失败即停，退出 1。
 - 告警步骤：`sync-auth`（本机没有 `auth.json`）、`sync-config`（合并冲突）、`pairlink`（链接没生成）；
   打印 `WARN` 后继续，终态仍为 0。
 - `--dry-run` 只做本地记录合并 + `plan`，不写远程机器；`--yes` 之外的非交互调用会被拒绝（退出 2）。
-- 不碰对端已 adopt 的引擎：实例、运行时、引擎都在 `~/.ocrc` 下，v1 `:4096` 原样不动。
+- 不碰远程机器已 adopt 的引擎：实例、运行时、引擎都在 `~/.ocrc` 下，v1 `:4096` 原样不动。
 - 组件来源（§2.1）：`--component <dir|tgz|npm-spec>` 显式源，或 `--with-components`——读**控制端**
-  `opencode.json(c)` 的 `plugins` 数组，逐条分类：带 `provision.json` 的带包安装（对端写**目录条目**）；
-  npm 串不带则只同步条目、由对端引擎自装（对端不通网且不经中继时该插件不会出现）；本地路径不写入对端；
+  `opencode.json(c)` 的 `plugins` 数组，逐条分类：带 `provision.json` 的带包安装（远程机器写**目录条目**）；
+  npm 串不带则只同步条目、由远程机器引擎自装（远程机器不通网且不经中继时该插件不会出现）；本地路径不写入远程机器；
   git/URL 原样同步。取件失败对 `apply`/`prepare`/`bootstrap` 致命（点名条目序号与原文，兜底
   `--component <目录>` 不带旗标）；对 `config-diff`/`sync-config`/面板只提示、该条目原样不动。
   同包判定按 `nameOf`（npm 串去版本、scope 保留；目录条目取 `.ocrc/components/<n>`）——
-  组件的 npm 串不再随配置同步到对端（目录条目替代），`reeve-tools`/`@other/reeve` 这类不同包不匹配、不删。
-- **存活规则（§2.3）**：一个组件在对端只留**一条** `plugins` 条目，且是目录条目。前提是对端有该组件目录、
+  组件的 npm 串不再随配置同步到远程机器（目录条目替代），`reeve-tools`/`@other/reeve` 这类不同包不匹配、不删。
+- **存活规则（§2.3）**：一个组件在远程机器只留**一条** `plugins` 条目，且是目录条目。前提是远程机器有该组件目录、
   或本次会安装它；成立时同包的其它形态（本地 npm 串、`{package, options}` 对象、本次生成的目录条目）都
-  不单独成条，options 深合并进那条目录条目（对端独有的键保留、新来的同名键赢），对端那条原位存活；
-  不成立（对端没有该目录）时本地 npm 串原样同步。**裸 sync**（不带 `--with-components`/`--component`）
-  的组件名从对端 `plugins` 里的目录条目反推——只有目录条目才算"对端有该组件目录"。裸 sync 手里没有
-  manifest，带 scope 的 npm 名按"去 scope 同名"判同包（只影响本地条目是否单独成条，对端条目一条不删；
+  不单独成条，options 深合并进那条目录条目（远程机器独有的键保留、新来的同名键赢），远程机器那条原位存活；
+  不成立（远程机器没有该目录）时本地 npm 串原样同步。**裸 sync**（不带 `--with-components`/`--component`）
+  的组件名从远程机器 `plugins` 里的目录条目反推——只有目录条目才算"远程机器有该组件目录"。裸 sync 手里没有
+  manifest，带 scope 的 npm 名按"去 scope 同名"判同包（只影响本地条目是否单独成条，远程机器条目一条不删；
   同名的 scoped 名不止一个时判不出，都原样同步并在提示里说明）；要精确判定带 `--with-components`。
-  每次 plan 的提示里会点名折并了哪些条目。本地路径形态的条目永远不写给对端（对端解析不了）。
+  每次 plan 的提示里会点名折并了哪些条目。本地路径形态的条目永远不写给远程机器（远程机器解析不了）。
 
 **接进 openchamber 桌面版（多机聚合，2026-10-17 真机实测）**
 
 1. 装官方桌面版（2.4.0+；Windows 安装包 `OpenChamber-<v>-win-x64.exe`，per-user 安装，不需要管理员）。
 2. 桌面版 → Settings → Remote Instances → 新增：
    - **SSH command**：`ssh user@192.0.2.10`（key 或密码都行，见下方凭据政策）
-   - **Mode**：**必须选 `external`**。`managed` 会在对端装**第二套** openchamber 并起它自己的服务
-     （走对端的 bun/npm + 公网 registry），与我们推的实例争端口与引擎所有权——同机不得混用。
+   - **Mode**：**必须选 `external`**。`managed` 会在远程机器装**第二套** openchamber 并起它自己的服务
+     （走远程机器的 bun/npm + 公网 registry），与我们推的实例争端口与引擎所有权——同机不得混用。
    - **Remote port**：`2610`；**Bind**：`127.0.0.1`
    - **UI password**：按需填写；**勾"不保存"**（`store: "never"`），或用完删掉
 3. 连接后桌面壳自己建 `ssh -L 127.0.0.1:<local>:127.0.0.1:2610`。验证：
-   `curl -s http://127.0.0.1:<local>/api/system/info` 返回对端 `openchamberVersion` 与 pid；
-   带登录 cookie 请求 `http://127.0.0.1:<local>/api/fs/list?path=%2Fhome%2Fdemo` 列的是对端目录；
-   Add project 的目录浏览器就是它，会话跑在对端引擎。
+   `curl -s http://127.0.0.1:<local>/api/system/info` 返回远程机器 `openchamberVersion` 与 pid；
+   带登录 cookie 请求 `http://127.0.0.1:<local>/api/fs/list?path=%2Fhome%2Fdemo` 列的是远程机器目录；
+   Add project 的目录浏览器就是它，会话跑在远程机器引擎。
 4. **版本不必相等**：external 模式只要求 major=2 且能力 `api.runtime-url.v1`（2.3.3 有）；版本不等提示
    update-recommended，仍可连。
 5. **推荐路径：`ocrc remote pairlink <id>`（面板上是「创建配对链接」→「复制链接」）**——把链接**粘贴**到 app 的服务器列表 →「导入链接」并确认，
@@ -141,26 +142,26 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
   `OPENCHAMBER_SSH_ASKPASS_VALUE` 传给它（`SSH_ASKPASS_REQUIRE=force`），**不需要 sshpass**，Windows 可用。
   好处：全新机器不再需要人工把公钥放进 `authorized_keys`。
 - **我们自己的路径（`plan/apply/up/probe`）仍只走 key**：推送与探测不需要交互式密码，也不引入
-  askpass helper；对端的 `authorized_keys` 已就位。
-- **对端 openchamber 的 UI 密码**（`auth.openchamberPassword`）**保持 `store: "never"`**——它是另一个密钥
-  （登录对端 UI 用），代价只是首开手输一次。别把两者混为一谈。
+  askpass helper；远程机器的 `authorized_keys` 已就位。
+- **远程机器 openchamber 的 UI 密码**（`auth.openchamberPassword`）**保持 `store: "never"`**——它是另一个密钥
+  （登录远程机器 UI 用），代价只是首开手输一次。别把两者混为一谈。
 - **保密纪律**：`settings.json` 及其 `.ocrc-bak` 现在可能含明文密码；`~/.ocrc` 的记录保持 0600。
   任何备份/截图/贴日志前先确认里面没有 `sshPassword.value`；**永不进仓库**（2026-10-17 曾有一次文档里
   写入口令字面量、提交前拦下）。
 
 > **出网中继归谁（2026-10-17 实测）**：控制端的**中继监听**（`ocrc remote proxy-serve`，端口 4711）与
-> 对端的 `-R 127.0.0.1:2711` 两条腿合起来才是出网通道。历史形态是桌面壳的 `portForwards` 里带 `-R`
+> 远程机器的 `-R 127.0.0.1:2711` 两条腿合起来才是出网通道。历史形态是桌面壳的 `portForwards` 里带 `-R`
 > （那条路随 `--desktop-add` 一起删了）；现在是**谁起实例谁带腿**：面板 service 在 `up` 时起
 > 控制端监听 + 自己的 `-R`，CLI `up` 的隧道自带 `-L`+`-R`。已有一条 `-R` 在听时**复用而不是抢**。
 > 因此 service 的 `status` 在 external 模式下**不拿配置里的 localPort 当"连上了"的判据**，
 > 而是实测远端实例健康 + `-R` 是否在听；CLI 的 `status` 同样会在本地转发不属于自己时如实说明。
 > service 本身由 openchamber **懒启动**（第一次打开「OCRC Remote」面板/触发 service 请求），此后每 20s
-> 自检远端、实例掉了会自动重拉——它管的是"对端实例还在不在"，不是"隧道在不在"。
+> 自检远端、实例掉了会自动重拉——它管的是"远程机器实例还在不在"，不是"隧道在不在"。
 > **已知缺口（D7）**：桌面壳持有 `-L` 时，CLI 的 `up` 会因本地端口被占而失败（`ExitOnForwardFailure`），
 > 所以"重建出网中继"目前只有面板 service 能做；`ocrc remote proxy-serve` 可以单独把控制端监听起成
 > detached 进程补上这一半。
 
-> **内嵌结论（2026-10-17）**：扩展页面不能 iframe 对端——guest CSP `frame-src 'self' data: blob:` 与对端
+> **内嵌结论（2026-10-17）**：扩展页面不能 iframe 远程机器——guest CSP `frame-src 'self' data: blob:` 与远程机器
 > `frame-ancestors` 双重阻断；guest sandbox 也没有 `allow-popups`，`window.open` 同样被拦。扩展页面的
 > 「打开」必须用 SDK 的 `host.openUrl`（系统浏览器）。证据见
 > [research/embedding-experiment.md](research/embedding-experiment.md)。
@@ -177,7 +178,7 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
 
 | 件 | 资产名 | 版本轴 |
 |---|---|---|
-| 对端 openchamber 应用包 | `ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` | tag `ocrc-openchamber-pack-<ver>`，同时也在文件名里 |
+| 远程机器 openchamber 应用包 | `ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` | tag `ocrc-openchamber-pack-<ver>`，同时也在文件名里 |
 | 控制端扩展 | `ocrc.zip` / `ocrc-omo-view.zip` | tag `ocrc-<ver>`（钉）/ `ocrc-latest`（通道） |
 
 应用包文件名**必须**带版本：`OCRC_PACK_DIR` 是平铺目录，离线镜像会把多个版本放在一起，
@@ -187,14 +188,14 @@ tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所
 - **产物**：`ocrc-openchamber-pack-<ver>-linux-x64-modern.tar.gz` 与 `...legacy-glibc217.tar.gz`，各带
   `.sha512`（base64）、一份 tier manifest 与一份 `.lock.json`（构建时冻结的依赖图）；
   发布在 GitHub Release `ocrc-openchamber-pack-<ver>`。
-- **档位规则**：对端 glibc **< 2.31 → legacy**（node-pty 按 2.17 重建 + glibc-217 Node）；
+- **档位规则**：远程机器 glibc **< 2.31 → legacy**（node-pty 按 2.17 重建 + glibc-217 Node）；
   **≥ 2.31 → modern**。`ocrc remote apply` 自动探测，不需要手工选。
 - **两档 vs 单档（如实，别按直觉猜）**：
   - **node-pty（终端能不能用）= 两档**：modern 用官方 prebuild；legacy 用 CI 里 `centos:7` 重建的那份。
-    对端装好之后还可以用 `scripts/remote-node-pty-glibc217.sh <ssh-target>` 在**对端**按宿主 glibc 重建
+    远程机器装好之后还可以用 `scripts/remote-node-pty-glibc217.sh <ssh-target>` 在**远程机器**按宿主 glibc 重建
     （换 openchamber 版本后要重跑）。
   - **Node 运行时 = 单档**：只有 `24.22.0` 的 **glibc-217 非官方构建**一份（24.x 线里没有别的 glibc-217 产物）。
-    所以 modern 档的对端**也**跑这份 glibc-217 Node——"modern/legacy" 只区分 pty 来源，不区分 Node。
+    所以 modern 档的远程机器**也**跑这份 glibc-217 Node——"modern/legacy" 只区分 pty 来源，不区分 Node。
     上游没有 glibc-217 官方产物，这一档只能我们自己供。
 - **控制端取件**：默认从 release manifest 下载并按 sha512 校验后缓存；离线/内网用
   `OCRC_PACK_DIR=<目录>` 指向本地包目录；两处都没有时回退控制端跨装（`npm install --os=linux`）。
@@ -291,9 +292,9 @@ https://github.com/BD7PIL/ocrc/releases/download/ocrc-0.9.0/ocrc.zip
 2. `用户@主机:端口 · 登录方式`
 3. `OpenChamber <版本> · OpenCode <版本> · 直连/经本机转发`
 
-主动作**随状态推进**（未安装 → 检查并安装；已停止 → 启动；在线 → 打开界面 + 停止），
-其余动作收在「详情 ▾」（端口/路径/转发/探测/最近一次结果）与「更多 ▾」（配置 / 维护 /
-开关）里；移除服务器要二次确认。**每条事实只出现一次**——地址不再既进标题又进第二行，
+主动作**随状态推进**（未安装 → 检查并安装；已停止 → 启动；在线 → 打开界面），
+停止 / 升级到 X / 检查更新 收在「···」菜单（与配置差异等低频项分列），「详情 ▾」独立
+展示端口/路径/转发/探测/最近一次结果；移除服务器要二次确认。**每条事实只出现一次**——地址不再既进标题又进第二行，
 网络也不再同时进徽标、摘要与详情。
 
 **右侧状态区只读**：每台一行 `名称 · 状态` + `OpenChamber <版本> · 直连/经本机转发`。
@@ -314,7 +315,7 @@ config-project/provision/runtime/capabilities/auth-sync/detect/artifact/install/
 omo-schema/ocrc-host` 及其测试、`shared/protocol.ts`、`shared/provision.ts`、两个验收脚本
 （`accept-provision.sh` / `accept-workspace.sh`）全部删除——它们的端点面板早已不再调用，
 留着就是第二个产品面。`/ocrc-host`、`/ocrc-plan` 两个斜杠命令与 omo 编排面板同时撤下
-（对端的 `oh-my-opencode-slim.json` 仍由实例卡的配置同步整体带过去，只是不能结构化编辑）。
+（远程机器的 `oh-my-opencode-slim.json` 仍由实例卡的配置同步整体带过去，只是不能结构化编辑）。
 manifest 里也不再申请 `sessions` 能力：面板不调会话类 API，装扩展时少一次审批。
 
 **词表（上游 zh-CN）**：远程服务器 / 远程机器 / 配对链接 / 界面密码 / 端口转发 /
@@ -351,7 +352,7 @@ node extensions/ocrc/scripts/audit.mjs --only 15  # 只跑某一项
 **提交前自检**
 
 ```bash
-npm run preflight   # 重建两个扩展 → 四处 typecheck → 两个扩展的测试 → guest 不变量 → 产物暂存
+npm run preflight   # 磁盘/lint/文档链接 → 重建扩展 → 三处 typecheck → CLI+扩展测试与覆盖率 → guest 不变式/样式令牌门禁 → 产物暂存
 ```
 
 扩展的安装产物是提交进仓库的（`panel/ status/ service/ shared/`），改了 `src/` 忘了重建
@@ -364,7 +365,7 @@ npm run preflight   # 重建两个扩展 → 四处 typecheck → 两个扩展�
 - 一个 zip 只装一个扩展：安装器的 `unwrapGuestRoot` 只在"恰好一个顶层目录且里面有
   `package.json`"时 unwrap，所以旧的 `ocrc-extensions-*.tar.gz`（顶层两个目录）**装不上**。
   两个扩展要分别粘两个 URL。
-- 证据：用对端 openchamber 2.3.3 的**真实安装器**（`server/lib/guests/install.js` 的
+- 证据：用远程机器 openchamber 2.3.3 的**真实安装器**（`server/lib/guests/install.js` 的
   `installGuestFromUrl`）对上面两个 URL 各跑一次，均 `ok=true`，识别出 `ocrc-remote 0.7.0`，
   拷贝出 `package.json panel service status`，能力请求为 `sessions`+`service`（待审批）。
   omo-view 同理（只有 panel，能力请求 `conversation`）。
@@ -373,24 +374,24 @@ npm run preflight   # 重建两个扩展 → 四处 typecheck → 两个扩展�
 
 - `ocrc-omo-view` 只是**只读视图**：它读面板宿主上 omo 的编排配置（per-agent 链、fallback），
   自己不做任何安装或改写。**面板宿主没装 omo 时它显示空**——这是如实，不是 bug。
-- 对端的 omo 由**同步**带过去：`oh-my-opencode-slim.json` 在配置同步白名单里（C1）。
+- 远程机器的 omo 由**同步**带过去：`oh-my-opencode-slim.json` 在配置同步白名单里（C1）。
   **面板上的 omo 编排区块已随「配置同步」撤下**（0.8.2）：那个区块只活在上一代通道里，
-  服务端 `/omo/config` 保留但面板不再有入口——要结构化改它，先在对端把文件改好再同步。
-- **对端 omo 生效的前提**是对端引擎真的加载了那个插件（`plugin` 键）——而 `plugin` 属于对端
-  openchamber 自己的 managed 层，**我们的配置同步会丢弃它**（C2）。所以：装了 omo 的对端，
-  它的 `plugin` 由对端自己的 openchamber/面板管，我们不越权；`ocrc-omo-view` 显示的是**面板宿主**的链，
-  与对端当前生效的链可能不同——两者都如实标注，不合并成一个数。
+  服务端 `/omo/config` 保留但面板不再有入口——要结构化改它，先在远程机器把文件改好再同步。
+- **远程机器 omo 生效的前提**是远程机器引擎真的加载了那个插件（`plugin` 键）——而 `plugin` 属于远程机器
+  openchamber 自己的 managed 层，**我们的配置同步会丢弃它**（C2）。所以：装了 omo 的远程机器，
+  它的 `plugin` 由远程机器自己的 openchamber/面板管，我们不越权；`ocrc-omo-view` 显示的是**面板宿主**的链，
+  与远程机器当前生效的链可能不同——两者都如实标注，不合并成一个数。
 - PRODUCT 的边界没变：**omo-slim 默认不装**（它是可选项，不是我们的 provisioning 义务）。
 
 **出网判定（2.0.0-alpha.8 起）**
 
 判据是 **models.dev**（`https://models.dev/api.json`）——openchamber 自己取 provider/模型目录的地址，
-取不到它 = 面板没 provider = 从面板看就是"没网"。**不是** npm registry：能上 npm 但取不到目录的对端会被
+取不到它 = 面板没 provider = 从面板看就是"没网"。**不是** npm registry：能上 npm 但取不到目录的远程机器会被
 （有意的）判为需要中继。
 
-方法是一条**地址族感知**的链，因为"一个地址族不等于对端"：
+方法是一条**地址族感知**的链，因为"一个地址族不等于远程机器"：
 
-1. `curl -4`（默认吃对端自己的 `http_proxy/HTTPS_PROXY`，所以"对端自己有代理"会被正确判成有网）；
+1. `curl -4`（默认吃远程机器自己的 `http_proxy/HTTPS_PROXY`，所以"远程机器自己有代理"会被正确判成有网）；
 2. 失败才试 `curl -6`；
 3. 没有 curl 就用 `wget`（同样吃代理 env）；
 4. 都没有才退回我们推过去的 Node（只能测 DNS+TCP，**看不到代理**，最弱的一档）。
@@ -402,47 +403,47 @@ Node 兜底（自己给解析器设上限），所以"没有路由"和"没有解
 判定词与动作：`direct` → 直连；`dns-only` / `none` → 经中继；`unknown` → 经中继（保守，且如实说"没测出来"，
 **绝不谎报"没有出网"**）。退出码映射是纯函数 + 单测，其中两条**不猜**：代理错误(5)与 TLS(35) 一律 `unknown`。
 
-代价：能出网的对端约 3-4s；出不了网的要两个族都失败才敢下结论，约 9-13s；结果按实例缓存 5 分钟。
+代价：能出网的远程机器约 3-4s；出不了网的要两个族都失败才敢下结论，约 9-13s；结果按实例缓存 5 分钟。
 **出口策略翻面后，实例要重启才会带上新 env**——`up` 会检测这个不一致并自动重启（实测：Ubuntu 从
 "经我们中继"翻成"直连"后，`up` 重启实例，引擎 env 变回它自己的代理）。
 
 
 **配置与凭据从本地同步（C1–C6，2.0.0-alpha.8）**
 
-对端的引擎读的是**对端自己**的 `~/.config/opencode`——面板宿主的配置不会自己飞过去，而且上游的 provider UI
-**没有删除入口**（只有新增/编辑/停用），所以同步是唯一能表达"对端该和我一样"的路径。
+远程机器的引擎读的是**远程机器自己**的 `~/.config/opencode`——面板宿主的配置不会自己飞过去，而且上游的 provider UI
+**没有删除入口**（只有新增/编辑/停用），所以同步是唯一能表达"远程机器该和我一样"的路径。
 
 | 层 | 谁拥有 | 我们的同步碰不碰 |
 |---|---|---|
-| `~/.config/openchamber/opencode.managed.json` | 对端自己的 openchamber（源码：`server/lib/opencode/managed-config-file.js`，**只装 `plugins`**） | **不碰**；`plugin`/`plugins` 键在合并结果里被丢弃并写明原因 |
-| `~/.config/opencode/opencode.json` / `.jsonc` | 用户（`.jsonc` 里常带注释当文档） | 深合并：只覆盖我们提供的叶子，**对端独有的键一律保留**；旧件留 `.ocrc-bak` |
-| `~/.local/share/opencode/auth.json` | 用户凭据（provider 的 key） | C3：整份经 ssh stdin 写到对端 **0600**，不回显、不进日志 |
+| `~/.config/openchamber/opencode.managed.json` | 远程机器自己的 openchamber（源码：`server/lib/opencode/managed-config-file.js`，**只装 `plugins`**） | **不碰**；`plugin`/`plugins` 键在合并结果里被丢弃并写明原因 |
+| `~/.config/opencode/opencode.json` / `.jsonc` | 用户（`.jsonc` 里常带注释当文档） | 深合并：只覆盖我们提供的叶子，**远程机器独有的键一律保留**；旧件留 `.ocrc-bak` |
+| `~/.local/share/opencode/auth.json` | 用户凭据（provider 的 key） | C3：整份经 ssh stdin 写到远程机器 **0600**，不回显、不进日志 |
 
 ```bash
 ocrc remote config-diff <id>        # 只读：两个方向的差异（树状五桶 + 忽略表）+ 一次同步会做什么
 ocrc remote sync-config <id>        # 推差异（opencode.json 深合并；只写差异文件）
 ocrc remote sync-config <id> --only skills/command --only AGENTS.md      # 只推点名的（面板树勾选的终端形态；目录=前缀覆盖）
-ocrc remote sync-config <id> --delete-key provider:acc,mcp.servers:acc   # 显式删对端独有的配置项
-ocrc remote sync-config <id> --delete agent/old.md                       # 显式删对端独有的文件
+ocrc remote sync-config <id> --delete-key provider:acc,mcp.servers:acc   # 显式删远程机器独有的配置项
+ocrc remote sync-config <id> --delete agent/old.md                       # 显式删远程机器独有的文件
 ocrc remote config-pull <id> command/tokenscope.md --dry-run             # 拉回预览（大小 + 上限检查）
 ocrc remote config-pull <id> skills/big/ command/tokenscope.md           # 拉回（peerOnly 零冲突；「两边不同」覆盖前先快照）
-ocrc remote sync-auth <id>          # provider 凭据 → 对端 0600
+ocrc remote sync-auth <id>          # provider 凭据 → 远程机器 0600
 ```
 
 三条必须知道的语义（都实测过，别按直觉猜）：
 
 - **`.jsonc` 比 `.json` 优先**（源码：`shared.js` 的 `userPaths=[opencode.json, opencode.jsonc]` + `readConfigLayers` 让 jsonc 覆盖 json）。
-  所以合并目标是**对端赢的那一层**；若那层带注释，我们**不重写它**（注释是用户的文档），改写到 `opencode.json`
-  并列出"会被压住的键"。要让值真正生效：更新/删掉对端那个 jsonc，或加 `--prefer-commented-target` 明确接受丢注释。
-- **删除永远是显式的**：对端独有的文件与配置项只在 `config-diff` 里**列出**，勾选/`--delete-key` 才删，且都留 `.ocrc-bak`。
+  所以合并目标是**远程机器赢的那一层**；若那层带注释，我们**不重写它**（注释是用户的文档），改写到 `opencode.json`
+  并列出"会被压住的键"。要让值真正生效：更新/删掉远程机器那个 jsonc，或加 `--prefer-commented-target` 明确接受丢注释。
+- **删除永远是显式的**：远程机器独有的文件与配置项只在 `config-diff` 里**列出**，勾选/`--delete-key` 才删，且都留 `.ocrc-bak`。
 - **密钥不落配置文件**：MCP `environment` 里的字面量密钥会写成 `{env:VAR}`（值本身不写）；provider 的 key 走 `auth.json`。
-  `{env:VAR}` 的值由**对端自己的环境**提供——我们不替你发明它。
+  `{env:VAR}` 的值由**远程机器自己的环境**提供——我们不替你发明它。
 
 **双向（0.11，扩展 0.11.0）**
 - **拉回**：`config-pull`（面板 = 差异卡树上勾「拉回」）。范围只有两桶：「只在远程机器」（拉回=本机新建，零冲突）
   与「两边不同」里方向切成「拉」的（**覆盖本机，覆盖前整树快照到 `~/.ocrc/pull-backup-<时间戳>/<id>/`**——
   git 能救回已 commit 的，救不回没 commit 的，快照兜底）。配置文档（opencode.json/jsonc）不参与拉取。
-  传输是对端 `tar czf -` 经 ssh stdout 流式回来，本机手写 tar 头解析（零依赖，校验和不符即整体拒收）；
+  传输是远程机器 `tar czf -` 经 ssh stdout 流式回来，本机手写 tar 头解析（零依赖，校验和不符即整体拒收）；
   未压缩总量 512MB 封顶。落点就是本机配置目录（软链生效时即 git 工作树）——**commit 之后才是正式声明**。
 - **忽略表**：每实例 `ignorePaths`（种子 `**/__pycache__/`）。diff/推送/拉取/CLI **同一口径**过滤——
   树上「忽略此目录」后两侧都不再列出，也进不了任何传输。面板差异卡里可见可移除。
@@ -452,30 +453,30 @@ ocrc remote sync-auth <id>          # provider 凭据 → 对端 0600
   卡片不再停在「未检查」；提示「下一步：启动」在实测过在线时改说「此前在线——启动会复用不重启」。
 
 - **`.jsonc` 比 `.json` 优先**（源码：`shared.js` 的 `userPaths=[opencode.json, opencode.jsonc]` + `readConfigLayers` 让 jsonc 覆盖 json）。
-  所以合并目标是**对端赢的那一层**；若那层带注释，我们**不重写它**（注释是用户的文档），改写到 `opencode.json`
-  并列出"会被压住的键"。要让值真正生效：更新/删掉对端那个 jsonc，或加 `--prefer-commented-target` 明确接受丢注释。
-- **删除永远是显式的**：对端独有的文件与配置项只在 `config-diff` 里**列出**，勾选/`--delete-key` 才删，且都留 `.ocrc-bak`。
+  所以合并目标是**远程机器赢的那一层**；若那层带注释，我们**不重写它**（注释是用户的文档），改写到 `opencode.json`
+  并列出"会被压住的键"。要让值真正生效：更新/删掉远程机器那个 jsonc，或加 `--prefer-commented-target` 明确接受丢注释。
+- **删除永远是显式的**：远程机器独有的文件与配置项只在 `config-diff` 里**列出**，勾选/`--delete-key` 才删，且都留 `.ocrc-bak`。
 - **密钥不落配置文件**：MCP `environment` 里的字面量密钥会写成 `{env:VAR}`（值本身不写）；provider 的 key 走 `auth.json`。
-  `{env:VAR}` 的值由**对端自己的环境**提供——我们不替你发明它。
+  `{env:VAR}` 的值由**远程机器自己的环境**提供——我们不替你发明它。
 
 **变更与回滚**
 - 换版本：`ocrc remote apply <id> --app-version 2.4.0 --engine-version 2.1.0`（旧树自动留 `<prefix>.ocrc-bak`）。
-- 只换引擎：同上带 `--engine-version`；或先在对端放好再 `--engine-path <绝对路径>`（pin 会被断言，不满足 v2 门禁直接拒）。
+- 只换引擎：同上带 `--engine-version`；或先在远程机器放好再 `--engine-path <绝对路径>`（锁定版本会被校验，版本不符合要求（需要 v2）直接拒）。
 - 关出网中继：`ocrc remote proxy <id> off` + `ocrc remote down/up`（serve 行的 env 只在下一次启动时摘掉）。
 - 全撤：`ocrc remote down <id>` → `ssh <host> 'rm -rf ~/.ocrc/remote'` → `ocrc remote remove <id>` →
-  删 `~/.ocrc/remote-instances.json` 记录与 `~/.ocrc/remote-relay.log`。对端既有 opencode 全程不动。
+  删 `~/.ocrc/remote-instances.json` 记录与 `~/.ocrc/remote-relay.log`。远程机器既有 opencode 全程不动。
 
 **排障**
-- `plan` 说"不满足 v2 门禁"：对端只有 v1（或没有）——`apply` 会推我们 pin 的 v2 到 `~/.ocrc/remote/engine/opencode`。
+- `plan` 说"版本不符合要求（需要 v2）"：远程机器只有 v1（或没有）——`apply` 会推我们锁定版本的 v2 到 `~/.ocrc/remote/engine/opencode`。
 - `up` 说"本地 <端口> 已被占用，但它没有 -R 出网中继"：多半是旧命令留下的隧道（没有 `-R`），先停掉它再 `up`。
 - 终端不可用（EL7 常见）：实例的 `node-pty` prebuild 要 `GLIBC_2.28`（宿主 glibc 2.17）——**换 libstdc++ 解决不了**。
-  `ocrc remote plan` 的预演里会如实标注。真修走 `scripts/remote-node-pty-glibc217.sh <ssh-target>`：
-  在对端用 devtoolset 按宿主 glibc 重建 node-pty（`-static-libstdc++`），替换 prebuild 并留
+  `ocrc remote plan` 的检查结果里会如实标注。真修走 `scripts/remote-node-pty-glibc217.sh <ssh-target>`：
+  在远程机器用 devtoolset 按宿主 glibc 重建 node-pty（`-static-libstdc++`），替换 prebuild 并留
   `.official-glibc228.bak`；`--verify` 断言符号上限并 spawn 真 PTY，`--rollback` 还原。
   思路与现成工具见 `BD7PIL/zcode-legacy-glibc`（ZCode 桌面版 remote 的同款问题）。**换 openchamber 版本后需重跑。**
 - **听写**：EL7 的本地 sherpa 不可用（GLIBC 2.32，不重建）。在实例的 openchamber 设置里把 dictation
   provider 设为 `openai-compatible`（指向一个 OpenAI 兼容 STT 接口）；选了它就不会加载 sherpa。
-- 对端引擎没出网：`relay-status <id>` 看端口与日志。`-R` 与 `-L` 是**同一条 ssh**，所以隧道掉 = 中继一起掉，
+- 远程机器引擎没出网：`relay-status <id>` 看端口与日志。`-R` 与 `-L` 是**同一条 ssh**，所以隧道掉 = 中继一起掉，
   受监督时（面板/`supervise`）会自动重连；CLI 的 `up` 起的是 detached 隧道，机器重启后不会自己回来（要 `up` 或跑 `supervise`）。
 - 手机看不到：控制端要监听手机可达的地址（见「公网访问」段），注意手机上的 `127.0.0.1` 是手机自己。
 
@@ -501,7 +502,7 @@ Host airgapped-01
 ```
 
 **C. 离线安装**：远端无外网时 provision 自动回退为 **scp 本地二进制**
-（同一官方 artifact、平台匹配、pin 本机版本；跨架构会被拒绝）。向量导的
+（同一官方 artifact、平台匹配、锁定本机版本；跨架构会被拒绝）。向量导的
 「连接中」日志里看 `falling back to scp` 字样。
 
 凭据同步（`sync-auth`）与配置同步（`sync-config`）都走 ssh 通道，不依赖
@@ -514,8 +515,8 @@ Host airgapped-01
 | `~/.ocrc/remote-instances.json` | **SSH 密码（明文，密码档）**、实例 UI 密码、provider 无关 | 0600（POSIX 生效；**Windows 上由 ACL 决定，不是 0600**） |
 | `~/.ocrc/remote-instances.json` 的 `.tmp` | 同上（写盘中间态） | 0600 |
 | `~/.config/openchamber/settings.json`（**桌面壳自己的**，我们不写） | 桌面壳存的 `auth.sshPassword`（明文） | 由桌面壳决定 |
-| 对端 `~/.local/share/opencode/auth.json` | provider API key（我们同步过去的那份） | 我们写成 0600（同步前对端自己那份实测是 0777） |
-| 对端 `~/.config/opencode/opencode.json(.jsonc)` | 配置；**MCP 的 `environment` 字面量会被写成 `{env:VAR}`**，值不落文件 | 对端自己的权限 |
+| 远程机器 `~/.local/share/opencode/auth.json` | provider API key（我们同步过去的那份） | 我们写成 0600（同步前远程机器自己那份实测是 0777） |
+| 远程机器 `~/.config/opencode/opencode.json(.jsonc)` | 配置；**MCP 的 `environment` 字面量会被写成 `{env:VAR}`**，值不落文件 | 远程机器自己的权限 |
 
 - `ocrc remote list --json`、面板接口、`config-diff` 输出都**不回显**任何密码（只有 `hasSshPassword`/`hasUiPassword` 布尔）。
 - `ocrc remote connect <id>` 与面板「查看 UI 密码」会**明文打印实例 UI 密码**——那是控制端本地的读出，别把输出贴进工单/截图。
@@ -529,7 +530,7 @@ Host airgapped-01
 | `OCRC_HOME` | `~/.ocrc` | 状态目录（实例记录、工件缓存、转发标记、日志） |
 | `OCRC_PACK_DIR` | — | 平铺镜像目录：离线部署时从这里取 `ocrc-openchamber-pack-*` 而不是去 registry |
 | `OCRC_REGISTRY` / `OCRC_CACHE_DIR` | — | 验收脚本用的 fixture registry / 缓存目录（产品路径不设） |
-| `OCRC_V2_PIN` | —（未设则动态跟随） | 运行时线引擎 pin 覆盖（优先级：`<OCRC_HOME>/bin-cache/manifest.json` > 这个变量 > 动态跟随）。GitHub Actions 里的同名 repo 变量只作用于 CI 线（`ocrc-follow.yml`），与本变量不相通 |
+| `OCRC_V2_PIN` | —（未设则动态跟随） | 运行时线引擎锁定版本覆盖（优先级：`<OCRC_HOME>/bin-cache/manifest.json` > 这个变量 > 动态跟随）。GitHub Actions 里的同名 repo 变量只作用于 CI 线（`ocrc-follow.yml`），与本变量不相通 |
 | `OPENCODE_SERVER_PASSWORD` | — | 被控端引擎开了 Basic 认证时，转发/探活带它 |
 | `LOG_LEVEL` | `warn` | `debug` 更细；只写文件，stdout 会污染 TUI |
 
@@ -540,13 +541,13 @@ Host airgapped-01
 
 ```bash
 ocrc remote status <id>                    # 状态 + 出口决定 + 转发持有者
-ocrc remote peerlog <id>                   # 被控端两份日志（我们的 instance.log + 对端 openchamber）
-ocrc remote proxy-log ~/.ocrc/remote-relay.log   # 判读对端是否真的走了我们的中继
-ocrc remote plan <id>                      # 只读预演：ssh/环境/引擎门禁/将要做什么
+ocrc remote peerlog <id>                   # 被控端两份日志（我们的 instance.log + 远程机器 openchamber）
+ocrc remote proxy-log ~/.ocrc/remote-relay.log   # 判读远程机器是否真的走了我们的中继
+ocrc remote plan <id>                      # 只读检查：连接/环境/引擎版本/安装步骤
 ```
 
 面板里等价：卡片「详情」看端口/路径/转发/探测/最近一次结果，「日志」看三处。
-服务不可达时面板会说「服务未运行」，状态区也会——**不会**假装成空列表。
+服务不可达时面板横幅说「连不上 OCRC 的后台服务」并在正文给出重启桌面端的下一步；状态区也说「连不上 OCRC 的后台服务——重启 OpenChamber 桌面端可拉起」——**不会**假装成空列表。
 
 ## 构建与测试（源码开发）
 

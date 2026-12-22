@@ -254,7 +254,8 @@ describe('§2.4 ①升级健康检查失败：旧目录仍在，随后 rollback 
       const r = await m.upgrade(id, { to: '2.11.0', healthTimeoutMs: 2_600 })
       expect(r.ok, r.detail).toBe(false)
       expect(r.detail).toContain('健康检查未过')
-      expect(r.detail).toContain('rollback')
+      expect(r.detail).toContain('ocrc remote rollback')
+      expect(r.detail).toContain('可回滚到 2.5.1')
       // pin 已指向新版（诚实：装的是哪棵树），但旧版目录没被任何步骤删除
       expect(store.get(id)?.appVersion).toBe('2.11.0')
       expect(world.slots).toContain('2.5.1')
@@ -271,6 +272,33 @@ describe('§2.4 ①升级健康检查失败：旧目录仍在，随后 rollback 
       // 槽位还在（rollback 也不删——被回掉的 2.11.0 目录留给 prune）
       expect(world.slots).toContain('2.5.1')
     } finally { m.dispose() }
+  })
+})
+
+describe('终审R10#2：停用 + 在线 rollback 前置拒绝', () => {
+  it('enabled=false 即使远程实例还在跑也拒绝：不 SSH、不改 pin、不停实例', async () => {
+    world.slots = ['2.3.3', '2.5.1']
+    world.appVersions.set('2.3.3', '2.3.3')
+    world.appVersions.set('2.5.1', '2.5.1')
+    world.health = '200'
+    world.nextServeHealth = '200'
+    const { m, store, id, localPort } = tempManager('2.5.1')
+    try {
+      store.update(id, { enabled: false })
+      simulator = await startPeerSimulator(localPort, '2.5.1')
+      const rb = await m.rollback(id)
+      expect(rb.ok).toBe(false)
+      expect(rb.changed).toBe(false)
+      expect(rb.detail).toContain('实例已停用')
+      expect(rb.detail).toContain('ocrc remote set demo@peer --enabled true')
+      expect(store.get(id)?.appVersion).toBe('2.5.1')
+      expect(world.commands).toEqual([])
+      expect(world.stops).toBe(0)
+      expect(world.serveStarts).toBe(0)
+      expect(m.status(id)?.state).toBe('disabled')
+    } finally {
+      m.dispose()
+    }
   })
 })
 
@@ -297,6 +325,9 @@ describe('§2.4 ②rollback 后版本回到旧 pin', () => {
       const rb = await m.rollback(id)
       expect(rb.ok).toBe(false)
       expect(rb.detail).toContain('没有可回滚的旧版')
+      // 终审R11#10：用户可见文案不再用内部词「槽位」
+      expect(rb.detail).toContain('保留的旧版本目录')
+      expect(rb.detail).not.toContain('槽位')
       expect(store.get(id)?.appVersion).toBe('2.11.0') // pin 没动
     } finally { m.dispose() }
   })
@@ -383,7 +414,7 @@ describe('§2.4 ③prune 清保留槽位且不影响在跑版本', () => {
       const r = await m.prune(id)
       expect(r.ok).toBe(true)
       expect(r.removed).toEqual([])
-      expect(r.detail).toContain('没有要清的旧版槽位')
+      expect(r.detail).toContain('没有要清的旧版本目录')
       expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
     } finally { m.dispose() }
   })
@@ -395,7 +426,7 @@ describe('§2.4 ③prune 清保留槽位且不影响在跑版本', () => {
     try {
       const r = await m.prune(id)
       expect(r.ok).toBe(false)
-      expect(r.detail).toContain('清槽位失败')
+      expect(r.detail).toContain('清旧版本目录失败')
       expect(r.removed).toEqual([]) // 对端没回 pruned 行，一个都不记
     } finally { m.dispose() }
   })
@@ -414,7 +445,7 @@ describe('§2.4 补：upgrade 成功路径与 rollback 重启失败（分支收�
       const r = await m.upgrade(id, { to: '2.11.0' })
       expect(r.ok, r.detail).toBe(true)
       expect(r.changed).toBe(true)
-      expect(r.detail).not.toContain('rollback')
+      expect(r.detail).not.toContain('可回滚')
       expect(store.get(id)?.appVersion).toBe('2.11.0')
       expect(world.stops).toBe(1)
       expect(world.serveStarts).toBe(1)
@@ -574,7 +605,7 @@ describe('§2.4 邻接分支收口（upgrade 的三道闸 / apply 复用档 / pr
     try {
       const pr = await c.m.prune(c.id)
       expect(pr.ok).toBe(false)
-      expect(pr.detail).toContain('清槽位失败')
+      expect(pr.detail).toContain('清旧版本目录失败')
     } finally { c.m.dispose() }
   })
 })
@@ -727,7 +758,7 @@ describe('§2.4 CLI 子命令（同一 ssh 世界，offline 路径）', () => {
     world.appVersions.set('2.11.0', '2.11.0')
     const id = await registerPeer('2.11.0')
     await main(['prune', id, '--dry-run'])
-    expect(logs.join('\n')).toContain('预演 prune')
+    expect(logs.join('\n')).toContain('试运行 prune')
     expect(logs.join('\n')).toContain('会删 2.5.1')
     expect(world.slots).toEqual(['2.5.1', '2.11.0'])
     logs = []
@@ -762,6 +793,8 @@ describe('§2.4 CLI 子命令（同一 ssh 世界，offline 路径）', () => {
     await main(['rollback', id])
     expect(logs.join('\n')).toContain('FAIL')
     expect(logs.join('\n')).toContain('没有可回滚的旧版')
+    expect(logs.join('\n')).toContain('旧版本目录')
+    expect(logs.join('\n')).not.toContain('槽位')
     expect(process.exitCode).toBe(1)
   })
 })

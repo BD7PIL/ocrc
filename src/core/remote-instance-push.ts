@@ -942,7 +942,7 @@ export async function provisionOffline(
     }
   }
   const engine: EngineDeployOutcome = opts.skipEngine
-    ? { ok: true, detail: '按显式 pin 跳过（用对端既有引擎）', version: opts.engineVersion ?? '', path: '' }
+    ? { ok: true, detail: '按显式锁定的版本跳过（用远程机器既有引擎）', version: opts.engineVersion ?? '', path: '' }
     : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion })
   const app = await deployAppToRemote(target, appVersion, opts)
   return { ok: runtime.ok && engine.ok && app.ok, runtime, engine, app }

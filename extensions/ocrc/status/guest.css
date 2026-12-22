@@ -1,15 +1,29 @@
-/* Page chrome only — and deliberately short.
+/* Guest chrome only — layout skeleton; every value rides the host contract.
  *
- * 色彩、字阶、字重、圆角、控件全部属于宿主（PRODUCT 零点六条）。令牌清单以本机
- * openchamber 2.5.1 web-dist 实测为准（docs/design 里有一页对照）：
- *   字阶  --text-base:1rem / --text-markdown:.875rem(14px) / --text-code:.75rem(12px)
- *   字重  --font-weight-normal/medium/semibold/bold（400/500/600/700）
- *   字体  --font-sans / --font-mono
- *   颜色  --foreground / --muted-foreground / --border / --surface-muted /
- *          --status-success | -warning | -error | -info（暗色由宿主令牌双值自动跟随）
- *   圆角  --radius-sm:.25rem / --radius-md:.4375rem / --radius:.5625rem / --radius-xl:.75rem
- * 本文件只写布局；一切数值走 `var(--令牌, fallback)`——fallback 只为脱离宿主预览时
- * 可读，不引入第二套设计。字号最小就是 12px（--text-code）：11px 不存在于整个体系。 */
+ * guest 帧内真实可用的令牌 = SDK 注入 + kit 内部量（scripts/check-style-tokens.mjs
+ * 运行时从已装 @openchamber/sdk 的 dist 产物推导白名单，本文件不维护第二份清单）：
+ *   注入（applyHostReady）  --surface-{background,elevated,subtle,muted,foreground,
+ *          muted-foreground,elevated-foreground}、--interactive-*、--status-*、
+ *          --primary*、--{success,warning,error,info}-text、--font-sans/mono、
+ *          --radius，及全部 --oc-* 别名
+ *   kit 内部量              --oc-sdk-*（GUEST_UI_LOOK_CSS）、--oc-scrollbar-*
+ *   guest 里没有的          --text-*（字阶）、--font-weight-*、--border、--foreground、
+ *                           --muted-foreground、--background、--radius-sm/md/xl、
+ *                           --oc-motion-*——引了也是 fallback 永远生效，一律不用
+ *
+ * 规则（门禁 v2 逐条拦截）：
+ *   颜色  只许作白名单令牌的 fallback，且 fallback 值 = 默认主题 light 实值
+ *        （--status-*：error #b7493f / warning #886914 / success #517734 /
+ *        info #2c6ebd，出自宿主 THEME/themes/openchamber-light.json）。fallback
+ *        是单值、双主题无法兼顾——正常路径令牌由宿主注入实值，fallback 只在
+ *        脱离宿主时生效（H7 U2③ 定死取 light）。
+ *   字号  rem 相对值（1rem = guest 根字号 = 宿主界面字号，随宿主缩放）或 len()
+ *        几何（calc(Nrem / 14)，SDK style.js 的 len() 同式：默认根 14px 时
+ *        = Npx）。guest.css 自用最小字号 len(12)=12px；SDK kit 自身另有 11px（.oc-sdk-badge 的 len(11)）——只是 guest 不自造更小字阶。
+ *   间距  同走 len()/rem，盒随宿主字号整体缩放（防"字涨盒不涨"溢出）；
+ *        hairline（1px 边线）不缩放，与宿主/kit 同。
+ *   面层  卡 = --surface-elevated 面层 + 低透明 hairline + --radius；嵌套层
+ *        （日志块、结果 chip）= --surface-muted。 */
 
 html, body {
   margin: 0;
@@ -25,24 +39,24 @@ html, body {
 
 /* 本地基础类：这三类过去由宿主的样式副本顺手提供（.oc-stack/.oc-muted/.oc-sdk-mono），
    属于未承诺的依赖——现在本地等价定义，值全部令牌化。 */
-.oc-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.oc-muted { color: var(--muted-foreground, color-mix(in srgb, currentColor 70%, transparent)); }
+.oc-stack { display: flex; flex-direction: column; gap: calc(10rem / 14); min-width: 0; }
+.oc-muted { color: var(--surface-muted-foreground, inherit); }
 .oc-sdk-mono, .oc-mono { font-family: var(--font-mono, ui-monospace, monospace); }
 
 .oc-page {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: calc(10rem / 14);
   min-height: 100%;
-  padding: 12px;
+  padding: calc(12rem / 14);
 }
 
 .oc-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: calc(8rem / 14);
   min-width: 0;
 }
 
@@ -54,7 +68,7 @@ html, body {
 .oc-col {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: calc(6rem / 14);
   min-width: 0;
 }
 
@@ -68,61 +82,154 @@ html, body {
   white-space: nowrap;
 }
 
-/* 字阶（令牌化；oc-xs 是体系最小字号 12px，不再有 11px） */
-.oc-xs { font-size: var(--text-code, 0.75rem); }
-.oc-sm { font-size: var(--text-markdown, 0.875rem); }
+/* 字阶：guest.css 自用最小字号 len(12)=12px（kit 自身另有 11px 的 badge 字号，见 docs/design/panel-tokens）。 */
+.oc-xs { font-size: calc(12rem / 14); }
+.oc-sm { font-size: 1rem; }
 .oc-card-title {
-  font-size: var(--text-markdown, 0.875rem);
-  font-weight: var(--font-weight-semibold, 600);
+  font-size: 1rem;
+  font-weight: 600;
   line-height: 1.35;
 }
 .oc-group-head {
   display: flex;
   align-items: baseline;
-  gap: 6px;
-  font-size: var(--text-markdown, 0.875rem);
-  font-weight: var(--font-weight-medium, 500);
+  gap: calc(6rem / 14);
+  font-size: 1rem;
+  font-weight: 500;
 }
-.oc-group-count { font-size: var(--text-code, 0.75rem); font-weight: var(--font-weight-normal, 400); color: var(--muted-foreground, inherit); }
+.oc-group-count { font-size: calc(12rem / 14); font-weight: 400; color: var(--surface-muted-foreground, inherit); }
 
+/* 卡片 = 宿主 Card 的面层语言：--surface-elevated 面 + 低透明 hairline +
+   --radius；圆角偏移与 kit 的 controlRadius 同式（calc(radius - 2px)）。 */
 .oc-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: calc(8rem / 14);
   min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--interactive-border, var(--border, color-mix(in srgb, currentColor 25%, transparent)));
+  padding: calc(10rem / 14);
+  background: var(--surface-elevated, transparent);
+  border: 1px solid var(--interactive-border, transparent);
   border-radius: var(--radius, 9px);
 }
 
-.oc-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 卡头允许换行：窄宽下徽章多（可升级 + 引擎可升级）会把主机名挤到 0 宽
+   （354px 验收金图 36 实测）——名字永远要在，徽章折到下一行。 */
+.oc-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: calc(8rem / 14); min-width: 0; }
 
-/* 卡内分区（动作行 / 详情 / 操作台之间）：宿主令牌的 1px 线，不用组件卡套卡。 */
-.oc-card-rule { border: 0; border-top: 1px solid var(--border, color-mix(in srgb, currentColor 20%, transparent)); margin: 2px 0; }
+/* 卡内分区（动作行 / 详情 / 操作台之间）：hairline，不用组件卡套卡。 */
+.oc-card-rule { border: 0; border-top: 1px solid var(--interactive-border, transparent); margin: calc(2rem / 14) 0; }
 
+/* 嵌套层（日志块）= --surface-muted（H7 U2④：嵌套层退一档，不用 elevated）。 */
 .oc-pre {
   margin: 0;
-  max-height: 220px;
+  max-height: calc(220rem / 14);
   overflow: auto;
-  padding: 8px;
+  padding: calc(8rem / 14);
   border-radius: calc(var(--radius, 9px) - 2px);
-  background: var(--surface-muted, color-mix(in srgb, currentColor 8%, transparent));
+  background: var(--surface-muted, transparent);
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: var(--text-code, 0.75rem);
+  font-size: calc(12rem / 14);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 /* 差异树（0.11）：目录行 = 折叠 + 勾选 + 计数；叶子行 = 勾选 + 名称。缩进由
-   DiffTree 按深度给 padding-left。折叠/移除按钮是裸按钮，颜色跟 currentColor。 */
-.oc-tree-row { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+   DiffTree 按深度给 padding-left。折叠/移除按钮是裸按钮，颜色跟 currentColor。
+   H7 U3a② 行网格：名称列弹性行内截断，方向/忽略/删列定宽（按钮自身 nowrap，
+   不许缩）——长文件名（relay.md）不再把按钮字挤成竖排/换行（H6-15）。 */
+.oc-tree-row { display: flex; align-items: center; gap: calc(6rem / 14); min-height: calc(24rem / 14); flex-wrap: nowrap; }
+.oc-tree-row .oc-sdk-check { flex: 0 1 auto; width: auto; min-width: 0; }
+.oc-tree-row .oc-sdk-check-text { min-width: 0; }
+.oc-tree-row .oc-sdk-check-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-tree-row .oc-sdk-btn { flex: none; }
 .oc-tree-caret {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px; padding: 0; border: 0; background: none;
+  width: calc(18rem / 14); height: calc(18rem / 14); padding: 0; border: 0; background: none;
   color: inherit; opacity: 0.65; cursor: pointer; flex: none;
 }
 .oc-tree-caret:hover { opacity: 1; }
+
+/* 同步预览块（H7 U3a②）：「同步会做什么」收进一个嵌套层盒子（面 = --surface-muted，
+   H7 U2④ 嵌套层退一档），里面用 .oc-sdk-row 行语法列「推送/拉回/凭据」三行事实。 */
+.oc-preview {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  padding: calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  min-width: 0;
+}
+.oc-preview-head {
+  font-size: calc(12rem / 14);
+  font-weight: 600;
+  color: var(--surface-muted-foreground, inherit);
+}
+
+/* 首屏骨架（H7 U3a③，H3 规则 5/6）：占位块与真卡同构（标题/徽章/两行信息/
+   分隔线/动作排布一致），到达即整块替换；扫光 = 伪元素 gradient 以 translateX
+   左→右扫（慢而稳）。宿主自己的 Skeleton 无动画（KIT/skeleton.tsx），这里的
+   shimmer 走 H3 S1.6 调研口径（60% "速度慢而稳"），1.4s linear 是调研量级里
+   的慢速档，不是宿主直读值——宿主没有 shimmer 锚点，如实注明。
+   扫光色 = elevated 打在 muted 底上，亮暗两处的反差都未在真宿主实测（H7 U2④
+   同一注脚：dark 下 surface 明度次序无钉死证据）——audit 重拍时看一眼。 */
+.oc-skel {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  background: var(--surface-muted, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+}
+.oc-skel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  animation: oc-shimmer 1.4s linear infinite;
+  background: linear-gradient(90deg, transparent, var(--surface-elevated, transparent), transparent);
+}
+@keyframes oc-shimmer { to { transform: translateX(100%); } }
+/* reduced-motion 由文件尾的全局 kill switch 统一接管（H7 U4①）——shimmer 停扫。 */
+.oc-skel-title { width: calc(110rem / 14); height: calc(14rem / 14); }
+.oc-skel-badge { width: calc(44rem / 14); height: calc(18rem / 14); }
+.oc-skel-line { width: 100%; height: calc(12rem / 14); }
+.oc-skel-line-60 { width: 60%; }
+.oc-skel-line-40 { width: 40%; }
+.oc-skel-btn { width: calc(76rem / 14); height: calc(28rem / 14); }
+
+/* ── 最小动效集（H7 U4②，docs/motion-design.md v2）────────────────────────────
+   基准 = 宿主动效指纹（H4§1.4，全部有 SDK dist 直读锚点）：
+     入场 fade+rise 150ms cubic-bezier(.4,0,.2,1) —— 控件态曲线（style.ts:217…）
+     高度过渡 0.2s ease-out —— kit 进度条档（style.ts:187）；唯一布局型例外
+     图标 crossfade 120ms ease-out —— kit 列表行档（style.ts:290）
+   只动 transform/opacity；仅新挂载播入场（不级联、无 delay）；历史挂载零动画。
+   时长/缓动白名单在 scripts/check-style-tokens.mjs 的 MOTION_TABLE，表外拦。 */
+
+/* 嵌套卡 / 横幅 / 确认块 / 结果 chip 的入场（`.oc-in`）：只在元素**新挂载**时播
+   一次——React 复用 DOM 节点不会重播，轮询重渲染也不重播。初态只写在 keyframe
+   的 from 里，动画被 kill switch 杀掉时内容直接可见（降级 = 跳到终态）。 */
+@keyframes oc-in {
+  from { opacity: 0; transform: translateY(calc(2rem / 14)); }
+}
+.oc-in { animation: oc-in 150ms cubic-bezier(0.4, 0, 0.2, 1); }
+
+/* 日志块展开/收起（H7 U4②）：grid 0fr↔1fr 的高度过渡——内容常驻（不再条件
+   卸载），收起态 0 高，焦点由 TSX 挂 inert 挡住；失败自动展开走同一条过渡。
+   这是全站唯一的布局型动画，0.2s = kit 进度条档，帧预算节备案（motion v2）。 */
+.oc-log-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  min-width: 0;
+  transition: grid-template-rows 0.2s ease-out;
+}
+.oc-log-wrap[data-open='true'] { grid-template-rows: 1fr; }
+.oc-log-clip { overflow: hidden; min-height: 0; min-width: 0; }
+
+/* 空态居中（H6-01）：空态块占满面板剩余高度后水平垂直居中，不再卡在上三分
+   之一。`.oc-page` 已是 min-height:100% 的列布局，让内容栈吃满剩余空间即可。 */
+.oc-page > .oc-stack { flex: 1 1 auto; }
+.oc-empty-center { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; min-width: 0; }
 
 /* 表单网格：字段的列宽由这里决定。
    kit 每个组件外面那层 span 是 `display: contents`，而 `TextFieldProps` /
@@ -131,12 +238,59 @@ html, body {
 .oc-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 10px;
+  gap: calc(8rem / 14) calc(10rem / 14);
   align-items: start;
 }
 
 .oc-form-cell { min-width: 0; }
 .oc-form-cell-wide { grid-column: 1 / -1; }
+
+/* H7 U3b⑤：「···」菜单触发器。SDK mountMenu 的触发器是 imperative mountButton
+   （menu.js），没有图标槽——图标由外层 .oc-menu-more 挂 ::before，mask 引
+   Remixicon more-line 官方 path（@remixicon/react RiMoreLine，与 kit.tsx
+   ICON_PATHS 同一套图标体系，不引入第二种视觉语言）。 */
+.oc-menu-more { display: contents; }
+.oc-menu-more .oc-sdk-btn::before {
+  content: "";
+  flex: none;
+  width: calc(14rem / 14);
+  height: calc(14rem / 14);
+  background-color: currentColor;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4.5,10.5C3.675,10.5,3,11.175,3,12C3,12.825,3.675,13.5,4.5,13.5C5.325,13.5,6,12.825,6,12C6,11.175,5.325,10.5,4.5,10.5ZM19.5,10.5C18.675,10.5,18,11.175,18,12C18,12.825,18.675,13.5,19.5,13.5C20.325,13.5,21,12.825,21,12C21,11.175,20.325,10.5,19.5,10.5ZM12,10.5C11.175,10.5,10.5,11.175,10.5,12C10.5,12.825,11.175,13.5,12,13.5C12.825,13.5,13.5,12.825,13.5,12C13.5,11.175,12.825,10.5,12,10.5Z'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4.5,10.5C3.675,10.5,3,11.175,3,12C3,12.825,3.675,13.5,4.5,13.5C5.325,13.5,6,12.825,6,12C6,11.175,5.325,10.5,4.5,10.5ZM19.5,10.5C18.675,10.5,18,11.175,18,12C18,12.825,18.675,13.5,19.5,13.5C20.325,13.5,21,12.825,21,12C21,11.175,20.325,10.5,19.5,10.5ZM12,10.5C11.175,10.5,10.5,11.175,10.5,12C10.5,12.825,11.175,13.5,12,13.5C12.825,13.5,13.5,12.825,13.5,12C13.5,11.175,12.825,10.5,12,10.5Z'/%3E%3C/svg%3E");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+/* 展开态高亮（H7 U3b⑤）：aria-expanded 由 SDK open()/close() 写在触发按钮上
+   （menu.js），高亮样式沿用宿主自己的触发器习语（UI_CSS：`.oc-sdk-trigger
+   [aria-expanded="true"]` = interactive-active 叠一层）。 */
+.oc-menu-more .oc-sdk-btn[aria-expanded='true'] {
+  background-image: linear-gradient(var(--interactive-active, transparent), var(--interactive-active, transparent));
+}
+
+/* H7 U3b⑥：「高级（可选）」折叠钮——SDK 没有折叠原语，本地 disclosure
+   （.oc-tree-caret 同款裸按钮），≤2 层（折叠内不再折叠）。chevron 旋转只动
+   transform，150ms ease-out = 宿主控件态迁移指纹（H4§1.4）。 */
+.oc-form-advanced {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  color: var(--surface-muted-foreground, inherit);
+  cursor: pointer;
+}
+.oc-form-advanced:hover { color: var(--surface-foreground, inherit); }
+.oc-form-advanced .oc-icon { transition: transform 150ms ease-out; }
+.oc-form-advanced[aria-expanded='true'] .oc-icon { transform: rotate(180deg); }
 
 @media (max-width: 460px) {
   .oc-form { grid-template-columns: minmax(0, 1fr); }
@@ -150,70 +304,88 @@ html, body {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 3px 0;
-  font-size: var(--text-markdown, 0.875rem);
+  gap: calc(8rem / 14);
+  padding: calc(3rem / 14) 0;
+  font-size: 1rem;
   min-width: 0;
 }
 .oc-stage-row:not(:last-child)::before {
   content: "";
   position: absolute;
-  left: 7px;
-  top: 22px;
-  bottom: -4px;
-  border-left: 1px solid var(--border, color-mix(in srgb, currentColor 20%, transparent));
+  left: calc(7rem / 14);
+  top: calc(22rem / 14);
+  bottom: calc(-4rem / 14);
+  border-left: 1px solid var(--interactive-border, transparent);
 }
 .oc-stage-icon {
+  position: relative;
   flex: 0 0 auto;
-  width: 15px;
-  height: 15px;
-  margin-top: 2px;
+  width: calc(15rem / 14);
+  height: calc(15rem / 14);
+  margin-top: calc(2rem / 14);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  border: 1px solid var(--border, color-mix(in srgb, currentColor 25%, transparent));
-  color: var(--muted-foreground, inherit);
-  background: var(--background, transparent);
+  border: 1px solid var(--interactive-border, transparent);
+  color: var(--surface-muted-foreground, inherit);
+  background: var(--surface-elevated, transparent);
 }
+
+/* 阶段行图标三态换挂（H7 U4②）：⟳/✓/✗ 三张脸常驻叠放，kind 翻转只翻 opacity
+   （120ms crossfade，kit 列表行档）——不再"卸旧挂新"，motion v2 规则 5 就地换装。
+   非活动脸 opacity:0 仍占同一位，不参与布局。 */
+.oc-stage-face {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+.oc-stage-face[data-on='true'] { opacity: 1; }
 .oc-stage-row[data-kind="done"] .oc-stage-icon {
-  border-color: var(--status-success, #1a7f4b);
-  color: var(--status-success, #1a7f4b);
+  border-color: var(--status-success, #517734);
+  color: var(--status-success, #517734);
 }
 .oc-stage-row[data-kind="active"] .oc-stage-icon {
-  border-color: var(--status-info, #1c6ea4);
-  color: var(--status-info, #1c6ea4);
+  border-color: var(--status-info, #2c6ebd);
+  color: var(--status-info, #2c6ebd);
 }
 .oc-stage-row[data-kind="failed"] .oc-stage-icon {
-  border-color: var(--status-error, #c0392b);
-  color: var(--status-error, #c0392b);
+  border-color: var(--status-error, #b7493f);
+  color: var(--status-error, #b7493f);
 }
 .oc-stage-time {
   margin-left: auto;
   flex: 0 0 auto;
-  padding-left: 8px;
-  font-size: var(--text-code, 0.75rem);
+  padding-left: calc(8rem / 14);
+  font-size: calc(12rem / 14);
   font-variant-numeric: tabular-nums;
-  color: var(--muted-foreground, inherit);
+  color: var(--surface-muted-foreground, inherit);
 }
 
-/* 结果 chip：操作台成功 3 秒后收起成这一行；点开可回看全程。 */
+/* 结果 chip：操作台成功 3 秒后收起成这一行；点开可回看全程。
+   嵌套层 = --surface-muted；圆角与 kit 的 controlRadius 同式。 */
 .oc-result-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: calc(6rem / 14);
   max-width: 100%;
-  padding: 3px 9px;
+  padding: calc(3rem / 14) calc(9rem / 14);
   border: 0;
-  border-radius: var(--radius-md, 7px);
-  background: var(--surface-muted, color-mix(in srgb, currentColor 8%, transparent));
-  color: var(--foreground, inherit);
-  font-size: var(--text-code, 0.75rem);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  color: var(--surface-foreground, inherit);
+  font-size: calc(12rem / 14);
   text-align: left;
   cursor: pointer;
 }
-.oc-result-chip[data-ok="true"] { color: var(--status-success, #1a7f4b); }
-.oc-result-chip[data-ok="false"] { color: var(--status-error, #c0392b); }
+.oc-result-chip[data-ok="true"] { color: var(--status-success, #517734); }
+.oc-result-chip[data-ok="false"] { color: var(--status-error, #b7493f); }
+/* H7 U1④: 收起运行中的操作台后保留的最小进度行——同一行语法，跑动中用 info 色。 */
+.oc-result-chip[data-ok="running"] { color: var(--status-info, #2c6ebd); }
 .oc-result-chip .oc-truncate { flex: 1 1 auto; }
 
 /* 图标槽。 */
@@ -224,34 +396,58 @@ html, body {
 .oc-rail {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: calc(8rem / 14);
   min-width: 0;
-  padding: 8px 12px;
+  padding: calc(8rem / 14) calc(12rem / 14);
 }
 
 .oc-rail-peer {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: calc(1rem / 14);
   min-width: 0;
 }
 
 .oc-rail-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: calc(5rem / 14);
   white-space: nowrap;
 }
 
 .oc-dot {
   flex: 0 0 auto;
-  width: 7px;
-  height: 7px;
+  width: calc(7rem / 14);
+  height: calc(7rem / 14);
   border-radius: 50%;
   background: currentColor;
 }
 
-.oc-ok { color: var(--status-success, #1a7f4b); }
-.oc-warn { color: var(--status-warning, #9a6a00); }
-.oc-err { color: var(--status-error, #c0392b); }
-.oc-off { color: var(--surface-muted-foreground, var(--muted-foreground, currentColor)); }
+.oc-ok { color: var(--status-success, #517734); }
+.oc-info { color: var(--status-info, #2c6ebd); }
+.oc-warn { color: var(--status-warning, #886914); }
+.oc-err { color: var(--status-error, #b7493f); }
+.oc-off { color: var(--surface-muted-foreground, currentColor); }
+
+/* 面板的键值行（Row）不裁切长文本（终审R5#5）：SDK 的 .oc-sdk-row-title /
+   .oc-sdk-row-sub 是 nowrap+ellipsis，长错误/说明被截成「…」且无完整入口；
+   本组件自己的 .oc-row-wrap 改为折行（只在本组件范围内覆盖，不动 kit 其他用法）。 */
+.oc-row-wrap .oc-sdk-row-title,
+.oc-row-wrap .oc-sdk-row-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+/* ── reduced-motion：guest 版全局 kill switch（H7 U4①，motion-design v2 规则 6）─
+   宿主弹层自带的降级（DS/:918-922，只剩 opacity）管不到 guest 自己的 CSS。
+   语义是**跳到终态**，不是变慢：入场动画不播 = 内容直接可见（.oc-in 的初态只在
+   keyframe from 里）、shimmer 停扫、高度过渡直接开合、kit spinner 停转。
+   `transition: none` 比 .01ms 技巧更彻底，门禁的时长表也无需为它开口子。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

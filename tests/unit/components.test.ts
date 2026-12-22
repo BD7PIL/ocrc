@@ -266,7 +266,7 @@ describe('component sources from the control config (§2.1)', () => {
       const r = await resolve({ syncOnly: true })
       expect(r.excludedLocal).toEqual(['./gone', { package: './no-prov', options: { a: 1 } }])
       expect(r.notes.join('\n')).toContain('本地路径不存在')
-      expect(r.notes.join('\n')).toContain('对端无此路径')
+      expect(r.notes.join('\n')).toContain('远程机器无此路径')
       expect(r.syncEntries).toHaveLength(0)
     } finally { restore() }
   })

@@ -71,12 +71,12 @@ export interface ComponentManifest {
   extension?: ComponentExtension
   configSync?: string[]
   verify?: ComponentVerify[]
-  /** 组件声明：写进对端 plugins 数组条目的 options（对象条目形式）。
-   *  reeve 用它给对端带 `agents.hideBuiltins`——选项跟组件契约走，ocrc 不硬编码组件细节。 */
+  /** 组件声明：写进远程机器 plugins 数组条目的 options（对象条目形式）。
+   *  reeve 用它给远程机器带 `agents.hideBuiltins`——选项跟组件契约走，ocrc 不硬编码组件细节。 */
   pluginOptions?: Record<string, unknown>
 }
 
-/** 对端 plugins 数组的一个条目：裸路径字符串，或带 options 的对象形式。 */
+/** 远程机器 plugins 数组的一个条目：裸路径字符串，或带 options 的对象形式。 */
 export type PeerPluginEntry = string | { package: string; options: Record<string, unknown> }
 
 export interface PreparedComponent {
@@ -443,10 +443,10 @@ export interface ComponentSourceResolution {
   components: DerivedComponent[]
   /** 只同步条目：① pass-through、③ git/URL、④ 不带 provision.json 的 npm 串（B 类）。 */
   syncEntries: PeerPluginEntry[]
-  /** 不写入对端的本地条目：②路径不存在/目录不带 provision.json、本地 tgz 不带
+  /** 不写入远程机器的本地条目：②路径不存在/目录不带 provision.json、本地 tgz 不带
    *  provision.json、坏对象、取件失败（只同步路径：该包条目原样不动，不写 npm 串）。 */
   excludedLocal: PeerPluginEntry[]
-  /** A 类组件名（apply 侧装完即写目录条目；同步侧以探对端的结果为准再定）。 */
+  /** A 类组件名（apply 侧装完即写目录条目；同步侧以探远程机器的结果为准再定）。 */
   names: string[]
   notes: string[]
   failures: ComponentSourceFailure[]
@@ -528,7 +528,7 @@ export async function resolveComponentSources(opts: ResolveComponentSourcesOptio
         if (fetched.kind === 'plain') {
           // B 类：取到（pack 成功）但不带 provision.json——只同步条目，不带包。
           out.syncEntries.push(fetch.entry)
-          out.notes.push(`第 ${fetch.index} 条 \`${fetch.raw}\` 不是 ocrc 组件：只同步了条目，未带包（对端有网、或经中继连着控制端时引擎自装；都不满足时该插件不会出现）`)
+          out.notes.push(`第 ${fetch.index} 条 \`${fetch.raw}\` 不是 ocrc 组件：只同步了条目，未带包（远程机器有网、或经中继连着控制端时引擎自装；都不满足时该插件不会出现）`)
           continue
         }
         out.components.push({
@@ -545,9 +545,9 @@ export async function resolveComponentSources(opts: ResolveComponentSourcesOptio
       if (fetch.sourceKind === 'tarball') {
         const probe = probeTarball(fetch.spec)
         if (probe.kind === 'plain') {
-          // 本地 tgz 不带 provision.json：对端没有这个文件，写入本地路径没有意义。
+          // 本地 tgz 不带 provision.json：远程机器没有这个文件，写入本地路径没有意义。
           out.excludedLocal.push(fetch.entry)
-          out.notes.push(`第 ${fetch.index} 条 \`${fetch.raw}\`：控制端本地插件包（不带 provision.json），对端无此文件——不写入对端`)
+          out.notes.push(`第 ${fetch.index} 条 \`${fetch.raw}\`：控制端本地插件包（不带 provision.json），远程机器无此文件——不写入远程机器`)
           continue
         }
         if (probe.kind === 'corrupt') throw new Error(probe.message)
@@ -565,7 +565,7 @@ export async function resolveComponentSources(opts: ResolveComponentSourcesOptio
     } catch (err) {
       const message = (err as Error).message
       if (opts.syncOnly) {
-        // D 类对只同步路径不致命：该包的条目原样不动（不写 npm 串、不碰对端目录条目）并提示。
+        // D 类对只同步路径不致命：该包的条目原样不动（不写 npm 串、不碰远程机器目录条目）并提示。
         out.failures.push({ index: fetch.index, raw: fetch.raw, message })
         out.excludedLocal.push(fetch.entry)
         out.notes.push(`第 ${fetch.index} 条 \`${fetch.raw}\` 取件失败，已跳过：该条目原样未动（${message}）`)
@@ -606,17 +606,17 @@ export function defaultComponentSources(opts: { dir?: string } = {}): string[] {
 
 /** 目录条目 → 组件名：`…/.ocrc/components/<n>/package`（尾斜杠可有）取 `<n>`；
  *  不是目录条目返回 null。nameOf 的目录分支与 §2.3 裸 sync 的组件名反推共用
- *  这一条正则——反推只认这一种形态：对端 plugins 里的一条 npm 串证明不了
- *  组件目录在对端。 */
+ *  这一条正则——反推只认这一种形态：远程机器 plugins 里的一条 npm 串证明不了
+ *  组件目录在远程机器。 */
 export function componentDirName(entry: string): string | null {
   const dir = /\/\.ocrc\/components\/([^/]+)\/package\/?$/.exec(entry.trim())
   return dir ? dir[1]! : null
 }
 
 /** 同包判定（§2.1 写死）。npm 串去版本取名字——**scope 保留**：`@bd7pil/reeve`
- *  → `@bd7pil/reeve`；对端目录条目 `…/.ocrc/components/<n>/package` 取 `<n>`。
+ *  → `@bd7pil/reeve`；远程机器目录条目 `…/.ocrc/components/<n>/package` 取 `<n>`。
  *  为什么不像计划字面那样把 scope 剥掉（`@bd7pil/reeve` → `reeve`）：那样
- *  `@other/reeve@1.0.0`（对端用户自己的插件）也会与组件 `reeve` 同包，被
+ *  `@other/reeve@1.0.0`（远程机器用户自己的插件）也会与组件 `reeve` 同包，被
  *  mergePeerPluginEntries 当成"我们的旧条目且无新条目"删掉——负例明确要求
  *  `@other/reeve` 不匹配、不被删。`@bd7pil/reeve` 与 `reeve` 的同包判定由
  *  组件身份集（manifest.name + enginePlugin.spec 去版本名）覆盖，见
@@ -633,7 +633,7 @@ export function nameOf(entry: string): string | null {
   return name || null
 }
 
-/** 一个组件的同包身份集：自身名字 + 引擎 spec 去版本名。对端条目的 nameOf
+/** 一个组件的同包身份集：自身名字 + 引擎 spec 去版本名。远程机器条目的 nameOf
  *  命中其中之一即"我们的旧条目"（可原位替换/删除）；两个负例
  *  （`reeve-tools@…`、`@other/reeve@…`）都不在其中。 */
 export function componentIdentity(manifest: ComponentManifest): string[] {
@@ -643,7 +643,7 @@ export function componentIdentity(manifest: ComponentManifest): string[] {
   return ids
 }
 
-/** 对端条目的 package 字段：字符串本体，或对象形态的 `package`。其余 null。 */
+/** 远程机器条目的 package 字段：字符串本体，或对象形态的 `package`。其余 null。 */
 export function pluginEntryPackage(v: unknown): string | null {
   if (typeof v === 'string') return v
   if (v && typeof v === 'object' && !Array.isArray(v) && typeof (v as { package?: unknown }).package === 'string') {
@@ -754,9 +754,9 @@ export interface DerivedSourceFetch {
 
 export interface ClassifiedPlugins {
   fetches: DerivedSourceFetch[]
-  /** ① pass-through 与 ③ URL：原样同步条目（写进对端 plugins）。 */
+  /** ① pass-through 与 ③ URL：原样同步条目（写进远程机器 plugins）。 */
   keep: PeerPluginEntry[]
-  /** 不写入对端：本地路径不存在/不带 provision.json、坏对象（本地 tgz 不带
+  /** 不写入远程机器：本地路径不存在/不带 provision.json、坏对象（本地 tgz 不带
    *  provision.json 要到取件时才知道，由 resolveComponentSources 补进这里）。 */
   excluded: PeerPluginEntry[]
   notes: string[]
@@ -764,7 +764,7 @@ export interface ClassifiedPlugins {
 
 /** 第一步·语法分类（纯函数，不联网——本地路径的 exists/provision 探测除外）：
  *  对配置派生源逐条判"这条是什么"，进取件的列 fetches，原样同步的列 keep，
- *  不写入对端的列 excluded 并给提示。提示带条目序号与原文。 */
+ *  不写入远程机器的列 excluded 并给提示。提示带条目序号与原文。 */
 export function sourcesFromPlugins(plugins: readonly unknown[], opts: { configDir: string }): ClassifiedPlugins {
   const out: ClassifiedPlugins = { fetches: [], keep: [], excluded: [], notes: [] }
   plugins.forEach((value, i) => {
@@ -777,11 +777,11 @@ export function sourcesFromPlugins(plugins: readonly unknown[], opts: { configDi
         break
       case 'url':
         out.keep.push(c.entry)
-        out.notes.push(`第 ${index} 条 \`${raw}\`：git/URL 插件未携带包，只同步条目（对端自取）`)
+        out.notes.push(`第 ${index} 条 \`${raw}\`：git/URL 插件未携带包，只同步条目（远程机器自取）`)
         break
       case 'unusable':
         out.excluded.push(c.entry)
-        out.notes.push(`第 ${index} 条 \`${raw}\`：认不出的条目（${c.reason}）——不写入对端`)
+        out.notes.push(`第 ${index} 条 \`${raw}\`：认不出的条目（${c.reason}）——不写入远程机器`)
         break
       case 'npm-spec':
         out.fetches.push({ index, raw, spec: c.pkg, entry: c.entry, options: c.options, sourceKind: 'npm' })
@@ -789,7 +789,7 @@ export function sourcesFromPlugins(plugins: readonly unknown[], opts: { configDi
       case 'local-path':
         if (!c.exists) {
           out.excluded.push(c.entry)
-          out.notes.push(`第 ${index} 条 \`${raw}\`：本地路径不存在——不写入对端`)
+          out.notes.push(`第 ${index} 条 \`${raw}\`：本地路径不存在——不写入远程机器`)
           break
         }
         if (!c.isDir) {
@@ -799,7 +799,7 @@ export function sourcesFromPlugins(plugins: readonly unknown[], opts: { configDi
         }
         if (!c.hasProvision) {
           out.excluded.push(c.entry)
-          out.notes.push(`第 ${index} 条 \`${raw}\`：控制端本地插件（不带 provision.json），对端无此路径——不写入对端`)
+          out.notes.push(`第 ${index} 条 \`${raw}\`：控制端本地插件（不带 provision.json），远程机器无此路径——不写入远程机器`)
           break
         }
         out.fetches.push({ index, raw, spec: c.abs, entry: c.entry, options: c.options, sourceKind: 'directory' })
@@ -931,7 +931,7 @@ async function fetchArtifact(artifact: ComponentArtifact): Promise<string> {
 
 /** Install one prepared component on the peer. Every step is idempotent.
  *  `entryOptions`（§2.1⑤）：配置对象条目随带的 options，与 manifest.pluginOptions
- *  深合并（条目值覆盖包级默认）后写进对端 plugins 条目。 */
+ *  深合并（条目值覆盖包级默认）后写进远程机器 plugins 条目。 */
 export async function installPreparedComponent(
   target: SshTargetRef,
   component: PreparedComponent,
@@ -1070,7 +1070,7 @@ const entryOptions = (v: unknown): Record<string, unknown> | null => {
 }
 
 /** 深合并 options：新值覆盖同名键，**旧条目独有的键保留**。
- * 对端的 `gate.port` 是部署事实（EL7 用默认 8080、ubuntu 是 18080），
+ * 远程机器的 `gate.port` 是部署事实（EL7 用默认 8080、ubuntu 是 18080），
  * provision.json 的 pluginOptions 只是包级默认值，不能把它抹掉。 */
 export const mergeOptionsDeep = (prev: unknown, next: unknown): unknown => {
   if (!prev || !next || typeof prev !== 'object' || typeof next !== 'object') return next
@@ -1082,7 +1082,7 @@ export const mergeOptionsDeep = (prev: unknown, next: unknown): unknown => {
   return out
 }
 
-/** 纯函数：把我们的组件条目并进对端现有 plugins 数组。
+/** 纯函数：把我们的组件条目并进远程机器现有 plugins 数组。
  * 只增不删我们自己的旧形态（升级即**原位**替换：字符串 → 对象、旧 options → 新 options）；
  * 非我们的条目（用户自己的 npm 插件等）一个字节都不碰。 */
 export function mergePeerPluginEntries(
@@ -1131,7 +1131,7 @@ export function mergePeerPluginEntries(
  *  backed up first and the loss is reported, never silent.
  *
  *  `identities`（§2.1）：各 A 类组件的同包身份集（componentIdentity 展开）——
- *  对端条目的 nameOf 命中其中之一才算"我们的旧条目"（原位替换/删除）。
+ *  远程机器条目的 nameOf 命中其中之一才算"我们的旧条目"（原位替换/删除）。
  *  `reeve-tools@…`、`@other/reeve@…` 不在其中，永不被删。 */
 export async function registerPeerPlugins(
   target: SshTargetRef,
@@ -1141,7 +1141,7 @@ export async function registerPeerPlugins(
   const log = opts.log ?? (() => {})
   const { parsePeerConfigRead } = await import('./instance-config.js')
   const read = await sshRun(target, opts.readScript, { timeoutMs: 45_000 })
-  if (read.code !== 0) return { ok: false, detail: `读取对端配置失败：${read.stderr.trim() || `exit ${read.code}`}` }
+  if (read.code !== 0) return { ok: false, detail: `读取远程机器配置失败：${read.stderr.trim() || `exit ${read.code}`}` }
   const peer = parsePeerConfigRead(read.stdout)
   const file = peer.targetBasename
   const layer = peer.layers.find((l) => l.basename === file)

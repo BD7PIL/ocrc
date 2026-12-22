@@ -1,6 +1,6 @@
 {
   "name": "ocrc",
-  "version": "0.11.8",
+  "version": "0.12.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -50,7 +50,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.service.json"
   },
   "dependencies": {
-    "@openchamber/sdk": "^2.3.2",
+    "@openchamber/sdk": "^2.11.1",
     "@remixicon/react": "^4.9.0"
   },
   "devDependencies": {

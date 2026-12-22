@@ -281,7 +281,7 @@ describe('sync plan', () => {
     const plan = planConfigSync(local, peer, {})
     const merged = plan.merged as Record<string, unknown>
     expect(merged.plugins).toEqual(['/ours/other'])
-    expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到对端')
+    expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到远程机器')
   })
 
   // ── §2.3 存活规则（计划 v2.7 §2.3，验收 ①–⑥）──────────────────────────────
@@ -478,7 +478,7 @@ describe('sync plan', () => {
     expect((plan.merged as Record<string, unknown>).plugins).toEqual([
       { package: REEVE_DIR, options: { agents: { hideBuiltins: true }, foo: { a: 1 } } },
     ])
-    expect(plan.notes.join('\n')).toContain('options 已深合并进目录条目')
+    expect(plan.notes.join('\n')).toContain('options 已并入目录条目')
     // 调用方传入的组件条目对象本体不被改（managedPlugins 报告的就是它）。
     expect(componentEntry).toEqual({ package: REEVE_DIR, options: { agents: { hideBuiltins: true } } })
     expect(plan.managedPlugins).toEqual([componentEntry])
@@ -518,7 +518,7 @@ describe('sync plan', () => {
     for (const opts of [{}, { localPluginDrops: [] }]) {
       const plan = planConfigSync(local, peerRead(), opts)
       expect((plan.merged as Record<string, unknown>).plugins).toEqual(['plain@2.0.0'])
-      expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到对端')
+      expect(plan.notes.join('\n')).toContain('本地路径插件条目不会同步到远程机器')
       expect(plan.notes.join('\n')).toContain('./local/plugin')
     }
   })
@@ -1055,6 +1055,10 @@ describe('auth 漂移探测 v2（引擎 DB 凭据为准，明文不出对端）'
       const v = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: { authFile: undefined, engine, creds: [] } })
       expect(v.sync).toBe('unknown')
     }
+    // 终审R9#7：用户可见 reason 用「运行时 node」，不夹 runtime node 内部词
+    const rm = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: { authFile: undefined, engine: 'runtime-missing', creds: [] } })
+    expect(rm.reason).toContain('运行时 node')
+    expect(rm.reason).not.toContain('runtime node')
     expect(decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: { authFile: undefined, engine: 'running', creds: [], credsParseFail: true } }).sync).toBe('unknown')
     // 旧 key（EL7 实证形态）：fp 不等 → drift 且点名带尾号
     const stale = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', fp: FP2, len: 35, tail4: '5499' }]) })
@@ -1068,7 +1072,7 @@ describe('auth 漂移探测 v2（引擎 DB 凭据为准，明文不出对端）'
     // 全等 → match；引擎里多出的（对端自建）不算 drift，reason 报备
     const ok = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', fp: FP }, { id: 'wawapi-glm', fp: FP2 }]) })
     expect(ok.sync).toBe('match')
-    expect(ok.reason).toContain('1 个对端自建')
+    expect(ok.reason).toContain('1 个远程机器自建')
   })
 
   it('enginePushEntries：type=api 才推，oauth 跳过点名', () => {
@@ -1182,7 +1186,7 @@ describe('pull scripts and tar parsing', () => {
     const { bytes, gzip } = parsePullSize(Buffer.from(`PULL_SIZE 4096\nxxxxxxxx`, 'latin1'))
     expect(bytes).toBe(4096)
     expect(gzip.toString('latin1')).toBe('xxxxxxxx')
-    expect(parsePullFailures('PULL_MISSING skills/gone.md\nPULL_ERR boom')).toBe('对端已不存在：skills/gone.md；boom')
+    expect(parsePullFailures('PULL_MISSING skills/gone.md\nPULL_ERR boom')).toBe('远程机器已不存在：skills/gone.md；boom')
   })
 
   /** Minimal GNU-tar writer: exactly the format the parser accepts (ustar

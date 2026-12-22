@@ -71,6 +71,11 @@ jobs:
           npm --prefix extensions/ocrc test
           npm --prefix extensions/ocrc run build
 
+      # Style-token gate: raw colors/px, motion constants, and the staged guest.css
+      # copies (panel/status) must be byte-identical to src/shared/guest.css.
+      - name: Style token gate (tokens + staged guest.css copies)
+        run: node scripts/check-style-tokens.mjs
+
       # The extensions' install artifacts (panel/ status/ service/ shared/) are
       # committed for zero-build folder installs — CI rebuilds from src and
       # fails if the committed shape drifted from source.

@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
-import { networkLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
+import type { MenuItem } from '@openchamber/sdk/ui'
+import { egressModeLabel, networkLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
 import { buildFileTree, checkState, leafPaths, minCover, setSubtree, type TreeNode } from '../shared/file-tree.js'
-import { KitBadge, KitBanner, KitButton, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch } from '../shared/kit.js'
+import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch } from '../shared/kit.js'
 import { post, type RequestFn } from '../shared/service-client.js'
 
 /**
  * 远程服务器列表（0.10.0 重做卡片：视觉全走宿主令牌，交互时序参考 zcode）。
  *
- * 这一页只做一件事：**把 openchamber 装到远程机器上，然后把 app 连过去**。动线只有
+ * 这一页只做一件事：**把 OpenChamber 装到远程机器上，然后把 app 连过去**。动线只有
  * 一条——添加服务器 → 检查并安装 → 启动 → 创建配对链接（在桌面 app 里确认后，这台
  * 机器出现在「其他 OpenChamber 服务器」）。
  *
  * 卡片按**固定字段顺序**画，缺的字段写「未知」。标题用令牌字阶（14px/600），不再
- * 是一堵 11px 灰字墙。主动作**随状态推进**且每卡唯一（default 变体）；次级动作
- * outline；低频动作收进「更多」菜单（destructive 项自带红）；写远程机器的动作
- * （安装、升级、同步、移除）都要一次显式确认。
+ * 是一堵 11px 灰字墙。动作行（H7 U3b⑤）：每卡**至多 3 枚实按钮**——主动作随状态
+ * 推进（未安装 → 检查并安装；已停止 → 启动；在线 → 打开界面）+ 创建配对链接 +
+ * 日志（高频核心操作，保持直显不进菜单）；「停止」（产线安全向）与「升级到 X」
+ * （产线机风险不对称，H6-20）收进「···」菜单；kebab 收 界面密码/配置差异/编辑/
+ * 移除 这四个低频项 + 状态推进项（停止/升级到 X）+「检查更新」（只读对账出口）。
+ * 写远程机器的动作里，安装/升级/移除要一次显式确认；同步配置/
+ * 同步凭据**没有二次确认弹步**——开口即「这次同步将执行」的常显预览块（推什么、
+ * 拉回什么、凭据去哪，开门见山；拉回另有「拉回所选 → 确认拉回」的武装两段）。
  *
  * 操作台（0.10.0）：plan/apply/upgrade/up/down 这类 job 运行时，卡片里自动展开
  * 实时控制台——阶段轨道（轮询里实测到的状态迁移，不是编的）+ 默认折叠的等宽
@@ -54,15 +61,14 @@ interface InstanceRow {
   name?: string
   enginePath?: string
   engineVersion?: string
-  enabled: boolean
   reconnect?: boolean
   restoreOnStart?: boolean
   sshAuth?: 'key' | 'password'
-  hasSshPassword?: boolean
   provision?: 'push' | 'reuse'
   egress?: 'auto' | 'relay' | 'direct'
   bind?: 'loopback' | 'lan'
-  hasUiPassword: boolean
+  /** 终审R4#6（H5§3.7#11）：enabled / hasSshPassword / hasUiPassword 三个死字段
+   *  （面板渲染零引用）已从行类型清掉；enabled 的服务端生产者见 CLI `remote set --enabled`。 */
   /** 最近一次实测到的运行版本与时间——「此前在线」提示（冷状态识别）用它。 */
   observed?: { app?: string; at?: number; auth?: { sync: 'match' | 'drift' | 'unknown'; at: number } }
   status: InstanceStatus | null
@@ -218,6 +224,85 @@ interface ConsoleState {
 
 const clockOf = (at: number) => new Date(at).toLocaleTimeString([], { hour12: false })
 
+/** 「运行中·N 秒」的秒表——操作台与收起后的最小进度行（H7 U1④）共用一个口径。 */
+function elapsedLabel(from: number): string {
+  const s = Math.max(0, Math.round((Date.now() - from) / 1000))
+  return s >= 60 ? `${Math.floor(s / 60)}m${s % 60}s` : `${s}s`
+}
+
+/** H7 U3a①（H6-14）：时间戳本地化——ISO UTC 原文没人读得懂，统一换本机时区。
+ *  解析不了就原样亮出（不编一个「未知」盖掉真实值）。 */
+function dateTimeOf(iso: string): string {
+  const at = Date.parse(iso)
+  return Number.isNaN(at) ? iso : new Date(at).toLocaleString([], { hour12: false })
+}
+
+/** 配对链接/界面密码的遮罩（H7 U3a④，H6-14/16：明文常驻 = 截屏即泄露）。遮罩里
+ *  保留 scheme（能看出这是什么链接），其余一概不打出来。 */
+function maskSecret(value: string): string {
+  const scheme = /^openchamber:\/\/[a-z]+/.exec(value)?.[0]
+  return `${scheme ?? '••••••••'}（已遮罩——「显示」查看全量）`
+}
+
+/**
+ * H7 U3a①（H6-09/12、H4§5.9）：一行一事实的键值行——宿主的 `.oc-sdk-row` 行语法
+ * （lead = 64px 定宽弱化标签 / main = 值+次行 / meta = 右侧 tabular 读数），样式
+ * 全部来自 kit 注入的 UI_CSS，这里只负责结构。`tone` 给行首一枚状态图标
+ * （✓ / ✗ / ⚠，Remixicon 同款 path），无 tone 就不放图标。
+ */
+function Row(props: {
+  lead: string
+  title: ReactNode
+  sub?: ReactNode
+  meta?: ReactNode
+  tone?: 'ok' | 'warn' | 'err'
+  mono?: boolean
+  titleAttr?: string
+}) {
+  const tone = props.tone
+  const icon = tone === 'ok' ? <KitIcon name="check" size={12} />
+    : tone === 'warn' ? <KitIcon name="warn" size={12} />
+      : tone === 'err' ? <KitIcon name="close" size={12} /> : null
+  const toneClass = tone === 'ok' ? 'oc-ok' : tone === 'warn' ? 'oc-warn' : 'oc-err'
+  return (
+    <div className="oc-sdk-row oc-row-wrap">
+      {icon ? <span className={`oc-icon ${toneClass}`}>{icon}</span> : null}
+      <span className="oc-sdk-row-lead" title={props.lead}>{props.lead}</span>
+      <span className="oc-sdk-row-main">
+        <span className="oc-sdk-row-title" title={props.titleAttr ?? (typeof props.title === 'string' ? props.title : undefined)}>
+          {props.mono ? <span className="oc-sdk-mono">{props.title}</span> : props.title}
+        </span>
+        {props.sub ? <span className="oc-sdk-row-sub" title={typeof props.sub === 'string' ? props.sub : undefined}>{props.sub}</span> : null}
+      </span>
+      {props.meta ? <span className="oc-sdk-row-meta">{props.meta}</span> : null}
+    </div>
+  )
+}
+
+/**
+ * 同卡写互斥的原因文案（H7 U1⑥「禁用一律带原因 title」）。busy 值 = run 的
+ * label（`op:${id}`），剥掉 id 后按前缀给一句人话；不认识的 op 原样亮出，不编。
+ */
+const WRITE_BUSY_TEXT: Record<string, string> = {
+  up: '启动', down: '停止', upgrade: '升级', apply: '安装', delete: '移除',
+  syncconfig: '同步配置', dryrun: '同步试运行', pullfiles: '拉回所选', pulldry: '试运行拉取',
+  syncauth: '同步凭据', lanclose: '收回 LAN 端口规则', pairlink: '生成配对链接',
+  // 终审①：paircard（openPairing）对 loopback 直接发 pairlink 写 job——它自己
+  // 也必须进写互斥，否则在跑期间同卡其余写按钮不被禁，且重入会以 scope=row.id
+  // 覆写 busy 槽把在跑 job 的锁提前放掉。
+  paircard: '创建配对链接',
+  // 终审R3#5：ignoreadd/ignoreremove 是写操作（service 侧 store.update 持久化
+  // ignorePaths + configdiff 复读）——入口按钮随之按写锁禁用，别的写 job 在跑
+  // 时不许重入覆写 busy 槽、收尾把错误抹掉。
+  ignore: '添加忽略规则', unignore: '移除忽略规则',
+  patch: '改实例设置', save: '保存表单',
+}
+function busyReason(key: string | undefined): string {
+  if (!key) return ''
+  const head = key.includes(':') ? key.slice(0, key.indexOf(':')) : key
+  return WRITE_BUSY_TEXT[head] ?? head
+}
+
 /**
  * 一台服务器的**全部附属卡状态**（0.11.4 归属模型）：键 = 服务器 id，跨机互不影响。
  * 此前这 15 个状态各是一个全局单例（`xxxFor: { id } | null`），只靠渲染 gate 归属到行——
@@ -235,8 +320,15 @@ interface ServerCards {
   lan?: { info: LanInfo }
   lanClose?: { reply?: LanCloseReply }
   secret?: { url: string; uiPassword: string }
+  /** H7 U3a④：界面密码/配对链接默认遮罩，点「显示」才亮全量（本机键下，不落盘）。 */
+  secretShown?: boolean
+  linkShown?: boolean
   config?: { diff: ConfigDiff }
   syncResult?: string
+  /** H7 U1②: 本卡最近一次「启动」失败（直败或 job 失败）。C6 提示与主动作的
+   *  禁用原因读这同一份事实，失败后不再滞留旧的 observed 口径。成功的启动/
+   *  停止/检查/安装/升级都会清掉它。 */
+  lastFail?: { op: 'up'; label: string; message: string }
   /** 配置差异树的交互状态：住在 config 卡的名下，收起随卡消亡（下次打开重置）。 */
   tree: {
     checkedDeletes: Record<string, boolean>
@@ -261,6 +353,8 @@ const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
  * 差异树的一区（0.11）：目录行 = 折叠 + 名称 + 计数徽章（+ 忽略入口），叶子 =
  * 勾选 + 文件名。勾选级联（目录勾 = 整棵子树）；「两边不同」区每行另有方向
  * 切换（推/拉，目录级联）。展开默认：<50 个文件展开一层，否则全折叠。
+ * 缩进走 rem（1rem = guest 根字号，默认 14px 时 = 14px，与旧 px 写法视觉等效，
+ * 且随宿主界面字号缩放——内联裸数字会被 React 渲染成不缩放的 px，门禁禁用）。
  * 纯展示 + 回调——树语义在 shared/file-tree.ts，那里有单测。
  */
 function DiffTree(props: {
@@ -282,6 +376,9 @@ function DiffTree(props: {
   extraOverrides?: Record<string, boolean>
   onExtra?: (node: TreeNode, value: boolean) => void
   onIgnore?: (dirPath: string) => void
+  /** 终审R3#5：写锁在位时「忽略」入口禁用并带原因（ignoreadd 是写操作）。 */
+  ignoreDisabled?: boolean
+  ignoreTitle?: string
 }) {
   const { tree, depth } = props
   if (!tree.dir) {
@@ -289,8 +386,9 @@ function DiffTree(props: {
     const onExtra = props.extraOverrides && props.onExtra ? props.onExtra : undefined
     const onDir = props.directions && props.onDirection ? props.onDirection : undefined
     return (
-      <div className="oc-tree-row" style={{ paddingLeft: depth * 14 }}>
-        <KitSwitch
+      <div className="oc-tree-row" style={{ paddingLeft: `${depth}rem` }}>
+        {/* 差异树的选择用 checkbox（KitCheck）不是开关（宿主明文原则：选中保持中性，H7 U1⑦）。 */}
+        <KitCheck
           label={tree.name}
           checked={props.overrides[tree.path] ?? props.defaultOn}
           onChange={(v) => props.onCheck(tree, v)}
@@ -304,7 +402,7 @@ function DiffTree(props: {
           />
         ) : null}
         {props.extraLabel && onExtra ? (
-          <KitSwitch
+          <KitCheck
             label={props.extraLabel}
             checked={props.extraOverrides![tree.path] ?? false}
             onChange={(v) => onExtra(tree, v)}
@@ -320,7 +418,7 @@ function DiffTree(props: {
   return (
     <div className="oc-col">
       {tree.path !== '' ? (
-        <div className="oc-tree-row" style={{ paddingLeft: (depth - 1) * 14 }}>
+        <div className="oc-tree-row" style={{ paddingLeft: `${depth - 1}rem` }}>
           <button
             type="button"
             className="oc-tree-caret"
@@ -329,7 +427,7 @@ function DiffTree(props: {
           >
             <KitIcon name="chevron" size={12} />
           </button>
-          <KitSwitch
+          <KitCheck
             label={tree.name}
             checked={state !== 'off'}
             onChange={(v) => props.onCheck(tree, v)}
@@ -344,7 +442,14 @@ function DiffTree(props: {
             />
           ) : null}
           {props.onIgnore ? (
-            <KitButton size="xs" variant="ghost" label="忽略" onClick={() => props.onIgnore!(tree.path)} />
+            <KitButton
+              size="xs"
+              variant="ghost"
+              label="忽略"
+              disabled={props.ignoreDisabled}
+              title={props.ignoreDisabled ? props.ignoreTitle : undefined}
+              onClick={() => props.onIgnore!(tree.path)}
+            />
           ) : null}
         </div>
       ) : null}
@@ -359,10 +464,19 @@ function DiffTree(props: {
   )
 }
 
-/** 操作台。纯展示 + 三个交互（收起 / 展开日志 / 复制日志）。 */
+/**
+ * 操作台。纯展示 + 三个交互（收起 / 展开日志 / 复制日志）。
+ *
+ * H7 U4②（motion-design v2 规则 5）：操作台 ↔ 结果 chip 的换装发生在**持久根**
+ * 里——组件在整个 console 生命周期内只挂载一次，chip 化只是根内内容切换，
+ * 不再"卸掉操作台 + 挂上 chip"的进出场对；chip 挂载播 150ms fade+rise（.oc-in）。
+ * 根上的 data-phase / data-chip 是给 audit 的状态等待用的（H5§6.2#17：失败态
+ * 截图必须等 phase==='error' 落地，不能盲等毫秒数）。
+ */
 function OperationConsole(props: {
   state: ConsoleState
   onCollapse: () => void
+  onExpand: () => void
   onCopyLogs: () => void
 }) {
   const { state } = props
@@ -382,14 +496,46 @@ function OperationConsole(props: {
     lastLines.current = state.lines.length
   }, [state.lines, logsOpen, pinned])
 
-  const elapsed = Math.max(0, Math.round((Date.now() - state.startedAt) / 1000))
+  const elapsed = elapsedLabel(state.startedAt)
+  if (state.chip) {
+    // 收起态：chip 是持久根内的一行换装，挂载播 150ms fade+rise（仅新挂载）。
+    return (
+      <div className="oc-col" data-testid={`console-${state.id}`} data-phase={state.phase} data-chip="true">
+        {state.phase === 'running' ? (
+          // H7 U1④（H5§3.7#4）：收起运行中的操作台不再让进度整体消失——保留
+          // 「运行中·N 秒」细行，点它回操作台。job 轮询每秒 patch console，
+          // 秒表跟着走。
+          <button
+            type="button"
+            className="oc-result-chip oc-in"
+            data-ok="running"
+            title="操作还在跑——点开看实时进度"
+            onClick={props.onExpand}
+          >
+            <KitSpinner />
+            <span className="oc-truncate">{`${state.label} · 运行中 ${elapsed}`}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="oc-result-chip oc-in"
+            data-ok={state.ok === true ? 'true' : 'false'}
+            onClick={props.onExpand}
+          >
+            {state.ok === false ? <KitIcon name="close" size={10} /> : <KitIcon name="check" size={10} />}
+            <span className="oc-truncate">{`${state.label}：${state.summary ?? (state.ok === false ? '失败' : '完成')}`}</span>
+          </button>
+        )}
+      </div>
+    )
+  }
   return (
-    <div className="oc-col" data-testid={`console-${state.id}`}>
+    <div className="oc-col" data-testid={`console-${state.id}`} data-phase={state.phase} data-chip="false">
       <div className="oc-row oc-row-nowrap">
         {state.phase === 'done' ? <span className="oc-ok oc-icon"><KitIcon name="check" size={12} /></span> : null}
         {state.phase === 'error' ? <span className="oc-err oc-icon"><KitIcon name="close" size={12} /></span> : null}
         <span className="oc-card-title">{state.label}</span>
-        <span className="oc-stage-time">{elapsed >= 60 ? `${Math.floor(elapsed / 60)}m${elapsed % 60}s` : `${elapsed}s`}</span>
+        <span className="oc-stage-time">{elapsed}</span>
         <span className="oc-push" />
         <KitButton size="xs" variant="ghost" label="收起" onClick={props.onCollapse} />
       </div>
@@ -402,10 +548,12 @@ function OperationConsole(props: {
                 : 'active'
             return (
               <div key={`${p.text}-${p.at}`} className="oc-stage-row" data-kind={kind}>
+                {/* 三态三脸常驻（H7 U4②）：kind 翻转只翻 opacity（120ms crossfade，
+                    guest.css .oc-stage-face），不卸旧挂新。非活动脸不可点不占布局。 */}
                 <span className="oc-stage-icon">
-                  {kind === 'active' ? <KitSpinner /> : null}
-                  {kind === 'done' ? <KitIcon name="check" size={9} /> : null}
-                  {kind === 'failed' ? <KitIcon name="close" size={9} /> : null}
+                  <span className="oc-stage-face" data-on={kind === 'active'}><KitSpinner /></span>
+                  <span className="oc-stage-face" data-on={kind === 'done'}><KitIcon name="check" size={9} /></span>
+                  <span className="oc-stage-face" data-on={kind === 'failed'}><KitIcon name="close" size={9} /></span>
                 </span>
                 <span className="oc-truncate">{p.text}</span>
                 <span className="oc-stage-time">{clockOf(p.at)}</span>
@@ -414,33 +562,39 @@ function OperationConsole(props: {
           })}
         </div>
       ) : null}
-      {state.phase === 'error' && state.summary ? <KitBanner tone="error" title={`${state.label}失败`} body={state.summary} /> : null}
+      {state.phase === 'error' && state.summary ? (
+        <div className="oc-in"><KitBanner tone="error" title={`${state.label}失败`} body={state.summary} /></div>
+      ) : null}
       <KitButton
         size="xs"
         variant="ghost"
         label={logsOpen ? `收起日志（${state.lines.length}）` : `连接日志（${state.lines.length}）`}
         onClick={() => setLogsOpen((v) => !v)}
       />
-      {logsOpen ? (
-        <div className="oc-col">
-          <pre
-            ref={preRef}
-            className="oc-pre"
-            onScroll={(e) => {
-              const el = e.currentTarget
-              setPinned(el.scrollHeight - el.scrollTop - el.clientHeight <= 2)
-            }}
-          >{state.lines.length ? state.lines.join('\n') : '（还没有日志——刚开始的操作可能要等第一秒轮询）'}</pre>
-          <div className="oc-row">
-            <KitButton
-              size="xs"
-              variant="ghost"
-              label="复制日志"
-              onClick={props.onCopyLogs}
-            />
+      {/* 日志块常驻（H7 U4②）：开合走 .oc-log-wrap 的 0.2s 高度过渡（grid 0fr↔1fr），
+          不再条件卸载。收起态焦点挡住（inert），打开即恢复。 */}
+      <div className="oc-log-wrap" data-open={logsOpen ? 'true' : 'false'}>
+        <div className="oc-log-clip" inert={logsOpen ? undefined : true}>
+          <div className="oc-col">
+            <pre
+              ref={preRef}
+              className="oc-pre"
+              onScroll={(e) => {
+                const el = e.currentTarget
+                setPinned(el.scrollHeight - el.scrollTop - el.clientHeight <= 2)
+              }}
+            >{state.lines.length ? state.lines.join('\n') : '（还没有日志——刚开始的操作可能要等第一秒轮询）'}</pre>
+            <div className="oc-row">
+              <KitButton
+                size="xs"
+                variant="ghost"
+                label="复制日志"
+                onClick={props.onCopyLogs}
+              />
+            </div>
           </div>
         </div>
-      ) : null}
+      </div>
     </div>
   )
 }
@@ -461,18 +615,47 @@ function isNewerEngine(channel: string | undefined, installed: string | undefine
 export function RemoteInstance(props: { request: RequestFn; host: HostClient | null }) {
   const { request, host } = props
   const [rows, setRows] = useState<InstanceRow[]>([])
-  /** per-scope busy：一台服务器的操作不再抹掉另一台的按钮状态（单字符串时代的病）。 */
-  const [busy, setBusy] = useState<Record<string, string>>({})
+  /** per-scope busy：一台服务器的操作不再抹掉另一台的按钮状态（单字符串时代的病）。
+   *  终审R7#2：同一 scope 写 job 与豁免只读动作可以并发——busy 必须是 label 集合，
+   *  不能单槽覆写/收尾 delete（启动中点日志会把 up 的 loading/提示状态抹掉）。 */
+  const [busy, setBusy] = useState<Record<string, string[]>>({})
+  const busyHas = (scope: string, label: string) => (busy[scope] ?? []).includes(label)
+  /** 同卡写互斥的锁（H7 U1⑥）：只记**写操作**（label 前缀在 WRITE_BUSY_TEXT 里的）。
+   *  与 busy 的展示集合刻意分离，但两者都按 label 集合管理（终审R7#2）：豁免动作
+   *  （日志/详情/打开界面/检查更新，scope 同为 row.id）与在跑写 job 可并存，各自
+   *  收尾只移除自己的 label，不会把写 job 的锁提前放掉。写锁只由写动作自己加减，
+   *  豁免动作碰不到它。 */
+  const [writeLocks, setWriteLocks] = useState<Record<string, string>>({})
   /** 错误带**作用域**：`page`（读列表失败）贴顶部；某台服务器的 id 则贴**那张卡**里——
    *  列表长了以后，用户在卡片中部操作失败，顶部横幅在屏幕外，等于没报错。 */
-  const [error, setError] = useState<{ scope: string; message: string } | null>(null)
+  /** 页/卡两级错误。`kind:'load'` 只给**读列表失败**——它是唯一「service 不可达」
+   *  的横幅（标题 + 怎么拉起 + 重试，H7 U3a③）；表单校验等动作错误同样落 page
+   *  scope，但不是 service 问题，横幅保持中性标题（别张冠李戴）。 */
+  const [error, setError] = useState<{ scope: string; message: string; kind?: 'load' } | null>(null)
   /** 首屏是否还在读列表。没有它，服务慢的时候会先闪一下「还没有服务器」。 */
   const [loading, setLoading] = useState(true)
   const [form, setForm] = useState<FormState | null>(null)
+  /** H7 U3b⑥：「高级（可选）」折叠的展开态。字段全住在 form 状态对象里，折叠
+   *  只是不渲染——保存始终携带全部字段。每次打开表单回到第一屏（收起）。 */
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [defaults, setDefaults] = useState<Defaults | null>(null)
   /** 归属模型（0.11.4）：每台服务器自己的全部附属卡状态。写一律走 patchCard（函数式
    *  更新），读一律走 card(id)（缺省 EMPTY）——不再有 `xxxFor?.id === row.id` 的门牌。 */
   const [cards, setCards] = useState<Record<string, ServerCards>>({})
+  /** 卸载旗标（preflight 第 1 轮评审修复）：job 轮询协程是组件里唯一不挂在 effect
+   *  上的后台活动——裸 async 循环（1 秒一 tick，job 最长 10 分钟），测试清理/真实
+   *  宿主把面板卸载后它还活着。卸载后它对 React 的任何一次 dispatch（setCards/
+   *  setRows/setWriteLocks…）在 jsdom 环境拆掉后都会摸到已消失的 window（react-dom
+   *  requestUpdateLane），以 unhandled rejection 打红整轮测试。卸载 = 轮询协程在
+   *  下一次 tick 顶部永久挂起：job 由 service 继续跑，回到面板靠 refresh 对账。 */
+  const disposedRef = useRef(false)
+  useEffect(() => () => { disposedRef.current = true }, [])
+  /** 终审R11#3：列表响应序号——先发后至的旧 list 不许覆盖较新状态。 */
+  const rowsSeqRef = useRef(0)
+  /** 终审R11#4：卸载后把协程永久挂起（所有 await 之后统一走这里，绝不 dispatch）。 */
+  const suspendIfDisposed = useCallback(async () => {
+    if (disposedRef.current) await new Promise<never>(() => {})
+  }, [])
 
   const patchCard = useCallback((id: string, patch: Partial<ServerCards> | ((c: ServerCards) => Partial<ServerCards>)) => {
     setCards((prev) => {
@@ -505,31 +688,76 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   }, [request])
 
   const op = useCallback(
-    async <T,>(body: Record<string, unknown>, ctx?: { id: string; label: string }): Promise<T> => {
+    /** `actx`（H7 U1① 回归修复）：动作上下文，op 启动 job 轮询时把**这次动作自己的
+     *  jobId** 回填进去——run 的收尾刷新据此判定"轮询已把列表带到最新"。只在 ctx
+     *  在场（轮询真的带每秒 fetchRows）时回填：日志卡 5 秒 peerlog 轮询、configdiff
+     *  复读这类无 ctx 的 job 调用不回填，永远影响不到任何动作的收尾刷新判定。
+     *  `pollFresh`（终审R1#1）：**本 tick 的 fetchRows 是否已经跑过**——每 tick 开头
+     *  置 false、fetchRows 成功后置 true。轮询请求本身失败的那条出口（catch）停在
+     *  false：失败那一 tick 的 fetchRows 没跑，「列表已被带到最新」的前提不成立，
+     *  run 的收尾刷新据此补跑（done/error/超时出口都是 true，#19 的跳过口径不变）。 */
+    async <T,>(body: Record<string, unknown>, ctx?: { id: string; label: string }, actx?: { jobId?: string; pollFresh?: boolean }): Promise<T> => {
       const first = await post<{ jobId?: string } & T>(request, '/remote-instance', body)
+      await suspendIfDisposed()
       if (first && typeof (first as { jobId?: string }).jobId === 'string') {
         const jobId = (first as { jobId: string }).jobId
-        // 操作台：job 启动即展开（本机键下）；已在跑的操作不被顶掉（同一卡的串行操作
-        // 由按钮态挡住）。阶段轨道从每次 tick 的列表实测里取状态迁移。
-        if (ctx) {
+        if (ctx && actx) actx.jobId = jobId
+        // 操作台：job 启动即展开（本机键下）；已在跑的操作不被顶掉。写操作由写锁
+        // 串行；只读动作（检查更新/日志）豁免写锁，仍可能与写 job 并发——并发时
+        // 第二个 job 不占操作台（下面 phase==='running' 守卫保留第一个），结果各按
+        // 自己的出口落回（H5§3.7#6 显式放弃队列化，现状记录于此——终审R4#6）。
+        // 终审R4#3：首次 await 后同样要复核 disposedRef——卸载窗口里不 dispatch。
+        if (ctx && !disposedRef.current) {
           patchCard(ctx.id, (c) => (c.console && c.console.phase === 'running' ? {} : {
             console: { label: ctx.label, jobId, startedAt: Date.now(), lines: [], phases: [], phase: 'running', chip: false },
           }))
         }
         const deadline = Date.now() + 10 * 60_000
         let lastState: string | undefined
+        let pollFailures = 0
         while (Date.now() < deadline) {
+          // 卸载 = 在 tick 顶部永久挂起（见 disposedRef 注）。挂起而非 break/throw：
+          // 这条协程的任何下游（run 的 catch/finally）都会写 React 状态，挂起让它
+          // 冻结在最无害的位置，绝不产生卸载后的 dispatch。
+          if (disposedRef.current) await new Promise<never>(() => {})
           await new Promise((r) => setTimeout(r, 1_000))
-          const reply = await post<{ job: { state: string; result?: T; error?: string }; logTail?: string[] }>(
-            request, '/remote-instance', { op: 'job', jobId })
-          if (ctx) {
+          await suspendIfDisposed()
+          // 本 tick 开场先记「列表还没被带到最新」——轮询请求失败抛错时它停在 false。
+          if (actx) actx.pollFresh = false
+          let reply: { job: { state: string; result?: T; error?: string }; logTail?: string[] }
+          try {
+            reply = await post<{ job: { state: string; result?: T; error?: string }; logTail?: string[] }>(
+              request, '/remote-instance', { op: 'job', jobId })
+          } catch (err) {
+            // 终审R5#3：一次网络抖动不算 job 失败——轮询请求连续失败 3 次才判
+            // error；并把错误标成 pollLost（结果未知：job 可能仍在对端跑完，
+            // 调用方不许把它当业务失败记账）。
+            pollFailures += 1
+            if (pollFailures < 3) continue
+            const lost = new Error((err as Error).message) as Error & { pollLost?: boolean }
+            lost.pollLost = true
+            // H7 U1⑤: 轮询请求失败 ≠ job 还在跑——操作台迁移 error 态，不再永驻
+            // running（H5§3.7#5）；错误继续上抛，由 run 落卡级横幅。
+            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
+              ? { console: { ...c.console, phase: 'error', ok: false, summary: `轮询失败：${lost.message}` } } : {}))
+            throw lost
+          }
+          pollFailures = 0
+          await suspendIfDisposed()
+          // 卸载落在 tick 中途（微任务窗口）时，本 tick 剩余的 dispatch 一并跳过。
+          if (ctx && !disposedRef.current) {
             patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
               ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines } } : {}))
             try {
+              const seq = ++rowsSeqRef.current
               const rowsNow = await fetchRows()
-              setRows(rowsNow)
-              const st = rowsNow.find((r) => r.id === ctx.id)?.status?.state
-              if (st) {
+              await suspendIfDisposed()
+              const rowsCurrent = seq === rowsSeqRef.current
+              if (rowsCurrent) setRows(rowsNow)
+              // 本 tick 的对账已发生——此后本轮的 done/error 出口都算「已带到最新」。
+              if (actx) actx.pollFresh = true
+              const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
+              if (st && !disposedRef.current) {
                 const label = stateLabel(st).label
                 if (label !== lastState) {
                   lastState = label
@@ -542,12 +770,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           }
           if (reply.job.state === 'done') {
             const result = reply.job.result as ({ ok?: boolean; detail?: string } | undefined)
-            patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
               ? { console: { ...c.console, phase: 'done', ok: result?.ok !== false, summary: result?.detail } } : {}))
             return reply.job.result as T
           }
           if (reply.job.state === 'error') {
-            patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
               ? { console: { ...c.console, phase: 'error', ok: false, summary: reply.job.error ?? '操作失败' } } : {}))
             throw new Error(reply.job.error ?? '操作失败')
           }
@@ -556,12 +784,22 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       }
       return first as T
     },
-    [request, fetchRows, patchCard],
+    [request, fetchRows, patchCard, suspendIfDisposed],
   )
 
-  const refresh = useCallback(async () => {
+  /** 拉列表落行。`silent`（H7 U1①，终审R5#15 注释对齐实现）：不置页级错误、不清
+   *  卡级错误（动作失败落的 scope=row.id 横幅）；但 silent 成功时**会**清掉已过期
+   *  的 kind:'load'「连不上后台服务」页错（成功读到列表就证明它过期了）。run
+   *  失败后的收尾刷新与面板轻轮询都用它。卸载后直接早退：孤儿协程的收尾刷新也
+   *  绝不 dispatch。 */
+  const refresh = useCallback(async (opts?: { silent?: boolean }) => {
+    if (disposedRef.current) return
+    const seq = ++rowsSeqRef.current
     try {
       const next = await fetchRows()
+      // 终审R4#3 + R11#3：卸载发生在 await 期间、或更晚发出的 list 已先回来时，
+      // 旧响应不许再 dispatch（否则旧状态会覆盖新状态）。
+      if (disposedRef.current || seq !== rowsSeqRef.current) return
       setRows(next)
       // 归属清理（0.11.4）：服务器从列表消失（本机删/别处删/宿主删），它的全部卡
       // 与子状态一并消亡——重加同 id 不再复活旧日志/旧差异/旧操作台。
@@ -573,11 +811,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         for (const id of stale) delete out[id]
         return out
       })
-      setError(null)
+      if (!opts?.silent) setError(null)
+      // 终审R1#2：silent 成功也要清过期的「后台服务不可达」页错——kind:'load' 声称
+      // 读不到列表，而这次成功的 list 已经证明它过期了；不清的话屏幕上会同时挂着
+      // 「连不上后台服务」横幅和一张正常读数的活列表。只清 load 页错：动作失败
+      // 落的卡级错误（scope=row.id）与此无关，silent 模式照旧不碰。
+      else setError((e) => (e && e.kind === 'load' ? null : e))
     } catch (err) {
-      setError({ scope: 'page', message: (err as Error).message })
+      if (!disposedRef.current && seq === rowsSeqRef.current && !opts?.silent) setError({ scope: 'page', kind: 'load', message: (err as Error).message })
     } finally {
-      setLoading(false)
+      if (!disposedRef.current && seq === rowsSeqRef.current) setLoading(false)
     }
   }, [fetchRows])
 
@@ -585,13 +828,28 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   // 「宿主桥未就绪」——正常情况下它被紧接着的成功应答盖掉，服务慢时却会留在屏幕上。
   useEffect(() => { if (host) void refresh() }, [host, refresh])
 
+  // H7 U1⑪（H5§3.7#13）：状态区每 15 秒重读同一份 list，面板此前只在挂载/动作后
+  // 刷新——两个表面会各说各话。面板跟成同节奏的轻量轮询，silent 模式（失败不置
+  // 页错、成功只清已过期的 kind:'load'「连不上后台服务」页错、不碰卡级错误、不闪
+  // loading）；job 轮询的每秒 fetchRows 照旧在它前面。
+  useEffect(() => {
+    if (!host) return
+    const t = setInterval(() => {
+      void (async () => {
+        try { await refresh({ silent: true }) } catch { /* 轻轮询失败不打扰 */ }
+      })()
+    }, 15_000)
+    return () => clearInterval(t)
+  }, [host, refresh])
+
   // The pins and the free local port are needed outside the form too (the plan
   // card names the app version), so they are fetched once on mount. 失败不再
   // 全静默：表单里的 pin 行会写「未知（原因）」。
   useEffect(() => {
     if (!host) return
     void op<Defaults>({ op: 'defaults' }).then(setDefaults).catch((err: Error) => {
-      setDefaults((d) => d ?? ({ localPort: 4610, instancePort: 2610, appVersion: '…', enginePin: '…', nodeRuntime: '…', bind: '127.0.0.1', taken: [], latestPack: { error: err.message }, engineLatest: { error: err.message } }))
+      // 终审R4#6（H5§3.7#12）：兜底对象只留 Defaults 接口内字段（此前多带了接口外 bind）。
+      setDefaults((d) => d ?? ({ localPort: 4610, instancePort: 2610, appVersion: '…', enginePin: '…', nodeRuntime: '…', taken: [], latestPack: { error: err.message }, engineLatest: { error: err.message } }))
     })
   }, [host, op])
 
@@ -630,26 +888,77 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [logSig, op, patchCard])
 
-  const run = async (label: string, fn: () => Promise<unknown>, scope = 'page') => {
-    setBusy((b) => ({ ...b, [scope]: label }))
+  const run = async (label: string, fn: (actx: { jobId?: string; pollFresh?: boolean }) => Promise<unknown>, scope = 'page') => {
+    setBusy((b) => ({ ...b, [scope]: [...(b[scope] ?? []), label] }))
     // 只清本 scope 的旧错误：别的卡的横幅不该被这张卡的新动作顺手抹掉。
     setError((e) => (e && e.scope === scope ? null : e))
+    // 写操作按 label 前缀自分类（WRITE_BUSY_TEXT 恰好只收写 op），上写锁；
+    // 豁免动作不参与锁，也就无法经由 busy 槽覆写把锁提前放掉。
+    const head = label.includes(':') ? label.slice(0, label.indexOf(':')) : label
+    const isWrite = WRITE_BUSY_TEXT[head] !== undefined
+    if (isWrite) setWriteLocks((m) => ({ ...m, [scope]: label }))
+    // 动作上下文：fn 里的 op 启动带轮询的 job 时回填 jobId（见 op 注）。
+    const actx: { jobId?: string; pollFresh?: boolean } = {}
+    let failed = false
     try {
-      await fn()
-      await refresh()
+      await fn(actx)
     } catch (err) {
-      setError({ scope, message: (err as Error).message })
+      failed = true
+      // 卸载后的落败不写状态（见 disposedRef 注）——job 型 fn 会在轮询协程里等，
+      // 卸载后它挂起，本分支只可能由微任务级的失败在卸载窗口里触发。
+      if (!disposedRef.current) setError({ scope, message: (err as Error).message })
     } finally {
-      setBusy((b) => {
-        const next = { ...b }
-        delete next[scope]
-        return next
-      })
+      // 卸载后锁/busy 随组件状态一起消亡，收尾刷新也不做——一概不再 dispatch。
+      if (!disposedRef.current) {
+        // H7 U1①: 失败也要把列表对回真实状态（此前只在 fn 成功后刷新，失败后提示
+        // 与主动作一直滞留旧的 observed 态，H5§3.7#19）。但不是简单挪进 finally——
+        //   · refresh 成功会清错误、失败会置 page 级错误：失败路径用 silent 模式，
+        //     别把刚落的卡级错误顶掉/抹掉；
+        //   · finally 里再抛错会逃出 catch 成未处理拒绝：独立 try/catch 包住；
+        //   · job 型动作轮询期间已每秒 fetchRows，收尾刷新跳过防重复——判定不再用
+        //     全局轮询计数（日志卡 5 秒 peerlog 轮询也推它，会误跳 patch/save/
+        //     delete/ignoreadd/ignoreremove 的收尾刷新），改认**本次动作对应 job**：
+        //     op 回填 jobId + pollFresh（本 tick 的 fetchRows 是否真跑过，终审R1#1）；
+        //     轮询请求本身失败的出口停在 pollFresh=false——那一 tick 没对账、job 还
+        //     可能在对端跑完，前提不成立 → 照旧补一次 silent 刷新（U1① 自述）；
+        //     done/error/超时出口 pollFresh=true，#19 的跳过口径不变；
+        //   · label==='refresh' 的 fn 本身就是 refresh，再来一次是双倍读列表。
+        const polled = actx.jobId !== undefined && actx.pollFresh === true
+        if (!polled && label !== 'refresh') {
+          try {
+            await refresh({ silent: failed })
+          } catch { /* 收尾刷新不许影响原动作的成败结论 */ }
+        }
+        // 终审R4#3：收尾刷新 await 之后也要复核 disposedRef 再 dispatch 清理。
+        if (!disposedRef.current) {
+          // 终审R5#2：写锁与 busy 要等收尾刷新落完才释放——否则刷新在途时按钮
+          // 已可点，同卡下一发写能插入，旧 finally 再清 busy/清错会抹掉新动作。
+          if (isWrite) {
+            setWriteLocks((m) => {
+              // 只放自己上的锁：若槽已被同卡的另一个写覆写（理论上锁着点不进），别误放。
+              if (m[scope] !== label) return m
+              const { [scope]: _released, ...rest } = m
+              return rest
+            })
+          }
+          setBusy((b) => {
+            const cur = b[scope]
+            if (!cur || !cur.includes(label)) return b
+            const next = { ...b }
+            const rest = cur.filter((x) => x !== label)
+            if (rest.length > 0) next[scope] = rest
+            else delete next[scope]
+            return next
+          })
+        }
+      }
     }
   }
 
-  /** 打开表单：默认值来自 service（本机端口是**实测**空闲的，不是猜的）。 */
+  /** 打开表单：默认值来自 service（本机端口是**实测**空闲的，不是猜的）。
+   *  H7 U3b⑥：折叠回第一屏；H7 U3b⑥/#18：表单开着时列表互斥隐藏（下方渲染 gate）。 */
   const openForm = (row?: InstanceRow) => {
+    setAdvancedOpen(false)
     void run('defaults', async () => {
       const d = await op<Defaults>({ op: 'defaults' })
       setDefaults(d)
@@ -709,60 +1018,93 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   }, form?.id ?? 'page')
 
   /** 收回此前为实例端口开的防火墙规则（needsSudo 时带一次密码重试，即用即弃）。 */
-  const closeLanPort = (id: string, sudoPassword?: string) => run(`lanclose:${id}`, async () => {
-    const reply = await op<LanCloseReply>({ op: 'lanclose', id, payload: sudoPassword ? { sudoPassword } : undefined }, { id, label: '关闭 LAN 端口' })
+  const closeLanPort = (id: string, sudoPassword?: string) => run(`lanclose:${id}`, async (actx) => {
+    const reply = await op<LanCloseReply>({ op: 'lanclose', id, payload: sudoPassword ? { sudoPassword } : undefined }, { id, label: '关闭 LAN 端口' }, actx)
     patchCard(id, { sudoPw: '', lanClose: { reply } })
   }, id)
 
-  const plan = (id: string) => run(`plan:${id}`, async () => {
-    const reply = await op<PlanDetail>({ op: 'plan', id }, { id, label: '检查更新' })
-    patchCard(id, { plan: { reply }, confirmInstall: false, confirmUpgrade: false })
+  const plan = (id: string) => run(`plan:${id}`, async (actx) => {
+    const reply = await op<PlanDetail>({ op: 'plan', id }, { id, label: '检查更新' }, actx)
+    // H7 U1②: 「检查更新」是失败态指定的出口之一——重新对账**成功**，旧失败记录让位。
+    // 终审R3#6：ssh 不可达的 plan 也会正常 resolve（bridge 返回 reachable:false）——
+    // 那不是"弄清原因"，启动失败闸不许被一次没达成的对账放掉；只有可达的对账才清。
+    patchCard(id, {
+      plan: { reply }, confirmInstall: false, confirmUpgrade: false,
+      ...(reply.reachable ? { lastFail: undefined } : {}),
+    })
   }, id)
 
-  const applyNow = (row: InstanceRow) => run(`apply:${row.id}`, async () => {
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'apply', id: row.id, payload: { confirm: true } }, { id: row.id, label: '安装' })
+  const applyNow = (row: InstanceRow, reuse = false) => run(`apply:${row.id}`, async (actx) => {
+    const r = await op<{ ok: boolean; detail: string }>({ op: 'apply', id: row.id, payload: { confirm: true } }, { id: row.id, label: reuse ? '复用检查' : '安装' }, actx)
     // ok:false 过去被静默丢弃（只有徽章小字）——现在就是这张卡该喊出来的错误。
-    if (r && r.ok === false) throw new Error(r.detail || '安装未通过')
-    patchCard(row.id, { confirmInstall: false, plan: undefined })
+    if (r && r.ok === false) throw new Error(r.detail || (reuse ? '复用检查未通过' : '安装未通过'))
+    patchCard(row.id, { confirmInstall: false, plan: undefined, lastFail: undefined })
   }, row.id)
 
-  const upgradeNow = (row: InstanceRow, to: string) => run(`upgrade:${row.id}`, async () => {
+  const upgradeNow = (row: InstanceRow, to: string) => run(`upgrade:${row.id}`, async (actx) => {
     const r = await op<{ ok: boolean; detail: string } & { from?: string; to?: string }>(
-      { op: 'upgrade', id: row.id, payload: { to } }, { id: row.id, label: `升级到 ${to}` })
+      { op: 'upgrade', id: row.id, payload: { to } }, { id: row.id, label: `升级到 ${to}` }, actx)
     if (r && r.ok === false) throw new Error(r.detail || '升级未通过')
-    patchCard(row.id, { confirmUpgrade: false, plan: undefined })
+    patchCard(row.id, { confirmUpgrade: false, plan: undefined, lastFail: undefined })
   }, row.id)
 
-  const upNow = (id: string) => run(`up:${id}`, async () => {
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'up', id }, { id, label: '启动' })
-    if (r && r.ok === false) throw new Error(r.detail || '启动未通过')
+  const upNow = (id: string) => run(`up:${id}`, async (actx) => {
+    let r: { ok?: boolean; detail?: string }
+    // 终审R8#1：停用是配置事实，不是「启动失败」——409 不写 lastFail，避免把启动键
+    // 锁成面板内没有出口的「上次启动失败」（检查更新对停用同样 409）。
+    const disabledReply = (msg?: string) => Boolean(msg && msg.includes('实例已停用'))
+    try {
+      r = await op<{ ok: boolean; detail: string }>({ op: 'up', id }, { id, label: '启动' }, actx)
+    } catch (err) {
+      // 终审R5#3：轮询丢失 ≠ 启动失败（job 可能仍在对端跑完）——不写 lastFail
+      // （不把启动键锁死成「上次启动失败」），只报结果未知。
+      if ((err as { pollLost?: boolean }).pollLost) {
+        throw new Error(`与后台的连接中断：启动结果未知（${(err as Error).message}）——先点「检查更新」看状态`)
+      }
+      if (disabledReply((err as Error).message)) throw err
+      // H7 U1②: 失败对账的取材——「上次启动失败」记在本卡名下，C6 提示与主动作
+      // 禁用原因都读它（直败型没有 job 横幅兜着，更不能静默）。
+      patchCard(id, { lastFail: { op: 'up', label: '启动', message: (err as Error).message } })
+      throw err
+    }
+    if (r && r.ok === false) {
+      if (disabledReply(r.detail)) throw new Error(r.detail || '启动未通过')
+      patchCard(id, { lastFail: { op: 'up', label: '启动', message: r.detail || '启动未通过' } })
+      throw new Error(r.detail || '启动未通过')
+    }
+    patchCard(id, { lastFail: undefined })
   }, id)
 
-  const downNow = (id: string) => run(`down:${id}`, async () => {
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'down', id }, { id, label: '停止' })
+  const downNow = (id: string) => run(`down:${id}`, async (actx) => {
+    const r = await op<{ ok: boolean; detail: string }>({ op: 'down', id }, { id, label: '停止' }, actx)
     if (r && r.ok === false) throw new Error(r.detail || '停止未通过')
+    // 用户显式停止后，「上次启动失败」不再代表当前局面——清。
+    patchCard(id, { lastFail: undefined })
   }, id)
 
   const openUi = (row: InstanceRow) => run(`url:${row.id}`, async () => {
     const reply = await op<{ url: string }>({ op: 'url', id: row.id })
     // The guest sandbox has no allow-popups, so window.open is blocked.
     // host.openUrl is the sanctioned "open externally".
-    if (!host) throw new Error('宿主未连接，无法打开界面')
+    if (!host) throw new Error('OpenChamber 桌面端未连接，无法打开界面')
     await host.openUrl(reply.url)
   }, row.id)
 
   /** 打开配对卡：bind=lan 先取地址菜单（每地址一行），loopback 直接生成控制端
    *  转发链接——那是它唯一的正确候选。开卡顺手清本机的 sudo 残留与旧地址菜单。 */
-  const openPairing = (row: InstanceRow) => run(`paircard:${row.id}`, async () => {
-    patchCard(row.id, { sudoPw: '', sudoRetryAddr: '', lan: undefined, pair: { reply: { ok: true, detail: '正在读地址与防火墙状态…' } } })
+  const openPairing = (row: InstanceRow) => run(`paircard:${row.id}`, async (actx) => {
+    // 终审R3#4/#7：每次开卡/重新生成都把「已显示」复位——新 token 默认遮罩，
+    // 不许沿用上一会话点过「显示」的状态（截屏泄露面）。
+    patchCard(row.id, { sudoPw: '', sudoRetryAddr: '', lan: undefined, linkShown: false, pair: { reply: { ok: true, detail: '正在读地址与防火墙状态…' } } })
     if (row.bind !== 'lan') {
-      const reply = await op<PairLink>({ op: 'pairlink', id: row.id }, { id: row.id, label: '创建配对链接' })
-      patchCard(row.id, { pair: { reply } })
+      const reply = await op<PairLink>({ op: 'pairlink', id: row.id }, { id: row.id, label: '创建配对链接' }, actx)
+      patchCard(row.id, { pair: { reply }, linkShown: false })
       return
     }
-    const info = await op<LanInfo>({ op: 'laninfo', id: row.id }, { id: row.id, label: '读地址' })
+    const info = await op<LanInfo>({ op: 'laninfo', id: row.id }, { id: row.id, label: '读地址' }, actx)
     patchCard(row.id, {
       lan: { info },
+      linkShown: false,
       pair: { reply: { ok: true, detail: info.ok && (info.addresses?.length ?? 0) > 0 ? '点哪个地址，链接的直连候选就是哪个；生成前会先实测并放行该地址的端口。' : (info.detail ?? '没拿到地址列表——仍可用控制端转发。') } },
     })
   }, row.id)
@@ -770,9 +1112,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   /** address 点名 LAN 直连候选（sudoPassword 需要时才带——即用即弃）。 */
   const makePairLink = (id: string, opts?: { address?: string; sudoPassword?: string }) => run(
     opts?.address ? `pairlink:${id}:${opts.address}` : `pairlink:${id}`,
-    async () => {
-      const reply = await op<PairLink>({ op: 'pairlink', id, payload: opts }, { id, label: '创建配对链接' })
-      patchCard(id, { sudoPw: '', sudoRetryAddr: reply.needsSudo && opts?.address ? opts.address : '', pair: { reply } })
+    async (actx) => {
+      const reply = await op<PairLink>({ op: 'pairlink', id, payload: opts }, { id, label: '创建配对链接' }, actx)
+      patchCard(id, { sudoPw: '', sudoRetryAddr: reply.needsSudo && opts?.address ? opts.address : '', pair: { reply }, linkShown: false })
       if (reply.needsSudo || reply.link) {
         // 徽章要跟上刚发生的事（端口放行了/还差密码）。
         void op<LanInfo>({ op: 'laninfo', id }).then((info) => patchCard(id, { lan: { info } })).catch(() => { /* 菜单留着旧数据也能用 */ })
@@ -783,6 +1125,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
   const showLogs = (id: string) => run(`logs:${id}`, async () => {
     // 控制端转发日志是**本进程**的（同步取）；远程机器两份要一次 ssh（job 型）。
+    // peerlog 故意不带 ctx/actx：它的 job 轮询不做每秒 fetchRows，也不许把本动作
+    // 记成「列表已被轮询带到最新」（H7 U1①）——收尾刷新照跑。
     const reply = await op<{ lines: string[] }>({ op: 'logs', id, tail: 80 })
     const peer = await op<PeerLogs>({ op: 'peerlog', id, lines: 60 })
     patchCard(id, { logs: { lines: reply.lines ?? [], peer } })
@@ -790,7 +1134,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
   const showSecret = (id: string) => run(`secret:${id}`, async () => {
     const reply = await op<{ uiPassword: string; url: string }>({ op: 'uipassword', id })
-    patchCard(id, { secret: { url: reply.url, uiPassword: reply.uiPassword } })
+    // 终审R3#4/#7：每次打开界面密码卡都回到遮罩态（不沿用上次的「显示」）。
+    patchCard(id, { secret: { url: reply.url, uiPassword: reply.uiPassword }, secretShown: false })
   }, id)
 
   const showConfigDiff = (id: string) => run(`configdiff:${id}`, async () => {
@@ -812,16 +1157,29 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       changePush: buildFileTree(c.config.diff.change.filter((rel) => t.directions[rel] !== true)),
       changePull: buildFileTree(c.config.diff.change.filter((rel) => t.directions[rel] === true)),
     }
+    // 终审R4#6（H5§3.7#7）：「同一勾选表双语义」拆开——推读 checkedPush、
+    // 拉读 checkedPull（change 区按每个叶子的方向选对应的表；peer 区照旧
+    // checkedPull）。改勾选只改当前方向那张表，不再同时改推/拉两路计数。
+    const changeChecked: Record<string, boolean> = {}
+    for (const rel of c.config.diff.change) {
+      changeChecked[rel] = t.directions[rel] === true ? (t.checkedPull[rel] ?? true) : (t.checkedPush[rel] ?? true)
+    }
     return {
       trees,
+      changeChecked,
       defaultOpen: c.config.diff.add.length + c.config.diff.change.length + c.config.diff.peerOnly.length < 50,
       push: [...minCover(trees.add, t.checkedPush, true), ...minCover(trees.changePush, t.checkedPush, true)],
-      pull: [...minCover(trees.changePull, t.checkedPush, true), ...minCover(trees.peer, t.checkedPull, false)],
-      overwrite: leafPaths(trees.changePull).filter((rel) => t.checkedPush[rel] ?? true).length,
+      pull: [...minCover(trees.changePull, t.checkedPull, true), ...minCover(trees.peer, t.checkedPull, false)],
+      overwrite: leafPaths(trees.changePull).filter((rel) => t.checkedPull[rel] ?? true).length,
     }
   }
 
-  const syncConfigNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'dryrun' : 'syncconfig'}:${id}`, async () => {
+  const clearSyncResult = (id: string) => patchCard(id, (c) => ({
+    ...(c.config ? { syncResult: '' } : {}),
+    ...(c.console && c.console.phase !== 'running' ? { console: undefined } : {}),
+  }))
+
+  const syncConfigNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'dryrun' : 'syncconfig'}:${id}`, async (actx) => {
     const c0 = card(id)
     const deletes = Object.entries(c0.tree.checkedDeletes).filter(([k, v]) => v && k.startsWith('file:')).map(([k]) => k.slice(5))
     const keyDeletes = Object.entries(c0.tree.checkedDeletes).filter(([k, v]) => v && k.startsWith('key:')).map(([k]) => k.slice(4))
@@ -829,20 +1187,34 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // 空数组也是有效选择（只推合并后的配置文档）。
     const views = cfgViews(c0)
     const only = views ? views.push : []
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only, dryRun } }, { id, label: dryRun ? '同步配置（试运行）' : '同步配置' })
-    const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-    patchCard(id, { syncResult: `${r.ok ? 'OK' : 'FAIL'} ${r.detail}`, config: { diff } })
+    // 终审R7#1：op 抛错（job error/初始 POST 失败/轮询中断）时清掉配置卡里上一条
+    // syncResult（可能是旧 OK 或另一个动作的 OK）——否则旧 OK 与卡级错误横幅同屏。
+    try {
+      const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only, dryRun } }, { id, label: dryRun ? '同步配置（试运行）' : '同步配置' }, actx)
+      const diff = await op<ConfigDiff>({ op: 'configdiff', id })
+      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff } })
+    } catch (err) {
+      clearSyncResult(id)
+      throw err
+    }
   }, id)
 
-  const pullNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'pulldry' : 'pullfiles'}:${id}`, async () => {
+  const pullNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'pulldry' : 'pullfiles'}:${id}`, async (actx) => {
     const paths = cfgViews(card(id))?.pull ?? []
     if (paths.length === 0) return
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'pullfiles', id, payload: { paths, dryRun } }, { id, label: dryRun ? '拉回（试运行）' : '拉回所选' })
-    const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-    patchCard(id, { syncResult: `${r.ok ? 'OK' : 'FAIL'} ${r.detail}`, config: { diff }, tree: { ...card(id).tree, pullArmed: false } })
+    try {
+      const r = await op<{ ok: boolean; detail: string }>({ op: 'pullfiles', id, payload: { paths, dryRun } }, { id, label: dryRun ? '拉回（试运行）' : '拉回所选' }, actx)
+      const diff = await op<ConfigDiff>({ op: 'configdiff', id })
+      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff }, tree: { ...card(id).tree, pullArmed: false } })
+    } catch (err) {
+      clearSyncResult(id)
+      throw err
+    }
   }, id)
 
   const ignorePattern = (id: string, pattern: string) => run(`ignore:${id}`, async () => {
+    // 后面的 configdiff 复读故意不带 ctx/actx（job 轮询不 fetchRows）——本动作的
+    // 收尾刷新不许被记成已由轮询代劳（H7 U1① 回归修复的判定口径）。
     await op({ op: 'ignoreadd', id, payload: { pattern } })
     const diff = await op<ConfigDiff>({ op: 'configdiff', id })
     patchCard(id, { config: { diff } })
@@ -854,13 +1226,28 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     patchCard(id, { config: { diff } })
   }, id)
 
-  const syncAuthNow = (id: string) => run(`syncauth:${id}`, async () => {
-    const r = await op<{ ok: boolean; detail: string }>({ op: 'syncauth', id }, { id, label: '同步凭据' })
-    patchCard(id, { syncResult: `${r.ok ? 'OK' : 'FAIL'} ${r.detail}` })
+  const syncAuthNow = (id: string) => run(`syncauth:${id}`, async (actx) => {
+    // 终审R4#1 + R5#1：失败（含 op 抛错：job error/轮询中断/初始 POST 失败）时
+    // 都把配置卡里上一条成功回显清掉——否则旧「OK …」行与卡级错误横幅同屏
+    // 自相矛盾。终审②：ok:false 交给 run 落卡级横幅。
+    let r: { ok: boolean; detail: string }
+    try {
+      r = await op<{ ok: boolean; detail: string }>({ op: 'syncauth', id }, { id, label: '同步凭据' }, actx)
+    } catch (err) {
+      clearSyncResult(id)
+      throw err
+    }
+    // 终审R3#11：syncResult 的唯一渲染点在配置卡动作区；配置卡未开时不写
+    // （凭据漂移行直达按钮路径的成功反馈是下一轮刷新后漂移徽章消失）。
+    if (!r.ok) {
+      clearSyncResult(id)
+      throw new Error(r.detail || '同步凭据失败——远程机器没有返回原因')
+    }
+    patchCard(id, (c) => (c.config ? { syncResult: `成功：${r.detail}` } : {}))
   }, id)
 
   const copy = async (label: string, text: string, scope = 'page') => {
-    if (!host) throw new Error('宿主未连接，无法写剪贴板')
+    if (!host) throw new Error('OpenChamber 桌面端未连接，无法写剪贴板')
     await run(label, async () => { await host.writeClipboard(text) }, scope)
   }
 
@@ -870,44 +1257,96 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
   return (
     <div className="oc-stack">
-      {/* 页面级错误（读列表失败）。它出现时**不显示空态**——请求失败了，
-          我们并不知道有没有服务器，不能断言"还没有"。 */}
-      {error?.scope === 'page' ? <KitBanner tone="error" title="出错了" body={error.message} /> : null}
+      {/* 页面级错误（读列表失败）＝**唯一**来源（H7 U3a③，H6-03：此前横幅 + 组头
+          「列表读取失败」同一件事说两遍）。kind='load' 才是 service 不可达：带
+          「重试」+ 一句怎么拉起 service——错误没有下一步就只是噪音。其他 page 级
+          错误（表单校验等）保持中性标题，不冒充 service 故障。它出现时**不显示
+          空态**——请求失败了，我们并不知道有没有服务器，不能断言"还没有"。 */}
+      {error?.scope === 'page' ? (
+        error.kind === 'load' ? (
+          <KitBanner
+            tone="error"
+            title="连不上 OCRC 的后台服务"
+            body={`${error.message}。这个后台服务随 OpenChamber 桌面端启动：重启 OpenChamber 桌面端（或在扩展设置里重新启用 OCRC）就能把它拉起来。`}
+            action={{ label: '重试', onClick: () => void run('refresh', async () => refresh()) }}
+          />
+        ) : (
+          <KitBanner tone="error" title="出错了" body={error.message} />
+        )
+      ) : null}
 
-      <span className="oc-muted oc-sm">把 openchamber 装到远程机器，然后用配对链接把它加进 app。</span>
+      <span className="oc-muted oc-sm">把 OpenChamber 装到远程机器，然后用配对链接把它加进 app。</span>
       <div className="oc-row oc-row-between">
         <span className="oc-group-head">
           服务器
           <span className="oc-group-count">
-            {error?.scope === 'page'
-              ? '列表读取失败'
-              : loading && rows.length === 0
-                ? '正在读取…'
-                : rows.length > 0 ? `${rows.length} 台` : '还没有添加'}
+            {/* H7 U3b⑥（H6-07）：填表时组头不计数也不说「还没有添加」——表单是
+                当前的唯一事实，计数等回到列表再给。 */}
+            {form ? undefined
+              : error?.scope === 'page'
+                ? undefined
+                : loading && rows.length === 0
+                  ? '正在读取…'
+                  : rows.length > 0 ? `${rows.length} 台` : '还没有添加'}
           </span>
         </span>
         <div className="oc-row">
-          {/* 列表为空时这个按钮不出现：空态自己带「添加服务器」动作，两个同名按钮
-              同时挂在屏上是同一件事说两遍。 */}
-          {rows.length > 0 || form ? (
-            <KitButton size="sm" label={form ? '取消' : '添加服务器'} variant={form ? 'ghost' : 'default'} loading={busy.page === 'defaults'} onClick={() => (form ? setForm(null) : openForm())} />
+          {/* H7 U3b⑥（H6-07）：「取消」只在表单底部一枚——组头的添加/取消切换钮
+              随表单撤下；「刷新」在填表时也是噪音（列表此刻被表单互斥隐藏），一并
+              收掉。列表非空时才出「添加服务器」：空态自带同名主按钮，不摆两个。 */}
+          {!form && rows.length > 0 ? (
+            <KitButton size="sm" label="添加服务器" variant="default" loading={busyHas('page', 'defaults')} onClick={() => openForm()} />
           ) : null}
-          <KitButton size="sm" label="刷新" variant="ghost" loading={busy.page === 'refresh'} onClick={() => void run('refresh', refresh)} />
+          {!form ? <KitButton size="sm" label="刷新" variant="ghost" loading={busyHas('page', 'refresh')} onClick={() => void run('refresh', async () => refresh())} /> : null}
         </div>
       </div>
+
+      {/* 首屏骨架（H7 U3a③，H6-02）：首读不再是一行「正在读取…」——三张与真卡
+          同构的骨架（标题/徽章/两行信息/分隔线/动作位），shimmer 左→右慢扫；
+          列表到达整块替换，版面不再从「一行字」跳到「三张卡」。
+          H7 U3b⑥/#18：表单开着时列表侧（骨架/空态/卡片）整体互斥隐藏——「表单+
+          列表+某卡 job 运行」三态并存是 H5§3.7#18 的病灶（H6-08：编辑中还能对
+          同一台机器点「启动」）。job 在 service 侧继续跑，console/chip 状态按卡
+          保留，15 秒轮询照常对账，关表单即见最新。 */}
+      {!form && loading && rows.length === 0 ? (
+        <div className="oc-col">
+          {[0, 1, 2].map((i) => (
+            <div className="oc-card" aria-hidden="true" data-testid="oc-skeleton-card" key={i}>
+              <div className="oc-row oc-row-between">
+                <span className="oc-skel oc-skel-title" />
+                <span className="oc-skel oc-skel-badge" />
+              </div>
+              <span className="oc-skel oc-skel-line oc-skel-line-60" />
+              <span className="oc-skel oc-skel-line oc-skel-line-40" />
+              <div className="oc-card-rule" />
+              <div className="oc-row">
+                <span className="oc-skel oc-skel-btn" />
+                <span className="oc-skel oc-skel-btn" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {form ? (
         <div className="oc-card">
           <span className="oc-card-title">{form.id ? `编辑 ${form.name || form.id}` : '添加服务器'}</span>
+          {/* 终审R3#1：编辑档保存失败的错误 scope = form.id（save 的 run scope），而
+              渲染 error?.scope === row.id 的行卡被表单互斥（下方 !form 门）整体隐藏——
+              不在这里落横幅的话，清空主机点「保存」/patch 返回 400 点完毫无提示，
+              只有点「取消」后才看见。新增档 scope='page' 走顶部横幅，不在此重复。 */}
+          {form.id && error?.scope === form.id ? (
+            <div className="oc-in"><KitBanner tone="error" title="出错了" body={error.message} /></div>
+          ) : null}
+          {/* H7 U3b⑥：第一屏 = 必填 3 字段（H6-07 口径：名称/主机/用户）+ 登录方式；
+              其余 6 个有可用默认值的字段与 2 个连接开关收在「高级（可选）」。字段全住在
+              form 状态对象里，第一屏只是渲染子集：保存始终携带全部字段。 */}
           <div className="oc-form">
             <div className="oc-form-cell">
               <KitField label="服务器名称" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="EL7 box（留空则用 用户@主机）" />
             </div>
             <div className="oc-form-cell">
               <KitField label="主机" value={form.host} mono onChange={(v) => setForm({ ...form, host: v })} placeholder="192.0.2.10 或主机名" />
-            </div>
-            <div className="oc-form-cell">
-              <KitField label="SSH 端口" value={form.port} mono onChange={(v) => setForm({ ...form, port: v })} />
             </div>
             <div className="oc-form-cell">
               <KitField label="登录用户" value={form.user} mono onChange={(v) => setForm({ ...form, user: v })} placeholder="demo（留空=本机当前用户）" />
@@ -917,14 +1356,18 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 label="登录方式"
                 value={form.sshAuth}
                 options={[
-                  { id: 'key', label: '密钥', hint: '用本机 ~/.ssh 与 ssh-agent（BatchMode，不弹提示）' },
-                  { id: 'password', label: '密码', hint: '密码经 askpass 喂给 ssh；只落 0600 文件，接口不回显' },
+                  { id: 'key', label: '密钥', hint: '用本机 ~/.ssh 与 ssh-agent（不弹密码提示）' },
+                  { id: 'password', label: '密码', hint: '密码只存在控制端本机记录 ~/.ocrc/remote-instances.json（0600），登录时自动填入；不写到远程机器，接口不回显' },
                 ]}
                 onChange={(id) => setForm({ ...form, sshAuth: id === 'password' ? 'password' : 'key' })}
               />
             </div>
-            {form.sshAuth === 'password' ? (
-              <div className="oc-form-cell">
+            {/* H7 U3b⑥（H6-08）：条件字段预留行位——这个格子永远占住网格第 3 行
+                左列：密钥档空置（0 高），密码档填入 SSH 密码。切换登录方式不再把
+                下方字段整体错位（H6-08：新增/编辑两态「本机端口」从第 5 行右列跳
+                到第 7 行左列，就是条件 cell 插进两列网格引起重排）。 */}
+            <div className="oc-form-cell">
+              {form.sshAuth === 'password' ? (
                 <KitField
                   label="SSH 密码"
                   value={form.sshPassword}
@@ -933,101 +1376,157 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   placeholder={form.id ? '留空 = 不改' : '远程账户密码'}
                   helper="密码档会禁用公钥：否则带口令的私钥会先被试，报的错与密码无关。"
                 />
+              ) : null}
+            </div>
+          </div>
+
+          {/* H7 U3b⑥：其余 6 个有可用默认值的字段 + 2 个连接行为开关 + 自动决定说明，收进
+              「高级（可选）」折叠——只有这一层折叠（≤2 层）。SDK 没有折叠原语，
+              用本地 disclosure（.oc-tree-caret 同款裸按钮 + aria-expanded 驱动
+              chevron）。LAN 暴露面警示（U3a④）随「访问范围」住在同一格里：它是
+              后果显示不是字段，不参与网格换列。 */}
+          <button
+            type="button"
+            className="oc-form-advanced"
+            aria-expanded={advancedOpen}
+            data-testid="form-advanced-toggle"
+            onClick={() => setAdvancedOpen((v) => !v)}
+          >
+            <KitIcon name="chevron" size={12} />
+            <span>高级（可选）</span>
+          </button>
+          {advancedOpen ? (
+            <div className="oc-col">
+              <div className="oc-form">
+                <div className="oc-form-cell">
+                  <KitField label="SSH 端口" value={form.port} mono onChange={(v) => setForm({ ...form, port: v })} />
+                </div>
+                <div className="oc-form-cell">
+                  <KitSelect
+                    label="安装方式"
+                    value={form.provision}
+                    options={[
+                      { id: 'push', label: '推送安装', hint: '控制端把运行时 + 锁定版本的 OpenCode + OpenChamber 推过去，远程机器不用联网' },
+                      { id: 'reuse', label: '复用已安装', hint: '一个字节都不推：只检查运行时/应用/OpenCode，并把 OpenCode 锁定到已装的那版' },
+                    ]}
+                    onChange={(id) => setForm({ ...form, provision: id === 'reuse' ? 'reuse' : 'push' })}
+                  />
+                </div>
+                <div className="oc-form-cell">
+                  <KitSelect
+                    label="联网方式"
+                    value={form.egress}
+                    options={[
+                      { id: 'auto', label: '自动（探测远程机器）', hint: '推荐：远程机器能自己出网就直连' },
+                      { id: 'relay', label: '经本机转发', hint: '远程机器完全出不了网时用' },
+                      { id: 'direct', label: '直连', hint: '远程机器有外网；本机转发不参与' },
+                    ]}
+                    onChange={(id) => setForm({ ...form, egress: id === 'relay' ? 'relay' : id === 'direct' ? 'direct' : 'auto' })}
+                  />
+                </div>
+                <div className="oc-form-cell">
+                  <KitSelect
+                    label="访问范围"
+                    value={form.bind}
+                    options={[
+                      { id: 'loopback', label: '仅本机转发（默认）', hint: '实例只听远程机器的 127.0.0.1：走端口转发与官方 relay，不对外暴露' },
+                      { id: 'lan', label: '局域网直连', hint: '实例听 0.0.0.0：同一局域网的设备可直连 http://远程IP:端口' },
+                    ]}
+                    onChange={(id) => setForm({ ...form, bind: id === 'lan' ? 'lan' : 'loopback' })}
+                  />
+                  {/* H7 U3a④（H6-34）：选了「局域网直连」就给一行独立的暴露面警示——
+                      后果不能只藏在下拉选项的 hint 里。 */}
+                  {form.bind === 'lan' ? (
+                    <div className="oc-row">
+                      <span className="oc-icon oc-warn"><KitIcon name="warn" size={14} /></span>
+                      <span className="oc-xs oc-warn">
+                        这会把远程界面暴露给同一局域网的所有设备：没有 TLS，界面密码是唯一的门；防火墙会为此加一条永久放行规则（之后可用「关闭 LAN 端口」撤销）。只在可信内网用；下次启动生效。
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+                <div className="oc-form-cell">
+                  <KitField
+                    label="远程端口"
+                    value={form.instancePort}
+                    mono
+                    onChange={(v) => setForm({ ...form, instancePort: v })}
+                    helper={defaults ? `OpenChamber 在远程机器上用的端口，默认 ${defaults.instancePort}；占用情况在检查里说（看得到就说，看不到就说看不到）` : undefined}
+                  />
+                </div>
+                <div className="oc-form-cell">
+                  <KitField
+                    label="本机端口"
+                    value={form.localPort}
+                    mono
+                    onChange={(v) => setForm({ ...form, localPort: v })}
+                    helper={defaults
+                      ? `这台电脑上通往它的端口，实测空闲 ${defaults.localPort}；已占用：${defaults.taken.length ? defaults.taken.join(', ') : '无'}`
+                      : undefined}
+                  />
+                </div>
               </div>
-            ) : null}
-            <div className="oc-form-cell">
-              <KitSelect
-                label="安装方式"
-                value={form.provision}
-                options={[
-                  { id: 'push', label: '推送安装', hint: '控制端把运行时 + 我们 pin 的 OpenCode + OpenChamber 推过去，远程机器不用联网' },
-                  { id: 'reuse', label: '复用已安装', hint: '一个字节都不推：只检查运行时/应用/OpenCode 并把 OpenCode pin 下来' },
-                ]}
-                onChange={(id) => setForm({ ...form, provision: id === 'reuse' ? 'reuse' : 'push' })}
-              />
-            </div>
-            <div className="oc-form-cell">
-              <KitSelect
-                label="联网方式"
-                value={form.egress}
-                options={[
-                  { id: 'auto', label: '自动（探测远程机器）', hint: '推荐：远程机器能自己出网就直连' },
-                  { id: 'relay', label: '经本机转发', hint: '远程机器完全出不了网时用' },
-                  { id: 'direct', label: '直连', hint: '远程机器有外网；本机转发不参与' },
-                ]}
-                onChange={(id) => setForm({ ...form, egress: id === 'relay' ? 'relay' : id === 'direct' ? 'direct' : 'auto' })}
-              />
-            </div>
-            <div className="oc-form-cell">
-              <KitSelect
-                label="访问范围"
-                value={form.bind}
-                options={[
-                  { id: 'loopback', label: '仅本机转发（默认）', hint: '实例只听远程机器的 127.0.0.1：走 ssh 隧道与官方 relay，不对外暴露' },
-                  { id: 'lan', label: '局域网直连', hint: '实例听 0.0.0.0：同一局域网的设备可直连 http://远程IP:端口。UI 密码是唯一门（无 TLS）——只在可信内网用；下次启动生效' },
-                ]}
-                onChange={(id) => setForm({ ...form, bind: id === 'lan' ? 'lan' : 'loopback' })}
-              />
-            </div>
-            <div className="oc-form-cell">
-              <KitField
-                label="远程端口"
-                value={form.instancePort}
-                mono
-                onChange={(v) => setForm({ ...form, instancePort: v })}
-                helper={defaults ? `OpenChamber 在远程机器上用的端口，默认 ${defaults.instancePort}；占用情况在检查里说（看得到就说，看不到就说看不到）` : undefined}
-              />
-            </div>
-            <div className="oc-form-cell">
-              <KitField
-                label="本机端口"
-                value={form.localPort}
-                mono
-                onChange={(v) => setForm({ ...form, localPort: v })}
-                helper={defaults
-                  ? `这台电脑上通往它的端口，实测空闲 ${defaults.localPort}；已占用：${defaults.taken.length ? defaults.taken.join(', ') : '无'}`
-                  : undefined}
-              />
-            </div>
-          </div>
 
-          <KitSeparator label="连接行为" />
-          <div className="oc-row">
-            <KitSwitch label="自动重连" checked={form.reconnect} onChange={(v) => setForm({ ...form, reconnect: v })} />
-            <KitSwitch label="服务重启后恢复" checked={form.restoreOnStart} onChange={(v) => setForm({ ...form, restoreOnStart: v })} />
-          </div>
+              <KitSeparator label="连接行为" />
+              <div className="oc-row">
+                <KitSwitch label="自动重连" checked={form.reconnect} onChange={(v) => setForm({ ...form, reconnect: v })} />
+                <KitSwitch label="服务重启后恢复" checked={form.restoreOnStart} onChange={(v) => setForm({ ...form, restoreOnStart: v })} />
+              </div>
 
-          <KitSeparator label="自动决定（不是选项）" />
+              <KitSeparator label="自动决定（不是选项）" />
           <div className="oc-xs oc-muted">
-            {`兼容档：按远程机器 glibc 判定${defaults ? '（< 2.28 → 含重建 node-pty 的旧档）' : ''}　·　运行时：node v${defaults?.nodeRuntime ?? '…'}`}
+            {`兼容档：按远程机器 glibc 判定${defaults ? '（glibc < 2.31 → 旧系统兼容版，终端组件专门重建）' : ''}　·　运行时：node v${defaults?.nodeRuntime ?? '…'}`}
           </div>
           <div className="oc-xs oc-muted">
             {defaults?.latestPack?.version
-              ? `OpenChamber pin：渠道最新 ${defaults.latestPack.version}（新增时装这版；升级随时可到渠道最新）　·　OpenCode：新增装 ${defaults.enginePin}${channelEngineLatest ? `，升级时跟随渠道（当前最新 ${channelEngineLatest}，只升不降）` : '，升级时跟随渠道（只升不降）'}`
+              ? `OpenChamber 锁定版本：渠道最新 ${defaults.latestPack.version}（新增时装这版；升级随时可到渠道最新）　·　OpenCode：新增装 ${defaults.enginePin}${channelEngineLatest ? `，升级时跟随渠道（当前最新 ${channelEngineLatest}，只升不降）` : '，升级时跟随渠道（只升不降）'}`
               : defaults?.latestPack?.error
-                ? `OpenChamber pin：渠道最新未知（${defaults.latestPack.error}）——新增将用 ${defaults.appVersion} 兜底　·　OpenCode：新增装 ${defaults.enginePin}`
-                : `OpenChamber pin：${defaults?.appVersion ?? '…'}　·　OpenCode：新增装 ${defaults?.enginePin ?? '…'}`}
+                ? `OpenChamber 锁定版本：渠道最新未知（${defaults.latestPack.error}）——新增将用 ${defaults.appVersion} 兜底　·　OpenCode：新增装 ${defaults.enginePin}`
+                : `OpenChamber 锁定版本：${defaults?.appVersion ?? '…'}　·　OpenCode：新增装 ${defaults?.enginePin ?? '…'}`}
           </div>
           <div className="oc-xs oc-muted">界面密码：添加时自动生成，只存在控制端；卡片里「界面密码」可看可复制（在浏览器里打开远程界面时要）。</div>
+            </div>
+          ) : null}
+
+          {/* 「取消」全页只此一枚（H7 U3b⑥，H6-07：此前组头与表单底各一枚）。 */}
           <div className="oc-row">
-            <KitButton size="sm" label={form.id ? '保存' : '添加'} loading={busy[form.id ?? 'page'] === 'save'} onClick={() => void save()} />
-            <KitButton size="sm" variant="ghost" label="取消" disabled={busy[form.id ?? 'page'] === 'save'} onClick={() => setForm(null)} />
+            {/* H7 U1⑥（H5§3.7#14）：save 的 busy 键就是本卡 id（不是 `${op}:${id}`），
+                这正是它此前逃出同卡互斥的原因——这里显式并锁（锁源 writeLocks）：
+                该卡有写操作在跑时保存禁用。 */}
+            <KitButton
+              size="sm"
+              label={form.id ? '保存' : '添加'}
+              disabled={form.id ? writeLocks[form.id] !== undefined : false}
+              title={form.id && writeLocks[form.id] ? `正在执行「${busyReason(writeLocks[form.id])}」——完成前这台机器的写操作先锁定，稍后再保存` : undefined}
+              loading={busyHas(form.id ?? 'page', 'save')}
+              onClick={() => void save()}
+            />
+            <KitButton size="sm" variant="ghost" label="取消" disabled={busyHas(form.id ?? 'page', 'save')} onClick={() => setForm(null)} />
           </div>
         </div>
       ) : null}
 
+      {/* 空态居中（H7 U3a③，H6-01）：KitEmpty 本体已居中排版，外层让它吃满剩余
+          高度——不再卡在画面上三分之一。 */}
       {!loading && !form && !error && rows.length === 0 ? (
-        <KitEmpty
-          title="还没有服务器"
-          body="一台远程机器一条记录。装好之后用配对链接把它加进 app，它就会出现在「其他 OpenChamber 服务器」。"
-          action={{ label: '添加服务器', onClick: () => openForm() }}
-        />
+        <div className="oc-empty-center">
+          <KitEmpty
+            title="还没有服务器"
+            body="一台远程机器一条记录。装好之后用配对链接把它加进 app，它就会出现在「其他 OpenChamber 服务器」。"
+            action={{ label: '添加服务器', onClick: () => openForm() }}
+          />
+        </div>
       ) : null}
 
-      {rows.map((row) => {
+      {/* H7 U3b⑥/#18（销账「表单+列表并存」）：互斥策略 = 表单开着列表整体隐藏，
+          被编辑的机器不再在表单下方照常摆整套动作（H6-08：编辑中还能点「启动」）。 */}
+      {!form && rows.map((row) => {
         const st = row.status
         const state = stateLabel(st?.state)
         const isUp = st?.state === 'online'
+        // 终审R8#1：enabled=false 是配置事实——面板不再给可点的启动/检查更新，
+        // 否则 service 409 会把启动键锁成「上次启动失败」且面板内无法解除。
+        const isDisabled = st?.state === 'disabled'
         // 「装过没有」只看一件事：有没有探测到 OpenCode。在线本身就是证据。
         const provisioned = Boolean(st?.engine) || isUp
         const address = `${row.user ? `${row.user}@` : ''}${row.host}:${row.port}`
@@ -1035,13 +1534,47 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         const cfg = cfgViews(c)
         /** 检查结果里的渠道最新优先（更新鲜），否则用挂载时取的那份。 */
         const planLatest = c.plan && c.plan.reply.latestPack && 'version' in c.plan.reply.latestPack ? c.plan.reply.latestPack.version : channelLatest
-        const upgradeTo = provisioned && planLatest && planLatest !== row.appVersion ? planLatest : undefined
+        const upgradeTo = !isDisabled && provisioned && planLatest && planLatest !== row.appVersion ? planLatest : undefined
         /** 裁决之二：引擎也跟渠道——已装 OpenCode 比 npm 渠道最新旧时提示（真决策在 upgrade 里，只升不降）。 */
-        const engineUpgradeTo = provisioned && isNewerEngine(channelEngineLatest, st?.engine?.version) ? channelEngineLatest : undefined
+        const engineUpgradeTo = !isDisabled && provisioned && isNewerEngine(channelEngineLatest, st?.engine?.version) ? channelEngineLatest : undefined
         /** 凭据漂移（2026-10-24：key 轮换后对端用旧 key 不可见）。只在有结论且
          *  drift 时出徽章；match 是好事不吵，unknown 是没查不是坏消息。 */
         const authDrift = st?.auth?.sync === 'drift' ? st.auth : undefined
         const showVersion = st?.liveApp ?? st?.app
+        /** H7 U1②: 启动失败的「同一份事实」。提示与主动作禁用原因都从这取，失败后
+         *  不再各说各话；新一轮启动进行中不算失败（那是 loading）。 */
+        const startFail = c.lastFail?.op === 'up' && !isUp && !isDisabled && !busyHas(row.id, `up:${row.id}`) ? c.lastFail : undefined
+        // 终审R7#15：错误原文可能自带「启动失败：」前缀，拼「上次启动失败——」时去掉，
+        // 避免同屏出现「上次启动失败——启动失败：…」重复前缀。
+        const startFailMessage = startFail ? startFail.message.replace(/^启动失败[：:]\s*/, '').replace(/^启动实例失败[：:]\s*/, '') : ''
+        /** H7 U1⑥: 同卡写互斥——写操作进行中，其余写按钮禁用（带原因 title）。
+         *  日志/详情/打开界面/检查更新（只读）豁免：job 最长 10 分钟，故障期恰需要
+         *  它们。锁源是 writeLocks（只由写动作加减）；终审R7#2：busy 是同一 scope
+         *  的 label 集合，豁免动作与在跑写 job 并存、各自收尾只移除自己的 label。 */
+        const writeBusy = writeLocks[row.id]
+        const writeLockTitle = writeBusy ? `正在执行「${busyReason(writeBusy)}」——完成前这台机器的写操作先锁定` : undefined
+        const startLockTitle = startFail
+          ? `上次启动失败——${startFailMessage}；先看「日志」或在「更多」菜单里「检查更新」弄清原因，别急着再点启动`
+          : writeLockTitle
+        /** H7 U3b⑤：kebab 只收 界面密码/配置差异/编辑/移除 四个低频项 + 两个状态
+         *  推进项——「停止」（产线安全向：误触即停机的动作加一道菜单摩擦）与
+         *  「升级到 X」（H6-20：产线机风险不对称，撤出主按钮位；入口合并为一处，
+         *  H5§3.7#2 的双入口两块 JSX 在这里销账）。「检查更新」是只读的对账出口
+         *  （U1⑥豁免，仍可点）。写操作项（停止/升级）在写锁内禁用；MenuItem 没有
+         *  title 槽——禁用原因经 KitMenu 的 title prop 写到 SDK 触发按钮本体
+         *  （.oc-sdk-btn，唯一生成盒的元素；.oc-kit/.oc-menu-more 两层包裹都是
+         *  display:contents），hover 可见（H3 规则 21；与下方触发器实现一致）。 */
+        const menuItems: MenuItem[] = [
+          ...(upgradeTo ? [{ id: 'upgrade', label: `升级到 ${upgradeTo}`, disabled: writeBusy !== undefined }] : []),
+          ...(isUp ? [{ id: 'stop', label: '停止', disabled: writeBusy !== undefined }] : []),
+          ...(provisioned && !isUp && !isDisabled ? [{ id: 'plan', label: '检查更新' }] : []),
+          { separator: true },
+          { id: 'configdiff', label: '配置差异与同步' },
+          { id: 'secret', label: '界面密码' },
+          { id: 'edit', label: '编辑' },
+          { separator: true },
+          { id: 'remove', label: '移除服务器', destructive: true },
+        ]
         return (
           <div className="oc-card" key={row.id}>
             {/* ① 卡头：名称（令牌字阶）+ 状态徽章 + 可升级徽章 */}
@@ -1049,131 +1582,139 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               <span className="oc-card-title oc-truncate">{row.name ?? row.id}</span>
               <KitBadge label={state.label} tone={state.tone} />
               {upgradeTo ? <KitBadge label={`可升级 ${upgradeTo}`} tone="info" /> : null}
-              {engineUpgradeTo ? <KitBadge label={`OpenCode 可升级 ${engineUpgradeTo}`} tone="info" /> : null}
-              {authDrift ? <KitBadge label="凭据不一致" tone="warning" /> : null}
+              {/* H7 U1⑨（H5§3.7#9）：UI 拿渠道最新比**对端实测引擎版**，服务端升级决策
+                  比 store pin——基准不同就明说，不装成同一个结论。 */}
+              {engineUpgradeTo ? (
+                <KitBadge
+                  label={`OpenCode 可升级 ${engineUpgradeTo}`}
+                  tone="info"
+                  title={`按远程机器实测 OpenCode 版本（${st?.engine?.version ?? '未知'}）判断可升级；控制端升级只升不降，不会自动降级`}
+                />
+              ) : null}
+              {/* H7 U1⑧（H5§3.7#8）+ 终审R4#5：徽章读的是**最近一次探测**的结论（rt
+                  缓存 / store.observed；列表不重新 ssh，可能已过时——没有固定 5 分钟
+                  上限）；检查结果里的凭据行由 manager.plan 以 bust 强制现测。 */}
+              {authDrift ? <KitBadge label="凭据不一致" tone="warning" title="凭据结论读最近一次探测（列表不重新连远程机器，可能已过时；停着时可在菜单「检查更新」现测）" /> : null}
             </div>
             {/* ② 地址 + 登录方式（只出现一次） */}
             <div className="oc-muted oc-sm oc-mono oc-truncate">{`${address} · ${row.sshAuth === 'password' ? '密码登录' : '密钥登录'}`}</div>
             {/* ③ 版本 + 网络（缺的写「未知」，不省字段）；实测版与 pin 不一致时两个都说 */}
             <div className="oc-muted oc-sm">
-              {`OpenChamber ${showVersion ?? '未知'}${st?.liveApp && st.liveApp !== row.appVersion ? `（pin ${row.appVersion}）` : ''} · OpenCode ${st?.engine?.version ?? '未知'} · ${networkLabel(st?.egress)}`}
+              {`OpenChamber ${showVersion ?? '未知'}${st?.liveApp && st.liveApp !== row.appVersion ? `（锁定版本 ${row.appVersion}）` : ''} · OpenCode ${st?.engine?.version ?? '未知'} · ${networkLabel(st?.egress)}`}
             </div>
-            {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。 */}
-            {error?.scope === row.id ? <KitBanner tone="error" title="出错了" body={error.message} /> : null}
+            {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。
+                新挂载播 150ms fade+rise（H7 U4②；下同，只标一处）。 */}
+            {error?.scope === row.id ? (
+              <div className="oc-in"><KitBanner tone="error" title="出错了" body={error.message} /></div>
+            ) : null}
             {/* 需要人管的状态才解释；在线不需要解释（它的解释在详情里）。 */}
             {st && st.state !== 'online' && st.detail ? <div className="oc-xs oc-muted">{st.detail}</div> : null}
             {/* 首跑动线：装完但没启动时，把下一步说出来——「创建配对链接」在装完前是隐藏的。
                 有新版时主推升级，但启动当前版永远是一条路。实测过在线的（observed 有版本）
-                不说「下一步」——启动会复用不重启，别吓人。 */}
-            {provisioned && !isUp ? (
-              <div className="oc-xs oc-muted">
-                {row.observed?.app
-                  ? `此前在线（${row.observed.app}）——启动会复用不重启。${upgradeTo ? `可升级到 ${upgradeTo}。` : ''}`
-                  : upgradeTo ? `已装好（${row.appVersion}）。可升级到 ${upgradeTo}，也可以直接启动当前版。` : '已装好。下一步：启动 → 创建配对链接。'}
-              </div>
+                不说「下一步」——启动会复用不重启，别吓人。
+                H7 U1②: 提示取材加入失败——上次启动失败时改说失败与出口（日志/检查更新），
+                不再滞留「下一步：启动」的旧口径。 */}
+            {provisioned && !isUp && !isDisabled && !busyHas(row.id, `up:${row.id}`) ? (
+              startFail ? (
+                <div className="oc-xs oc-muted">
+                  {`上次启动失败${startFailMessage ? `——${startFailMessage}` : ''}。点「日志」看原因，或在「更多」菜单里「检查更新」再查一次；弄清前先别再点启动。`}
+                </div>
+              ) : (
+                <div className="oc-xs oc-muted">
+                  {row.observed?.app
+                    ? `此前在线（${row.observed.app}）——启动会复用不重启。${upgradeTo ? `可升级到 ${upgradeTo}。` : ''}`
+                    : upgradeTo ? `已装好（${row.appVersion}）。可升级到 ${upgradeTo}，也可以直接启动当前版。` : '已装好。下一步：启动 → 创建配对链接。'}
+                </div>
+              )
             ) : null}
-            {/* 凭据漂移的修法要连着说：sync-auth 是点时拷贝 + 引擎起时读凭据，
-                「同步完要重启」是实测踩过的坑，不写出来用户会白同步一次。 */}
+            {/* 凭据漂移（H7 U3a①，H6-31）：行语法 + 状态图标 + **直达修法按钮**——
+                知道怎么修就给按钮，不再让用户自己绕「更多 → 配置差异 → 同步凭据」。
+                点完的结果不看 syncResult（那住在配置卡里）：成功 = 下一轮刷新后徽章
+                消失；失败 = 本卡错误横幅。嵌套括号改为破折号（H6-31 的套娃括号）。 */}
             {authDrift ? (
-              <div className="oc-xs oc-muted">
-                {`凭据与控制端不一致${authDrift.reason ? `（${authDrift.reason}）` : ''}——「同步凭据」可对齐，引擎运行时立即生效。`}
+              <div className="oc-sdk-row oc-row-wrap">
+                <span className="oc-icon oc-warn"><KitIcon name="warn" size={12} /></span>
+                <span className="oc-sdk-row-lead">凭据</span>
+                <span className="oc-sdk-row-main">
+                  <span className="oc-sdk-row-title" title={`与控制端不一致${authDrift.reason ? `——${authDrift.reason}` : ''}`}>与控制端不一致{authDrift.reason ? `——${authDrift.reason}` : ''}</span>
+                  <span className="oc-sdk-row-sub" title="「同步凭据」拷贝本机 auth.json 到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效；徽章与本行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）。">「同步凭据」拷贝本机 auth.json 到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效；徽章与本行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）。</span>
+                </span>
+                <KitButton
+                  size="xs"
+                  variant="outline"
+                  label="同步凭据"
+                  disabled={writeBusy !== undefined}
+                  title={writeLockTitle}
+                  loading={busyHas(row.id, `syncauth:${row.id}`)}
+                  onClick={() => void syncAuthNow(row.id)}
+                />
               </div>
             ) : null}
 
-            {/* ④ 操作台（job 运行时自动展开；成功收起成 chip）——本机自己的。 */}
-            {c.console && !c.console.chip ? (
+            {/* ④ 操作台（job 运行时自动展开；成功收起成 chip）——本机自己的。
+                H7 U4②：挂载点只有这一个——操作台 ↔ chip 的换装发生在
+                OperationConsole 的持久根内（容器不再卸载重挂），chip 侧的
+                fade+rise 在组件里。 */}
+            {c.console ? (
               <OperationConsole
                 state={{ ...c.console, id: row.id }}
                 onCollapse={() => patchCard(row.id, (cur) => (cur.console ? { console: { ...cur.console, chip: true } } : {}))}
+                onExpand={() => patchCard(row.id, (cur) => (cur.console ? { console: { ...cur.console, chip: false } } : {}))}
                 onCopyLogs={() => {
                   void copy(`copylog:${row.id}`, c.console!.lines.join('\n'), row.id)
                 }}
               />
             ) : null}
-            {c.console && c.console.chip && c.console.phase !== 'running' ? (
-              <button
-                type="button"
-                className="oc-result-chip"
-                data-ok={c.console.ok === true ? 'true' : 'false'}
-                onClick={() => patchCard(row.id, (cur) => (cur.console ? { console: { ...cur.console, chip: false } } : {}))}
-              >
-                {c.console.ok === false ? <KitIcon name="close" size={10} /> : <KitIcon name="check" size={10} />}
-                <span className="oc-truncate">{`${c.console.label}：${c.console.summary ?? (c.console.ok === false ? '失败' : '完成')}`}</span>
-              </button>
-            ) : null}
 
             <div className="oc-card-rule" />
 
-            {/* ⑤ 动作行：唯一 primary 随状态推进；低频进「更多」菜单。 */}
+            {/* ⑤ 动作行（H7 U3b⑤）：每卡至多 3 枚实按钮——主动作按状态推进
+                （未安装 → 检查并安装 / 已停止 → 启动 / 在线 → 打开界面，同一枚
+                primary 的 JSX 只有一份：H5§3.7#1 的「启动」双位并存在此销账——
+                旧实现 upgradeTo 出现瞬间主按钮从「启动」换成「升级到 X」并重绘）+
+                创建配对链接 + 日志（H3 规则 15 点名的高频核心操作，保持直显）。
+                「停止」「升级到 X」「检查更新」在「···」菜单里。 */}
             <div className="oc-row">
-              {!provisioned ? (
+              {isDisabled ? (
+                <KitButton
+                  size="sm"
+                  label="已停用"
+                  disabled
+                  onClick={() => {}}
+                  title={`实例已停用——先运行 ocrc remote set ${row.id} --enabled true 启用，再启动或检查`}
+                />
+              ) : !provisioned ? (
                 <KitButton
                   size="sm"
                   label="检查并安装"
-                  loading={busy[row.id] === `plan:${row.id}`}
+                  loading={busyHas(row.id, `plan:${row.id}`)}
                   onClick={() => void plan(row.id)}
                 />
               ) : isUp ? (
-                <KitButton size="sm" label="打开界面" loading={busy[row.id] === `url:${row.id}`} onClick={() => void openUi(row)} />
-              ) : upgradeTo ? (
-                <KitButton
-                  size="sm"
-                  label={`升级到 ${upgradeTo}`}
-                  loading={busy[row.id] === `upgrade:${row.id}`}
-                  onClick={() => patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false })}
-                />
+                <KitButton size="sm" label="打开界面" loading={busyHas(row.id, `url:${row.id}`)} onClick={() => void openUi(row)} />
               ) : (
                 <KitButton
                   size="sm"
                   label="启动"
-                  loading={busy[row.id] === `up:${row.id}`}
+                  disabled={Boolean(startFail) || writeBusy !== undefined}
+                  title={startLockTitle}
+                  loading={busyHas(row.id, `up:${row.id}`)}
                   onClick={() => void upNow(row.id)}
                 />
               )}
-              {isUp ? (
-                <KitButton
-                  size="sm"
-                  variant="outline"
-                  label="停止"
-                  loading={busy[row.id] === `down:${row.id}`}
-                  onClick={() => void downNow(row.id)}
-                />
-              ) : provisioned && upgradeTo ? (
-                <KitButton
-                  size="sm"
-                  variant="outline"
-                  label="启动"
-                  loading={busy[row.id] === `up:${row.id}`}
-                  onClick={() => void upNow(row.id)}
-                />
-              ) : null}
-              {/* 在线也有升级入口：升级流程自带「升级后自动重启」。此前在线实例
-                  的升级动作只存在于头部徽章（不可点），用户得先停机才能看到按钮。 */}
-              {isUp && upgradeTo ? (
-                <KitButton
-                  size="sm"
-                  variant="outline"
-                  label={`升级到 ${upgradeTo}`}
-                  loading={busy[row.id] === `upgrade:${row.id}`}
-                  onClick={() => patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false })}
-                />
-              ) : null}
-              {provisioned && !isUp ? (
-                <KitButton
-                  size="sm"
-                  variant={upgradeTo ? 'ghost' : 'outline'}
-                  label="检查更新"
-                  loading={busy[row.id] === `plan:${row.id}`}
-                  onClick={() => void plan(row.id)}
-                />
-              ) : null}
-              {/* 配对链接要求实例在跑，所以没装过就不摆出来（免得点了才发现不行）。 */}
+              {/* 配对链接要求实例在跑，所以没装过就不摆出来（免得点了才发现不行）。
+                  H7 U1⑥（评审阻塞项① + 终审①）：loopback 的 openPairing 直接发
+                  pairlink 写操作，写锁键 = paircard（在 WRITE_BUSY_TEXT 键表里）——
+                  在跑期间同卡其余写按钮禁用；反向（其他写在跑时本按钮禁用）由
+                  writeBusy 判定承担。 */}
               {provisioned ? (
                 <KitButton
                   size="sm"
                   variant="outline"
                   label="创建配对链接"
-                  loading={busy[row.id] === `paircard:${row.id}` || busy[row.id] === `pairlink:${row.id}`}
+                  disabled={writeBusy !== undefined}
+                  title={writeLockTitle}
+                  loading={busyHas(row.id, `paircard:${row.id}`) || busyHas(row.id, `pairlink:${row.id}`)}
                   onClick={() => void openPairing(row)}
                 />
               ) : null}
@@ -1182,29 +1723,36 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   size="sm"
                   variant="ghost"
                   label="日志"
-                  loading={busy[row.id] === `logs:${row.id}`}
+                  loading={busyHas(row.id, `logs:${row.id}`)}
                   onClick={() => void showLogs(row.id)}
                 />
               ) : null}
               <span className="oc-push" />
-              <KitMenu
-                label="更多"
-                variant="ghost"
-                size="sm"
-                items={[
-                  { id: 'configdiff', label: '配置差异与同步' },
-                  { id: 'secret', label: '界面密码' },
-                  { id: 'edit', label: '编辑' },
-                  { separator: true },
-                  { id: 'remove', label: '移除服务器', destructive: true },
-                ]}
-                onSelect={(id) => {
-                  if (id === 'configdiff') void showConfigDiff(row.id)
-                  else if (id === 'secret') void showSecret(row.id)
-                  else if (id === 'edit') openForm(row)
-                  else if (id === 'remove') patchCard(row.id, { remove: true })
-                }}
-              />
+              {/* 菜单触发器（H7 U3b⑤）：「···」图标 + 展开态高亮（aria-expanded 由
+                  SDK open/close 写在触发按钮上，样式见 guest.css .oc-menu-more）。
+                  触发器不 loading 不禁用——job 期间菜单里的低频项（界面密码/配置
+                  差异/编辑）仍要可达（U1⑥豁免精神），进度反馈由操作台承担。
+                  禁用原因 title（评审⑪二轮）：KitMenu 把它写到 SDK 触发按钮本体
+                  （.oc-sdk-btn，唯一确定生成盒子的元素）——.oc-menu-more 与
+                  .oc-kit 两层包裹在 guest.css 里都是 display:contents，无盒。 */}
+              <span className="oc-menu-more">
+                <KitMenu
+                  label="更多"
+                  title={writeLockTitle}
+                  variant="ghost"
+                  size="sm"
+                  items={menuItems}
+                  onSelect={(id) => {
+                    if (id === 'upgrade') patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false })
+                    else if (id === 'stop') void downNow(row.id)
+                    else if (id === 'plan') void plan(row.id)
+                    else if (id === 'configdiff') void showConfigDiff(row.id)
+                    else if (id === 'secret') void showSecret(row.id)
+                    else if (id === 'edit') openForm(row)
+                    else if (id === 'remove') patchCard(row.id, { remove: true })
+                  }}
+                />
+              </span>
               <KitButton
                 size="xs"
                 variant="ghost"
@@ -1215,17 +1763,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
             {/* 升级确认（写盘 + 重启实例，PRODUCT 零点四的一次显式确认）。 */}
             {c.confirmUpgrade && upgradeTo ? (
-              <div className="oc-col">
+              <div className="oc-col oc-in">
                 <KitBanner
                   tone="warning"
                   title={`升级到 ${upgradeTo}？`}
-                  body={`会在远程机器写盘（旧树留 .ocrc-bak），升级前在线的实例升级后自动重启装载新版。这台现在的 pin：${row.appVersion}。${engineUpgradeTo ? `引擎将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : '引擎跟随渠道（已是最新时不动）。'}`}
+                  body={`会在远程机器写盘（旧版应用 ${row.appVersion} 原样保留，可回滚），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：${row.appVersion}。${engineUpgradeTo ? `OpenCode 将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : 'OpenCode 跟随渠道（已是最新时不动）。'}`}
                 />
                 <div className="oc-row">
                   <KitButton
                     size="sm"
                     label={`确认升级到 ${upgradeTo}`}
-                    loading={busy[row.id] === `upgrade:${row.id}`}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `upgrade:${row.id}`)}
                     onClick={() => void upgradeNow(row, upgradeTo)}
                   />
                   <KitButton size="sm" variant="ghost" label="取消" onClick={() => patchCard(row.id, { confirmUpgrade: false })} />
@@ -1235,7 +1785,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
             {/* 移除是破坏性动作：先问一次（菜单里点出来，这里确认）。 */}
             {c.remove ? (
-              <div className="oc-col">
+              <div className="oc-col oc-in">
                 <KitBanner
                   tone="warning"
                   title="移除这台服务器？"
@@ -1246,7 +1796,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     size="sm"
                     variant="destructive"
                     label="确认移除"
-                    loading={busy[row.id] === `delete:${row.id}`}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `delete:${row.id}`)}
                     onClick={() => void run(`delete:${row.id}`, async () => {
                       await op({ op: 'delete', id: row.id })
                       // 归属清理：这条服务器的全部卡与子状态（含 console 残留）即刻消亡。
@@ -1258,22 +1810,35 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </div>
             ) : null}
 
-            {/* ⑥ 详情：事实 + 两个开关（配置项，不是动作）。 */}
+            {/* ⑥ 详情：事实 + 两个开关（配置项，不是动作）。行语法 = .oc-sdk-row
+                （H7 U3a①，H6-09：值不再随标签长短漂移，全部对齐在同一条线上）。 */}
             {c.details ? (
               <div className="oc-col">
-                <div className="oc-xs oc-muted">{`端口：远程 ${row.instancePort} → 本机 ${row.localPort}（${row.bind === 'lan' ? '绑定 0.0.0.0，对局域网暴露' : '仅绑定远程 127.0.0.1'}）`}</div>
-                {st?.engine ? <div className="oc-xs oc-muted oc-sdk-mono">{`OpenCode：${st.engine.path}`}</div> : null}
-                {st?.runtime ? <div className="oc-xs oc-muted">{`运行时：node ${st.runtime}`}</div> : null}
-                {st?.proxy?.enabled && st?.egress?.relay ? <div className="oc-xs oc-muted">{`本机转发：:${st.proxy.localPort} → :${st.proxy.remotePort}`}</div> : null}
-                {st?.egress ? <div className="oc-xs oc-muted">{`联网方式：${st.egress.mode}${st.egress.probe ? `，探测 ${st.egress.probe}` : ''} —— ${st.egress.reason}`}</div> : null}
-                {st?.inspected ? <div className="oc-xs oc-muted">{`远程机器：${st.inspected.uname ?? '?'} · glibc ${st.inspected.glibc ?? '?'}`}</div> : null}
-                {st?.forwardAttempts ? <div className="oc-xs oc-muted">{`转发重连 ${st.forwardAttempts} 次`}</div> : null}
-                {(st?.holders ?? []).map((line) => <div key={line} className="oc-xs oc-muted">{`转发持有者 ${line}`}</div>)}
-                {st?.detail ? <div className="oc-xs oc-muted">{`最近一次结果：${st.detail}`}</div> : null}
+                <Row
+                  lead="端口"
+                  title={`远程 ${row.instancePort} → 本机 ${row.localPort}`}
+                  sub={row.bind === 'lan' ? '绑定 0.0.0.0，对局域网暴露' : '仅绑定远程 127.0.0.1'}
+                />
+                {st?.engine ? <Row lead="OpenCode" mono title={st.engine.path} /> : null}
+                {st?.runtime ? <Row lead="运行时" title={`node ${st.runtime}`} /> : null}
+                {st?.proxy?.enabled && st?.egress?.relay ? <Row lead="本机转发" title={`:${st.proxy.localPort} → :${st.proxy.remotePort}`} /> : null}
+                {st?.egress ? (
+                  <Row
+                    lead="联网方式"
+                    title={egressModeLabel(st.egress.mode)}
+                    sub={st.egress.reason}
+                  />
+                ) : null}
+                {st?.inspected ? <Row lead="远程机器" title={st.inspected.uname ?? '?'} sub={st.inspected.glibc ? `glibc ${st.inspected.glibc}` : undefined} /> : null}
+                {st?.forwardAttempts ? <Row lead="转发重连" title={`${st.forwardAttempts} 次`} /> : null}
+                {(st?.holders ?? []).map((line) => <Row key={line} lead="转发持有者" title={line} />)}
+                {st?.detail ? <Row lead="上次结果" title={st.detail} /> : null}
                 <div className="oc-row">
                   <KitSwitch
                     label="自动重连"
                     checked={row.reconnect !== false}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
                     onChange={(v) => void run(`patch:${row.id}`, async () => {
                       await op({ op: 'patch', id: row.id, payload: { reconnect: v } })
                     }, row.id)}
@@ -1281,6 +1846,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   <KitSwitch
                     label="服务重启后恢复"
                     checked={row.restoreOnStart !== false}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
                     onChange={(v) => void run(`patch:${row.id}`, async () => {
                       await op({ op: 'patch', id: row.id, payload: { restoreOnStart: v } })
                     }, row.id)}
@@ -1289,13 +1856,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </div>
             ) : null}
 
-            {/* 动作结果（同步/拉回/凭据）贴在本行下面：归属模型下它只属于这台机器——
-                顺带修掉旧模型的漏渲染（syncResult 曾不按行 gating，出现在每一行下面）。 */}
-            {c.syncResult ? <div className="oc-xs oc-sdk-mono">{c.syncResult}</div> : null}
+            {/* H7 U1⑧（H5§3.7#15）：syncResult 只落在配置卡的动作区一处——此前卡下
+                与卡内各一份，同一句话说两遍。配置卡收起时结果随卡清（showConfigDiff
+                重开时也会置空）；配置卡**未开**时（凭据漂移行直达「同步凭据」）不写
+                syncResult——成功以刷新后漂移徽章消失为准，失败走本卡错误横幅。 */}
 
             {/* 0.11.3 bind 拨回 loopback 的端口收尾：规则不会自己消失，摆出关闭通道。 */}
             {c.lanClose ? (
-              <div className="oc-card">
+              <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">LAN 端口收尾</span>
                   <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { lanClose: undefined })} />
@@ -1310,7 +1878,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                         size="sm"
                         variant="outline"
                         label="关闭 LAN 端口"
-                        loading={busy[row.id] === `lanclose:${row.id}`}
+                        disabled={writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `lanclose:${row.id}`)}
                         onClick={() => void closeLanPort(row.id)}
                       />
                     </div>
@@ -1324,12 +1894,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     />
                     {c.lanClose.reply.needsSudo ? (
                       <>
-                        <KitField label={`sudo 密码（${c.lanClose.reply.backend === 'ufw' ? 'ufw' : 'firewalld'} 收回规则用，用完即弃）`} value={c.sudoPw ?? ''} password placeholder="对端登录用户的 sudo 密码" onChange={(v) => patchCard(row.id, { sudoPw: v })} />
+                        <KitField label={`sudo 密码（${c.lanClose.reply.backend === 'ufw' ? 'ufw' : 'firewalld'} 收回规则用，用完即弃）`} value={c.sudoPw ?? ''} password placeholder="远程机器登录用户的 sudo 密码" onChange={(v) => patchCard(row.id, { sudoPw: v })} />
                         <div className="oc-row">
                           <KitButton
                             size="sm"
                             label="收回端口规则"
-                            loading={busy[row.id] === `lanclose:${row.id}`}
+                            disabled={writeBusy !== undefined}
+                            title={writeLockTitle}
+                            loading={busyHas(row.id, `lanclose:${row.id}`)}
                             onClick={() => void closeLanPort(row.id, c.sudoPw)}
                           />
                         </div>
@@ -1341,10 +1913,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             ) : null}
 
             {c.pair ? (
-              <div className="oc-card">
+              <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">配对链接</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { pair: undefined, lan: undefined, sudoPw: '', sudoRetryAddr: '' })} />
+                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { pair: undefined, lan: undefined, sudoPw: '', sudoRetryAddr: '', linkShown: false })} />
                 </div>
                 {/* 0.11.2 LAN 地址菜单：有多少个地址就给多少行，可达徽章是控制端实测。
                     选哪个地址永远是用户的按钮——0.11.1 的“取 hostname -I 第一段”已废弃。 */}
@@ -1352,23 +1924,33 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   c.lan && c.lan.info.ok && (c.lan.info.addresses?.length ?? 0) > 0 ? (
                     <>
                       <KitSeparator label="LAN 直连（点哪个地址，链接的直连候选就是哪个）" />
-                      {c.lan.info.addresses!.map((addr) => (
-                        <div key={addr} className="oc-row oc-row-between">
-                          <span className="oc-sm oc-sdk-mono">
-                            {`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}
-                            {c.lan!.info.reachable?.[addr] === true
-                              ? '　✓ 端口可达'
-                              : <span className="oc-muted">　✗ 连不上（生成时会先放行端口）</span>}
-                          </span>
-                          <KitButton
-                            size="xs"
-                            variant="outline"
-                            label="生成此地址的配对链接"
-                            loading={busy[row.id] === `pairlink:${row.id}:${addr}`}
-                            onClick={() => void makePairLink(row.id, { address: addr, ...(c.sudoPw ? { sudoPassword: c.sudoPw } : {}) })}
-                          />
-                        </div>
-                      ))}
+                      {/* H7 U3a①（H6-35）：✓/✗ 不再用文字字形——KitIcon 同一套
+                          Remixicon path；地址列截断，状态词不再挤在同一格。 */}
+                      {c.lan.info.addresses!.map((addr) => {
+                        const reachable = c.lan!.info.reachable?.[addr] === true
+                        return (
+                          <div key={addr} className="oc-row oc-row-nowrap">
+                            <span className={`oc-icon ${reachable ? 'oc-ok' : 'oc-err'}`}>
+                              <KitIcon name={reachable ? 'check' : 'close'} size={12} />
+                            </span>
+                            <span className="oc-sm oc-sdk-mono oc-grow oc-truncate" title={`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}>
+                              {`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}
+                            </span>
+                            <span className={`oc-xs ${reachable ? 'oc-ok' : 'oc-muted'}`}>
+                              {reachable ? '端口可达' : '连不上——生成时会先放行端口'}
+                            </span>
+                            <KitButton
+                              size="xs"
+                              variant="outline"
+                              label="生成此地址的配对链接"
+                              disabled={writeBusy !== undefined}
+                              title={writeLockTitle}
+                              loading={busyHas(row.id, `pairlink:${row.id}:${addr}`)}
+                              onClick={() => void makePairLink(row.id, { address: addr, ...(c.sudoPw ? { sudoPassword: c.sudoPw } : {}) })}
+                            />
+                          </div>
+                        )
+                      })}
                       {c.lan.info.firewall ? (
                         <div className="oc-xs oc-muted">
                           {`防火墙：${c.lan.info.firewall.backend === 'none' ? '未识别到 firewalld/ufw' : c.lan.info.firewall.backend}　·　端口 ${c.lan.info.port ?? row.instancePort} ${c.lan.info.firewall.portOpen === 'open' ? '已放行' : c.lan.info.firewall.portOpen === 'closed' ? '未放行' : '状态未知'}　·　sudo ${c.lan.info.firewall.sudo === 'nopasswd' ? '免密' : '需要密码'}`}
@@ -1380,15 +1962,41 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   )
                 ) : null}
                 {/* needsSudo：桥端探测到防火墙拦着且无免密 sudo——收一次密码重试，
-                    即用即弃（不落盘、不记住）。点上面的地址按钮即带密码重发。 */}
+                    即用即弃（不落盘、不记住）。点上面的地址按钮即带密码重发。
+                    H7 U3a④（H6-35）：执行前先给确认块，**逐条列出将写入远程机器的规则**
+                    （展示的是 core buildFirewallPortCommand 的规则意图摘要；真正执行会
+                    按免密/密码档加 sudo 前缀并带完成标记）；远程机器可能是产线机，改它的
+                    防火墙必须先看见改什么。 */}
                 {c.pair.reply.needsSudo ? (
                   <>
-                    <KitField label={`sudo 密码（${c.pair.reply.backend === 'ufw' ? 'ufw' : 'firewalld'} 放行用，用完即弃）`} value={c.sudoPw ?? ''} password placeholder="对端登录用户的 sudo 密码" onChange={(v) => patchCard(row.id, { sudoPw: v })} />
+                    <div className="oc-preview oc-in">
+                      <Row
+                        tone="warn"
+                        lead="将写入"
+                        title={`放行 ${c.sudoRetryAddr || '远程机器'} 的 ${c.lan?.info.port ?? row.instancePort}/tcp`}
+                        sub={c.pair.reply.backend === 'ufw'
+                          ? `ufw allow ${c.lan?.info.port ?? row.instancePort}/tcp（永久生效）`
+                          : `firewall-cmd --permanent --add-port=${c.lan?.info.port ?? row.instancePort}/tcp && firewall-cmd --reload（永久生效）`}
+                      />
+                      <Row
+                        lead="影响"
+                        title="同一局域网内任何设备都能直连这个端口"
+                        sub="实例重启后规则仍在；可用「关闭 LAN 端口」撤销"
+                      />
+                    </div>
+                    <KitField label={`sudo 密码（${c.pair.reply.backend === 'ufw' ? 'ufw' : 'firewalld'} 放行用，用完即弃）`} value={c.sudoPw ?? ''} password placeholder="远程机器登录用户的 sudo 密码" onChange={(v) => patchCard(row.id, { sudoPw: v })} />
                     <div className="oc-row">
+                      {/* H7 U1③（H5§3.7#3）：needsSudo 来自不带 address 的 pairlink 时
+                          sudoRetryAddr 为空——此前按钮活着但点了什么也不做；现在禁用并
+                          自我解释（H3 规则 21）。 */}
                       <KitButton
                         size="sm"
                         label="放行并生成链接"
-                        loading={Object.keys(busy).some((k) => k.startsWith(`pairlink:${row.id}:`))}
+                        disabled={!c.sudoRetryAddr || writeBusy !== undefined}
+                        title={!c.sudoRetryAddr
+                          ? '没有点名要放行的地址——回到上面的地址行点「生成此地址的配对链接」'
+                          : writeLockTitle}
+                        loading={(busy[row.id] ?? []).some((v) => v.startsWith(`pairlink:${row.id}:`))}
                         onClick={() => {
                           if (c.sudoRetryAddr) void makePairLink(row.id, { address: c.sudoRetryAddr, sudoPassword: c.sudoPw })
                         }}
@@ -1396,25 +2004,32 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     </div>
                   </>
                 ) : null}
-                <div className="oc-muted">{c.pair.reply.detail}</div>
+                {/* 终审④：ok:false 且非 needsSudo 的 detail 由下方「没拿到链接」横幅
+                    说一遍（H6-03 同一件事不说两遍）——这里的说明行只给进行中/成功/
+                    needsSudo 三种落点。 */}
+                {c.pair.reply.ok || c.pair.reply.needsSudo ? <div className="oc-muted">{c.pair.reply.detail}</div> : null}
                 {c.pair.reply.link ? (
                   <>
-                    <pre className="oc-pre">{c.pair.reply.link}</pre>
+                    {/* H7 U3a④（H6-14）：链接含配对 token，默认遮罩——截屏/投屏不再
+                        直接泄露全量密文；「显示」才亮全量。 */}
+                    <pre className="oc-pre" data-testid={`pair-link-${row.id}`}>{c.linkShown ? c.pair.reply.link : maskSecret(c.pair.reply.link)}</pre>
                     {/* 这里**不能**用「在 app 里打开」：宿主对 open-url 的载荷做 http(s)
                         校验（`case"open-url": … : ks(id, "URL must be http or https.")`，
                         attach / start-session 共用同一个校验），`openchamber://` 深链永远
                         被拒。上游给的路径就是"复制链接 → 到 app 的服务器列表里导入链接粘贴"。 */}
+                    {/* H7 U3a①（H6-14）：「无过期」与「有效期至」不是矛盾句——不过期的
+                        是 token（可撤销的设备凭据），有期限的是这条链接的导入窗口；
+                        原句把两个主语挤在一起读起来自相矛盾。分句说清，时间戳本地化。 */}
                     <div className="oc-muted oc-xs">
-                      复制这条链接，到桌面 app 的服务器列表里点「导入链接」粘贴并确认——
-                      确认后这台机器出现在「其他 OpenChamber 服务器」，每设备一个 token
-                      （可撤销、无过期），我们不存任何凭据。
-                      {c.pair.reply.expiresAt ? `链接有效期至 ${c.pair.reply.expiresAt}。` : ''}
+                      复制这条链接，到桌面 app 的服务器列表里点「导入链接」粘贴并确认——确认后这台机器出现在「其他 OpenChamber 服务器」。每台设备一个配对 token：token 本身不过期、可在远程机器撤销，我们不存任何凭据。
+                      {c.pair.reply.expiresAt ? `这条链接的导入窗口到 ${dateTimeOf(c.pair.reply.expiresAt)}（本机时区）为止。` : ''}
                     </div>
                     <div className="oc-row">
+                      <KitButton size="sm" variant="outline" label={c.linkShown ? '隐藏' : '显示'} onClick={() => patchCard(row.id, { linkShown: !c.linkShown })} />
                       <KitButton
                         size="sm"
                         label="复制链接"
-                        loading={busy[row.id] === `copy:${row.id}`}
+                        loading={busyHas(row.id, `copy:${row.id}`)}
                         onClick={() => void run(`copy:${row.id}`, async () => {
                           const link = c.pair!.reply.link as string
                           await copy(`copy:${row.id}`, link, row.id)
@@ -1428,35 +2043,59 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                           }).catch(() => { /* 老宿主没有 toast，不影响复制本身 */ })
                         }, row.id)}
                       />
+                      {/* H7 U1⑫（H5§3.7#16）：链接在而实例停着 = 死端口 URL。开卡时
+                          实测的 isUp 是唯一的门，禁用要自我解释。 */}
                       <KitButton
                         size="sm"
                         variant="outline"
                         label="打开界面"
-                        loading={busy[row.id] === `url:${row.id}`}
+                        disabled={!isUp}
+                        title={isUp ? undefined : '实例没有在运行——链接对应的端口现在打不开；先启动再开'}
+                        loading={busyHas(row.id, `url:${row.id}`)}
                         onClick={() => void openUi(row)}
                       />
+                      {/* 与「创建配对链接」同一条 openPairing 路径（loopback 直接发
+                          pairlink 写），同锁（H7 U1⑥）。 */}
                       <KitButton
                         size="sm"
                         variant="ghost"
                         label="重新创建"
-                        loading={busy[row.id] === `paircard:${row.id}`}
+                        disabled={writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `paircard:${row.id}`)}
                         onClick={() => void openPairing(row)}
                       />
                     </div>
                   </>
                 ) : !c.pair.reply.ok && !c.pair.reply.needsSudo ? (
-                  <KitBanner tone="warning" title="没拿到链接" body={c.pair.reply.detail} />
+                  <div className="oc-in"><KitBanner tone="warning" title="没拿到链接" body={c.pair.reply.detail} /></div>
                 ) : null}
               </div>
             ) : null}
 
             {c.secret ? (
-              <div className="oc-card">
+              <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">界面密码（只在控制端本地）</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { secret: undefined })} />
+                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { secret: undefined, secretShown: false })} />
                 </div>
-                <pre className="oc-pre">{`${c.secret.url}\n${c.secret.uiPassword}`}</pre>
+                {/* H7 U3a④（H6-16）：密码默认遮罩 + 显示切换——明文常驻等于截屏即泄露。
+                    行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。 */}
+                <Row lead="地址" mono title={c.secret.url} />
+                <div className="oc-sdk-row">
+                  <span className="oc-sdk-row-lead">密码</span>
+                  <span className="oc-sdk-row-main">
+                    <span className="oc-sdk-row-title oc-sdk-mono" data-testid={`secret-value-${row.id}`}>
+                      {c.secretShown ? c.secret.uiPassword : '••••••••••••••••'}
+                    </span>
+                  </span>
+                  <KitButton
+                    size="xs"
+                    variant="ghost"
+                    label={c.secretShown ? '隐藏' : '显示'}
+                    onClick={() => patchCard(row.id, { secretShown: !c.secretShown })}
+                  />
+                </div>
                 <div className="oc-row">
                   <KitButton
                     size="sm"
@@ -1464,25 +2103,57 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     label="复制"
                     onClick={() => void copy(`copysecret:${row.id}`, `${c.secret!.url}\n${c.secret!.uiPassword}`, row.id)}
                   />
+                  <span className="oc-xs oc-muted">在浏览器里打开远程界面时用；复制 = 地址 + 密码两行。</span>
                 </div>
               </div>
             ) : null}
 
             {c.config && cfg ? (
-              <div className="oc-card">
+              <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">配置差异（控制端 ↔ 远程机器的 ~/.config/opencode）</span>
                   <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { config: undefined, syncResult: undefined, tree: { ...EMPTY_TREE } })} />
                 </div>
                 {c.config.diff.peerError ? <KitBanner tone="error" title="读远程机器失败" body={c.config.diff.peerError} /> : null}
-                {/* 先给结论：这一卡最该先看到的是"会写几个 / 拉回几个"。 */}
-                <div className="oc-muted">
-                  {`推送 ${cfg.push.length} 个文件${c.config.diff.plan.configChanged ? ` + 配置文档 ${c.config.diff.plan.basename}` : ''}　·　拉回 ${cfg.pull.length} 个${cfg.overwrite > 0 ? `（其中 ${cfg.overwrite} 个覆盖本机，先快照）` : ''}`}
+                {/* 同步预览块（H7 U3a②，H6-15）：「同步会做什么」从一条分隔线 + 散行
+                    收进一个嵌套层盒子，开门见山给三行事实（推送/拉回/凭据）；机制话
+                    （深合并/流式 tar/git clean）在这里翻成人话。 */}
+                <div className="oc-preview">
+                  <div className="oc-preview-head">这次同步将执行</div>
+                  <Row
+                    lead="推送"
+                    title={`${cfg.push.length} 个勾选文件${c.config.diff.plan.configChanged ? ` + 配置文档 ${c.config.diff.plan.basename}` : ''}`}
+                    sub={cfg.push.length === 0 && !c.config.diff.plan.configChanged
+                      ? '没有要推的（可以只同步凭据，或先在上面勾选差异）'
+                      : `合并进远程的 ${c.config.diff.plan.basename}——远程独有的键保留；被替换的文件会先备份`}
+                  />
+                  <Row
+                    lead="拉回"
+                    title={cfg.pull.length === 0 ? '不拉回' : `${cfg.pull.length} 个`}
+                    sub={cfg.pull.length === 0
+                      ? undefined
+                      : cfg.overwrite > 0
+                        ? `${cfg.overwrite} 个会覆盖本机现值——覆盖前先备份到 ~/.ocrc/pull-backup-<时间>（这是唯一的退路）`
+                        : '全部是远程独有的新文件，不覆盖任何本机文件'}
+                  />
+                  <Row
+                    lead="凭据"
+                    title={`控制端${c.config.diff.auth.local ? '有' : '无'} auth.json，远程${c.config.diff.auth.peer ? '有' : '无'}`}
+                    sub={`「同步凭据」把控制端的 auth.json 拷到远程（在远程机器写成仅属主可读的 0600 文件，不回显）${c.config.diff.auth.local && c.config.diff.auth.peer ? '；两边都有时以控制端为准覆盖' : ''}`}
+                  />
+                  {c.config.diff.plan.shadowed.length > 0 ? (
+                    <Row
+                      tone="warn"
+                      lead="不生效"
+                      title={`${c.config.diff.plan.shadowed.join('、')} 这几个键推过去也不生效`}
+                      sub={`远程的 jsonc 配置（opencode.jsonc 一层）优先级更高，同步后仍按它的现值跑；要改就改远程那个文件`}
+                    />
+                  ) : null}
                 </div>
 
                 <KitSeparator label="差异" />
                 <div className="oc-xs oc-muted">
-                  {`只在控制端${c.config.diff.add.length}　·　两边不同${c.config.diff.change.length}　·　两边相同${c.config.diff.same.length}　·　只在远程机器${c.config.diff.peerOnly.length}　·　算不出哈希${c.config.diff.unknown.length}（读不到内容，不当作相同）`}
+                  {`只在控制端${c.config.diff.add.length}　·　两边不同${c.config.diff.change.length}　·　两边相同${c.config.diff.same.length}　·　只在远程机器${c.config.diff.peerOnly.length}　·　读不了内容${c.config.diff.unknown.length}${c.config.diff.unknown.length > 0 ? '（远程机器没算出文件指纹——这几项比不了，也不当作相同）' : ''}`}
                 </div>
                 <div className="oc-xs oc-muted">{`控制端配置目录：${c.config.diff.localDir}`}</div>
 
@@ -1492,7 +2163,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     {c.config.diff.ignore.patterns.map((p) => (
                       <span key={p} className="oc-row oc-row-nowrap">
                         <span className="oc-xs oc-sdk-mono">{p}</span>
-                        <button type="button" className="oc-tree-caret" title={`移除忽略规则 ${p}`} onClick={() => void unignorePattern(row.id, p)}>
+                        <button type="button" className="oc-tree-caret" disabled={writeBusy !== undefined} title={writeBusy ? writeLockTitle : `移除忽略规则 ${p}`} onClick={() => void unignorePattern(row.id, p)}>
                           <KitIcon name="close" size={10} />
                         </button>
                       </span>
@@ -1502,7 +2173,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.add.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">只在控制端（勾选 = 推过去；目录勾选级联）：</div>
+                    <div className="oc-xs oc-muted">只在控制端——勾选 = 推过去（勾目录 = 整个目录都推）：</div>
                     <DiffTree
                       tree={cfg.trees.add}
                       region="add"
@@ -1514,13 +2185,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       defaultOn
                       onCheck={(node, v) => patchTree(row.id, { checkedPush: setSubtree(node, { ...c.tree.checkedPush }, v) })}
                       onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                      ignoreDisabled={writeBusy !== undefined}
+                      ignoreTitle={writeLockTitle}
                     />
                   </>
                 ) : null}
 
                 {c.config.diff.change.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">两边不同（勾选参与，行内「推/拉」选方向：推=控制端为准，拉=对端为准）：</div>
+                    <div className="oc-xs oc-muted">两边不同——先勾选要处理的文件，再用行内「推/拉」选哪边为准（推 = 以本机为准写过去，拉 = 以远程为准拉回来）：</div>
                     <DiffTree
                       tree={cfg.trees.change}
                       region="change"
@@ -1528,19 +2201,44 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       defaultOpen={cfg.defaultOpen}
                       expanded={c.tree.cfgExpanded}
                       toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`change:${p}`]: !(c.tree.cfgExpanded[`change:${p}`] ?? true) } })}
-                      overrides={c.tree.checkedPush}
+                      overrides={cfg.changeChecked}
                       defaultOn
-                      onCheck={(node, v) => patchTree(row.id, { checkedPush: setSubtree(node, { ...c.tree.checkedPush }, v) })}
+                      onCheck={(node, v) => {
+                        // 方向感知：拉向叶子写 checkedPull，推向叶子写 checkedPush（H5§3.7#7）
+                        const nextPush = { ...c.tree.checkedPush }
+                        const nextPull = { ...c.tree.checkedPull }
+                        for (const leaf of leafPaths(node)) {
+                          if (c.tree.directions[leaf] === true) nextPull[leaf] = v
+                          else nextPush[leaf] = v
+                        }
+                        patchTree(row.id, { checkedPush: nextPush, checkedPull: nextPull })
+                      }}
                       directions={c.tree.directions}
-                      onDirection={(node, pull) => patchTree(row.id, { directions: setSubtree(node, { ...c.tree.directions }, pull) })}
+                      onDirection={(node, pull) => {
+                        const nextPush = { ...c.tree.checkedPush }
+                        const nextPull = { ...c.tree.checkedPull }
+                        for (const leaf of leafPaths(node)) {
+                          const wasPull = c.tree.directions[leaf] === true
+                          const checked = wasPull ? (c.tree.checkedPull[leaf] ?? true) : (c.tree.checkedPush[leaf] ?? true)
+                          if (pull) nextPull[leaf] = checked
+                          else nextPush[leaf] = checked
+                        }
+                        patchTree(row.id, {
+                          directions: setSubtree(node, { ...c.tree.directions }, pull),
+                          checkedPush: nextPush,
+                          checkedPull: nextPull,
+                        })
+                      }}
                       onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                      ignoreDisabled={writeBusy !== undefined}
+                      ignoreTitle={writeLockTitle}
                     />
                   </>
                 ) : null}
 
                 {c.config.diff.peerOnly.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">只在远程机器（勾「拉回」= 拉回本机，零冲突不覆盖；勾「删」= 同步时删掉，旧件留 .ocrc-bak）：</div>
+                    <div className="oc-xs oc-muted">只在远程机器——勾「拉回」= 拷贝回本机（远程独有的新文件，不会覆盖本机任何东西）；勾「删」= 同步时删掉远程这份（删前会先备份）：</div>
                     <DiffTree
                       tree={cfg.trees.peer}
                       region="peer"
@@ -1555,25 +2253,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       extraOverrides={c.tree.checkedDeletes}
                       onExtra={(node, v) => patchTree(row.id, { checkedDeletes: setSubtree(node, { ...c.tree.checkedDeletes }, v) })}
                       onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                      ignoreDisabled={writeBusy !== undefined}
+                      ignoreTitle={writeLockTitle}
                     />
                   </>
                 ) : null}
 
                 {c.config.diff.unknown.length > 0 ? (
-                  <pre className="oc-pre">{c.config.diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
+                  <>
+                    <div className="oc-xs oc-muted">以下文件读不了远程机器内容（远程机器没算出文件指纹）——同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试：</div>
+                    <pre className="oc-pre">{c.config.diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
+                  </>
                 ) : null}
 
-                <KitSeparator label="同步会做什么" />
-                <div className="oc-xs oc-muted">
-                  {`配置文档：${c.config.diff.plan.configChanged ? `会改（写远程 ${c.config.diff.plan.basename}）` : '无变化'}　·　凭据 auth.json：控制端 ${c.config.diff.auth.local ? '有' : '无'}，远程 ${c.config.diff.auth.peer ? '有' : '无'}`}
-                </div>
-                {c.config.diff.plan.shadowed.length > 0 ? (
-                  <KitBanner
-                    tone="warning"
-                    title="会被远程覆盖层压住的键"
-                    body={`${c.config.diff.plan.shadowed.join('、')}——远程的 jsonc 是更高优先层，同步后这些键仍按它的值生效。`}
-                  />
-                ) : null}
+                {/* 「同步会做什么」段落已收进卡顶的同步预览块（H7 U3a②）；shadowed
+                    警告也随之进了预览块——此处不再重复同一件事。 */}
 
                 {/* 配置项删除必须显式勾选：diff 只负责提出候选。 */}
                 {c.config.diff.plan.keyDeleteCandidates.length > 0 ? (
@@ -1581,7 +2275,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     <KitSeparator label="配置项删除（勾选才会删）" />
                     <div className="oc-col">
                       {c.config.diff.plan.keyDeleteCandidates.map((kc) => (
-                        <KitSwitch
+                        <KitCheck
                           key={`key:${kc.collection}:${kc.key}`}
                           label={`配置项 ${kc.collection}:${kc.key}`}
                           checked={c.tree.checkedDeletes[`key:${kc.collection}:${kc.key}`] === true}
@@ -1609,21 +2303,26 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     size="sm"
                     variant="outline"
                     label="试运行（不写远程机器）"
-                    loading={busy[row.id] === `dryrun:${row.id}`}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `dryrun:${row.id}`)}
                     onClick={() => void syncConfigNow(row.id, true)}
                   />
                   <KitButton
                     size="sm"
                     label={`同步配置（推 ${cfg.push.length}）`}
-                    disabled={cfg.push.length === 0 && !c.config.diff.plan.configChanged}
-                    loading={busy[row.id] === `syncconfig:${row.id}`}
+                    disabled={(cfg.push.length === 0 && !c.config.diff.plan.configChanged) || writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `syncconfig:${row.id}`)}
                     onClick={() => void syncConfigNow(row.id, false)}
                   />
                   <KitButton
                     size="sm"
                     variant="outline"
                     label="同步凭据（auth.json）"
-                    loading={busy[row.id] === `syncauth:${row.id}`}
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `syncauth:${row.id}`)}
                     onClick={() => void syncAuthNow(row.id)}
                   />
                 </div>
@@ -1632,8 +2331,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     size="sm"
                     variant="outline"
                     label="试运行拉取"
-                    disabled={cfg.pull.length === 0}
-                    loading={busy[row.id] === `pulldry:${row.id}`}
+                    disabled={cfg.pull.length === 0 || writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `pulldry:${row.id}`)}
                     onClick={() => void pullNow(row.id, true)}
                   />
                   {c.tree.pullArmed && cfg.pull.length > 0 ? (
@@ -1641,7 +2341,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <KitButton
                         size="sm"
                         label={`确认拉回 ${cfg.pull.length} 个${cfg.overwrite > 0 ? `（覆盖本机 ${cfg.overwrite} 个，先快照）` : ''}`}
-                        loading={busy[row.id] === `pullfiles:${row.id}`}
+                        disabled={writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `pullfiles:${row.id}`)}
                         onClick={() => void pullNow(row.id, false)}
                       />
                       <KitButton size="sm" variant="ghost" label="取消" onClick={() => patchTree(row.id, { pullArmed: false })} />
@@ -1651,26 +2353,29 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       size="sm"
                       variant="outline"
                       label={`拉回所选（${cfg.pull.length}）`}
-                      disabled={cfg.pull.length === 0}
+                      disabled={cfg.pull.length === 0 || writeBusy !== undefined}
+                      title={writeLockTitle}
                       onClick={() => (cfg.overwrite > 0 ? patchTree(row.id, { pullArmed: true }) : void pullNow(row.id, false))}
                     />
                   )}
                 </div>
-                <div className="oc-xs oc-muted">
-                  推送只推勾选的差异、opencode.json 深合并（远程独有键保留）；拉回经 ssh 流式 tar，落在本机配置目录——commit 后才是正式声明，git clean 前先 commit。凭据走 ssh stdin 写远程 0600，不回显。
-                </div>
+                {/* 机制话（深合并/流式 tar/git clean/0600 权限）已翻成人话收进预览块
+                    （H7 U3a②；0600 的统一口径 = 「仅属主可读（0600）」，与本批文案
+                    对齐）——其中「commit 后才是正式声明、git clean 前先 commit」
+                    是方案 A 之前的旧语义（本机配置目录已不是 git 工作树，退路是
+                    ~/.ocrc/pull-backup-<时间> 快照），顺手修正。 */}
               </div>
             ) : null}
 
             {c.logs ? (
-              <div className="oc-card">
+              <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">日志（三处：控制端转发 / 远程实例 / 远程机器的 OpenChamber）</span>
                   <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { logs: undefined })} />
                 </div>
                 <div className="oc-xs oc-muted">实时刷新中 · 每 5 秒自动重取；收起即停。</div>
                 {c.logs.peer && !c.logs.peer.ok ? (
-                  <KitBanner tone="warning" title="取远程日志失败" body={c.logs.peer.error ?? '原因未知'} />
+                  <div className="oc-in"><KitBanner tone="warning" title="取远程日志失败" body={c.logs.peer.error ?? '原因未知'} /></div>
                 ) : null}
                 <KitSeparator label="控制端转发（本进程，尾 80 行）" />
                 <pre className="oc-pre">{c.logs.lines.length ? c.logs.lines.join('\n') : '（空）'}</pre>
@@ -1685,77 +2390,137 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </div>
             ) : null}
 
-            {/* ⑦ 检查结果：plan 只读预演的结论 + 安装/升级入口（确认门槛在下面）。 */}
-            {c.plan ? (
-              <div className="oc-card">
+            {/* ⑦ 检查结果：plan 只读检查的结论 + 安装/升级入口（确认门槛在下面）。
+                行语法 = .oc-sdk-row + ✓/✗/⚠ 状态图标（H7 U3a①，H6-12：此前是混用
+                「·/!」项目符的一堵字，且 FAIL 了安装键照样可点）。 */}
+            {c.plan ? (() => {
+              if (!c.plan) return null
+              const plan = c.plan.reply
+              /** H7 U3a①（H6-12）：FAIL 行存在 → 写盘主按钮禁用并自我解释（H3 规则 21）。
+               *  FAIL 只在「复用已安装」档出现（provisionActions），说的是装不成的硬原因。 */
+              const planFails = plan.actions.filter((a) => a.startsWith('FAIL'))
+              const isReusePlan = plan.provision === 'reuse'
+              const failGate = planFails.length > 0
+                ? isReusePlan
+                  ? `检查有 ${planFails.length} 条未通过（见上面带 ✗ 的行）——解决后重新检查一遍；复用已安装不写远程机器（远程机器装好后重查，或改用「推送安装」）`
+                  : `检查有 ${planFails.length} 条未通过（见上面带 ✗ 的行）——解决后重新检查一遍（「检查并安装」/「检查更新」），通过了再安装`
+                : undefined
+              /** 终审R3#6：engineError 同一条长文案只许出现一次（H6-03）——
+               *  reuse 档的 FAIL 行（`FAIL OpenCode 版本不符合要求（需要 v2）：${engineError}`）已经
+               *  带了它，就不再叠 KitBanner；push 档没有 FAIL 行，由横幅说这一遍。
+               *  OpenCode 行本身只留短结论「版本不符合要求（需要 v2）」。 */
+              const engineError = plan.engineError
+              const engineErrorInFail = Boolean(engineError) && planFails.some((a) => a.includes(engineError ?? ''))
+              const pushWillWrite = plan.provision !== 'reuse' && plan.actions.some((a) => a.startsWith('推送 ') || a.startsWith('安装锁定版本的 OpenCode '))
+              return (
+                <div className="oc-card oc-in">
                 <div className="oc-row oc-row-between">
                   <span className="oc-card-title">检查结果（只读，不写远程机器）</span>
                   <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { plan: undefined })} />
                 </div>
-                <div className="oc-muted">
-                  {c.plan.reply.reachable
-                    ? `${c.plan.reply.inspected?.uname ?? '?'} · glibc ${c.plan.reply.inspected?.glibc ?? '?'} · HOME=${c.plan.reply.inspected?.home ?? '?'}`
-                    : `ssh 不可达：${c.plan.reply.sshError ?? '未知原因'}`}
-                </div>
-                <div className="oc-muted">{`运行时：${c.plan.reply.runtime ?? '缺失（会推送）'}`}</div>
-                <div className="oc-muted">{`OpenChamber：${c.plan.reply.app ?? '缺失（会推送）'}${c.plan.reply.liveApp ? `（正在跑的实例自报 ${c.plan.reply.liveApp}）` : ''}`}</div>
-                <div className="oc-muted">
-                  {c.plan.reply.engine
-                    ? `OpenCode：${c.plan.reply.engine.path} → ${c.plan.reply.engine.version}`
-                    : 'OpenCode：不满足 v2 门禁'}
-                </div>
-                <div className="oc-xs oc-muted">
-                  {`兼容档：${tierLabel(c.plan.reply.tier)}（按 glibc ${c.plan.reply.inspected?.glibc ?? '?'}）　·　安装方式：${c.plan.reply.provision === 'reuse' ? '复用已安装（不推字节）' : '推送安装'}`}
-                </div>
-                {c.plan.reply.bind === 'lan' ? (
-                  <div className="oc-xs oc-muted">
-                    {`访问范围：局域网直连（绑定 0.0.0.0${c.plan!.reply.inspected?.ips?.length ? `，${c.plan!.reply.inspected.ips.map((ip) => `http://${ip}:${c.plan!.reply.instancePort ?? ''}`).join(' / ')}` : ''}）——UI 密码是唯一门（无 TLS），只在可信内网用`}
+                {plan.reachable ? (
+                  <Row
+                    tone="ok"
+                    lead="系统"
+                    title={plan.inspected?.uname ?? '?'}
+                    sub={plan.inspected?.home ? `HOME=${plan.inspected.home}` : undefined}
+                    meta={plan.inspected?.glibc ? `glibc ${plan.inspected.glibc}` : undefined}
+                  />
+                ) : (
+                  <Row tone="err" lead="系统" title={`连不上远程机器：${plan.sshError ?? '未知原因'}`} />
+                )}
+                {/* 终审R5#6：ssh 不可达时 core 只回 reachable/sshError/空 actions——
+                    没探测到对端，不许把 undefined 渲染成「缺失/版本不符合/推送安装」等
+                    事实断言（43 号实拍曾一边说 ssh 不可达、一边定对端版本）。 */}
+                {plan.reachable ? (
+                  <>
+                    {plan.runtime
+                      ? <Row tone="ok" lead="运行时" title={`node ${plan.runtime}`} />
+                      : <Row tone="warn" lead="运行时" title={plan.provision === 'reuse' ? '缺失——复用已安装不推送，要装请改回「推送安装」' : '缺失——安装时随包推送'} />}
+                    {plan.app
+                      ? <Row tone="ok" lead="OpenChamber" title={plan.app} sub={plan.liveApp && plan.liveApp !== plan.app ? `正在跑的实例自报 ${plan.liveApp}` : undefined} />
+                      : <Row tone="warn" lead="OpenChamber" title={plan.provision === 'reuse' ? '缺失——复用已安装不推送，要装请改回「推送安装」' : '缺失——安装时推送'} />}
+                    {plan.engine
+                      ? <Row tone="ok" lead="OpenCode" mono title={`${plan.engine.path} → ${plan.engine.version}`} />
+                      : <Row tone="err" lead="OpenCode" title="版本不符合要求（需要 v2）" />}
+                    <Row
+                      lead="兼容档"
+                      title={tierLabel(plan.tier)}
+                      sub={`按 glibc ${plan.inspected?.glibc ?? '?'} 判定　·　${plan.provision === 'reuse' ? '复用已安装（不推字节）' : '推送安装'}`}
+                    />
+                    {plan.bind === 'lan' ? (
+                      <Row
+                        tone="warn"
+                        lead="访问范围"
+                        title={`局域网直连（绑定 0.0.0.0${plan.inspected?.ips?.length ? `：${plan.inspected.ips.map((ip) => `http://${ip}:${plan.instancePort ?? ''}`).join(' / ')}` : ''}）`}
+                        sub="界面密码是唯一的门（无 TLS）——只在可信内网用"
+                      />
+                    ) : null}
+                    {plan.egress ? (
+                      <Row
+                        lead="网络"
+                        title={plan.egress.relay ? '经本机转发' : '直连'}
+                        sub={`联网策略：${egressModeLabel(plan.egress.mode)}——${plan.egress.reason}`}
+                      />
+                    ) : null}
+                    {plan.latestPack && 'error' in plan.latestPack ? (
+                      <Row tone="warn" lead="渠道最新" title={`查不到（${plan.latestPack.error}）`} />
+                    ) : null}
+                    {plan.auth ? (
+                      <Row
+                        tone={plan.auth.sync === 'match' ? 'ok' : plan.auth.sync === 'drift' ? 'warn' : undefined}
+                        lead="凭据"
+                        title={plan.auth.sync === 'match'
+                          ? '与控制端一致'
+                          : plan.auth.sync === 'drift'
+                            ? `不一致——${plan.auth.reason ?? 'OpenCode 里是旧凭据'}，「同步凭据」可对齐（OpenCode 运行时立即生效）`
+                            : `未定（${plan.auth.reason ?? '探测失败'}）`}
+                        sub="本次检查现测（列表徽章读的是最近一次探测，可能已过时）"
+                      />
+                    ) : null}
+                    {plan.engineCandidates.length > 0 ? (
+                      plan.engineCandidates.map((ec) => (
+                        <Row key={ec.path} lead="候选" mono title={ec.raw || '（版本未知）'} sub={ec.path} />
+                      ))
+                    ) : null}
+                    {engineError && !engineErrorInFail ? <KitBanner tone="warning" title="OpenCode 版本要求" body={engineError} /> : null}
+                  </>
+                ) : null}
+                {plan.reachable ? (
+                  <div className="oc-preview">
+                    <div className="oc-preview-head">将要做的</div>
+                    {plan.actions.map((a, i) => {
+                      const fail = a.startsWith('FAIL')
+                      const pass = a.startsWith('检查通过')
+                      return fail ? (
+                        <Row key={String(i)} tone="err" lead="未通过" title={a.replace(/^FAIL\s*/, '')} />
+                      ) : pass ? (
+                        <Row key={String(i)} tone="ok" lead="通过" title={a} />
+                      ) : (
+                        <Row key={String(i)} lead="步骤" title={a} />
+                      )
+                    })}
                   </div>
-                ) : null}
-                {c.plan.reply.egress ? (
-                  <div className="oc-xs oc-muted">
-                    {`网络：${c.plan.reply.egress.relay ? '经本机转发' : '直连'}（策略 ${c.plan.reply.egress.mode}${c.plan.reply.egress.probe ? `，探测 ${c.plan.reply.egress.probe}` : ''}：${c.plan.reply.egress.reason}）`}
-                  </div>
-                ) : null}
-                {c.plan.reply.latestPack && 'error' in c.plan.reply.latestPack ? (
-                  <div className="oc-xs oc-muted">{`渠道最新：查不到（${c.plan.reply.latestPack.error}）`}</div>
-                ) : null}
-                {c.plan.reply.auth ? (
-                  <div className="oc-xs oc-muted">
-                    {c.plan.reply.auth.sync === 'match'
-                      ? '凭据：与控制端一致。'
-                      : c.plan.reply.auth.sync === 'drift'
-                        ? `凭据：不一致（${c.plan.reply.auth.reason ?? '引擎里是旧凭据'}）——「同步凭据」可对齐，引擎运行时立即生效。`
-                        : `凭据：未定（${c.plan.reply.auth.reason ?? '探测失败'}）。`}
-                  </div>
-                ) : null}
-                {c.plan.reply.engineCandidates.length > 0 ? (
-                  <div className="oc-col">
-                    {c.plan.reply.engineCandidates.map((ec) => (
-                      <div key={ec.path} className="oc-xs oc-muted">{`· ${ec.raw || '（版本未知）'} · ${ec.path}`}</div>
-                    ))}
-                  </div>
-                ) : null}
-                {c.plan.reply.engineError ? <KitBanner tone="warning" title="OpenCode 门禁" body={c.plan.reply.engineError} /> : null}
-                <div className="oc-muted">将要做的：</div>
-                {/* 不用 KitList：它的 `row-lead` 是 64px 定宽列，动作清单会变成
-                    "标记在最左、文字在右边很远" 的坏表格。这里就是几行文字。 */}
-                <div className="oc-col">
-                  {c.plan.reply.actions.map((a, i) => (
-                    <div key={String(i)} className={a.startsWith('FAIL') ? 'oc-xs oc-err' : 'oc-xs oc-muted'}>
-                      {`${a.startsWith('FAIL') ? '!' : '·'} ${a}`}
-                    </div>
-                  ))}
-                </div>
+                ) : (
+                  <div className="oc-xs oc-muted">连不上远程机器——没探测到它，这一步没有可执行的检查步骤。</div>
+                )}
                 <KitSeparator />
                 {c.confirmInstall ? (
-                  <div className="oc-row">
-                    <span className="oc-muted">会在远程机器写盘（旧文件留 .ocrc-bak）——确认继续？</span>
+                  <div className="oc-row oc-in">
+                    <span className="oc-muted">{isReusePlan
+                      ? '复用已安装不写远程机器——只检查运行时/应用/OpenCode，并把本机记录更新为检查结果。确认继续？'
+                      : pushWillWrite
+                        ? '会在远程机器写盘（旧文件会先备份）——确认继续？'
+                        : '运行时、OpenChamber、OpenCode 都在位，不会写远程机器（只更新本机记录）——确认继续？'}</span>
+                    {/* H7 U1⑥（评审阻塞项②）：applyNow 以 scope=row.id 并入 busy 集合并
+                        进写锁——同步/启停进行中不许确认安装。 */}
                     <KitButton
                       size="sm"
-                      label="确认安装"
-                      loading={busy[row.id] === `apply:${row.id}`}
-                      onClick={() => void applyNow(row)}
+                      label={isReusePlan ? '确认检查' : '确认安装'}
+                      disabled={writeBusy !== undefined || Boolean(failGate)}
+                      title={failGate ?? writeLockTitle}
+                      loading={busyHas(row.id, `apply:${row.id}`)}
+                      onClick={() => void applyNow(row, isReusePlan)}
                     />
                     <KitButton size="sm" variant="ghost" label="取消" onClick={() => patchCard(row.id, { confirmInstall: false })} />
                   </div>
@@ -1764,14 +2529,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     <KitButton
                       size="sm"
                       variant={upgradeTo ? 'outline' : 'default'}
-                      label={c.plan.reply.provision === 'reuse' ? '检查（复用已安装：不写远程机器）' : `安装到远程机器（OpenChamber ${row.appVersion}）`}
-                      disabled={!c.plan.reply.reachable}
+                      label={isReusePlan ? '检查（复用已安装：不写远程机器）' : `安装到远程机器（OpenChamber ${row.appVersion}）`}
+                      disabled={!plan.reachable || writeBusy !== undefined || Boolean(failGate)}
+                      title={!plan.reachable ? '连不上远程机器——先解决连接再检查' : (failGate ?? writeLockTitle)}
                       onClick={() => patchCard(row.id, { confirmInstall: true, confirmUpgrade: false })}
                     />
                   </div>
                 )}
-              </div>
-            ) : null}
+                </div>
+              )
+            })() : null}
           </div>
         )
       })}

@@ -62,7 +62,7 @@ async function ensureRelay(instance: RemoteInstance): Promise<'existing' | 'star
  */
 
 const HELP = `
-ocrc remote — 远程 openchamber 实例（对端能力）
+ocrc remote — 远程 OpenChamber 实例（远程机器管理）
 
 USAGE:
   ocrc remote add --host H [--user U] [--port 22] [--name N]
@@ -71,71 +71,71 @@ USAGE:
                   [--instance-port ${DEFAULT_INSTANCE_PORT}] [--local-port ${DEFAULT_LOCAL_PORT}]
                   [--engine-path /abs/path] [--app-version ${DEFAULT_APP_VERSION}]
                   --ssh-auth password：不写 --ssh-password 时从终端（不回显）或 stdin 读一行
-                  --egress：auto（默认，探测对端）| relay（强制经控制端）| direct（强制直连）
-                  --provision：push（默认，推备件）| reuse（不推字节，只检查 + pin 引擎）
-                  --bind：loopback（默认，仅 ssh 隧道/relay 可达）| lan（实例听 0.0.0.0，对端局域网可直连；
+                  --egress：auto（默认，探测远程机器）| relay（强制经控制端）| direct（强制直连）
+                  --provision：push（默认，推备件）| reuse（不推字节，只检查 + 锁定引擎版本）
+                  --bind：loopback（默认，仅本机转发/官方 relay 可达）| lan（实例听 0.0.0.0，远程机器所在局域网可直连；
                           单因子密码无 TLS，只在可信内网用；下次 up 生效）
-                  --provider-baseurl：同步配置时改写这些 provider 的 baseURL（无外网对端经内网网关，C2b；
+                  --provider-baseurl：同步配置时改写这些 provider 的 baseURL（无法出网的远程机器经内网网关；
                                   同时覆盖 v2 的 providers.<id>.settings.baseURL 与旧 provider.<id>.options.baseURL）
-  ocrc remote set <id> [--bind loopback|lan] [--egress auto|relay|direct]
-                                   改闭集字段（下次 up 生效；改动即时落盘）
+  ocrc remote set <id> [--bind loopback|lan] [--egress auto|relay|direct] [--enabled true|false]
+                                   改闭集字段（下次 up 生效；改动即时落盘）；--enabled false 停用（请求即生效；不再自动探测/恢复）
   环境变量 OCRC_INSTANCE_ENV=TAVILY_API_KEY[,OTHER]
-                  把控制端的这些变量透传进对端实例的 serve 行（让配置里的 {env:…} 能解析；
+                  把控制端的这些变量透传进远程机器实例的 serve 行（让配置里的 {env:…} 能解析；
                   密钥仍然只在控制端的进程环境里，不写进任何配置文件）
   ocrc remote list [--json]
-  ocrc remote plan <id>            只读预演：ssh/环境/引擎门禁/装机动作，不写对端
-  ocrc remote apply <id> [--force] 推运行时 + 引擎(v2 pin) + 应用（控制端备件，对端零联网）
-                  [--engine-version V] [--offline-guard] [--trace <远端前缀>]
+  ocrc remote plan <id>            只读检查：连接/环境/引擎版本/安装步骤，不写远程机器
+  ocrc remote apply <id> [--force] 推运行时 + 引擎(v2 锁定版本) + 应用（控制端备件，远程机器零联网）
+                  [--engine-version V] [--offline-guard] [--trace <strace 输出文件>]
                   [--component <dir|tgz|npm-spec>]... [--with-components]
                                    组件：--with-components 读控制端 opencode.json(c) 的 plugins 数组
                                    （带 provision.json 的带包安装，其余只同步条目；取件失败硬失败）；
                                    --component 显式源照旧
   ocrc remote up <id> [--offline-guard] [--no-proxy] [--open]   启动/复用实例 + 转发 + 出网中继
-  ocrc remote relay-status <id>    中继端口与日志尾（R9 证据）
+  ocrc remote relay-status <id>    中继端口与日志尾（看远程机器是否真经出网代理）
   ocrc remote down <id>            停实例 + 撤转发（保留档案）
-  ocrc remote status [id]          状态（含对端引擎路径与版本）
+  ocrc remote status [id]          状态（含远程机器引擎路径与版本）
   ocrc remote connect <id> [--json] [--open]
-                                   三项读出（地址/UI 密码/端口）——浏览器/手动路径；装进官方 app 用 pairlink
+                                   三项读出（地址/界面密码/端口）——浏览器/手动路径；装进官方 app 用 pairlink
   ocrc remote pairlink <id> [--json] [--open] [--lan <地址>]
                                    向上游要一张配对链接（一次性；换每设备 token，可撤销无过期）
-                                   --lan：LAN 直连候选——点名对端的某个地址（多网卡一个一个来，
+                                   --lan：LAN 直连候选——点名远程机器的某个地址（多网卡一个一个来，
                                           面板里有每地址按钮与实测徽章）；生成前先实测并放行
                                           实例端口（需要 sudo 时终端补一次密码，即用即弃不进 argv）
                                    --open：拉起桌面版确认；确认后机器出现在「其他 OpenChamber 服务器」
-  ocrc remote laninfo <id>         配对区地址菜单（终端形态）：对端全部地址 + 逐地址可达实测
+  ocrc remote laninfo <id>         配对区地址菜单（终端形态）：远程机器全部地址 + 逐地址可达实测
                                    + 防火墙真相——选哪个地址是 pairlink --lan 的事
   ocrc remote lan-close <id>       收回此前为实例端口开的防火墙规则（bind 拨回 loopback 的
                                    收尾；只关我们开的实例端口；缺 sudo 时终端补一次密码）
   ocrc remote config-diff <id> [--component <src>]... [--with-components]
-                                   本地 vs 对端配置差异（两个方向）+ 一次同步会做什么（只读）
+                                   本地 vs 远程机器配置差异（两个方向）+ 一次同步会做什么（只读）
   ocrc remote sync-config <id> [--delete a,b] [--delete-key provider:x,mcp.servers:y] [--dry-run]
                   [--component <src>]... [--with-components]
                   [--prefer-commented-target] [--only <路径>]...
-                                   推白名单配置（opencode.json 深合并、只推差异、旧件留 .ocrc-bak）
-                                   --delete：对端独有的文件显式删掉（也留 .ocrc-bak）
-                                   --delete-key：删对端独有的配置项（providers:x / provider:x / mcp.servers:y）
+                                   推白名单配置（合并 opencode.json 并保留远程机器独有的键、只推差异、旧文件先备份）
+                                   --delete：远程机器独有的文件显式删掉（删前也先备份）
+                                   --delete-key：删远程机器独有的配置项（providers:x / provider:x / mcp.servers:y）
                                    --only：只推点名的文件（面板树勾选的终端形态；配置文档不受它影响）
-                                   --prefer-commented-target：允许重写带注释的对端配置（注释会丢；默认写 opencode.json）
+                                   --prefer-commented-target：允许重写带注释的远程机器配置（注释会丢；默认写 opencode.json）
   ocrc remote config-pull <id> <路径>... [--dry-run]
-                                   把对端路径拉回控制端（peerOnly 零冲突；「两边不同」覆盖前先快照到
+                                   把远程机器路径拉回控制端（peerOnly 零冲突；「两边不同」覆盖前先快照到
                                    ~/.ocrc/pull-backup-<时间戳>/；512MB 上限；路径相对 ~/.config/opencode）
-  ocrc remote sync-auth <id>       把本机 auth.json（provider 凭据）写到对端（0600，不回显）
-  ocrc remote upgrade <id>         升到控制端的 app pin（已在 pin 上就什么都不做）
-  ocrc remote rollback <id>        回退到保留的旧版槽位（openchamber/<旧版本>）并重启+健康检查；
+  ocrc remote sync-auth <id>       把本机 auth.json（provider 凭据）写到远程机器（0600，不回显）
+  ocrc remote upgrade <id>         升到控制端的 app 锁定版本（已在锁定版本上就什么都不做）
+  ocrc remote rollback <id>        回退到保留的旧版本目录并重启+健康检查；
                                    升级健康检查不过时的回退路；没有可回的旧版就明确报错、不动任何东西
   ocrc remote prune <id> [--dry-run]
-                                   清掉保留的旧版槽位（升级验收过之后的清尾）；
-                                   只删槽位——在跑版本与其同版修复备份不动
+                                   清掉保留的旧版本目录（升级验收过之后的清尾）；
+                                   只删旧版本目录——在跑版本与其同版修复备份不动
                                    --dry-run：只列出会删什么，什么都不删
   ocrc remote open <id>            打印 URL（并尝试用系统浏览器打开）
   ocrc remote logs <id>            本端隧道/隧道重连日志尾
-  ocrc remote peerlog <id> [--lines N]  对端日志尾（我们的 instance.log + 对端 openchamber 日志）
-  ocrc remote remove <id>          删档案（不动对端文件）
-  ocrc remote proxy <id> on|off           开关对端引擎的出网代理（R9，落盘）
+  ocrc remote peerlog <id> [--lines N]  远程机器日志尾（我们的 instance.log + 远程机器 OpenChamber 日志）
+  ocrc remote remove <id>          删档案（不动远程机器文件）
+  ocrc remote proxy <id> on|off           开关远程机器引擎的出网代理（改动立即保存）
   ocrc remote proxy <id> allow <a,b>      目标白名单（点边界后缀匹配；空=只拒回环）
   ocrc remote proxy <id> allow-clear      清空白名单
   ocrc remote proxy-serve [--port 4711] [--log F]  前台跑出网中继（up 会自动拉起它）
-  ocrc remote proxy-log <file>            判读中继日志：对端是否真的走了我们的代理
+  ocrc remote proxy-log <file>            判读中继日志：远程机器是否真的走了我们的代理
   ocrc remote prepare [--app-version V] [--engine-version V] [--force]
                   [--component <dir|tgz|npm-spec>]... [--with-components]
                                    只在控制端取件并备好载荷：运行时 + 应用 + 引擎三件（离线部署前预热）
@@ -150,9 +150,9 @@ USAGE:
                   [--no-sync-auth] [--no-sync-config] [--no-pairlink]
                   [--dry-run] [--yes] [--force] [--open]
                                    一条命令接管：记录 → plan → apply → sync-auth → sync-config → up → pairlink
-                                   只覆盖你显式给出的字段（uiPassword/端口/引擎 pin/既有密码都保留）；
-                                   告警步骤（sync-auth/sync-config/pairlink）不中断；不动对端已 adopt 的引擎
-                                   --dry-run：只做本地登记 + 预演，不写远程机器
+                                   只覆盖你显式给出的字段（uiPassword/端口/引擎锁定版本/既有密码都保留）；
+                                   告警步骤（sync-auth/sync-config/pairlink）不中断；不动远程机器已 adopt 的引擎
+                                   --dry-run：只做本地登记 + 检查，不写远程机器
                                    --yes：非交互执行（没有 TTY 又没给 --yes 会拒绝执行）
   ocrc remote offline-proof       结构性断言：所有远程脚本零联网命令
   ocrc remote trace-check <file>  判读 strace 输出：安装期间是否真的零外联
@@ -316,10 +316,12 @@ function printStatus(s: InstanceStatus): void {
   if (s.inspected) console.log(`    host    ${s.inspected.uname ?? '?'} glibc ${s.inspected.glibc ?? '?'}`)
   // D1: the decision, not just the relay config. "直连" for a peer with its own
   // internet is a result, not a missing relay, and the reason says which.
-  if (s.egress) {
+  if (s.state === 'disabled') {
+    console.log('    联网    已停用（不探测）')
+  } else if (s.egress) {
     console.log(`    联网    ${s.egress.relay ? '经本机转发' : '直连'}（策略 ${s.egress.mode}${s.egress.probe ? `，探测 ${s.egress.probe}` : ''}：${s.egress.reason}）`)
   }
-  if (s.egress?.cached === false && s.proxy?.enabled) {
+  if (s.state !== 'disabled' && s.egress?.cached === false && s.proxy?.enabled) {
     console.log('            （本进程还没探测过；`ocrc remote plan <id>` 会把它探出来）')
   }
 }
@@ -429,7 +431,7 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
   // non-TTY run without --yes is a caller mistake (exit 2), not a step that
   // failed part-way through.
   if (!flags.has('dry-run') && !flags.has('yes') && !process.stdin.isTTY) {
-    throw new UsageError('非交互环境：加 --yes 才会写远程机器（或先用 --dry-run 预演）')
+    throw new UsageError('非交互环境：加 --yes 才会写远程机器（或先用 --dry-run 只读检查）')
   }
 
   const dryRun = flags.has('dry-run')
@@ -466,7 +468,7 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
           showPlan(plan)
           if (flags.has('yes')) return true
           if (!process.stdin.isTTY) {
-            throw new UsageError('非交互环境：加 --yes 才会写远程机器（或先用 --dry-run 预演）')
+            throw new UsageError('非交互环境：加 --yes 才会写远程机器（或先用 --dry-run 只读检查）')
           }
           return confirmTty('继续执行？')
         },
@@ -478,8 +480,8 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
 
     if (result.dryRun) {
       console.log(result.ok
-        ? `预演通过：${result.id}（只读；加 --yes 才真正执行）`
-        : `预演失败：${result.id}——上面 FAIL 的那一步要先解决`)
+        ? `试运行通过：${result.id}（只读；加 --yes 才真正执行）`
+        : `试运行失败：${result.id}——上面 FAIL 的那一步要先解决`)
       if (!result.ok) process.exit(1)
       return
     }
@@ -500,7 +502,7 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
       console.log('配对链接（一次性）：')
       console.log(result.link)
       if (result.expiresAt) console.log(`有效期至 ${result.expiresAt}`)
-      console.log('（在 openchamber 桌面版里打开它；这台机器会出现在「其他 OpenChamber 服务器」）')
+      console.log('（在 OpenChamber 桌面版里打开它；这台机器会出现在「其他 OpenChamber 服务器」）')
     }
     const localUrl = result.record ? `http://127.0.0.1:${result.record.localPort}` : result.url
     if (localUrl) console.log(`打开：${localUrl}`)
@@ -556,7 +558,7 @@ export async function main(argv: string[]): Promise<void> {
     // here — a warmed cache without it still stops halfway through an offline
     // `apply`, because the peer cannot fetch it (that is the whole point).
     const engine = await ensureEngineBinary({ version: flagStr(flags, 'engine-version'), force, onLog: say })
-    console.log(`  engine:  ${engine.file} opencode v${engine.version} ${(engine.bytes / 1e6).toFixed(1)}MB sha256 ${engine.sha.slice(0, 16)}…${engine.prepared ? '（新取件）' : '（缓存命中）'} → ${engine.target}`)
+    console.log(`  engine:  ${engine.file} OpenCode v${engine.version} ${(engine.bytes / 1e6).toFixed(1)}MB sha256 ${engine.sha.slice(0, 16)}…${engine.prepared ? '（新取件）' : '（缓存命中）'} → ${engine.target}`)
     // §2.1：组件源 = 显式 --component + 控制端 opencode.json(c) 的 plugins（--with-components）。
     // strict 解析：配置读不出来/取件失败 → 抛（prepare 带 --with-components 时致命）。
     const resolution = await resolveComponentSources({
@@ -626,13 +628,14 @@ export async function main(argv: string[]): Promise<void> {
       localPort: flagNum(flags, 'local-port', DEFAULT_LOCAL_PORT),
       appVersion: flagStr(flags, 'app-version') ?? DEFAULT_APP_VERSION,
       enginePath: flagStr(flags, 'engine-path'),
-      enabled: true,
+      // 终审R8#3：不在这里硬写 enabled:true——新建记录由 store 默认 true，重跑 add
+      // 更新既有记录时必须保留用户 `set --enabled false` 的停用状态。
     })
     console.log(`已登记：${saved.id} → ${saved.user ? `${saved.user}@` : ''}${saved.host}:${saved.port}（实例端口 ${saved.instancePort}，本地端口 ${saved.localPort}）`)
-    console.log(`登录方式：${saved.sshAuth === 'password' ? '密码（askpass 喂 ssh，密码只落 0600 文件，接口不回显）' : '密钥（BatchMode=yes，用本机 ~/.ssh 与 agent）'}`)
+    console.log(`登录方式：${saved.sshAuth === 'password' ? '密码（由控制端自动填入登录过程，密码只落 0600 文件，接口不回显）' : '密钥（不弹密码提示，用本机 ~/.ssh 与 agent）'}`)
     console.log(`联网方式：${saved.egress ?? 'auto（探测：能直连就直连，不能才经本机转发）'}`)
-    console.log(`安装方式：${saved.provision === 'reuse' ? '复用已安装（一个字节都不推，只检查 + pin OpenCode）' : '推送安装（控制端备件推过去，远程机器零联网）'}`)
-    console.log(`访问范围：${saved.bind === 'lan' ? '局域网直连（绑定 0.0.0.0；UI 密码是唯一门，只在可信内网用；下次 up 生效）' : '仅本机转发（默认；ssh 隧道与官方 relay 可达）'}`)
+    console.log(`安装方式：${saved.provision === 'reuse' ? '复用已安装（一个字节都不推，只检查 + 锁定 OpenCode 版本）' : '推送安装（控制端备件推过去，远程机器零联网）'}`)
+    console.log(`访问范围：${saved.bind === 'lan' ? '局域网直连（绑定 0.0.0.0；界面密码是唯一门，只在可信内网用；下次 up 生效）' : '仅本机转发（默认；本机端口转发与官方 relay 可达）'}`)
     console.log(`界面密码：${saved.uiPassword}（只存在 ~/.ocrc/remote-instances.json，0600；接口不回显）`)
     console.log(`下一步：ocrc remote plan ${saved.id}`)
     return
@@ -669,7 +672,7 @@ export async function main(argv: string[]): Promise<void> {
     console.log(`  主机     ${p.inspected?.uname ?? '?'} glibc ${p.inspected?.glibc ?? '?'} HOME=${p.inspected?.home ?? '?'}`)
     console.log(`  运行时   ${p.runtime ?? '缺失（会推送）'}`)
     console.log(`  应用     ${p.app ?? '缺失（会推送）'}（目标 ${instance.appVersion}）`)
-    console.log(`  OpenCode ${p.engine ? `${p.engine.path} → ${p.engine.version}` : '不满足 v2 门禁'}`)
+    console.log(`  OpenCode ${p.engine ? `${p.engine.path} → ${p.engine.version}` : '版本不符合要求（需要 v2）'}`)
     for (const c of p.engineCandidates) console.log(`           · ${c.path} → ${c.raw || '（版本未知）'}`)
     if (p.engineError) console.error(`  FAIL ${p.engineError}`)
     console.log('  将要做的：')
@@ -717,6 +720,15 @@ export async function main(argv: string[]): Promise<void> {
   if (sub === 'up') {
     const instance = resolveInstance(args.slice(1), flags)
     const m = manager()
+    // 终审R7#4 + R8#2：停用在任何副作用（拉中继/起转发）之前拦住——--target
+    // 合成对象 enabled 恒 true，必须复核 store 里同一 id 的登记记录。
+    const gate = store().get(instance.id) ?? instance
+    if (gate.enabled === false) {
+      m.dispose()
+      console.log(`FAIL: 实例已停用——先运行 ocrc remote set ${instance.id} --enabled true 启用，再启动`)
+      process.exit(1)
+      return
+    }
     // CLI lifetime ≠ instance lifetime: the relay must outlive this process, so
     // it runs as a detached `proxy-serve` (the panel host keeps it in-process).
     // Started before `up`, so the serve line's proxy URL is already live.
@@ -767,6 +779,15 @@ export async function main(argv: string[]): Promise<void> {
     const m = manager()
     // 内存状态只在拥有隧道的进程里；换个进程跑 status 时，用一次实测把话说准。
     if (id) {
+      // 终审R6#2：已停用（enabled=false）先于一切探测——不 ssh、不拉中继，
+      // 状态就报「已停用」；否则下面的 egress/auth 探测仍会连远程。
+      const pre = m.status(id)
+      if (!pre) throw new Error(`没有这台服务器：${id}`)
+      if (pre.state === 'disabled') {
+        printStatus(pre)
+        m.dispose()
+        return
+      }
       // 出口是"决定"，不是内存里的开关：冷进程里先把它探出来，否则状态页永远
       // 显示"尚未探测"，用户看不到自己要的那句"直连/经控制端"。
       await m.egress(id).catch(() => { /* 探测失败不改状态结论，照旧由 status 说 */ })
@@ -775,7 +796,7 @@ export async function main(argv: string[]): Promise<void> {
       const live = await m.probe(id)
       const st = m.status(id)
       if (!st) throw new Error(`没有这台服务器：${id}`)
-      if (live.online) printStatus({ ...st, state: 'online', detail: live.version ? `openchamber ${live.version}（实测）` : live.detail ?? st.detail })
+      if (live.online) printStatus({ ...st, state: 'online', detail: live.version ? `OpenChamber ${live.version}（实测）` : live.detail ?? st.detail })
       else if (live.remote) printStatus({ ...st, state: 'unknown', detail: live.detail })
       else printStatus({ ...st, state: st.state === 'online' ? 'offline' : st.state, detail: live.detail ?? st.detail })
     } else {
@@ -812,10 +833,10 @@ export async function main(argv: string[]): Promise<void> {
     if (d.peerError) console.error(`  FAIL 读远程机器失败：${d.peerError}`)
     const show = (label: string, list: string[]) => console.log(`  ${label} ${list.length}${list.length ? `：${list.slice(0, 8).join(', ')}${list.length > 8 ? ' …' : ''}` : ''}`)
     show('只在本地（会推过去）', d.add)
-    show('两边不同（会覆盖，旧件留 .ocrc-bak）', d.change)
+    show('两边不同（会覆盖，旧文件先备份）', d.change)
     show('两边相同（不动）', d.same)
     show('只在远程机器（不动；拉回用 config-pull，要删得显式 --delete）', d.peerOnly)
-    show('远程机器算不出哈希（不当作相同）', d.unknown)
+    show('远程机器没算出文件指纹（不当作相同）', d.unknown)
     if (d.ignore.patterns.length > 0) console.log(`  忽略表（本次过滤了 ${d.ignore.filtered} 个文件）：${d.ignore.patterns.join(', ')}`)
     console.log(`  凭据 auth.json：控制端 ${d.auth.local ? '有' : '无'}，远程机器 ${d.auth.peer ? '有' : '无'}`)
     console.log(`  一次同步会：写 ${d.plan.files.length} 个文件${d.plan.deletes.length ? `、删 ${d.plan.deletes.length} 个` : ''}；配置 ${d.plan.configChanged ? `会改（写 ${d.plan.basename}）` : '无变化'}`)
@@ -903,7 +924,7 @@ export async function main(argv: string[]): Promise<void> {
     if (!r.ok && r.needsSudo) {
       console.error(`需要 sudo：${r.detail}`)
       const piped = process.stdin.isTTY ? null : (readFileSync(0, 'utf-8').split('\n')[0] ?? '')
-      const pw = piped !== null ? piped.trim() : await promptHidden('对端 sudo 密码')
+      const pw = piped !== null ? piped.trim() : await promptHidden('远程机器 sudo 密码')
       if (!pw) {
         console.error('FAIL 没给 sudo 密码——端口没放行，链接不生成')
         m.dispose()
@@ -923,7 +944,7 @@ export async function main(argv: string[]): Promise<void> {
     console.log(r.detail)
     if (r.link) console.log(r.link)
     if (r.expiresAt) console.log(`有效期至 ${r.expiresAt}`)
-    console.log('（在 openchamber 桌面版里打开这个链接并确认；这台机器会出现在「其他 OpenChamber 服务器」，不在「远程实例」）')
+    console.log('（在 OpenChamber 桌面版里打开这个链接并确认；这台机器会出现在「其他 OpenChamber 服务器」，不在「远程实例」）')
     if (flags.has('open') && r.link) {
       // Windows 上 start 会走注册表里的 openchamber:// 处理器；Linux/macOS 用 xdg-open/open。
       const cmd = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open'
@@ -946,7 +967,7 @@ export async function main(argv: string[]): Promise<void> {
     if (!r.ok && r.needsSudo) {
       console.error(`需要 sudo：${r.detail}`)
       const piped = process.stdin.isTTY ? null : (readFileSync(0, 'utf-8').split('\n')[0] ?? '')
-      const pw = piped !== null ? piped.trim() : await promptHidden('对端 sudo 密码')
+      const pw = piped !== null ? piped.trim() : await promptHidden('远程机器 sudo 密码')
       if (!pw) {
         console.error('FAIL 没给 sudo 密码——规则没收回')
         m.dispose()
@@ -1002,7 +1023,7 @@ export async function main(argv: string[]): Promise<void> {
     // 与 upgrade 同一退出纪律（exitCode 而非 process.exit）。
     const instance = resolveInstance(args.slice(1), flags)
     const m = manager()
-    console.log(`回滚 ${instance.id}：${instance.appVersion} → 保留的旧版槽位`)
+    console.log(`回滚 ${instance.id}：${instance.appVersion} → 保留的旧版本目录`)
     const r = await m.rollback(instance.id)
     m.dispose()
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
@@ -1016,7 +1037,7 @@ export async function main(argv: string[]): Promise<void> {
     const instance = resolveInstance(args.slice(1), flags)
     const dryRun = flags.has('dry-run')
     const m = manager()
-    if (dryRun) console.log(`预演 prune ${instance.id}（--dry-run，不删任何东西）`)
+    if (dryRun) console.log(`试运行 prune ${instance.id}（--dry-run，不删任何东西）`)
     const r = await m.prune(instance.id, dryRun ? { dryRun: true } : {})
     m.dispose()
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
@@ -1062,7 +1083,7 @@ export async function main(argv: string[]): Promise<void> {
       console.log('（浏览器/手动路径用：把地址与密码填进去。装进官方 app 请用 ocrc remote pairlink——身份在上游，我们不写它的 settings.json）')
     }
     if (flags.has('open')) {
-      if (!handoff.running) console.error('注意：实例当前不在线，打开会失败——先 ocrc remote up')
+      if (!handoff.running) console.error(instance.enabled === false ? `注意：实例已停用，打开会失败——先运行 ocrc remote set ${instance.id} --enabled true 启用` : '注意：实例当前不在线，打开会失败——先 ocrc remote up')
       await openUrl(handoff.url)
     }
     return
@@ -1079,26 +1100,41 @@ export async function main(argv: string[]): Promise<void> {
   if (sub === 'set') {
     // 闭集字段的修改通道（0.11.1）：即时落盘，serve 行在下次 up 才重读。
     const id = args[1]
-    if (!id) throw new Error('用法：ocrc remote set <id> [--bind loopback|lan] [--egress auto|relay|direct]')
+    if (!id) throw new Error('用法：ocrc remote set <id> [--bind loopback|lan] [--egress auto|relay|direct] [--enabled true|false]')
     const bindFlag = flagStr(flags, 'bind')
     if (bindFlag && !['loopback', 'lan'].includes(bindFlag)) throw new Error('--bind 只认 loopback / lan')
     const egressFlag = flagStr(flags, 'egress')
     if (egressFlag && !['auto', 'relay', 'direct'].includes(egressFlag)) throw new Error('--egress 只认 auto / relay / direct')
-    if (!bindFlag && !egressFlag) throw new Error('set 至少要给一个字段：--bind / --egress')
+    // 终审R4#6（H5§3.7#10）：enabled 此前无 UI/CLI 生产者 → disabled/「已停用」态
+    // 可表示不可达。set --enabled false 是它的生产者：桥端 status 先看 enabled（false
+    // → disabled），service 每个请求先 reload store（CLI 写盘对运行中的 service 可见）。
+    const enabledFlag = flagStr(flags, 'enabled')
+    if (enabledFlag && !['true', 'false'].includes(enabledFlag)) throw new Error('--enabled 只认 true / false')
+    if (!bindFlag && !egressFlag && !enabledFlag) throw new Error('set 至少要给一个字段：--bind / --egress / --enabled')
     const s = store()
     const before = s.get(id)
     if (!before) throw new Error(`没有这台服务器：${id}`)
     const updated = s.update(id, {
       ...(bindFlag ? { bind: bindFlag as 'loopback' | 'lan' } : {}),
       ...(egressFlag ? { egress: egressFlag as 'auto' | 'relay' | 'direct' } : {}),
+      ...(enabledFlag ? { enabled: enabledFlag === 'true' } : {}),
     })
     console.log(`已更新 ${id}：`)
-    console.log(`  访问范围：${updated?.bind === 'lan' ? '局域网直连（绑定 0.0.0.0；UI 密码是唯一门）' : '仅本机转发（默认）'}`)
+    console.log(`  访问范围：${updated?.bind === 'lan' ? '局域网直连（绑定 0.0.0.0；界面密码是唯一门）' : '仅本机转发（默认）'}`)
     console.log(`  联网方式：${updated?.egress ?? 'auto'}`)
-    console.log('生效条件：实例（重）启动时读 serve 行——在跑的实例要重启才应用：ocrc remote down <id> && ocrc remote up <id>')
+    console.log(`  启用状态：${updated?.enabled === false ? '已停用（不自动探测/恢复）' : '启用'}`)
+    // 终审R6#4：--bind/--egress 在实例（重）启动读 serve 行时才生效；--enabled 是
+    // 请求即生效（service 每请求 reload store，桥端 status/probe 先看 enabled）——
+    // 不再对纯启用开关改动也断言「要重启才应用」。
+    if (bindFlag || egressFlag) {
+      console.log('生效条件：实例（重）启动时读 serve 行——在跑的实例要重启才应用：ocrc remote down <id> && ocrc remote up <id>')
+    }
+    if (enabledFlag) {
+      console.log('生效条件：启用/停用对下一个请求即生效（不自动探测/恢复；恢复启用后下一次探测/检查会给状态）')
+    }
     // 0.11.3：lan → loopback 时，此前为实例端口开的防火墙规则不会自己消失。
     if (before.bind === 'lan' && updated?.bind !== 'lan') {
-      console.log(`注意：对端防火墙里为实例端口开的 ${updated?.instancePort ?? 2610}/tcp 规则还在——收回：ocrc remote lan-close ${id}`)
+      console.log(`注意：远程机器防火墙里为实例端口开的 ${updated?.instancePort ?? 2610}/tcp 规则还在——收回：ocrc remote lan-close ${id}`)
     }
     return
   }
@@ -1122,11 +1158,11 @@ export async function main(argv: string[]): Promise<void> {
       replayQueued: tri('replay') ?? cur.replayQueued ?? RECONNECT_DEFAULTS.replayQueued,
     }
     const updated = s.update(id, patch)
-    console.log(`R10 开关（${id}）：`)
+    console.log(`连接开关（${id}）：`)
     console.log(`  ① 掉线自动重连 + 重订阅：${patch.reconnect ? '开' : '关'}${patch.reconnect ? `（退避 ${2}s→60s）` : '（掉线就停在那，等你手动 up）'}`)
     console.log(`  ② 控制端重启后自恢复：    ${patch.restoreOnStart ? '开' : '关'}${patch.restoreOnStart ? '（面板/ocrc start 起来就把隧道拉回）' : '（启动时不自动拉）'}`)
     console.log(`  ③ 断线期间操作排队补发：  ${patch.replayQueued ? '开' : '关'}（补发由实例自己的队列决定，我们只持久化这个口径）`)
-    if (updated?.proxy) console.log(`  出网转发（R9）：${updated.proxy.enabled ? '开' : '关'} localPort=${updated.proxy.localPort} remotePort=${updated.proxy.remotePort}`)
+    if (updated?.proxy) console.log(`  出网转发：${updated.proxy.enabled ? '开' : '关'} localPort=${updated.proxy.localPort} remotePort=${updated.proxy.remotePort}`)
     return
   }
 
@@ -1135,7 +1171,7 @@ export async function main(argv: string[]): Promise<void> {
     // 这个子命令给无面板/纯 CLI 的机器用：Ctrl-C 退出，隧道交给它盯着。
     const m = supervisedManager()
     const lastState = new Map<string, string>()
-    console.log('转发监督中（R10 ①②按记录里的开关跑；Ctrl-C 退出）')
+    console.log('转发监督中（按记录里的连接开关跑；Ctrl-C 退出）')
     const ids = store().list().map((i) => i.id)
     for (const inst of store().list()) {
       const st = m.status(inst.id)

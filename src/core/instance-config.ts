@@ -250,7 +250,7 @@ export function readLocalConfig(opts: { dir?: string; authPath?: string } = {}):
     // way down.
     const root = entry.localSource === undefined ? dir : expandTilde(entry.localSource)
     if (entry.localSource !== undefined && !existsSync(root)) {
-      warnings.push(`同步条目 ${entry.entry} 的本地源 ${entry.localSource} 不存在：该条目按空处理，不会向对端推送 ${entry.entry}/ 下的任何文件`)
+      warnings.push(`同步条目 ${entry.entry} 的本地源 ${entry.localSource} 不存在：该条目按空处理，不会向远程机器推送 ${entry.entry}/ 下的任何文件`)
       continue
     }
     if (entry.localSource === undefined) walkEntry(dir, entry.entry, entry.entry, files)
@@ -608,7 +608,7 @@ export function planConfigSync(
   for (const err of local.layerErrors) notes.push(`本地 ${err}——该层未参与合并`)
   // 方案 A 源映射报警跟着进 plan：面板/CLI 显示的 notes 必须包含"本地源缺失"这类真相。
   for (const w of local.warnings) notes.push(w)
-  for (const err of peer.layerErrors) notes.push(`对端 ${err}——该层未参与合并`)
+  for (const err of peer.layerErrors) notes.push(`远程机器 ${err}——该层未参与合并`)
 
   // The config file is never "just another file": it is merged, and the merged
   // document is written to one layer. Listing the other layer as a file to push
@@ -616,7 +616,7 @@ export function planConfigSync(
   const otherLayers = CONFIG_CANDIDATES.filter((name) => name !== plan.basename && peer.layers.some((l) => l.basename === name))
   plan.files = [...diff.add, ...diff.change].filter((rel) => !CONFIG_CANDIDATES.includes(rel as typeof CONFIG_CANDIDATES[number]))
   if (otherLayers.length > 0 && !commentedTarget) {
-    notes.push(`对端的 ${otherLayers.join('/')} 是低优先级层（被 ${plan.basename} 覆盖），只参与合并、不单独推`)
+    notes.push(`远程机器的 ${otherLayers.join('/')} 是低优先级层（被 ${plan.basename} 覆盖），只参与合并、不单独推`)
   }
 
   let merged: Record<string, unknown> | undefined
@@ -657,7 +657,7 @@ export function planConfigSync(
       const applied = applyKeyDeletes(merged, plan.keyDeletes.requested)
       merged = applied.merged
       plan.keyDeletes.removed = applied.removed
-      if (applied.removed.length > 0) notes.push(`按你的选择删除：${applied.removed.join('、')}（旧配置在 .ocrc-bak 里）`)
+      if (applied.removed.length > 0) notes.push(`按你的选择删除：${applied.removed.join('、')}（旧配置已先备份）`)
       const missed = plan.keyDeletes.requested.filter((spec) => !applied.removed.includes(spec))
       if (missed.length > 0) notes.push(`以下删除请求没有对应项（已忽略）：${missed.join('、')}`)
     }
@@ -847,13 +847,13 @@ export function planConfigSync(
     for (const entry of localPlugins) incoming(entry, false)
     for (const entry of opts.componentPlugins ?? []) incoming(entry, true)
     if (barePathDropped.length > 0) {
-      notes.push(`本地路径插件条目不会同步到对端：${barePathDropped.map((r) => `\`${r}\``).join('、')}（对端没有控制端的文件系统路径；离线携带用 apply --with-components）`)
+      notes.push(`本地路径插件条目不会同步到远程机器：${barePathDropped.map((r) => `\`${r}\``).join('、')}（远程机器没有控制端的文件系统路径；离线携带用 apply --with-components）`)
     }
     for (const [owner, labels] of folded) {
       const loose = looseOwners.has(owner)
         ? '；裸 sync 手里没有组件 manifest，带 scope 的 npm 名按"去 scope 同名"判同包（要精确判定请带 --with-components）'
         : ''
-      notes.push(`组件 \`${owner}\` 只留一条目录条目：${labels.join('、')} 不单独成条${foldedOptions.has(owner) ? '（options 已深合并进目录条目）' : ''}${loose}`)
+      notes.push(`组件 \`${owner}\` 只留一条目录条目：${labels.join('、')} 不单独成条${foldedOptions.has(owner) ? '（options 已并入目录条目）' : ''}${loose}`)
     }
     for (const [owner, candidates] of looseCandidates) {
       if (candidates.size > 1) {
@@ -863,7 +863,7 @@ export function planConfigSync(
     if (plugins.length > 0) merged.plugins = plugins
     else delete merged.plugins
     plan.managedPlugins = [...(opts.componentPlugins ?? [])]
-    if (plan.preservedPluginKey) notes.push('对端的 v1 plugin 键由它自己的 openchamber 管理，原样保留')
+    if (plan.preservedPluginKey) notes.push('远程机器的 v1 plugin 键由它自己的 OpenChamber 管理，原样保留')
     if (plan.managedPlugins.length > 0) notes.push(`组件插件条目：${plan.managedPlugins.map((e) => (typeof e === 'string' ? e : `${e.package}（带 options）`)).join('、')}`)
     plan.merged = merged
     plan.configChanged = hasChanges(peer.effective, merged)
@@ -871,28 +871,28 @@ export function planConfigSync(
     if (commentedTarget) {
       if (opts.preferCommentedTarget) {
         plan.commentsWillBeLost = true
-        notes.push(`对端 ${peer.targetBasename} 里有注释，按你的选择写回（注释会丢）`)
+        notes.push(`远程机器 ${peer.targetBasename} 里有注释，按你的选择写回（注释会丢）`)
       } else {
         // Keys we deliberately do not write (the managed plugin layer) are not
         // "shadowed" — naming them would send the user after a non-issue.
         plan.shadowed = findShadowedKeys(jsoncLayer?.parsed ?? {}, merged)
           .filter((key) => key.split('.')[0] !== 'plugin' && key.split('.')[0] !== 'plugins')
-        notes.push(`对端 ${peer.targetBasename} 有注释，不重写它（注释是你的文档）；本次写 opencode.json`)
+        notes.push(`远程机器 ${peer.targetBasename} 有注释，不重写它（注释是你的文档）；本次写 opencode.json`)
         if (plan.shadowed.length > 0) {
-          notes.push(`以下键会被对端 ${peer.targetBasename} 的现值覆盖，同步后不生效：${plan.shadowed.join('、')}——更新或删掉那个文件才生效`)
+          notes.push(`以下键会被远程机器 ${peer.targetBasename} 的现值覆盖，同步后不生效：${plan.shadowed.join('、')}——更新或删掉那个文件才生效`)
         }
       }
     }
   } else {
     notes.push('本地没有 opencode.json/jsonc —— 只同步目录类条目')
   }
-  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} 个文件对端算不出哈希（缺 sha256sum）：按"不可判定"处理，不当作相同`)
+  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} 个文件远程机器没算出文件指纹（缺 sha256sum）：按"不可判定"处理，不当作相同`)
   if (diff.peerOnly.length > 0 && plan.deletes.length === 0) {
-    notes.push(`对端独有的 ${diff.peerOnly.length} 个文件不会被动（要删得显式勾选）`)
+    notes.push(`远程机器独有的 ${diff.peerOnly.length} 个文件不会被动（要删得显式勾选）`)
   }
   if (plan.keyDeleteCandidates.length > 0 && plan.keyDeletes.requested.length === 0) {
     const list = plan.keyDeleteCandidates.map((c) => (c.collection ? `${c.collection}:${c.key}` : c.key))
-    notes.push(`对端独有、本地没有的配置项不会被动（要删得显式勾选）：${list.join('、')}`)
+    notes.push(`远程机器独有、本地没有的配置项不会被动（要删得显式勾选）：${list.join('、')}`)
   }
   return plan
 }
@@ -996,7 +996,7 @@ export function parsePullFailures(text: string): string {
   const missing = lines.filter((l) => l.startsWith('PULL_MISSING ')).map((l) => l.slice('PULL_MISSING '.length))
   const errs = lines.filter((l) => l.startsWith('PULL_ERR ')).map((l) => l.slice('PULL_ERR '.length))
   const parts: string[] = []
-  if (missing.length > 0) parts.push(`对端已不存在：${missing.join('、')}`)
+  if (missing.length > 0) parts.push(`远程机器已不存在：${missing.join('、')}`)
   if (errs.length > 0) parts.push(errs.join('；'))
   return parts.join('；') || text.split('\n').filter(Boolean).slice(-1)[0] || '拉取失败'
 }
@@ -1265,8 +1265,8 @@ export function decideAuthSyncV2(o: {
     const why: Record<Exclude<EnginePresence, 'running'>, string> = {
       'not-running': '引擎未运行（启动后跑一次检查或同步即可核对）',
       'no-password': '引擎在跑但取不到它的 API 密码（外部实例？）',
-      'runtime-missing': '对端缺我们的 runtime node（先装机）',
-      'probe-fail': '引擎凭据探测失败（ssh/输出异常）',
+      'runtime-missing': '远程机器缺运行时 node——先安装',
+      'probe-fail': '引擎凭据探测失败（连接远程机器或输出异常）',
     }
     return { sync: 'unknown', reason: why[o.probe.engine] }
   }
@@ -1281,7 +1281,7 @@ export function decideAuthSyncV2(o: {
   }
   if (problems.length) return { sync: 'drift', reason: `引擎凭据与控制端不一致：${problems.join('、')}` }
   const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length
-  return { sync: 'match', reason: extra ? `引擎另有 ${extra} 个对端自建凭据（不动）` : undefined }
+  return { sync: 'match', reason: extra ? `引擎另有 ${extra} 个远程机器自建凭据（不动）` : undefined }
 }
 
 /** 对端 node 推送器（base64 内嵌；凭据 JSON 走 stdin）：renewStoredLogin 同款

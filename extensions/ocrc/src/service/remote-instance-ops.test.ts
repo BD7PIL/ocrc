@@ -177,6 +177,51 @@ describe('remote-instance ops', () => {
     expect(status.detail).toContain('桌面版隧道未连接')
   })
 
+  it('每次请求先 store.reload：CLI 写盘的 enabled 对运行中的 service 下一次请求即见（终审R6#3）', async () => {
+    let diskEnabled = true
+    const store = makeStore([instance()])
+    store.reload = () => { store.update('user@h', { enabled: diskEnabled }) }
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store, manager })
+    const first = await ops.handle({ op: 'list' })
+    expect((first.body as { instances: Array<{ enabled?: boolean }> }).instances[0].enabled).toBe(true)
+    diskEnabled = false
+    const second = await ops.handle({ op: 'list' })
+    expect((second.body as { instances: Array<{ enabled?: boolean }> }).instances[0].enabled).toBe(false)
+  })
+
+  it('status 对已停用（disabled）保持配置事实，即使 probe 返回 online 也不改回（终审R6#2/#3）', async () => {
+    const manager = makeManager()
+    const store = makeStore([instance({ enabled: false })])
+    const ops = createRemoteInstanceOps({ store, manager })
+    manager.status = () => ({ id: 'user@h', state: 'disabled' as const, detail: '已停用', url: 'http://127.0.0.1:4610', logTail: [] })
+    manager.probe = vi.fn(async () => ({ online: true, version: '2.3.3' }))
+    const reply = await ops.handle({ op: 'status', id: 'user@h' })
+    expect(reply.status).toBe(200)
+    const status = (reply.body as { status: { state: string; detail?: string } }).status
+    expect(status.state).toBe('disabled')
+  })
+
+  it('停用实例的 up/apply/upgrade/plan 直接 409，不启动 job（终审R7#4）', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance({ enabled: false })]), manager })
+    const calls: Array<Record<string, unknown>> = [
+      { op: 'plan', id: 'user@h' },
+      { op: 'apply', id: 'user@h', payload: { confirm: true } },
+      { op: 'upgrade', id: 'user@h' },
+      { op: 'up', id: 'user@h' },
+    ]
+    for (const c of calls) {
+      const r = await ops.handle(c as RemoteInstanceOp)
+      expect(r.status).toBe(409)
+      expect((r.body as { error: string }).error).toContain('已停用')
+    }
+    expect(manager.plan).not.toHaveBeenCalled()
+    expect(manager.apply).not.toHaveBeenCalled()
+    expect(manager.upgrade).not.toHaveBeenCalled()
+    expect(manager.up).not.toHaveBeenCalled()
+  })
+
   it('upgrade is a job and reports whether anything changed', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })

@@ -37,7 +37,7 @@ import {
   decideUpgrade,
   NODE_RUNTIME,
   buildTerminalProbeCommand, instancePaths, parseTerminalProbe,
-  judgeEngineCompat, judgeInstanceVersion, parseEngineProbe, pickV2Engine, withCompatRetry, type EngineCandidate,
+  engineErrorLine, judgeEngineCompat, judgeInstanceVersion, parseEngineProbe, pickV2Engine, withCompatRetry, type EngineCandidate,
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
@@ -512,7 +512,9 @@ export function createRemoteInstanceManager(opts: {
     if (!app) return
     rt(id).liveApp = app
     const prev = opts.store.get(id)
-    if (prev) opts.store.update(id, { observed: { app, at: Date.now() } })
+    // 终审R10#1：合并已有 observed（尤其 auth）——整体覆盖会让 plan 写入的
+    // 凭据结论在随后的 probe/up 或 service 重启时静默丢失（drift 徽章假阴性）。
+    if (prev) opts.store.update(id, { observed: { ...prev.observed, app, at: Date.now() } })
   }
 
   const need = (id: string): RemoteInstance => {
@@ -655,7 +657,7 @@ export function createRemoteInstanceManager(opts: {
       return {
         ok: false,
         seen: parsed,
-        error: `pin 的 OpenCode 不满足 v2 门禁：${parsed.map((c) => `${c.path} → ${c.raw || '（版本未知）'}`).join('；') || instance.enginePath}`,
+        error: `锁定版本的 OpenCode 版本不符合要求（需要 v2）：${parsed.map((c) => `${c.path} → ${c.raw || '（版本未知）'}`).join('；') || instance.enginePath}`,
       }
     }
     return pick
@@ -710,7 +712,7 @@ export function createRemoteInstanceManager(opts: {
     if (r.code !== 0) return { ok: false, detail: `启动实例失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}` }
     if (!(await waitHealthy(instance, healthTimeoutMs))) {
       const tail = await tailRemoteLog(instance)
-      return { ok: false, detail: `实例启动后 /health 未就绪${tail ? `；远端日志尾：${tail}` : ''}` }
+      return { ok: false, detail: `实例启动后健康检查未通过${tail ? `（日志：${tail}）` : ''}` }
     }
     return { ok: true, detail: `实例在 :${instance.instancePort} 就绪` }
   }
@@ -756,7 +758,7 @@ export function createRemoteInstanceManager(opts: {
     const log = (line: string) => { pushLog(instance.id, line); onLog?.(line) }
     for (const note of resolution.notes) log(note)
     const home = (await ssh(instance, 'printf %s "$HOME"', 20_000)).stdout.trim()
-    if (!home) return { ok: false, details: ['读不到对端的 $HOME'], plugins: [] }
+    if (!home) return { ok: false, details: ['读不到远程机器的 $HOME'], plugins: [] }
     const running = (await remoteHealth(instance)) === '200'
     const details: string[] = []
     const plugins: PeerPluginEntry[] = []
@@ -859,7 +861,7 @@ export function createRemoteInstanceManager(opts: {
     const notes: string[] = [...resolution.notes]
     if (resolution.components.length === 0) return { plugins, names, specNames, notes }
     const home = (await ssh(instance, 'printf %s "$HOME"', 20_000)).stdout.trim()
-    if (!home) throw new Error('读不到对端的 $HOME')
+    if (!home) throw new Error('读不到远程机器的 $HOME')
     const entryFor = (derived: (typeof resolution.components)[number]): PeerPluginEntry | undefined => {
       const entry = pluginEntryFor(derived.prepared.manifest, home, 'directory')
       if (!entry) return undefined
@@ -894,9 +896,9 @@ export function createRemoteInstanceManager(opts: {
           const spec = item.prepared.manifest.enginePlugin ? nameOf(item.prepared.manifest.enginePlugin.spec) : null
           if (spec) specNames.push(spec)
         } else if (item.sourceKind === 'npm') {
-          notes.push(`组件 \`${name}\` 未装到对端：保留 npm 串 \`${item.raw}\`，由对端引擎自装；离线携带请跑 \`apply --with-components\``)
+          notes.push(`组件 \`${name}\` 未装到远程机器：保留 npm 串 \`${item.raw}\`，由远程机器引擎自装；离线携带请跑 \`apply --with-components\``)
         } else {
-          notes.push(`组件 \`${name}\` 未装到对端（对端没有 ~/.ocrc/components/${name}/package）：本次不写条目；离线携带请跑 \`apply --with-components\``)
+          notes.push(`组件 \`${name}\` 未装到远程机器（远程机器没有 ~/.ocrc/components/${name}/package）：本次不写条目；离线携带请跑 \`apply --with-components\``)
         }
       }
     }
@@ -938,6 +940,7 @@ export function createRemoteInstanceManager(opts: {
   function egressView(instance: RemoteInstance): InstanceStatus['egress'] {
     const mode = instance.egress ?? EGRESS_DEFAULT
     const cached = rt(instance.id).egress
+    if (instance.enabled === false) return { mode, relay: false, reason: '实例已停用——不探测', cached: false }
     if (!cached) return { mode, relay: false, reason: '尚未探测（跑一次检查或启动就会决定）', cached: false }
     return { mode, relay: cached.relay, reason: cached.reason, probe: cached.probe, cached: true }
   }
@@ -967,13 +970,16 @@ export function createRemoteInstanceManager(opts: {
         const out = await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)
         verdict = decideAuthSyncV2({ local: localLines, probe: parseAuthSyncProbe(out.stdout) })
       } catch (err) {
-        verdict = { sync: 'unknown', reason: `探测失败（ssh：${(err as Error).message}）` }
+        verdict = { sync: 'unknown', reason: `探测失败（连接远程机器：${(err as Error).message}）` }
       }
     }
     const value = { ...verdict, at: Date.now() }
     r.authSync = value
+    // 终审R7#3：plan 里 noteLiveApp 刚写进 store.observed 的 app/at 不能被 plan
+    // 开始时的 instance 快照覆盖回去——读最新记录再合并 auth。
+    const live = opts.store.get(instance.id) ?? instance
     opts.store.update(instance.id, {
-      observed: { ...instance.observed, auth: { sync: value.sync, at: value.at } },
+      observed: { ...live.observed, auth: { sync: value.sync, at: value.at } },
     })
     if (value.sync === 'drift') pushLog(instance.id, `凭据不一致：${value.reason ?? '引擎凭据与控制端不同'}（sync-auth 可对齐）`)
     return value
@@ -1061,12 +1067,12 @@ export function createRemoteInstanceManager(opts: {
       const health = await remoteHealth(fresh)
       if (health !== '200') {
         if (fresh.reconnect === false) {
-          setState(id, 'offline', '远程实例未响应（reconnect 关，不自动重启）')
+          setState(id, 'offline', '远程实例没有响应——已关闭「自动重连」，不会自动重启')
           return
         }
         const pick = await resolveEngine(fresh)
         if (!pick.ok) {
-          setState(id, 'error', `OpenCode 不满足 v2 门禁：${pick.error}`)
+          setState(id, 'error', engineErrorLine(pick.error))
           return
         }
         const relay = await ensureProxy(fresh)
@@ -1178,7 +1184,9 @@ export function createRemoteInstanceManager(opts: {
       try { opts.store.reload() } catch { /* best effort */ }
       const fresh = opts.store.get(instance.id)
       if (!fresh?.enabled || fresh.reconnect === false) {
-        setState(instance.id, 'offline', `转发退出（reconnect 关）：exit ${code}`)
+        // 终审R7#13：停用与「自动重连」关闭是两件事，不能一律说开关已关。
+        const why = fresh?.enabled === false ? '实例已停用' : '「自动重连」已关闭'
+        setState(instance.id, 'offline', `本机转发退出（${why}）：exit ${code}`)
         return
       }
       current.forwardAttempts += 1
@@ -1363,7 +1371,7 @@ export function createRemoteInstanceManager(opts: {
     const instance = opts.store.get(id)
     if (!instance) return { ok: false, detail: `没有这个实例：${id}` }
     const env = await probeEnv(instance)
-    if (!env) return { ok: false, detail: 'ssh 不可达，拿不到地址列表' }
+    if (!env) return { ok: false, detail: '连不上远程机器，拿不到地址列表' }
     const addresses = env.ips ?? []
     if (!addresses.length) return { ok: true, port: instance.instancePort, bind: instance.bind ?? 'loopback', addresses, reachable: {}, detail: '远程机器没报告任何地址（hostname -I 为空）' }
     const reachable: Record<string, boolean> = {}
@@ -1541,7 +1549,8 @@ export function createRemoteInstanceManager(opts: {
       try { opts.store.reload() } catch { /* best effort */ }
       const fresh = opts.store.get(instance.id)
       if (!fresh?.enabled || fresh.reconnect === false) {
-        setState(instance.id, 'offline', `出网转发退出（reconnect 关）：exit ${code}`)
+        const why = fresh?.enabled === false ? '实例已停用' : '「自动重连」已关闭'
+        setState(instance.id, 'offline', `出网转发退出（${why}）：exit ${code}`)
         return
       }
       current.forwardAttempts += 1
@@ -1588,15 +1597,19 @@ export function createRemoteInstanceManager(opts: {
   const manager: RemoteInstanceManager = {
     async plan(id) {
       const instance = need(id)
-      setState(id, 'checking')
       const target = `${instance.user ? `${instance.user}@` : ''}${instance.host}:${instance.port}`
       const actions: string[] = []
       const url = instanceUrl(instance.localPort)
+      // 终审R7#4：停用实例不探测/不读远程（enabled=false 与可执行动作一致）。
+      if (instance.enabled === false) {
+        return { id, target, reachable: false, sshError: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再检查`, engineCandidates: [], actions, url }
+      }
+      setState(id, 'checking')
       const env = await probeEnv(instance)
       if (!env) {
-        setState(id, 'error', 'ssh 不可达')
-        const how = instance.sshAuth === 'password' ? '密码档（askpass）' : 'BatchMode'
-        return { id, target, reachable: false, sshError: `ssh ${target} 连不上（${how}）`, engineCandidates: [], actions, url }
+        setState(id, 'error', '连不上远程机器')
+        const how = instance.sshAuth === 'password' ? '密码登录' : '密钥登录，不弹提示'
+        return { id, target, reachable: false, sshError: `登录 ${target} 失败（${how}）`, engineCandidates: [], actions, url }
       }
       rt(id).inspected = env
 
@@ -1634,17 +1647,21 @@ export function createRemoteInstanceManager(opts: {
       if (term && term.ok === false) {
         actions.push(`注意：终端暂不可用（${term.reason ?? '原因未知'}）——实例其余功能不受影响`)
       }
-      actions.push(pick.ok
-        ? `启动实例：serve --hostname ${instance.bind === 'lan' ? '0.0.0.0' : '127.0.0.1'} --port ${instance.instancePort}（OpenCode ${pick.candidate.path} → ${pick.candidate.version}）`
-        : `启动实例前先装 OpenCode：opencode ${DEFAULT_ENGINE_PIN} → ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
-      actions.push(`建转发：ssh -N -L 127.0.0.1:${instance.localPort}:127.0.0.1:${instance.instancePort} → 打开 ${url}`)
+      if (pick.ok) {
+        actions.push(`启动实例：OpenChamber 监听 ${instance.bind === 'lan' ? '0.0.0.0' : '127.0.0.1'}:${instance.instancePort}（OpenCode ${pick.candidate.path} → ${pick.candidate.version}）`)
+      } else if (instance.provision !== 'reuse') {
+        // 终审R7#5：复用档不写远程机器，不能再承诺「启动前先装 OpenCode」——
+        // 缺失已由 provisionActions 的 FAIL 行说清；这里只给推送安装档补安装步骤。
+        actions.push(`启动实例前先装 OpenCode：opencode ${DEFAULT_ENGINE_PIN} → ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
+      }
+      actions.push(`建转发：本机 127.0.0.1:${instance.localPort} → 远程机器 127.0.0.1:${instance.instancePort}（打开 ${url}）`)
       // bind=lan 是显式 opt-in 的暴露面：plan 必须把代价连着地址一次说清。
       if (instance.bind === 'lan') {
         const ips = env.ips?.length ? env.ips : []
         const lanHint = ips.length
           ? ips.map((ip) => `http://${ip}:${instance.instancePort}`).join(' / ')
-          : `http://<对端IP>:${instance.instancePort}`
-        actions.push(`注意：实例绑定 0.0.0.0，对局域网暴露在 ${lanHint}——UI 密码是唯一门（无 TLS）；点哪个地址生成链接，防火墙就放行哪个（端口 ${instance.instancePort}/tcp）`)
+          : `http://<远程机器IP>:${instance.instancePort}`
+        actions.push(`注意：实例绑定 0.0.0.0，对局域网暴露在 ${lanHint}——界面密码是唯一门（无 TLS）；点哪个地址生成链接，防火墙就放行哪个（端口 ${instance.instancePort}/tcp）`)
       }
       // A3: `auto` must show what it picked, and the probe costs an ssh round
       // trip we can afford here (this is the "look before you leap" step).
@@ -1660,8 +1677,10 @@ export function createRemoteInstanceManager(opts: {
       const live = await probeThroughForward(instance).catch(() => ({ ok: false as const, error: '转发未起' }))
       noteLiveApp(id, live.ok ? live.version : undefined)
       // 凭据漂移与渠道最新都是「检查」该带回的真相：一次 ssh 指纹，结论进缓存
-      // 与 store（status/面板徽章随后免 ssh 可读）。
-      const auth = await authSyncFor(instance)
+      // 与 store（status/面板徽章随后免 ssh 可读）。终审R4#5：plan 的凭据行在
+      // UI 标注「本次检查现测」——这里必须 bust 绕过 5 分钟 TTL，否则 5 分钟内
+      // 拿到的是旧缓存，与文案相反。
+      const auth = await authSyncFor(instance, { bust: true })
       // 检查完徽章不许再回「未检查」：查过了就说查过的结论（在线态保持，隧道
       // 活着是更强的真相）。
       if (rt(id).state !== 'online') setState(id, 'offline', '已检查（未启动）')
@@ -1694,6 +1713,7 @@ export function createRemoteInstanceManager(opts: {
     async upgrade(id, upgradeOpts = {}) {
       const instance = need(id)
       const from = instance.appVersion
+      if (instance.enabled === false) return { ok: false, changed: false, from, to: upgradeOpts.to?.trim() ?? '', detail: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再升级` }
       const explicit = upgradeOpts.to?.trim()
       const latest = explicit ? undefined : await latestPublishedPack()
       const decision = decideUpgrade({
@@ -1726,10 +1746,10 @@ export function createRemoteInstanceManager(opts: {
       // 面板 service 是长进程，但实例也可能是别人起的。ssh 实测远端 health 才算数。
       const wasOnline = rt(id).state === 'online' || (await remoteHealth(instance).catch(() => '000')) === '200'
       if (run.kind === 'engine-only' || run.kind === 'app+engine') {
-        pushLog(id, `引擎跟随渠道：${instance.engineVersion ?? '（未定）'} → ${run.engineTo}${engineLatest.ok ? '' : '（渠道探测失败，沿用生效 pin）'}`)
+        pushLog(id, `引擎跟随渠道：${instance.engineVersion ?? '（未定）'} → ${run.engineTo}${engineLatest.ok ? '' : '（渠道探测失败，沿用生效的锁定版本）'}`)
       }
       if (run.kind === 'app' || run.kind === 'app+engine') {
-        pushLog(id, `升级：${from} → ${to}（旧版槽位 openchamber/${from} 原样保留，健康检查不过可 rollback）`)
+        pushLog(id, `升级：${from} → ${to}（旧版本原样保留，健康检查不过可回滚）`)
         opts.store.update(id, { appVersion: to })
       } else {
         pushLog(id, `OpenChamber 已是 ${to}——只补引擎，不重装应用`)
@@ -1746,7 +1766,7 @@ export function createRemoteInstanceManager(opts: {
         pushLog(id, '实例原先在线——重启装载新版本')
         await manager.down(id).catch(() => { /* 停不下来也得试着起回来 */ })
         const restarted = await manager.up(id, { healthTimeoutMs: upgradeOpts.healthTimeoutMs })
-        const hint = restarted.ok ? '' : `——健康检查未过，旧版还在：ocrc remote rollback ${id} 可回到 ${from}`
+        const hint = restarted.ok ? '' : `——健康检查未过，旧版还在：运行 ocrc remote rollback ${id} 可回滚到 ${from}`
         return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}${hint}` }
       }
       return { ...result, changed: true, from, to }
@@ -1763,11 +1783,16 @@ export function createRemoteInstanceManager(opts: {
     async rollback(id, rbOpts = {}) {
       const instance = need(id)
       const from = instance.appVersion
+      // 终审R10#2：停用是配置事实——rollback 同样前置拒绝，不 SSH、不改 pin、
+      // 不停正在跑的实例（up 的停用门禁不该把 rollback 的 down→up 打断在半路）。
+      if (instance.enabled === false) {
+        return { ok: false, changed: false, from, detail: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再回滚` }
+      }
       const ls = await ssh(instance, buildListAppSlotsCommand(), 20_000)
       const slots = parseAppSlots(ls.stdout)
       const target = pickRollbackTarget(slots, from)
       if (!target) {
-        const detail = `没有可回滚的旧版：对端 openchamber/ 槽位 = ${slots.length ? slots.join('、') : '（空）'}，当前 pin ${from}——不动任何东西`
+        const detail = `没有可回滚的旧版：远程机器保留的旧版本目录（openchamber/）= ${slots.length ? slots.join('、') : '（空）'}，当前锁定版本 ${from}——不动任何东西`
         pushLog(id, detail)
         return { ok: false, changed: false, from, detail }
       }
@@ -1776,17 +1801,17 @@ export function createRemoteInstanceManager(opts: {
       const probe = await ssh(instance, buildAppProbeCommand(target), 60_000)
       const probed = (probe.stdout ?? '').trim().split('\n')[0] ?? ''
       if (probed !== target) {
-        const detail = `保留槽位 openchamber/${target} 不完整（探测 ${probed || 'MISSING'}）——不动任何东西；要重装跑 ocrc remote apply <id>`
+        const detail = `保留的旧版本目录 openchamber/${target} 不完整（探测 ${probed || 'MISSING'}）——不动任何东西；要重装跑 ocrc remote apply <id>`
         pushLog(id, detail)
         return { ok: false, changed: false, from, detail }
       }
       // 「回滚前在线」与 upgrade 同一把尺：内存表 + ssh 实测。
       const wasOnline = rt(id).state === 'online' || (await remoteHealth(instance).catch(() => '000')) === '200'
       opts.store.update(id, { appVersion: target })
-      pushLog(id, `回滚：${from} → ${target}（槽位 openchamber/${target}；${from} 的目录原样保留）`)
+      pushLog(id, `回滚：${from} → ${target}（旧版本目录 openchamber/${target}；${from} 的目录原样保留）`)
       if (!wasOnline) {
         setState(id, 'offline', `已回滚到 ${target}（实例未在跑，未重启）`)
-        return { ok: true, changed: true, from, to: target, detail: `pin 已回到 ${target}（实例未在跑，没有重启；下次 up 装载 ${target}）` }
+        return { ok: true, changed: true, from, to: target, detail: `锁定版本已回到 ${target}（实例未在跑，没有重启；下次 up 装载 ${target}）` }
       }
       // 在线 → 停旧进程、用保留槽位重启 + 健康检查（up 的 waitHealthy）。
       pushLog(id, '实例原先在线——重启装载回滚版本')
@@ -1814,7 +1839,7 @@ export function createRemoteInstanceManager(opts: {
       const victims = pruneVictims(slots, instance.appVersion)
       const kept = slots.filter((s) => !victims.includes(s))
       if (!victims.length) {
-        const detail = `没有要清的旧版槽位（openchamber/ 只有：${kept.join('、') || '空'}）`
+        const detail = `没有要清的旧版本目录（openchamber/ 只有：${kept.join('、') || '空'}）`
         pushLog(id, detail)
         return { ok: true, removed: [], kept, detail }
       }
@@ -1825,7 +1850,7 @@ export function createRemoteInstanceManager(opts: {
       }
       const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 60_000)
       if (r.code !== 0) {
-        const detail = `清槽位失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}`
+        const detail = `清旧版本目录失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}`
         pushLog(id, detail)
         return { ok: false, removed: [], kept, detail }
       }
@@ -1837,6 +1862,7 @@ export function createRemoteInstanceManager(opts: {
 
     async apply(id, applyOpts = {}) {
       const instance = need(id)
+      if (instance.enabled === false) return { ok: false, detail: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再安装` }
       // 复用档：不推字节，只检查并把引擎 pin 下来。用同一套探测命令，所以
       // "检查通过" 与 "推包会做什么" 说的是一件事，不是两套判断。
       if (instance.provision === 'reuse' && !applyOpts.force) {
@@ -1844,7 +1870,7 @@ export function createRemoteInstanceManager(opts: {
         const runtime = (await ssh(instance, buildRuntimeProbeCommand(), 25_000)).stdout.trim().split('\n').pop() ?? 'MISSING'
         const appRaw = (await ssh(instance, buildAppProbeCommand(instance.appVersion), 45_000)).stdout.trim().split('\n').pop() ?? ''
         const pick = await resolveEngine(instance)
-        const detail = `复用已安装：运行时 ${runtime === 'MISSING' ? '缺失' : runtime}；OpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `不符（${appRaw || '缺失'}）`}；OpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : '不满足 v2 门禁'}`
+        const detail = `复用已安装：运行时 ${runtime === 'MISSING' ? '缺失' : runtime}；OpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `不符（${appRaw || '缺失'}）`}；OpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : '版本不符合要求（需要 v2）'}`
         pushLog(id, detail)
         if (runtime === 'MISSING' || appRaw !== instance.appVersion || !pick.ok) {
           setState(id, 'error', '复用已安装检查未通过')
@@ -1876,11 +1902,11 @@ export function createRemoteInstanceManager(opts: {
       // what makes a controlled host with only a v1 usable at all (R12).
       const foreignPin = instance.enginePath && instance.enginePath !== ourEngine ? instance.enginePath : undefined
       if (foreignPin) {
-        setState(id, 'provisioning', '断言 pin 的 OpenCode')
+        setState(id, 'provisioning', '校验锁定版本的 OpenCode')
         const pick = await resolveEngine(instance)
         if (!pick.ok) {
-          setState(id, 'error', 'OpenCode 不满足 v2 门禁')
-          return { ok: false, detail: `${pick.error}（R12：不许回落 v1）` }
+          setState(id, 'error', 'OpenCode 版本不符合要求（需要 v2）')
+          return { ok: false, detail: `${pick.error}（需要 OpenCode v2，不会回落到 v1）` }
         }
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version }
       } else {
@@ -1918,17 +1944,18 @@ export function createRemoteInstanceManager(opts: {
 
     async up(id, upOpts: { guard?: boolean; healthTimeoutMs?: number } = {}) {
       const instance = need(id)
+      if (instance.enabled === false) return { ok: false, detail: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再启动` }
       setState(id, 'starting')
       if (externalTunnel) startExternalMonitor(id)
       const pick = await resolveEngine(instance)
       if (!pick.ok) {
-        setState(id, 'error', 'OpenCode 不满足 v2 门禁')
-        return { ok: false, detail: `${pick.error}（R12：不许回落 v1）` }
+        setState(id, 'error', 'OpenCode 版本不符合要求（需要 v2）')
+        return { ok: false, detail: `${pick.error}（需要 OpenCode v2，不会回落到 v1）` }
       }
       const runtime = await ssh(instance, buildRuntimeProbeCommand(), 25_000)
       if ((runtime.stdout.trim().split('\n').pop() ?? 'MISSING') === 'MISSING') {
         setState(id, 'error', '运行时缺失')
-        return { ok: false, detail: '目标机上还没有运行时/应用——先跑 ocrc remote apply <id>' }
+        return { ok: false, detail: '远程机器上还没有运行时/应用——先跑 ocrc remote apply <id>' }
       }
       if ((await remoteHealth(instance)) !== '200') {
         // R9 relay must be up BEFORE the instance starts: the serve line hands the
@@ -1990,7 +2017,7 @@ export function createRemoteInstanceManager(opts: {
           }
           if (!probe.ok) return { ok: false as const, detail: `实例已起但转发探活失败：${probe.error}` }
           const compat = await withCompatRetry(() => probeEngineCompat(temp))
-          if (!compat.ok) return { ok: false as const, detail: `实例在跑，但OpenCode门禁未过：${compat.error}` }
+          if (!compat.ok) return { ok: false as const, detail: `实例在跑，但 OpenCode 版本不符合要求：${compat.error}` }
           return { ok: true as const, version: probe.version, compat }
         }).catch((err: unknown) => ({ ok: false as const, detail: (err as Error).message }))
         if (!verified.ok) {
@@ -2001,8 +2028,8 @@ export function createRemoteInstanceManager(opts: {
         r.forwardAttempts = 0
         r.engine = { path: verified.compat.binary, version: verified.compat.version }
         noteLiveApp(id, verified.version)
-        setState(id, 'online', `openchamber ${verified.version}（OpenCode ${verified.compat.version} @ ${verified.compat.binary}；转发由桌面应用持有）`)
-        return { ok: true, detail: `远端实例在线；转发由桌面应用持有（${instanceUrl(instance.localPort)}；openchamber ${verified.version}，OpenCode ${verified.compat.version} @ ${verified.compat.binary}）` }
+        setState(id, 'online', `OpenChamber ${verified.version}（OpenCode ${verified.compat.version} @ ${verified.compat.binary}；转发由桌面应用持有）`)
+        return { ok: true, detail: `远端实例在线；转发由桌面应用持有（${instanceUrl(instance.localPort)}；OpenChamber ${verified.version}，OpenCode ${verified.compat.version} @ ${verified.compat.binary}）` }
       }
       // A tunnel from an earlier CLI run is invisible to this process. Reuse it
       // only when it carries the -R relay too; otherwise say so instead of
@@ -2036,15 +2063,15 @@ export function createRemoteInstanceManager(opts: {
       // 握手未稳的暂态答案由 withCompatRetry 的窗口吸收（真机竞态）。
       const compat = await withCompatRetry(() => probeEngineCompat(instance))
       if (!compat.ok) {
-        setState(id, 'error', `OpenCode门禁未过：${compat.error}`)
-        return { ok: false, detail: `实例在跑，但OpenCode门禁未过：${compat.error}` }
+        setState(id, 'error', `OpenCode 版本不符合要求：${compat.error}`)
+        return { ok: false, detail: `实例在跑，但 OpenCode 版本不符合要求：${compat.error}` }
       }
       const r = rt(id)
       r.forwardAttempts = 0
       r.engine = { path: compat.binary, version: compat.version }
       noteLiveApp(id, probe.version)
-      setState(id, 'online', `openchamber ${probe.version}（OpenCode ${compat.version} @ ${compat.binary}）`)
-      return { ok: true, detail: `online：${instanceUrl(instance.localPort)}（openchamber ${probe.version}，OpenCode ${compat.version} @ ${compat.binary}）` }
+      setState(id, 'online', `OpenChamber ${probe.version}（OpenCode ${compat.version} @ ${compat.binary}）`)
+      return { ok: true, detail: `在线 ${instanceUrl(instance.localPort)}（OpenChamber ${probe.version}，OpenCode ${compat.version} @ ${compat.binary}）` }
     },
 
     async down(id) {
@@ -2066,6 +2093,14 @@ export function createRemoteInstanceManager(opts: {
 async probe(id) {
       const instance = opts.store.get(id)
       if (!instance) return { online: false, detail: 'no such instance' }
+      // 终审R6#2：enabled=false 是配置事实，先于一切探测——此前 probe 不设防，
+      // CLI/面板 status 仍会探测、甚至经 external 分支 ensureExternalRelayAsync
+      // 并把 rt.state 写回 online，与「已停用（不自动探测/恢复）」相反。
+      if (instance.enabled === false) {
+        const r = rt(id)
+        if (r.state !== 'disabled') setState(id, 'disabled')
+        return { online: false, detail: `已停用——不自动探测/恢复（ocrc remote set ${id} --enabled true 重新启用）` }
+      }
       if (externalTunnel) {
         // The desktop shell picks its own local port, so the configured
         // `localPort` is not a reliable "connected" signal. What this manager
@@ -2092,7 +2127,7 @@ async probe(id) {
         const version = probe.ok ? probe.version : undefined
         noteLiveApp(id, version)
         const ui = (await isListening(instance.localPort)) ? `；本地转发 :${instance.localPort} 也在听` : '；转发由桌面应用持有'
-        if (r.state !== 'online') setState(id, 'online', version ? `openchamber ${version}（远端实测）` : `远程机器就绪${ui}`)
+        if (r.state !== 'online') setState(id, 'online', version ? `OpenChamber ${version}（远端实测）` : `远程机器就绪${ui}`)
         return { online: true, version, detail: `远程实例在线${ui}` }
       }
       const probe = await probeThroughForward(instance)
@@ -2100,7 +2135,7 @@ async probe(id) {
         // 顺手把本进程的状态也对齐（拥有隧道的进程里 status 立刻变 online）
         const r = rt(id)
         noteLiveApp(id, probe.version)
-        if (r.state !== 'online') setState(id, 'online', `openchamber ${probe.version}（实测）`)
+        if (r.state !== 'online') setState(id, 'online', `OpenChamber ${probe.version}（实测）`)
         return { online: true, version: probe.version }
       }
       // The local forward is not ours in this process. Say what the far side
@@ -2147,12 +2182,23 @@ async probe(id) {
       const instance = opts.store.get(id)
       const r = runtimes.get(id)
       if (!instance) return undefined
+      // 终审R6#1：service 启动时 ensureAll 把 enabled=false 写成 rt.state='disabled'；
+      // 之后 CLI `set --enabled true` 只改 store，没有路径清库存量 'disabled'，
+      // 重新启用的实例永远停在「已停用」。enabled=true 而存量 state 仍是 disabled
+      // 时清回 unknown，下一次 probe/plan 再给实测状态。
+      if (r && instance.enabled !== false && r.state === 'disabled') {
+        r.state = 'unknown'
+        r.detail = undefined
+        r.since = Date.now()
+      }
       const cfg = proxyConfig(instance)
       const proxy = proxies.get(cfg.localPort)
       return {
         id,
-        state: r?.state ?? (instance.enabled ? 'unknown' : 'disabled'),
-        detail: r?.detail,
+        // 终审R5#16：enabled=false 是配置事实（CLI `set --enabled false` 的落点）——
+        // 先于运行时状态判断，否则曾探测过的实例停用后仍显示在线/已停止、disabled 态不可达。
+        state: instance.enabled === false ? 'disabled' : (r?.state ?? 'unknown'),
+        detail: instance.enabled === false ? `已停用——不自动探测/恢复（ocrc remote set ${instance.id} --enabled true 重新启用）` : r?.detail,
         since: r?.since,
         url: instanceUrl(instance.localPort),
         tunnelOwner: externalTunnel ? 'external' : 'self',
@@ -2333,7 +2379,7 @@ async probe(id) {
         const written = result.stdout.split('\n').filter((l) => l.startsWith('new:') || l.startsWith('backup:')).length
         const backedUp = result.stdout.split('\n').filter((l) => l.startsWith('backup:')).length
         const deleted = result.stdout.split('\n').filter((l) => l.startsWith('deleted:')).length
-        const detail = withNotes(`同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧件留 .ocrc-bak）` : ''}${deleted ? `，删 ${deleted} 个（也留 .ocrc-bak）` : ''}`
+        const detail = withNotes(`同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧文件已先备份）` : ''}${deleted ? `，删 ${deleted} 个（删前也已备份）` : ''}`
           + (plan.droppedManagedKeys.length ? `；跳过 ${plan.droppedManagedKeys.join('/')}（远程机器自己的插件层）` : ''))
         pushLog(id, detail)
         for (const note of notes) pushLog(id, note)
@@ -2421,7 +2467,7 @@ async probe(id) {
       try {
         extracted = extractConfigTar(tarBuf, paths)
       } catch (err) {
-        const detail = `解析对端 tar 失败：${(err as Error).message}`
+        const detail = `解析远程机器 tar 失败：${(err as Error).message}`
         pushLog(id, detail)
         return { ok: false, detail }
       }
@@ -2434,7 +2480,7 @@ async probe(id) {
         extracted.files = kept
       }
       if (extracted.files.length === 0) {
-        const detail = '对端 tar 里没有可落地的文件（全部被范围/安全性过滤拒绝）'
+        const detail = '远程机器文件包里没有可落地的文件（全部被范围/安全性过滤拒绝）'
         pushLog(id, detail)
         return { ok: false, detail, skipped: extracted.skipped }
       }
@@ -2480,7 +2526,7 @@ async probe(id) {
       }
       // Never log the content, and never echo it: the log says what happened,
       // not what was copied.
-      pushLog(id, 'sync-auth: 凭据已写到远程机器（0600，旧件留 .ocrc-bak）')
+      pushLog(id, 'sync-auth: 凭据已写到远程机器（0600，旧文件已先备份）')
 
       // v2 的真实存储是引擎 DB（credential 表）：auth.json 只服务全新库的首次
       // 迁移，对已迁移的库是死信——所以第二写走引擎 /api/credential（面板保存
@@ -2506,7 +2552,7 @@ async probe(id) {
           const why: Record<string, string> = {
             'not-running': '引擎未运行——引擎凭据未更新，启动后再同步一次',
             'no-password': '引擎在跑但取不到其 API 密码（外部实例）——引擎凭据未更新',
-            'runtime-missing': '对端缺 runtime node——引擎凭据未更新',
+            'runtime-missing': '远程机器缺运行时 node——OpenCode 凭据未更新',
             'probe-fail': '引擎凭据推送异常——未更新',
           }
           engineNote = why[parsed.engine] ?? '引擎凭据未更新（原因未知）'

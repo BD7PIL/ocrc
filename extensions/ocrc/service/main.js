@@ -14,22 +14,26 @@ var __export = (target, all) => {
 };
 
 // ../../src/core/remote-instance.ts
+function engineErrorLine(reason) {
+  const why = reason?.trim() || "\u539F\u56E0\u672A\u77E5";
+  return /OpenCode 版本(?:都)?不符合要求（需要 v2/.test(why) ? why : `OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF09\uFF1A${why}`;
+}
 function provisionActions(f) {
   const appOk = !!f.app && f.app === f.targetAppVersion;
   if (f.provision === "reuse") {
     const out2 = ["\u590D\u7528\u5DF2\u5B89\u88C5\uFF1A\u4E0D\u63A8\u9001\u4EFB\u4F55\u5B57\u8282\uFF08\u8FD0\u884C\u65F6 / OpenChamber / OpenCode \u90FD\u4FDD\u6301\u8FDC\u7A0B\u673A\u5668\u73B0\u72B6\uFF09"];
     if (!f.runtime) out2.push("FAIL \u8FD0\u884C\u65F6\u7F3A\u5931\u2014\u2014\u590D\u7528\u5DF2\u5B89\u88C5\u4E0B\u65E0\u6CD5\u7EE7\u7EED\uFF0C\u628A\u5B89\u88C5\u65B9\u5F0F\u6539\u56DE\u300C\u63A8\u9001\u5B89\u88C5\u300D");
     if (!appOk) out2.push(`FAIL OpenChamber \u7F3A\u5931\u6216\u7248\u672C\u4E0D\u7B26\uFF08\u8FDC\u7A0B\u673A\u5668 ${f.app ?? "\u7F3A\u5931"} \u2260 ${f.targetAppVersion}\uFF09\u2014\u2014\u6539\u56DE\u300C\u63A8\u9001\u5B89\u88C5\u300D`);
-    if (!f.engineOk) out2.push(`FAIL OpenCode \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981\uFF1A${f.engineError ?? "\u539F\u56E0\u672A\u77E5"}`);
+    if (!f.engineOk) out2.push(`FAIL ${engineErrorLine(f.engineError)}`);
     if (f.runtime && appOk && f.engineOk) out2.push("\u68C0\u67E5\u901A\u8FC7\uFF0C\u53EF\u4EE5\u76F4\u63A5\u542F\u52A8");
     return out2;
   }
   const out = [];
   if (!f.runtime) out.push(`\u63A8\u9001\u8FD0\u884C\u65F6 node v${f.runtime ?? NODE_RUNTIME.version}\uFF08\u63A7\u5236\u7AEF\u5DF2\u5907\u4EF6\uFF0C\u79BB\u7EBF\uFF09`);
-  if (!appOk) out.push(`\u63A8\u9001 OpenChamber ${f.targetAppVersion} \u5230 ~/.ocrc/remote/openchamber/${f.targetAppVersion}\uFF08\u6309\u7248\u672C\u5206\u76EE\u5F55\uFF1B\u65E7\u7248\u69FD\u4F4D\u539F\u6837\u4FDD\u7559\uFF0C\u53EF rollback\uFF09`);
+  if (!appOk) out.push(`\u63A8\u9001 OpenChamber ${f.targetAppVersion} \u5230 ~/.ocrc/remote/openchamber/${f.targetAppVersion}\uFF08\u6309\u7248\u672C\u5206\u76EE\u5F55\uFF1B\u65E7\u7248\u672C\u539F\u6837\u4FDD\u7559\uFF0C\u53EF\u56DE\u6EDA\uFF09`);
   if (f.runtime && appOk) out.push("\u8FD0\u884C\u65F6\u4E0E OpenChamber \u90FD\u5728\u4F4D\uFF0C\u63A8\u9001\u4F1A\u8DF3\u8FC7");
   if (!f.engineOk) {
-    out.push(`\u5B89\u88C5\u6211\u4EEC pin \u7684 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} \u5230 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
+    out.push(`\u5B89\u88C5\u9501\u5B9A\u7248\u672C\u7684 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} \u5230 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
   }
   return out;
 }
@@ -193,12 +197,12 @@ function pickV2Engine(candidates) {
     if (isSupportedEngineVersion(candidate.version)) return { ok: true, candidate };
   }
   if (candidates.length === 0) {
-    return { ok: false, error: `\u8FDC\u7A0B\u673A\u5668\u4E0A\u6CA1\u6709\u627E\u5230\u6EE1\u8DB3 v2 \u95E8\u7981\u7684 OpenCode\uFF08\u5019\u9009\uFF1A${DEFAULT_ENGINE_CANDIDATES.join(", ")}\uFF09\u2014\u2014\u5148\u88C5\u4E00\u4EFD v2\uFF08\u9762\u677F\u7684\u300C\u68C0\u67E5\u5E76\u5B89\u88C5\u300D\u4F1A\u63A8\u6211\u4EEC pin \u7684\u90A3\u4EFD\uFF09`, seen: [] };
+    return { ok: false, error: `\u8FDC\u7A0B\u673A\u5668\u4E0A\u6CA1\u6709\u627E\u5230\u7B26\u5408\u8981\u6C42\u7684 OpenCode v2\uFF08\u5019\u9009\uFF1A${DEFAULT_ENGINE_CANDIDATES.join(", ")}\uFF09`, seen: [] };
   }
   const seen = candidates.map((c) => `${c.path} \u2192 ${c.raw || "\uFF08\u7248\u672C\u672A\u77E5\uFF09"}`).join("\uFF1B");
   return {
     ok: false,
-    error: `\u76EE\u6807\u673A\u4E0A\u7684 opencode \u90FD\u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981\uFF08\u9700 major=2 \u4E14 \u2265 ${MIN_ENGINE_VERSION}\uFF09\uFF1A${seen}`,
+    error: `\u8FDC\u7A0B\u673A\u5668\u4E0A\u7684 OpenCode \u7248\u672C\u90FD\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF0C\u4E14 \u2265 ${MIN_ENGINE_VERSION}\uFF09\uFF1A${seen}`,
     seen: candidates
   };
 }
@@ -209,7 +213,7 @@ function buildInstanceServeCommand(o) {
   const p = instancePaths(o.appVersion);
   const host = o.bind === "lan" ? "0.0.0.0" : "127.0.0.1";
   if (o.bind === "lan" && !(o.uiPassword && o.uiPassword.trim())) {
-    throw new Error("bind=lan \u4F1A\u628A\u5B9E\u4F8B\u66B4\u9732\u5230\u5BF9\u7AEF\u5C40\u57DF\u7F51\uFF0C\u5FC5\u987B\u5148\u8BBE\u7F6E UI \u5BC6\u7801\uFF08\u65E0 TLS\uFF0C\u5BC6\u7801\u662F\u552F\u4E00\u95E8\uFF09");
+    throw new Error("bind=lan \u4F1A\u628A\u5B9E\u4F8B\u66B4\u9732\u5230\u8FDC\u7A0B\u673A\u5668\u5C40\u57DF\u7F51\uFF0C\u5FC5\u987B\u5148\u8BBE\u7F6E\u754C\u9762\u5BC6\u7801\uFF08\u65E0 TLS\uFF0C\u5BC6\u7801\u662F\u552F\u4E00\u95E8\uFF09");
   }
   const exports = renderExports({
     HTTP_PROXY: o.proxy?.httpProxy,
@@ -456,7 +460,7 @@ function judgeEngineCompat(payload) {
     return { ok: false, error: `\u5B9E\u4F8B\u7684 OpenCode \u517C\u5BB9\u6027 state=${state || "\uFF08\u7A7A\uFF09"}\uFF08\u9700\u8981 compatible\uFF09`, state: state || void 0, terminal };
   }
   if (!isSupportedEngineVersion(version)) {
-    return { ok: false, error: `\u5B9E\u4F8B\u7528\u7684 OpenCode ${version || "\uFF08\u7248\u672C\u672A\u77E5\uFF09"} \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981\uFF08\u9700 major=2 \u4E14 \u2265 ${MIN_ENGINE_VERSION}\uFF09${binary ? `\uFF1B\u4E8C\u8FDB\u5236 ${binary}` : ""}`, terminal: true };
+    return { ok: false, error: `\u5B9E\u4F8B\u7528\u7684 OpenCode ${version || "\uFF08\u7248\u672C\u672A\u77E5\uFF09"} \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF0C\u4E14 \u2265 ${MIN_ENGINE_VERSION}\uFF09${binary ? `\uFF1B\u4E8C\u8FDB\u5236 ${binary}` : ""}`, terminal: true };
   }
   if (!binary.startsWith("/")) {
     return { ok: false, error: `\u5B9E\u4F8B\u62A5\u7684 OpenCode \u8DEF\u5F84\u4E0D\u662F\u7EDD\u5BF9\u8DEF\u5F84\uFF1A${binary || "\uFF08\u7A7A\uFF09"}`, terminal: true };
@@ -479,7 +483,7 @@ function judgeInstanceVersion(payload) {
   if (!payload || typeof payload !== "object") return { ok: false, error: "\u5B9E\u4F8B\u6CA1\u6709\u8FD4\u56DE\u7248\u672C\u4FE1\u606F" };
   const version = String(payload.openchamberVersion ?? "");
   if (payload.status !== "ok" || !version) {
-    return { ok: false, error: `\u5B9E\u4F8B\u7248\u672C\u54CD\u5E94\u4E0D\u662F openchamber\uFF08\u6536\u5230 ${JSON.stringify(payload).slice(0, 120)}\uFF09` };
+    return { ok: false, error: `\u5B9E\u4F8B\u7248\u672C\u54CD\u5E94\u4E0D\u662F OpenChamber\uFF08\u6536\u5230 ${JSON.stringify(payload).slice(0, 120)}\uFF09` };
   }
   const capabilities = payload.compatibility?.capabilities ?? [];
   if (!capabilities.includes(REQUIRED_INSTANCE_CAPABILITY)) {
@@ -1460,7 +1464,7 @@ async function provisionOffline(target, appVersion, opts = {}) {
       app: { ok: false, detail: "\u8FD0\u884C\u65F6\u672A\u5C31\u7EEA\uFF0C\u8DF3\u8FC7\u5E94\u7528" }
     };
   }
-  const engine = opts.skipEngine ? { ok: true, detail: "\u6309\u663E\u5F0F pin \u8DF3\u8FC7\uFF08\u7528\u5BF9\u7AEF\u65E2\u6709\u5F15\u64CE\uFF09", version: opts.engineVersion ?? "", path: "" } : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
+  const engine = opts.skipEngine ? { ok: true, detail: "\u6309\u663E\u5F0F\u9501\u5B9A\u7684\u7248\u672C\u8DF3\u8FC7\uFF08\u7528\u8FDC\u7A0B\u673A\u5668\u65E2\u6709\u5F15\u64CE\uFF09", version: opts.engineVersion ?? "", path: "" } : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
   const app = await deployAppToRemote(target, appVersion, opts);
   return { ok: runtime.ok && engine.ok && app.ok, runtime, engine, app };
 }
@@ -1936,7 +1940,7 @@ async function resolveComponentSources(opts = {}) {
         const fetched = fetchNpmSpec(fetch2.spec);
         if (fetched.kind === "plain") {
           out.syncEntries.push(fetch2.entry);
-          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\` \u4E0D\u662F ocrc \u7EC4\u4EF6\uFF1A\u53EA\u540C\u6B65\u4E86\u6761\u76EE\uFF0C\u672A\u5E26\u5305\uFF08\u5BF9\u7AEF\u6709\u7F51\u3001\u6216\u7ECF\u4E2D\u7EE7\u8FDE\u7740\u63A7\u5236\u7AEF\u65F6\u5F15\u64CE\u81EA\u88C5\uFF1B\u90FD\u4E0D\u6EE1\u8DB3\u65F6\u8BE5\u63D2\u4EF6\u4E0D\u4F1A\u51FA\u73B0\uFF09`);
+          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\` \u4E0D\u662F ocrc \u7EC4\u4EF6\uFF1A\u53EA\u540C\u6B65\u4E86\u6761\u76EE\uFF0C\u672A\u5E26\u5305\uFF08\u8FDC\u7A0B\u673A\u5668\u6709\u7F51\u3001\u6216\u7ECF\u4E2D\u7EE7\u8FDE\u7740\u63A7\u5236\u7AEF\u65F6\u5F15\u64CE\u81EA\u88C5\uFF1B\u90FD\u4E0D\u6EE1\u8DB3\u65F6\u8BE5\u63D2\u4EF6\u4E0D\u4F1A\u51FA\u73B0\uFF09`);
           continue;
         }
         out.components.push({
@@ -1954,7 +1958,7 @@ async function resolveComponentSources(opts = {}) {
         const probe = probeTarball(fetch2.spec);
         if (probe.kind === "plain") {
           out.excludedLocal.push(fetch2.entry);
-          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\u5305\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u5BF9\u7AEF\u65E0\u6B64\u6587\u4EF6\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          out.notes.push(`\u7B2C ${fetch2.index} \u6761 \`${fetch2.raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\u5305\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u8FDC\u7A0B\u673A\u5668\u65E0\u6B64\u6587\u4EF6\u2014\u2014\u4E0D\u5199\u5165\u8FDC\u7A0B\u673A\u5668`);
           continue;
         }
         if (probe.kind === "corrupt") throw new Error(probe.message);
@@ -2087,11 +2091,11 @@ function sourcesFromPlugins(plugins, opts) {
         break;
       case "url":
         out.keep.push(c.entry);
-        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1Agit/URL \u63D2\u4EF6\u672A\u643A\u5E26\u5305\uFF0C\u53EA\u540C\u6B65\u6761\u76EE\uFF08\u5BF9\u7AEF\u81EA\u53D6\uFF09`);
+        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1Agit/URL \u63D2\u4EF6\u672A\u643A\u5E26\u5305\uFF0C\u53EA\u540C\u6B65\u6761\u76EE\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u53D6\uFF09`);
         break;
       case "unusable":
         out.excluded.push(c.entry);
-        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u8BA4\u4E0D\u51FA\u7684\u6761\u76EE\uFF08${c.reason}\uFF09\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+        out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u8BA4\u4E0D\u51FA\u7684\u6761\u76EE\uFF08${c.reason}\uFF09\u2014\u2014\u4E0D\u5199\u5165\u8FDC\u7A0B\u673A\u5668`);
         break;
       case "npm-spec":
         out.fetches.push({ index, raw, spec: c.pkg, entry: c.entry, options: c.options, sourceKind: "npm" });
@@ -2099,7 +2103,7 @@ function sourcesFromPlugins(plugins, opts) {
       case "local-path":
         if (!c.exists) {
           out.excluded.push(c.entry);
-          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u672C\u5730\u8DEF\u5F84\u4E0D\u5B58\u5728\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u672C\u5730\u8DEF\u5F84\u4E0D\u5B58\u5728\u2014\u2014\u4E0D\u5199\u5165\u8FDC\u7A0B\u673A\u5668`);
           break;
         }
         if (!c.isDir) {
@@ -2108,7 +2112,7 @@ function sourcesFromPlugins(plugins, opts) {
         }
         if (!c.hasProvision) {
           out.excluded.push(c.entry);
-          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u5BF9\u7AEF\u65E0\u6B64\u8DEF\u5F84\u2014\u2014\u4E0D\u5199\u5165\u5BF9\u7AEF`);
+          out.notes.push(`\u7B2C ${index} \u6761 \`${raw}\`\uFF1A\u63A7\u5236\u7AEF\u672C\u5730\u63D2\u4EF6\uFF08\u4E0D\u5E26 provision.json\uFF09\uFF0C\u8FDC\u7A0B\u673A\u5668\u65E0\u6B64\u8DEF\u5F84\u2014\u2014\u4E0D\u5199\u5165\u8FDC\u7A0B\u673A\u5668`);
           break;
         }
         out.fetches.push({ index, raw, spec: c.abs, entry: c.entry, options: c.options, sourceKind: "directory" });
@@ -2338,7 +2342,7 @@ async function registerPeerPlugins(target, entries, opts) {
   });
   const { parsePeerConfigRead: parsePeerConfigRead2 } = await Promise.resolve().then(() => (init_instance_config(), instance_config_exports));
   const read = await sshRun(target, opts.readScript, { timeoutMs: 45e3 });
-  if (read.code !== 0) return { ok: false, detail: `\u8BFB\u53D6\u5BF9\u7AEF\u914D\u7F6E\u5931\u8D25\uFF1A${read.stderr.trim() || `exit ${read.code}`}` };
+  if (read.code !== 0) return { ok: false, detail: `\u8BFB\u53D6\u8FDC\u7A0B\u673A\u5668\u914D\u7F6E\u5931\u8D25\uFF1A${read.stderr.trim() || `exit ${read.code}`}` };
   const peer = parsePeerConfigRead2(read.stdout);
   const file = peer.targetBasename;
   const layer = peer.layers.find((l) => l.basename === file);
@@ -2530,7 +2534,7 @@ function readLocalConfig(opts = {}) {
   for (const entry of INSTANCE_SYNC_ENTRIES) {
     const root = entry.localSource === void 0 ? dir : expandTilde(entry.localSource);
     if (entry.localSource !== void 0 && !existsSync6(root)) {
-      warnings.push(`\u540C\u6B65\u6761\u76EE ${entry.entry} \u7684\u672C\u5730\u6E90 ${entry.localSource} \u4E0D\u5B58\u5728\uFF1A\u8BE5\u6761\u76EE\u6309\u7A7A\u5904\u7406\uFF0C\u4E0D\u4F1A\u5411\u5BF9\u7AEF\u63A8\u9001 ${entry.entry}/ \u4E0B\u7684\u4EFB\u4F55\u6587\u4EF6`);
+      warnings.push(`\u540C\u6B65\u6761\u76EE ${entry.entry} \u7684\u672C\u5730\u6E90 ${entry.localSource} \u4E0D\u5B58\u5728\uFF1A\u8BE5\u6761\u76EE\u6309\u7A7A\u5904\u7406\uFF0C\u4E0D\u4F1A\u5411\u8FDC\u7A0B\u673A\u5668\u63A8\u9001 ${entry.entry}/ \u4E0B\u7684\u4EFB\u4F55\u6587\u4EF6`);
       continue;
     }
     if (entry.localSource === void 0) walkEntry(dir, entry.entry, entry.entry, files);
@@ -2728,11 +2732,11 @@ function planConfigSync(local, peer, opts = {}) {
   };
   for (const err of local.layerErrors) notes.push(`\u672C\u5730 ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
   for (const w of local.warnings) notes.push(w);
-  for (const err of peer.layerErrors) notes.push(`\u5BF9\u7AEF ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
+  for (const err of peer.layerErrors) notes.push(`\u8FDC\u7A0B\u673A\u5668 ${err}\u2014\u2014\u8BE5\u5C42\u672A\u53C2\u4E0E\u5408\u5E76`);
   const otherLayers = CONFIG_CANDIDATES.filter((name) => name !== plan.basename && peer.layers.some((l) => l.basename === name));
   plan.files = [...diff.add, ...diff.change].filter((rel) => !CONFIG_CANDIDATES.includes(rel));
   if (otherLayers.length > 0 && !commentedTarget) {
-    notes.push(`\u5BF9\u7AEF\u7684 ${otherLayers.join("/")} \u662F\u4F4E\u4F18\u5148\u7EA7\u5C42\uFF08\u88AB ${plan.basename} \u8986\u76D6\uFF09\uFF0C\u53EA\u53C2\u4E0E\u5408\u5E76\u3001\u4E0D\u5355\u72EC\u63A8`);
+    notes.push(`\u8FDC\u7A0B\u673A\u5668\u7684 ${otherLayers.join("/")} \u662F\u4F4E\u4F18\u5148\u7EA7\u5C42\uFF08\u88AB ${plan.basename} \u8986\u76D6\uFF09\uFF0C\u53EA\u53C2\u4E0E\u5408\u5E76\u3001\u4E0D\u5355\u72EC\u63A8`);
   }
   let merged;
   if (Object.keys(local.effective).length > 0) {
@@ -2766,7 +2770,7 @@ function planConfigSync(local, peer, opts = {}) {
       const applied = applyKeyDeletes(merged, plan.keyDeletes.requested);
       merged = applied.merged;
       plan.keyDeletes.removed = applied.removed;
-      if (applied.removed.length > 0) notes.push(`\u6309\u4F60\u7684\u9009\u62E9\u5220\u9664\uFF1A${applied.removed.join("\u3001")}\uFF08\u65E7\u914D\u7F6E\u5728 .ocrc-bak \u91CC\uFF09`);
+      if (applied.removed.length > 0) notes.push(`\u6309\u4F60\u7684\u9009\u62E9\u5220\u9664\uFF1A${applied.removed.join("\u3001")}\uFF08\u65E7\u914D\u7F6E\u5DF2\u5148\u5907\u4EFD\uFF09`);
       const missed = plan.keyDeletes.requested.filter((spec) => !applied.removed.includes(spec));
       if (missed.length > 0) notes.push(`\u4EE5\u4E0B\u5220\u9664\u8BF7\u6C42\u6CA1\u6709\u5BF9\u5E94\u9879\uFF08\u5DF2\u5FFD\u7565\uFF09\uFF1A${missed.join("\u3001")}`);
     }
@@ -2902,11 +2906,11 @@ function planConfigSync(local, peer, opts = {}) {
     for (const entry of localPlugins) incoming(entry, false);
     for (const entry of opts.componentPlugins ?? []) incoming(entry, true);
     if (barePathDropped.length > 0) {
-      notes.push(`\u672C\u5730\u8DEF\u5F84\u63D2\u4EF6\u6761\u76EE\u4E0D\u4F1A\u540C\u6B65\u5230\u5BF9\u7AEF\uFF1A${barePathDropped.map((r) => `\`${r}\``).join("\u3001")}\uFF08\u5BF9\u7AEF\u6CA1\u6709\u63A7\u5236\u7AEF\u7684\u6587\u4EF6\u7CFB\u7EDF\u8DEF\u5F84\uFF1B\u79BB\u7EBF\u643A\u5E26\u7528 apply --with-components\uFF09`);
+      notes.push(`\u672C\u5730\u8DEF\u5F84\u63D2\u4EF6\u6761\u76EE\u4E0D\u4F1A\u540C\u6B65\u5230\u8FDC\u7A0B\u673A\u5668\uFF1A${barePathDropped.map((r) => `\`${r}\``).join("\u3001")}\uFF08\u8FDC\u7A0B\u673A\u5668\u6CA1\u6709\u63A7\u5236\u7AEF\u7684\u6587\u4EF6\u7CFB\u7EDF\u8DEF\u5F84\uFF1B\u79BB\u7EBF\u643A\u5E26\u7528 apply --with-components\uFF09`);
     }
     for (const [owner, labels] of folded) {
       const loose = looseOwners.has(owner) ? '\uFF1B\u88F8 sync \u624B\u91CC\u6CA1\u6709\u7EC4\u4EF6 manifest\uFF0C\u5E26 scope \u7684 npm \u540D\u6309"\u53BB scope \u540C\u540D"\u5224\u540C\u5305\uFF08\u8981\u7CBE\u786E\u5224\u5B9A\u8BF7\u5E26 --with-components\uFF09' : "";
-      notes.push(`\u7EC4\u4EF6 \`${owner}\` \u53EA\u7559\u4E00\u6761\u76EE\u5F55\u6761\u76EE\uFF1A${labels.join("\u3001")} \u4E0D\u5355\u72EC\u6210\u6761${foldedOptions.has(owner) ? "\uFF08options \u5DF2\u6DF1\u5408\u5E76\u8FDB\u76EE\u5F55\u6761\u76EE\uFF09" : ""}${loose}`);
+      notes.push(`\u7EC4\u4EF6 \`${owner}\` \u53EA\u7559\u4E00\u6761\u76EE\u5F55\u6761\u76EE\uFF1A${labels.join("\u3001")} \u4E0D\u5355\u72EC\u6210\u6761${foldedOptions.has(owner) ? "\uFF08options \u5DF2\u5E76\u5165\u76EE\u5F55\u6761\u76EE\uFF09" : ""}${loose}`);
     }
     for (const [owner, candidates] of looseCandidates) {
       if (candidates.size > 1) {
@@ -2916,7 +2920,7 @@ function planConfigSync(local, peer, opts = {}) {
     if (plugins.length > 0) merged.plugins = plugins;
     else delete merged.plugins;
     plan.managedPlugins = [...opts.componentPlugins ?? []];
-    if (plan.preservedPluginKey) notes.push("\u5BF9\u7AEF\u7684 v1 plugin \u952E\u7531\u5B83\u81EA\u5DF1\u7684 openchamber \u7BA1\u7406\uFF0C\u539F\u6837\u4FDD\u7559");
+    if (plan.preservedPluginKey) notes.push("\u8FDC\u7A0B\u673A\u5668\u7684 v1 plugin \u952E\u7531\u5B83\u81EA\u5DF1\u7684 OpenChamber \u7BA1\u7406\uFF0C\u539F\u6837\u4FDD\u7559");
     if (plan.managedPlugins.length > 0) notes.push(`\u7EC4\u4EF6\u63D2\u4EF6\u6761\u76EE\uFF1A${plan.managedPlugins.map((e) => typeof e === "string" ? e : `${e.package}\uFF08\u5E26 options\uFF09`).join("\u3001")}`);
     plan.merged = merged;
     plan.configChanged = hasChanges(peer.effective, merged);
@@ -2924,25 +2928,25 @@ function planConfigSync(local, peer, opts = {}) {
     if (commentedTarget) {
       if (opts.preferCommentedTarget) {
         plan.commentsWillBeLost = true;
-        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u91CC\u6709\u6CE8\u91CA\uFF0C\u6309\u4F60\u7684\u9009\u62E9\u5199\u56DE\uFF08\u6CE8\u91CA\u4F1A\u4E22\uFF09`);
+        notes.push(`\u8FDC\u7A0B\u673A\u5668 ${peer.targetBasename} \u91CC\u6709\u6CE8\u91CA\uFF0C\u6309\u4F60\u7684\u9009\u62E9\u5199\u56DE\uFF08\u6CE8\u91CA\u4F1A\u4E22\uFF09`);
       } else {
         plan.shadowed = findShadowedKeys(jsoncLayer?.parsed ?? {}, merged).filter((key) => key.split(".")[0] !== "plugin" && key.split(".")[0] !== "plugins");
-        notes.push(`\u5BF9\u7AEF ${peer.targetBasename} \u6709\u6CE8\u91CA\uFF0C\u4E0D\u91CD\u5199\u5B83\uFF08\u6CE8\u91CA\u662F\u4F60\u7684\u6587\u6863\uFF09\uFF1B\u672C\u6B21\u5199 opencode.json`);
+        notes.push(`\u8FDC\u7A0B\u673A\u5668 ${peer.targetBasename} \u6709\u6CE8\u91CA\uFF0C\u4E0D\u91CD\u5199\u5B83\uFF08\u6CE8\u91CA\u662F\u4F60\u7684\u6587\u6863\uFF09\uFF1B\u672C\u6B21\u5199 opencode.json`);
         if (plan.shadowed.length > 0) {
-          notes.push(`\u4EE5\u4E0B\u952E\u4F1A\u88AB\u5BF9\u7AEF ${peer.targetBasename} \u7684\u73B0\u503C\u8986\u76D6\uFF0C\u540C\u6B65\u540E\u4E0D\u751F\u6548\uFF1A${plan.shadowed.join("\u3001")}\u2014\u2014\u66F4\u65B0\u6216\u5220\u6389\u90A3\u4E2A\u6587\u4EF6\u624D\u751F\u6548`);
+          notes.push(`\u4EE5\u4E0B\u952E\u4F1A\u88AB\u8FDC\u7A0B\u673A\u5668 ${peer.targetBasename} \u7684\u73B0\u503C\u8986\u76D6\uFF0C\u540C\u6B65\u540E\u4E0D\u751F\u6548\uFF1A${plan.shadowed.join("\u3001")}\u2014\u2014\u66F4\u65B0\u6216\u5220\u6389\u90A3\u4E2A\u6587\u4EF6\u624D\u751F\u6548`);
         }
       }
     }
   } else {
     notes.push("\u672C\u5730\u6CA1\u6709 opencode.json/jsonc \u2014\u2014 \u53EA\u540C\u6B65\u76EE\u5F55\u7C7B\u6761\u76EE");
   }
-  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} \u4E2A\u6587\u4EF6\u5BF9\u7AEF\u7B97\u4E0D\u51FA\u54C8\u5E0C\uFF08\u7F3A sha256sum\uFF09\uFF1A\u6309"\u4E0D\u53EF\u5224\u5B9A"\u5904\u7406\uFF0C\u4E0D\u5F53\u4F5C\u76F8\u540C`);
+  if (diff.unknown.length > 0) notes.push(`${diff.unknown.length} \u4E2A\u6587\u4EF6\u8FDC\u7A0B\u673A\u5668\u6CA1\u7B97\u51FA\u6587\u4EF6\u6307\u7EB9\uFF08\u7F3A sha256sum\uFF09\uFF1A\u6309"\u4E0D\u53EF\u5224\u5B9A"\u5904\u7406\uFF0C\u4E0D\u5F53\u4F5C\u76F8\u540C`);
   if (diff.peerOnly.length > 0 && plan.deletes.length === 0) {
-    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u7684 ${diff.peerOnly.length} \u4E2A\u6587\u4EF6\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09`);
+    notes.push(`\u8FDC\u7A0B\u673A\u5668\u72EC\u6709\u7684 ${diff.peerOnly.length} \u4E2A\u6587\u4EF6\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09`);
   }
   if (plan.keyDeleteCandidates.length > 0 && plan.keyDeletes.requested.length === 0) {
     const list = plan.keyDeleteCandidates.map((c) => c.collection ? `${c.collection}:${c.key}` : c.key);
-    notes.push(`\u5BF9\u7AEF\u72EC\u6709\u3001\u672C\u5730\u6CA1\u6709\u7684\u914D\u7F6E\u9879\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09\uFF1A${list.join("\u3001")}`);
+    notes.push(`\u8FDC\u7A0B\u673A\u5668\u72EC\u6709\u3001\u672C\u5730\u6CA1\u6709\u7684\u914D\u7F6E\u9879\u4E0D\u4F1A\u88AB\u52A8\uFF08\u8981\u5220\u5F97\u663E\u5F0F\u52FE\u9009\uFF09\uFF1A${list.join("\u3001")}`);
   }
   return plan;
 }
@@ -3001,7 +3005,7 @@ function parsePullFailures(text) {
   const missing = lines.filter((l) => l.startsWith("PULL_MISSING ")).map((l) => l.slice("PULL_MISSING ".length));
   const errs = lines.filter((l) => l.startsWith("PULL_ERR ")).map((l) => l.slice("PULL_ERR ".length));
   const parts = [];
-  if (missing.length > 0) parts.push(`\u5BF9\u7AEF\u5DF2\u4E0D\u5B58\u5728\uFF1A${missing.join("\u3001")}`);
+  if (missing.length > 0) parts.push(`\u8FDC\u7A0B\u673A\u5668\u5DF2\u4E0D\u5B58\u5728\uFF1A${missing.join("\u3001")}`);
   if (errs.length > 0) parts.push(errs.join("\uFF1B"));
   return parts.join("\uFF1B") || text.split("\n").filter(Boolean).slice(-1)[0] || "\u62C9\u53D6\u5931\u8D25";
 }
@@ -3187,8 +3191,8 @@ function decideAuthSyncV2(o) {
     const why = {
       "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u6216\u540C\u6B65\u5373\u53EF\u6838\u5BF9\uFF09",
       "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF1F\uFF09",
-      "runtime-missing": "\u5BF9\u7AEF\u7F3A\u6211\u4EEC\u7684 runtime node\uFF08\u5148\u88C5\u673A\uFF09",
-      "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A2\u6D4B\u5931\u8D25\uFF08ssh/\u8F93\u51FA\u5F02\u5E38\uFF09"
+      "runtime-missing": "\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\u2014\u2014\u5148\u5B89\u88C5",
+      "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A2\u6D4B\u5931\u8D25\uFF08\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\u6216\u8F93\u51FA\u5F02\u5E38\uFF09"
     };
     return { sync: "unknown", reason: why[o.probe.engine] };
   }
@@ -3203,7 +3207,7 @@ function decideAuthSyncV2(o) {
   }
   if (problems.length) return { sync: "drift", reason: `\u5F15\u64CE\u51ED\u636E\u4E0E\u63A7\u5236\u7AEF\u4E0D\u4E00\u81F4\uFF1A${problems.join("\u3001")}` };
   const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length;
-  return { sync: "match", reason: extra ? `\u5F15\u64CE\u53E6\u6709 ${extra} \u4E2A\u5BF9\u7AEF\u81EA\u5EFA\u51ED\u636E\uFF08\u4E0D\u52A8\uFF09` : void 0 };
+  return { sync: "match", reason: extra ? `\u5F15\u64CE\u53E6\u6709 ${extra} \u4E2A\u8FDC\u7A0B\u673A\u5668\u81EA\u5EFA\u51ED\u636E\uFF08\u4E0D\u52A8\uFF09` : void 0 };
 }
 function buildEngineCredentialPushScript(nodeVersion) {
   const b64 = Buffer.from(PEER_CRED_PUSHER, "utf8").toString("base64");
@@ -4037,7 +4041,7 @@ function createRemoteInstanceManager(opts) {
     if (!app) return;
     rt(id).liveApp = app;
     const prev = opts.store.get(id);
-    if (prev) opts.store.update(id, { observed: { app, at: Date.now() } });
+    if (prev) opts.store.update(id, { observed: { ...prev.observed, app, at: Date.now() } });
   };
   const need = (id) => {
     const instance = opts.store.get(id);
@@ -4173,7 +4177,7 @@ ${err.message}` }));
       return {
         ok: false,
         seen: parsed,
-        error: `pin \u7684 OpenCode \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981\uFF1A${parsed.map((c) => `${c.path} \u2192 ${c.raw || "\uFF08\u7248\u672C\u672A\u77E5\uFF09"}`).join("\uFF1B") || instance.enginePath}`
+        error: `\u9501\u5B9A\u7248\u672C\u7684 OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF09\uFF1A${parsed.map((c) => `${c.path} \u2192 ${c.raw || "\uFF08\u7248\u672C\u672A\u77E5\uFF09"}`).join("\uFF1B") || instance.enginePath}`
       };
     }
     return pick;
@@ -4212,7 +4216,7 @@ ${err.message}` }));
     if (r.code !== 0) return { ok: false, detail: `\u542F\u52A8\u5B9E\u4F8B\u5931\u8D25\uFF1A${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}` };
     if (!await waitHealthy(instance, healthTimeoutMs)) {
       const tail = await tailRemoteLog(instance);
-      return { ok: false, detail: `\u5B9E\u4F8B\u542F\u52A8\u540E /health \u672A\u5C31\u7EEA${tail ? `\uFF1B\u8FDC\u7AEF\u65E5\u5FD7\u5C3E\uFF1A${tail}` : ""}` };
+      return { ok: false, detail: `\u5B9E\u4F8B\u542F\u52A8\u540E\u5065\u5EB7\u68C0\u67E5\u672A\u901A\u8FC7${tail ? `\uFF08\u65E5\u5FD7\uFF1A${tail}\uFF09` : ""}` };
     }
     return { ok: true, detail: `\u5B9E\u4F8B\u5728 :${instance.instancePort} \u5C31\u7EEA` };
   }
@@ -4240,7 +4244,7 @@ ${err.message}` }));
     };
     for (const note of resolution.notes) log6(note);
     const home = (await ssh(instance, 'printf %s "$HOME"', 2e4)).stdout.trim();
-    if (!home) return { ok: false, details: ["\u8BFB\u4E0D\u5230\u5BF9\u7AEF\u7684 $HOME"], plugins: [] };
+    if (!home) return { ok: false, details: ["\u8BFB\u4E0D\u5230\u8FDC\u7A0B\u673A\u5668\u7684 $HOME"], plugins: [] };
     const running = await remoteHealth(instance) === "200";
     const details = [];
     const plugins = [];
@@ -4325,7 +4329,7 @@ ${err.message}` }));
     const notes = [...resolution.notes];
     if (resolution.components.length === 0) return { plugins, names, specNames, notes };
     const home = (await ssh(instance, 'printf %s "$HOME"', 2e4)).stdout.trim();
-    if (!home) throw new Error("\u8BFB\u4E0D\u5230\u5BF9\u7AEF\u7684 $HOME");
+    if (!home) throw new Error("\u8BFB\u4E0D\u5230\u8FDC\u7A0B\u673A\u5668\u7684 $HOME");
     const entryFor = (derived2) => {
       const entry = pluginEntryFor(derived2.prepared.manifest, home, "directory");
       if (!entry) return void 0;
@@ -4357,9 +4361,9 @@ ${err.message}` }));
           const spec = item.prepared.manifest.enginePlugin ? nameOf(item.prepared.manifest.enginePlugin.spec) : null;
           if (spec) specNames.push(spec);
         } else if (item.sourceKind === "npm") {
-          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u5BF9\u7AEF\uFF1A\u4FDD\u7559 npm \u4E32 \`${item.raw}\`\uFF0C\u7531\u5BF9\u7AEF\u5F15\u64CE\u81EA\u88C5\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
+          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u8FDC\u7A0B\u673A\u5668\uFF1A\u4FDD\u7559 npm \u4E32 \`${item.raw}\`\uFF0C\u7531\u8FDC\u7A0B\u673A\u5668\u5F15\u64CE\u81EA\u88C5\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
         } else {
-          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u5BF9\u7AEF\uFF08\u5BF9\u7AEF\u6CA1\u6709 ~/.ocrc/components/${name}/package\uFF09\uFF1A\u672C\u6B21\u4E0D\u5199\u6761\u76EE\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
+          notes.push(`\u7EC4\u4EF6 \`${name}\` \u672A\u88C5\u5230\u8FDC\u7A0B\u673A\u5668\uFF08\u8FDC\u7A0B\u673A\u5668\u6CA1\u6709 ~/.ocrc/components/${name}/package\uFF09\uFF1A\u672C\u6B21\u4E0D\u5199\u6761\u76EE\uFF1B\u79BB\u7EBF\u643A\u5E26\u8BF7\u8DD1 \`apply --with-components\``);
         }
       }
     }
@@ -4383,6 +4387,7 @@ ${err.message}` }));
   function egressView(instance) {
     const mode = instance.egress ?? EGRESS_DEFAULT;
     const cached = rt(instance.id).egress;
+    if (instance.enabled === false) return { mode, relay: false, reason: "\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u4E0D\u63A2\u6D4B", cached: false };
     if (!cached) return { mode, relay: false, reason: "\u5C1A\u672A\u63A2\u6D4B\uFF08\u8DD1\u4E00\u6B21\u68C0\u67E5\u6216\u542F\u52A8\u5C31\u4F1A\u51B3\u5B9A\uFF09", cached: false };
     return { mode, relay: cached.relay, reason: cached.reason, probe: cached.probe, cached: true };
   }
@@ -4406,13 +4411,14 @@ ${err.message}` }));
         const out = await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4);
         verdict = decideAuthSyncV2({ local: localLines, probe: parseAuthSyncProbe(out.stdout) });
       } catch (err) {
-        verdict = { sync: "unknown", reason: `\u63A2\u6D4B\u5931\u8D25\uFF08ssh\uFF1A${err.message}\uFF09` };
+        verdict = { sync: "unknown", reason: `\u63A2\u6D4B\u5931\u8D25\uFF08\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\uFF1A${err.message}\uFF09` };
       }
     }
     const value = { ...verdict, at: Date.now() };
     r.authSync = value;
+    const live = opts.store.get(instance.id) ?? instance;
     opts.store.update(instance.id, {
-      observed: { ...instance.observed, auth: { sync: value.sync, at: value.at } }
+      observed: { ...live.observed, auth: { sync: value.sync, at: value.at } }
     });
     if (value.sync === "drift") pushLog(instance.id, `\u51ED\u636E\u4E0D\u4E00\u81F4\uFF1A${value.reason ?? "\u5F15\u64CE\u51ED\u636E\u4E0E\u63A7\u5236\u7AEF\u4E0D\u540C"}\uFF08sync-auth \u53EF\u5BF9\u9F50\uFF09`);
     return value;
@@ -4488,12 +4494,12 @@ ${err.message}` }));
       const health = await remoteHealth(fresh);
       if (health !== "200") {
         if (fresh.reconnect === false) {
-          setState(id, "offline", "\u8FDC\u7A0B\u5B9E\u4F8B\u672A\u54CD\u5E94\uFF08reconnect \u5173\uFF0C\u4E0D\u81EA\u52A8\u91CD\u542F\uFF09");
+          setState(id, "offline", "\u8FDC\u7A0B\u5B9E\u4F8B\u6CA1\u6709\u54CD\u5E94\u2014\u2014\u5DF2\u5173\u95ED\u300C\u81EA\u52A8\u91CD\u8FDE\u300D\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u91CD\u542F");
           return;
         }
         const pick = await resolveEngine(fresh);
         if (!pick.ok) {
-          setState(id, "error", `OpenCode \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981\uFF1A${pick.error}`);
+          setState(id, "error", engineErrorLine(pick.error));
           return;
         }
         const relay = await ensureProxy(fresh);
@@ -4590,7 +4596,8 @@ ${err.message}` }));
       }
       const fresh = opts.store.get(instance.id);
       if (!fresh?.enabled || fresh.reconnect === false) {
-        setState(instance.id, "offline", `\u8F6C\u53D1\u9000\u51FA\uFF08reconnect \u5173\uFF09\uFF1Aexit ${code}`);
+        const why = fresh?.enabled === false ? "\u5B9E\u4F8B\u5DF2\u505C\u7528" : "\u300C\u81EA\u52A8\u91CD\u8FDE\u300D\u5DF2\u5173\u95ED";
+        setState(instance.id, "offline", `\u672C\u673A\u8F6C\u53D1\u9000\u51FA\uFF08${why}\uFF09\uFF1Aexit ${code}`);
         return;
       }
       current.forwardAttempts += 1;
@@ -4742,7 +4749,7 @@ ${err.message}` }));
     const instance = opts.store.get(id);
     if (!instance) return { ok: false, detail: `\u6CA1\u6709\u8FD9\u4E2A\u5B9E\u4F8B\uFF1A${id}` };
     const env = await probeEnv(instance);
-    if (!env) return { ok: false, detail: "ssh \u4E0D\u53EF\u8FBE\uFF0C\u62FF\u4E0D\u5230\u5730\u5740\u5217\u8868" };
+    if (!env) return { ok: false, detail: "\u8FDE\u4E0D\u4E0A\u8FDC\u7A0B\u673A\u5668\uFF0C\u62FF\u4E0D\u5230\u5730\u5740\u5217\u8868" };
     const addresses = env.ips ?? [];
     if (!addresses.length) return { ok: true, port: instance.instancePort, bind: instance.bind ?? "loopback", addresses, reachable: {}, detail: "\u8FDC\u7A0B\u673A\u5668\u6CA1\u62A5\u544A\u4EFB\u4F55\u5730\u5740\uFF08hostname -I \u4E3A\u7A7A\uFF09" };
     const reachable = {};
@@ -4879,7 +4886,8 @@ ${err.message}` }));
       }
       const fresh = opts.store.get(instance.id);
       if (!fresh?.enabled || fresh.reconnect === false) {
-        setState(instance.id, "offline", `\u51FA\u7F51\u8F6C\u53D1\u9000\u51FA\uFF08reconnect \u5173\uFF09\uFF1Aexit ${code}`);
+        const why = fresh?.enabled === false ? "\u5B9E\u4F8B\u5DF2\u505C\u7528" : "\u300C\u81EA\u52A8\u91CD\u8FDE\u300D\u5DF2\u5173\u95ED";
+        setState(instance.id, "offline", `\u51FA\u7F51\u8F6C\u53D1\u9000\u51FA\uFF08${why}\uFF09\uFF1Aexit ${code}`);
         return;
       }
       current.forwardAttempts += 1;
@@ -4919,15 +4927,18 @@ ${err.message}` }));
   const manager = {
     async plan(id) {
       const instance = need(id);
-      setState(id, "checking");
       const target = `${instance.user ? `${instance.user}@` : ""}${instance.host}:${instance.port}`;
       const actions = [];
       const url = instanceUrl(instance.localPort);
+      if (instance.enabled === false) {
+        return { id, target, reachable: false, sshError: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${id} --enabled true \u542F\u7528\uFF0C\u518D\u68C0\u67E5`, engineCandidates: [], actions, url };
+      }
+      setState(id, "checking");
       const env = await probeEnv(instance);
       if (!env) {
-        setState(id, "error", "ssh \u4E0D\u53EF\u8FBE");
-        const how = instance.sshAuth === "password" ? "\u5BC6\u7801\u6863\uFF08askpass\uFF09" : "BatchMode";
-        return { id, target, reachable: false, sshError: `ssh ${target} \u8FDE\u4E0D\u4E0A\uFF08${how}\uFF09`, engineCandidates: [], actions, url };
+        setState(id, "error", "\u8FDE\u4E0D\u4E0A\u8FDC\u7A0B\u673A\u5668");
+        const how = instance.sshAuth === "password" ? "\u5BC6\u7801\u767B\u5F55" : "\u5BC6\u94A5\u767B\u5F55\uFF0C\u4E0D\u5F39\u63D0\u793A";
+        return { id, target, reachable: false, sshError: `\u767B\u5F55 ${target} \u5931\u8D25\uFF08${how}\uFF09`, engineCandidates: [], actions, url };
       }
       rt(id).inspected = env;
       const engineCmd = await ssh(instance, buildEngineProbeCommand(instance.enginePath ? [instance.enginePath] : DEFAULT_ENGINE_CANDIDATES), 45e3);
@@ -4957,12 +4968,16 @@ ${err.message}` }));
       if (term && term.ok === false) {
         actions.push(`\u6CE8\u610F\uFF1A\u7EC8\u7AEF\u6682\u4E0D\u53EF\u7528\uFF08${term.reason ?? "\u539F\u56E0\u672A\u77E5"}\uFF09\u2014\u2014\u5B9E\u4F8B\u5176\u4F59\u529F\u80FD\u4E0D\u53D7\u5F71\u54CD`);
       }
-      actions.push(pick.ok ? `\u542F\u52A8\u5B9E\u4F8B\uFF1Aserve --hostname ${instance.bind === "lan" ? "0.0.0.0" : "127.0.0.1"} --port ${instance.instancePort}\uFF08OpenCode ${pick.candidate.path} \u2192 ${pick.candidate.version}\uFF09` : `\u542F\u52A8\u5B9E\u4F8B\u524D\u5148\u88C5 OpenCode\uFF1Aopencode ${DEFAULT_ENGINE_PIN} \u2192 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
-      actions.push(`\u5EFA\u8F6C\u53D1\uFF1Assh -N -L 127.0.0.1:${instance.localPort}:127.0.0.1:${instance.instancePort} \u2192 \u6253\u5F00 ${url}`);
+      if (pick.ok) {
+        actions.push(`\u542F\u52A8\u5B9E\u4F8B\uFF1AOpenChamber \u76D1\u542C ${instance.bind === "lan" ? "0.0.0.0" : "127.0.0.1"}:${instance.instancePort}\uFF08OpenCode ${pick.candidate.path} \u2192 ${pick.candidate.version}\uFF09`);
+      } else if (instance.provision !== "reuse") {
+        actions.push(`\u542F\u52A8\u5B9E\u4F8B\u524D\u5148\u88C5 OpenCode\uFF1Aopencode ${DEFAULT_ENGINE_PIN} \u2192 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
+      }
+      actions.push(`\u5EFA\u8F6C\u53D1\uFF1A\u672C\u673A 127.0.0.1:${instance.localPort} \u2192 \u8FDC\u7A0B\u673A\u5668 127.0.0.1:${instance.instancePort}\uFF08\u6253\u5F00 ${url}\uFF09`);
       if (instance.bind === "lan") {
         const ips = env.ips?.length ? env.ips : [];
-        const lanHint = ips.length ? ips.map((ip) => `http://${ip}:${instance.instancePort}`).join(" / ") : `http://<\u5BF9\u7AEFIP>:${instance.instancePort}`;
-        actions.push(`\u6CE8\u610F\uFF1A\u5B9E\u4F8B\u7ED1\u5B9A 0.0.0.0\uFF0C\u5BF9\u5C40\u57DF\u7F51\u66B4\u9732\u5728 ${lanHint}\u2014\u2014UI \u5BC6\u7801\u662F\u552F\u4E00\u95E8\uFF08\u65E0 TLS\uFF09\uFF1B\u70B9\u54EA\u4E2A\u5730\u5740\u751F\u6210\u94FE\u63A5\uFF0C\u9632\u706B\u5899\u5C31\u653E\u884C\u54EA\u4E2A\uFF08\u7AEF\u53E3 ${instance.instancePort}/tcp\uFF09`);
+        const lanHint = ips.length ? ips.map((ip) => `http://${ip}:${instance.instancePort}`).join(" / ") : `http://<\u8FDC\u7A0B\u673A\u5668IP>:${instance.instancePort}`;
+        actions.push(`\u6CE8\u610F\uFF1A\u5B9E\u4F8B\u7ED1\u5B9A 0.0.0.0\uFF0C\u5BF9\u5C40\u57DF\u7F51\u66B4\u9732\u5728 ${lanHint}\u2014\u2014\u754C\u9762\u5BC6\u7801\u662F\u552F\u4E00\u95E8\uFF08\u65E0 TLS\uFF09\uFF1B\u70B9\u54EA\u4E2A\u5730\u5740\u751F\u6210\u94FE\u63A5\uFF0C\u9632\u706B\u5899\u5C31\u653E\u884C\u54EA\u4E2A\uFF08\u7AEF\u53E3 ${instance.instancePort}/tcp\uFF09`);
       }
       const egress = await egressFor(instance);
       actions.push(`\u8054\u7F51\u65B9\u5F0F\uFF1A${egress.relay ? "\u7ECF\u672C\u673A\u8F6C\u53D1" : "\u76F4\u8FDE"}\uFF08${egress.reason}\uFF09`);
@@ -4972,7 +4987,7 @@ ${err.message}` }));
       if (peerPort === "unknown") actions.push(`\u5B9E\u4F8B\u7AEF\u53E3 ${instance.instancePort}\uFF1A\u8FDC\u7A0B\u673A\u5668\u65E2\u6CA1\u6709\u6211\u4EEC\u7684\u8FD0\u884C\u65F6\u4E5F\u6CA1\u6709 ss/netstat\uFF0C\u5360\u7528\u60C5\u51B5\u65E0\u6CD5\u5224\u5B9A\uFF08\u542F\u52A8\u65F6\u624D\u4F1A\u77E5\u9053\uFF09`);
       const live = await probeThroughForward(instance).catch(() => ({ ok: false, error: "\u8F6C\u53D1\u672A\u8D77" }));
       noteLiveApp(id, live.ok ? live.version : void 0);
-      const auth = await authSyncFor(instance);
+      const auth = await authSyncFor(instance, { bust: true });
       if (rt(id).state !== "online") setState(id, "offline", "\u5DF2\u68C0\u67E5\uFF08\u672A\u542F\u52A8\uFF09");
       const latest = await latestPublishedPack();
       return {
@@ -5007,6 +5022,7 @@ ${err.message}` }));
     async upgrade(id, upgradeOpts = {}) {
       const instance = need(id);
       const from = instance.appVersion;
+      if (instance.enabled === false) return { ok: false, changed: false, from, to: upgradeOpts.to?.trim() ?? "", detail: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${id} --enabled true \u542F\u7528\uFF0C\u518D\u5347\u7EA7` };
       const explicit = upgradeOpts.to?.trim();
       const latest = explicit ? void 0 : await latestPublishedPack();
       const decision = decideUpgrade({
@@ -5033,10 +5049,10 @@ ${err.message}` }));
       }
       const wasOnline = rt(id).state === "online" || await remoteHealth(instance).catch(() => "000") === "200";
       if (run.kind === "engine-only" || run.kind === "app+engine") {
-        pushLog(id, `\u5F15\u64CE\u8DDF\u968F\u6E20\u9053\uFF1A${instance.engineVersion ?? "\uFF08\u672A\u5B9A\uFF09"} \u2192 ${run.engineTo}${engineLatest.ok ? "" : "\uFF08\u6E20\u9053\u63A2\u6D4B\u5931\u8D25\uFF0C\u6CBF\u7528\u751F\u6548 pin\uFF09"}`);
+        pushLog(id, `\u5F15\u64CE\u8DDF\u968F\u6E20\u9053\uFF1A${instance.engineVersion ?? "\uFF08\u672A\u5B9A\uFF09"} \u2192 ${run.engineTo}${engineLatest.ok ? "" : "\uFF08\u6E20\u9053\u63A2\u6D4B\u5931\u8D25\uFF0C\u6CBF\u7528\u751F\u6548\u7684\u9501\u5B9A\u7248\u672C\uFF09"}`);
       }
       if (run.kind === "app" || run.kind === "app+engine") {
-        pushLog(id, `\u5347\u7EA7\uFF1A${from} \u2192 ${to}\uFF08\u65E7\u7248\u69FD\u4F4D openchamber/${from} \u539F\u6837\u4FDD\u7559\uFF0C\u5065\u5EB7\u68C0\u67E5\u4E0D\u8FC7\u53EF rollback\uFF09`);
+        pushLog(id, `\u5347\u7EA7\uFF1A${from} \u2192 ${to}\uFF08\u65E7\u7248\u672C\u539F\u6837\u4FDD\u7559\uFF0C\u5065\u5EB7\u68C0\u67E5\u4E0D\u8FC7\u53EF\u56DE\u6EDA\uFF09`);
         opts.store.update(id, { appVersion: to });
       } else {
         pushLog(id, `OpenChamber \u5DF2\u662F ${to}\u2014\u2014\u53EA\u8865\u5F15\u64CE\uFF0C\u4E0D\u91CD\u88C5\u5E94\u7528`);
@@ -5049,7 +5065,7 @@ ${err.message}` }));
         await manager.down(id).catch(() => {
         });
         const restarted = await manager.up(id, { healthTimeoutMs: upgradeOpts.healthTimeoutMs });
-        const hint = restarted.ok ? "" : `\u2014\u2014\u5065\u5EB7\u68C0\u67E5\u672A\u8FC7\uFF0C\u65E7\u7248\u8FD8\u5728\uFF1Aocrc remote rollback ${id} \u53EF\u56DE\u5230 ${from}`;
+        const hint = restarted.ok ? "" : `\u2014\u2014\u5065\u5EB7\u68C0\u67E5\u672A\u8FC7\uFF0C\u65E7\u7248\u8FD8\u5728\uFF1A\u8FD0\u884C ocrc remote rollback ${id} \u53EF\u56DE\u6EDA\u5230 ${from}`;
         return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}\uFF1B\u91CD\u542F\u88C5\u8F7D\uFF1A${restarted.detail}${hint}` };
       }
       return { ...result, changed: true, from, to };
@@ -5065,27 +5081,30 @@ ${err.message}` }));
     async rollback(id, rbOpts = {}) {
       const instance = need(id);
       const from = instance.appVersion;
+      if (instance.enabled === false) {
+        return { ok: false, changed: false, from, detail: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${id} --enabled true \u542F\u7528\uFF0C\u518D\u56DE\u6EDA` };
+      }
       const ls = await ssh(instance, buildListAppSlotsCommand(), 2e4);
       const slots = parseAppSlots(ls.stdout);
       const target = pickRollbackTarget(slots, from);
       if (!target) {
-        const detail = `\u6CA1\u6709\u53EF\u56DE\u6EDA\u7684\u65E7\u7248\uFF1A\u5BF9\u7AEF openchamber/ \u69FD\u4F4D = ${slots.length ? slots.join("\u3001") : "\uFF08\u7A7A\uFF09"}\uFF0C\u5F53\u524D pin ${from}\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F`;
+        const detail = `\u6CA1\u6709\u53EF\u56DE\u6EDA\u7684\u65E7\u7248\uFF1A\u8FDC\u7A0B\u673A\u5668\u4FDD\u7559\u7684\u65E7\u7248\u672C\u76EE\u5F55\uFF08openchamber/\uFF09= ${slots.length ? slots.join("\u3001") : "\uFF08\u7A7A\uFF09"}\uFF0C\u5F53\u524D\u9501\u5B9A\u7248\u672C ${from}\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F`;
         pushLog(id, detail);
         return { ok: false, changed: false, from, detail };
       }
       const probe = await ssh(instance, buildAppProbeCommand(target), 6e4);
       const probed = (probe.stdout ?? "").trim().split("\n")[0] ?? "";
       if (probed !== target) {
-        const detail = `\u4FDD\u7559\u69FD\u4F4D openchamber/${target} \u4E0D\u5B8C\u6574\uFF08\u63A2\u6D4B ${probed || "MISSING"}\uFF09\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F\uFF1B\u8981\u91CD\u88C5\u8DD1 ocrc remote apply <id>`;
+        const detail = `\u4FDD\u7559\u7684\u65E7\u7248\u672C\u76EE\u5F55 openchamber/${target} \u4E0D\u5B8C\u6574\uFF08\u63A2\u6D4B ${probed || "MISSING"}\uFF09\u2014\u2014\u4E0D\u52A8\u4EFB\u4F55\u4E1C\u897F\uFF1B\u8981\u91CD\u88C5\u8DD1 ocrc remote apply <id>`;
         pushLog(id, detail);
         return { ok: false, changed: false, from, detail };
       }
       const wasOnline = rt(id).state === "online" || await remoteHealth(instance).catch(() => "000") === "200";
       opts.store.update(id, { appVersion: target });
-      pushLog(id, `\u56DE\u6EDA\uFF1A${from} \u2192 ${target}\uFF08\u69FD\u4F4D openchamber/${target}\uFF1B${from} \u7684\u76EE\u5F55\u539F\u6837\u4FDD\u7559\uFF09`);
+      pushLog(id, `\u56DE\u6EDA\uFF1A${from} \u2192 ${target}\uFF08\u65E7\u7248\u672C\u76EE\u5F55 openchamber/${target}\uFF1B${from} \u7684\u76EE\u5F55\u539F\u6837\u4FDD\u7559\uFF09`);
       if (!wasOnline) {
         setState(id, "offline", `\u5DF2\u56DE\u6EDA\u5230 ${target}\uFF08\u5B9E\u4F8B\u672A\u5728\u8DD1\uFF0C\u672A\u91CD\u542F\uFF09`);
-        return { ok: true, changed: true, from, to: target, detail: `pin \u5DF2\u56DE\u5230 ${target}\uFF08\u5B9E\u4F8B\u672A\u5728\u8DD1\uFF0C\u6CA1\u6709\u91CD\u542F\uFF1B\u4E0B\u6B21 up \u88C5\u8F7D ${target}\uFF09` };
+        return { ok: true, changed: true, from, to: target, detail: `\u9501\u5B9A\u7248\u672C\u5DF2\u56DE\u5230 ${target}\uFF08\u5B9E\u4F8B\u672A\u5728\u8DD1\uFF0C\u6CA1\u6709\u91CD\u542F\uFF1B\u4E0B\u6B21 up \u88C5\u8F7D ${target}\uFF09` };
       }
       pushLog(id, "\u5B9E\u4F8B\u539F\u5148\u5728\u7EBF\u2014\u2014\u91CD\u542F\u88C5\u8F7D\u56DE\u6EDA\u7248\u672C");
       await manager.down(id).catch(() => {
@@ -5112,7 +5131,7 @@ ${err.message}` }));
       const victims = pruneVictims(slots, instance.appVersion);
       const kept = slots.filter((s) => !victims.includes(s));
       if (!victims.length) {
-        const detail2 = `\u6CA1\u6709\u8981\u6E05\u7684\u65E7\u7248\u69FD\u4F4D\uFF08openchamber/ \u53EA\u6709\uFF1A${kept.join("\u3001") || "\u7A7A"}\uFF09`;
+        const detail2 = `\u6CA1\u6709\u8981\u6E05\u7684\u65E7\u7248\u672C\u76EE\u5F55\uFF08openchamber/ \u53EA\u6709\uFF1A${kept.join("\u3001") || "\u7A7A"}\uFF09`;
         pushLog(id, detail2);
         return { ok: true, removed: [], kept, detail: detail2 };
       }
@@ -5123,7 +5142,7 @@ ${err.message}` }));
       }
       const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 6e4);
       if (r.code !== 0) {
-        const detail2 = `\u6E05\u69FD\u4F4D\u5931\u8D25\uFF1A${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}`;
+        const detail2 = `\u6E05\u65E7\u7248\u672C\u76EE\u5F55\u5931\u8D25\uFF1A${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}`;
         pushLog(id, detail2);
         return { ok: false, removed: [], kept, detail: detail2 };
       }
@@ -5134,12 +5153,13 @@ ${err.message}` }));
     },
     async apply(id, applyOpts = {}) {
       const instance = need(id);
+      if (instance.enabled === false) return { ok: false, detail: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${id} --enabled true \u542F\u7528\uFF0C\u518D\u5B89\u88C5` };
       if (instance.provision === "reuse" && !applyOpts.force) {
         setState(id, "provisioning", "\u590D\u7528\u5DF2\u5B89\u88C5\uFF1A\u53EA\u68C0\u67E5\uFF0C\u4E0D\u5199\u8FDC\u7A0B\u673A\u5668");
         const runtime = (await ssh(instance, buildRuntimeProbeCommand(), 25e3)).stdout.trim().split("\n").pop() ?? "MISSING";
         const appRaw = (await ssh(instance, buildAppProbeCommand(instance.appVersion), 45e3)).stdout.trim().split("\n").pop() ?? "";
         const pick = await resolveEngine(instance);
-        const detail = `\u590D\u7528\u5DF2\u5B89\u88C5\uFF1A\u8FD0\u884C\u65F6 ${runtime === "MISSING" ? "\u7F3A\u5931" : runtime}\uFF1BOpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `\u4E0D\u7B26\uFF08${appRaw || "\u7F3A\u5931"}\uFF09`}\uFF1BOpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : "\u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981"}`;
+        const detail = `\u590D\u7528\u5DF2\u5B89\u88C5\uFF1A\u8FD0\u884C\u65F6 ${runtime === "MISSING" ? "\u7F3A\u5931" : runtime}\uFF1BOpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `\u4E0D\u7B26\uFF08${appRaw || "\u7F3A\u5931"}\uFF09`}\uFF1BOpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : "\u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF09"}`;
         pushLog(id, detail);
         if (runtime === "MISSING" || appRaw !== instance.appVersion || !pick.ok) {
           setState(id, "error", "\u590D\u7528\u5DF2\u5B89\u88C5\u68C0\u67E5\u672A\u901A\u8FC7");
@@ -5165,11 +5185,11 @@ ${err.message}` }));
       const ourEngine = `${instancePaths("x").engineDir}/opencode`;
       const foreignPin = instance.enginePath && instance.enginePath !== ourEngine ? instance.enginePath : void 0;
       if (foreignPin) {
-        setState(id, "provisioning", "\u65AD\u8A00 pin \u7684 OpenCode");
+        setState(id, "provisioning", "\u6821\u9A8C\u9501\u5B9A\u7248\u672C\u7684 OpenCode");
         const pick = await resolveEngine(instance);
         if (!pick.ok) {
-          setState(id, "error", "OpenCode \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981");
-          return { ok: false, detail: `${pick.error}\uFF08R12\uFF1A\u4E0D\u8BB8\u56DE\u843D v1\uFF09` };
+          setState(id, "error", "OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF09");
+          return { ok: false, detail: `${pick.error}\uFF08\u9700\u8981 OpenCode v2\uFF0C\u4E0D\u4F1A\u56DE\u843D\u5230 v1\uFF09` };
         }
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version };
       } else {
@@ -5208,17 +5228,18 @@ ${err.message}` }));
     },
     async up(id, upOpts = {}) {
       const instance = need(id);
+      if (instance.enabled === false) return { ok: false, detail: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${id} --enabled true \u542F\u7528\uFF0C\u518D\u542F\u52A8` };
       setState(id, "starting");
       if (externalTunnel) startExternalMonitor(id);
       const pick = await resolveEngine(instance);
       if (!pick.ok) {
-        setState(id, "error", "OpenCode \u4E0D\u6EE1\u8DB3 v2 \u95E8\u7981");
-        return { ok: false, detail: `${pick.error}\uFF08R12\uFF1A\u4E0D\u8BB8\u56DE\u843D v1\uFF09` };
+        setState(id, "error", "OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF08\u9700\u8981 v2\uFF09");
+        return { ok: false, detail: `${pick.error}\uFF08\u9700\u8981 OpenCode v2\uFF0C\u4E0D\u4F1A\u56DE\u843D\u5230 v1\uFF09` };
       }
       const runtime = await ssh(instance, buildRuntimeProbeCommand(), 25e3);
       if ((runtime.stdout.trim().split("\n").pop() ?? "MISSING") === "MISSING") {
         setState(id, "error", "\u8FD0\u884C\u65F6\u7F3A\u5931");
-        return { ok: false, detail: "\u76EE\u6807\u673A\u4E0A\u8FD8\u6CA1\u6709\u8FD0\u884C\u65F6/\u5E94\u7528\u2014\u2014\u5148\u8DD1 ocrc remote apply <id>" };
+        return { ok: false, detail: "\u8FDC\u7A0B\u673A\u5668\u4E0A\u8FD8\u6CA1\u6709\u8FD0\u884C\u65F6/\u5E94\u7528\u2014\u2014\u5148\u8DD1 ocrc remote apply <id>" };
       }
       if (await remoteHealth(instance) !== "200") {
         const relay = await ensureProxy(instance);
@@ -5269,7 +5290,7 @@ ${err.message}` }));
           }
           if (!probe2.ok) return { ok: false, detail: `\u5B9E\u4F8B\u5DF2\u8D77\u4F46\u8F6C\u53D1\u63A2\u6D3B\u5931\u8D25\uFF1A${probe2.error}` };
           const compat2 = await withCompatRetry(() => probeEngineCompat(temp));
-          if (!compat2.ok) return { ok: false, detail: `\u5B9E\u4F8B\u5728\u8DD1\uFF0C\u4F46OpenCode\u95E8\u7981\u672A\u8FC7\uFF1A${compat2.error}` };
+          if (!compat2.ok) return { ok: false, detail: `\u5B9E\u4F8B\u5728\u8DD1\uFF0C\u4F46 OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF1A${compat2.error}` };
           return { ok: true, version: probe2.version, compat: compat2 };
         }).catch((err) => ({ ok: false, detail: err.message }));
         if (!verified.ok) {
@@ -5280,8 +5301,8 @@ ${err.message}` }));
         r2.forwardAttempts = 0;
         r2.engine = { path: verified.compat.binary, version: verified.compat.version };
         noteLiveApp(id, verified.version);
-        setState(id, "online", `openchamber ${verified.version}\uFF08OpenCode ${verified.compat.version} @ ${verified.compat.binary}\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF09`);
-        return { ok: true, detail: `\u8FDC\u7AEF\u5B9E\u4F8B\u5728\u7EBF\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF08${instanceUrl(instance.localPort)}\uFF1Bopenchamber ${verified.version}\uFF0COpenCode ${verified.compat.version} @ ${verified.compat.binary}\uFF09` };
+        setState(id, "online", `OpenChamber ${verified.version}\uFF08OpenCode ${verified.compat.version} @ ${verified.compat.binary}\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF09`);
+        return { ok: true, detail: `\u8FDC\u7AEF\u5B9E\u4F8B\u5728\u7EBF\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF08${instanceUrl(instance.localPort)}\uFF1BOpenChamber ${verified.version}\uFF0COpenCode ${verified.compat.version} @ ${verified.compat.binary}\uFF09` };
       }
       if (await isListening(instance.localPort)) {
         const relayLive = proxyConfig(instance).enabled ? (await ssh(instance, buildRemotePortProbeCommand(instance.appVersion, proxyConfig(instance).remotePort), 2e4)).stdout.trim().endsWith("open") : true;
@@ -5306,15 +5327,15 @@ ${err.message}` }));
       }
       const compat = await withCompatRetry(() => probeEngineCompat(instance));
       if (!compat.ok) {
-        setState(id, "error", `OpenCode\u95E8\u7981\u672A\u8FC7\uFF1A${compat.error}`);
-        return { ok: false, detail: `\u5B9E\u4F8B\u5728\u8DD1\uFF0C\u4F46OpenCode\u95E8\u7981\u672A\u8FC7\uFF1A${compat.error}` };
+        setState(id, "error", `OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF1A${compat.error}`);
+        return { ok: false, detail: `\u5B9E\u4F8B\u5728\u8DD1\uFF0C\u4F46 OpenCode \u7248\u672C\u4E0D\u7B26\u5408\u8981\u6C42\uFF1A${compat.error}` };
       }
       const r = rt(id);
       r.forwardAttempts = 0;
       r.engine = { path: compat.binary, version: compat.version };
       noteLiveApp(id, probe.version);
-      setState(id, "online", `openchamber ${probe.version}\uFF08OpenCode ${compat.version} @ ${compat.binary}\uFF09`);
-      return { ok: true, detail: `online\uFF1A${instanceUrl(instance.localPort)}\uFF08openchamber ${probe.version}\uFF0COpenCode ${compat.version} @ ${compat.binary}\uFF09` };
+      setState(id, "online", `OpenChamber ${probe.version}\uFF08OpenCode ${compat.version} @ ${compat.binary}\uFF09`);
+      return { ok: true, detail: `\u5728\u7EBF ${instanceUrl(instance.localPort)}\uFF08OpenChamber ${probe.version}\uFF0COpenCode ${compat.version} @ ${compat.binary}\uFF09` };
     },
     async down(id) {
       const instance = need(id);
@@ -5334,6 +5355,11 @@ ${err.message}` }));
     async probe(id) {
       const instance = opts.store.get(id);
       if (!instance) return { online: false, detail: "no such instance" };
+      if (instance.enabled === false) {
+        const r = rt(id);
+        if (r.state !== "disabled") setState(id, "disabled");
+        return { online: false, detail: `\u5DF2\u505C\u7528\u2014\u2014\u4E0D\u81EA\u52A8\u63A2\u6D4B/\u6062\u590D\uFF08ocrc remote set ${id} --enabled true \u91CD\u65B0\u542F\u7528\uFF09` };
+      }
       if (externalTunnel) {
         const health2 = await remoteHealth(instance);
         if (health2 !== "200") {
@@ -5349,14 +5375,14 @@ ${err.message}` }));
         const version = probe2.ok ? probe2.version : void 0;
         noteLiveApp(id, version);
         const ui = await isListening(instance.localPort) ? `\uFF1B\u672C\u5730\u8F6C\u53D1 :${instance.localPort} \u4E5F\u5728\u542C` : "\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709";
-        if (r.state !== "online") setState(id, "online", version ? `openchamber ${version}\uFF08\u8FDC\u7AEF\u5B9E\u6D4B\uFF09` : `\u8FDC\u7A0B\u673A\u5668\u5C31\u7EEA${ui}`);
+        if (r.state !== "online") setState(id, "online", version ? `OpenChamber ${version}\uFF08\u8FDC\u7AEF\u5B9E\u6D4B\uFF09` : `\u8FDC\u7A0B\u673A\u5668\u5C31\u7EEA${ui}`);
         return { online: true, version, detail: `\u8FDC\u7A0B\u5B9E\u4F8B\u5728\u7EBF${ui}` };
       }
       const probe = await probeThroughForward(instance);
       if (probe.ok) {
         const r = rt(id);
         noteLiveApp(id, probe.version);
-        if (r.state !== "online") setState(id, "online", `openchamber ${probe.version}\uFF08\u5B9E\u6D4B\uFF09`);
+        if (r.state !== "online") setState(id, "online", `OpenChamber ${probe.version}\uFF08\u5B9E\u6D4B\uFF09`);
         return { online: true, version: probe.version };
       }
       const health = await remoteHealth(instance);
@@ -5396,12 +5422,19 @@ ${err.message}` }));
       const instance = opts.store.get(id);
       const r = runtimes.get(id);
       if (!instance) return void 0;
+      if (r && instance.enabled !== false && r.state === "disabled") {
+        r.state = "unknown";
+        r.detail = void 0;
+        r.since = Date.now();
+      }
       const cfg = proxyConfig(instance);
       const proxy = proxies.get(cfg.localPort);
       return {
         id,
-        state: r?.state ?? (instance.enabled ? "unknown" : "disabled"),
-        detail: r?.detail,
+        // 终审R5#16：enabled=false 是配置事实（CLI `set --enabled false` 的落点）——
+        // 先于运行时状态判断，否则曾探测过的实例停用后仍显示在线/已停止、disabled 态不可达。
+        state: instance.enabled === false ? "disabled" : r?.state ?? "unknown",
+        detail: instance.enabled === false ? `\u5DF2\u505C\u7528\u2014\u2014\u4E0D\u81EA\u52A8\u63A2\u6D4B/\u6062\u590D\uFF08ocrc remote set ${instance.id} --enabled true \u91CD\u65B0\u542F\u7528\uFF09` : r?.detail,
         since: r?.since,
         url: instanceUrl(instance.localPort),
         tunnelOwner: externalTunnel ? "external" : "self",
@@ -5559,7 +5592,7 @@ ${err.message}` }));
         const written2 = result.stdout.split("\n").filter((l) => l.startsWith("new:") || l.startsWith("backup:")).length;
         const backedUp = result.stdout.split("\n").filter((l) => l.startsWith("backup:")).length;
         const deleted = result.stdout.split("\n").filter((l) => l.startsWith("deleted:")).length;
-        const detail = withNotes(`\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u4EF6\u7559 .ocrc-bak\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u4E5F\u7559 .ocrc-bak\uFF09` : ""}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : ""));
+        const detail = withNotes(`\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u6587\u4EF6\u5DF2\u5148\u5907\u4EFD\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u5220\u524D\u4E5F\u5DF2\u5907\u4EFD\uFF09` : ""}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : ""));
         pushLog(id, detail);
         for (const note of notes) pushLog(id, note);
         if (plan.secretsReplaced.length > 0) pushLog(id, `\u5BC6\u94A5\u6539\u5199\u4E3A {env:\u2026}\uFF1A${plan.secretsReplaced.map((s) => s.env).join(", ")}\uFF08\u503C\u4E0D\u843D\u8FDC\u7A0B\u673A\u5668\u6587\u4EF6\uFF09`);
@@ -5636,7 +5669,7 @@ ${err.message}` }));
       try {
         extracted = extractConfigTar(tarBuf, paths);
       } catch (err) {
-        const detail2 = `\u89E3\u6790\u5BF9\u7AEF tar \u5931\u8D25\uFF1A${err.message}`;
+        const detail2 = `\u89E3\u6790\u8FDC\u7A0B\u673A\u5668 tar \u5931\u8D25\uFF1A${err.message}`;
         pushLog(id, detail2);
         return { ok: false, detail: detail2 };
       }
@@ -5647,7 +5680,7 @@ ${err.message}` }));
         extracted.files = kept;
       }
       if (extracted.files.length === 0) {
-        const detail2 = "\u5BF9\u7AEF tar \u91CC\u6CA1\u6709\u53EF\u843D\u5730\u7684\u6587\u4EF6\uFF08\u5168\u90E8\u88AB\u8303\u56F4/\u5B89\u5168\u6027\u8FC7\u6EE4\u62D2\u7EDD\uFF09";
+        const detail2 = "\u8FDC\u7A0B\u673A\u5668\u6587\u4EF6\u5305\u91CC\u6CA1\u6709\u53EF\u843D\u5730\u7684\u6587\u4EF6\uFF08\u5168\u90E8\u88AB\u8303\u56F4/\u5B89\u5168\u6027\u8FC7\u6EE4\u62D2\u7EDD\uFF09";
         pushLog(id, detail2);
         return { ok: false, detail: detail2, skipped: extracted.skipped };
       }
@@ -5686,7 +5719,7 @@ ${err.message}` }));
         pushLog(id, detail2);
         return { ok: false, detail: detail2 };
       }
-      pushLog(id, "sync-auth: \u51ED\u636E\u5DF2\u5199\u5230\u8FDC\u7A0B\u673A\u5668\uFF080600\uFF0C\u65E7\u4EF6\u7559 .ocrc-bak\uFF09");
+      pushLog(id, "sync-auth: \u51ED\u636E\u5DF2\u5199\u5230\u8FDC\u7A0B\u673A\u5668\uFF080600\uFF0C\u65E7\u6587\u4EF6\u5DF2\u5148\u5907\u4EFD\uFF09");
       let engineNote;
       try {
         const entries = enginePushEntries(content.toString("utf8"));
@@ -5707,7 +5740,7 @@ ${err.message}` }));
           const why = {
             "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF0C\u542F\u52A8\u540E\u518D\u540C\u6B65\u4E00\u6B21",
             "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5176 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0",
-            "runtime-missing": "\u5BF9\u7AEF\u7F3A runtime node\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0",
+            "runtime-missing": "\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\u2014\u2014OpenCode \u51ED\u636E\u672A\u66F4\u65B0",
             "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5F02\u5E38\u2014\u2014\u672A\u66F4\u65B0"
           };
           engineNote = why[parsed.engine] ?? "\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF08\u539F\u56E0\u672A\u77E5\uFF09";
@@ -5868,6 +5901,10 @@ function createRemoteInstanceOps({
   const statusFor = (id) => manager.status(id);
   return {
     async handle(op) {
+      try {
+        store.reload();
+      } catch {
+      }
       switch (op.op) {
         case "list":
           return { status: 200, body: { instances: store.list().map(withStatus(manager)) } };
@@ -5899,27 +5936,36 @@ function createRemoteInstanceOps({
           return { status: 200, body: { ok: true } };
         }
         case "plan": {
-          if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          const inst = store.get(op.id);
+          if (!inst) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          if (inst.enabled === false) return { status: 409, body: { error: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${op.id} --enabled true \u542F\u7528\uFF0C\u518D\u68C0\u67E5` } };
           return start(() => manager.plan(op.id), op.id);
         }
         case "apply": {
-          if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          const inst = store.get(op.id);
+          if (!inst) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          if (inst.enabled === false) return { status: 409, body: { error: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${op.id} --enabled true \u542F\u7528\uFF0C\u518D\u5B89\u88C5` } };
           if (op.payload?.confirm !== true) {
             return { status: 409, body: { error: "\u5199\u8FDC\u7A0B\u673A\u5668\u9700\u8981\u4E00\u6B21\u663E\u5F0F\u786E\u8BA4\uFF08confirm:true\uFF09", dryRun: true } };
           }
           return start(() => manager.apply(op.id, { force: op.payload?.force === true }));
         }
         case "upgrade": {
-          if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          const inst = store.get(op.id);
+          if (!inst) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          if (inst.enabled === false) return { status: 409, body: { error: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${op.id} --enabled true \u542F\u7528\uFF0C\u518D\u5347\u7EA7` } };
           const to = typeof op.payload?.to === "string" ? op.payload.to.trim() : "";
           if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
             return { status: 400, body: { error: `to \u4E0D\u5408\u6CD5\uFF1A${to}\uFF08\u8981 x.y.z\uFF09` } };
           }
           return start(() => manager.upgrade(op.id, to ? { to } : {}), op.id);
         }
-        case "up":
-          if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+        case "up": {
+          const inst = store.get(op.id);
+          if (!inst) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
+          if (inst.enabled === false) return { status: 409, body: { error: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${op.id} --enabled true \u542F\u7528\uFF0C\u518D\u542F\u52A8` } };
           return start(() => manager.up(op.id), op.id);
+        }
         case "down":
           if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
           return start(() => manager.down(op.id), op.id);
@@ -5931,6 +5977,9 @@ function createRemoteInstanceOps({
           const status = statusFor(op.id);
           if (!status) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
           const live = await manager.probe(op.id);
+          if (status.state === "disabled") {
+            return { status: 200, body: { status: { ...status, detail: live.detail ?? status.detail } } };
+          }
           if (live.online) {
             return {
               status: 200,
@@ -5938,7 +5987,7 @@ function createRemoteInstanceOps({
                 status: {
                   ...status,
                   state: "online",
-                  detail: live.version ? `openchamber ${live.version}\uFF08\u5B9E\u6D4B\uFF09` : live.detail ?? status.detail
+                  detail: live.version ? `OpenChamber ${live.version}\uFF08\u5B9E\u6D4B\uFF09` : live.detail ?? status.detail
                 }
               }
             };

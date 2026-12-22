@@ -23,6 +23,8 @@ import {
   parseTerminalProbe,
   quoteRemotePath,
   pickV2Engine,
+  provisionActions,
+  engineErrorLine,
   renderExports,
   withCompatRetry,
 } from '../../src/core/remote-instance.js'
@@ -118,10 +120,29 @@ describe('引擎 v2 门禁（R12）', () => {
     }
   })
 
-  it('一个都没有时指向「部署引擎」而不是报个空错', () => {
+  it('一个都没有时列出候选路径，不承诺推送安装（复用档也不误报）', () => {
     const pick = pickV2Engine([])
     expect(pick.ok).toBe(false)
-    if (!pick.ok) expect(pick.error).toContain('检查并安装')
+    if (!pick.ok) {
+      expect(pick.error).toContain('远程机器上没有找到符合要求的 OpenCode v2')
+      expect(pick.error).toContain('候选')
+      expect(pick.error).not.toContain('安装时面板')
+      expect(pick.error).not.toContain('检查并安装')
+    }
+  })
+
+  it('第二分支错误自带前缀，provisionActions/engineErrorLine 不重复套（终审R7#5）', () => {
+    const pick = pickV2Engine([{ path: '/home/user/.local/bin/opencode', version: '1.18.32', raw: '1.18.32' }])
+    expect(pick.ok).toBe(false)
+    if (!pick.ok) {
+      expect(engineErrorLine(pick.error)).toBe(pick.error)
+      const lines = provisionActions({
+        provision: 'reuse', runtime: 'v24.22.0', app: '2.3.3', targetAppVersion: '2.3.3',
+        engineOk: false, engineError: pick.error,
+      })
+      expect(lines.some((l) => l === `FAIL ${pick.error}`)).toBe(true)
+      expect(lines.join('\n')).not.toContain('需要 v2）：远程机器上的 OpenCode 版本都不符合要求')
+    }
   })
 })
 
@@ -172,10 +193,10 @@ describe('启动/停止脚本与 R9 代理注入', () => {
     expect(line).not.toContain('export PATH=')
   })
 
-  it('bind=lan 听 0.0.0.0；没有 UI 密码直接拒绝（暴露面必须带门）', () => {
+  it('bind=lan 听 0.0.0.0；没有界面密码直接拒绝（暴露面必须带门）', () => {
     expect(buildInstanceServeCommand({ ...base, bind: 'lan' })).toContain('serve --hostname 0.0.0.0 --port 2610')
     const { uiPassword, ...noPassword } = base
-    expect(() => buildInstanceServeCommand({ ...noPassword, bind: 'lan' })).toThrow(/UI 密码/)
+    expect(() => buildInstanceServeCommand({ ...noPassword, bind: 'lan' })).toThrow(/界面密码/)
     // loopback 显式给出与缺省同形
     expect(buildInstanceServeCommand({ ...base, bind: 'loopback' })).toContain('serve --hostname 127.0.0.1')
   })

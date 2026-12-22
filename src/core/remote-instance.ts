@@ -116,22 +116,29 @@ export interface ProvisionFacts {
  * `FAIL` prefixes: that mode writes **nothing**, so the only useful thing it can
  * say is which precondition is missing.
  */
+/** 终审R7#5：pickV2Engine 错误已自带「OpenCode 版本…不符合要求（需要 v2…）」前缀时
+ *  不再重复套一遍（复用档 FAIL 与 bridge :1069 / up 报错同用）。 */
+export function engineErrorLine(reason?: string): string {
+  const why = reason?.trim() || '原因未知'
+  return /OpenCode 版本(?:都)?不符合要求（需要 v2/.test(why) ? why : `OpenCode 版本不符合要求（需要 v2）：${why}`
+}
+
 export function provisionActions(f: ProvisionFacts): string[] {
   const appOk = !!f.app && f.app === f.targetAppVersion
   if (f.provision === 'reuse') {
     const out = ['复用已安装：不推送任何字节（运行时 / OpenChamber / OpenCode 都保持远程机器现状）']
     if (!f.runtime) out.push('FAIL 运行时缺失——复用已安装下无法继续，把安装方式改回「推送安装」')
     if (!appOk) out.push(`FAIL OpenChamber 缺失或版本不符（远程机器 ${f.app ?? '缺失'} ≠ ${f.targetAppVersion}）——改回「推送安装」`)
-    if (!f.engineOk) out.push(`FAIL OpenCode 不满足 v2 门禁：${f.engineError ?? '原因未知'}`)
+    if (!f.engineOk) out.push(`FAIL ${engineErrorLine(f.engineError)}`)
     if (f.runtime && appOk && f.engineOk) out.push('检查通过，可以直接启动')
     return out
   }
   const out: string[] = []
   if (!f.runtime) out.push(`推送运行时 node v${f.runtime ?? NODE_RUNTIME.version}（控制端已备件，离线）`)
-  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；旧版槽位原样保留，可 rollback）`)
+  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；旧版本原样保留，可回滚）`)
   if (f.runtime && appOk) out.push('运行时与 OpenChamber 都在位，推送会跳过')
   if (!f.engineOk) {
-    out.push(`安装我们 pin 的 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
+    out.push(`安装锁定版本的 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
   }
   return out
 }
@@ -527,12 +534,12 @@ export function pickV2Engine(candidates: EngineCandidate[]): EnginePick {
     if (isSupportedEngineVersion(candidate.version)) return { ok: true, candidate }
   }
   if (candidates.length === 0) {
-    return { ok: false, error: `远程机器上没有找到满足 v2 门禁的 OpenCode（候选：${DEFAULT_ENGINE_CANDIDATES.join(', ')}）——先装一份 v2（面板的「检查并安装」会推我们 pin 的那份）`, seen: [] }
+    return { ok: false, error: `远程机器上没有找到符合要求的 OpenCode v2（候选：${DEFAULT_ENGINE_CANDIDATES.join(', ')}）`, seen: [] }
   }
   const seen = candidates.map((c) => `${c.path} → ${c.raw || '（版本未知）'}`).join('；')
   return {
     ok: false,
-    error: `目标机上的 opencode 都不满足 v2 门禁（需 major=2 且 ≥ ${MIN_ENGINE_VERSION}）：${seen}`,
+    error: `远程机器上的 OpenCode 版本都不符合要求（需要 v2，且 ≥ ${MIN_ENGINE_VERSION}）：${seen}`,
     seen: candidates,
   }
 }
@@ -584,7 +591,7 @@ export function buildInstanceServeCommand(o: InstanceServeOptions): string {
   const p = instancePaths(o.appVersion)
   const host = o.bind === 'lan' ? '0.0.0.0' : '127.0.0.1'
   if (o.bind === 'lan' && !(o.uiPassword && o.uiPassword.trim())) {
-    throw new Error('bind=lan 会把实例暴露到对端局域网，必须先设置 UI 密码（无 TLS，密码是唯一门）')
+    throw new Error('bind=lan 会把实例暴露到远程机器局域网，必须先设置界面密码（无 TLS，密码是唯一门）')
   }
   // Imported lazily to keep this module free of a hard dependency cycle.
   const exports = renderExports({
@@ -998,7 +1005,7 @@ export function buildDesktopHandoff(
     `地址 : ${url}`,
     instance.uiPassword ? `密码 : ${instance.uiPassword}` : '密码 : （档案里没有，先 ocrc remote add）',
     `端口 : ${instance.localPort}（对应实例端口 ${instance.instancePort}）`,
-    running ? '状态 : 在线，可以直接打开' : `状态 : ${status?.state ?? 'unknown'}——先 ocrc remote up ${instance.id}`,
+    running ? '状态 : 在线，可以直接打开' : status?.state === 'disabled' ? `状态 : 已停用——先运行 ocrc remote set ${instance.id} --enabled true 启用` : `状态 : ${status?.state ?? 'unknown'}——先 ocrc remote up ${instance.id}`,
   ]
   return {
     id: instance.id,
@@ -1102,7 +1109,7 @@ export function judgeEngineCompat(payload: EngineCompatPayload | undefined): Com
     return { ok: false, error: `实例的 OpenCode 兼容性 state=${state || '（空）'}（需要 compatible）`, state: state || undefined, terminal }
   }
   if (!isSupportedEngineVersion(version)) {
-    return { ok: false, error: `实例用的 OpenCode ${version || '（版本未知）'} 不满足 v2 门禁（需 major=2 且 ≥ ${MIN_ENGINE_VERSION}）${binary ? `；二进制 ${binary}` : ''}`, terminal: true }
+    return { ok: false, error: `实例用的 OpenCode ${version || '（版本未知）'} 版本不符合要求（需要 v2，且 ≥ ${MIN_ENGINE_VERSION}）${binary ? `；二进制 ${binary}` : ''}`, terminal: true }
   }
   if (!binary.startsWith('/')) {
     return { ok: false, error: `实例报的 OpenCode 路径不是绝对路径：${binary || '（空）'}`, terminal: true }
@@ -1138,7 +1145,7 @@ export function judgeInstanceVersion(payload: InstanceVersionPayload | undefined
   if (!payload || typeof payload !== 'object') return { ok: false, error: '实例没有返回版本信息' }
   const version = String(payload.openchamberVersion ?? '')
   if (payload.status !== 'ok' || !version) {
-    return { ok: false, error: `实例版本响应不是 openchamber（收到 ${JSON.stringify(payload).slice(0, 120)}）` }
+    return { ok: false, error: `实例版本响应不是 OpenChamber（收到 ${JSON.stringify(payload).slice(0, 120)}）` }
   }
   const capabilities = payload.compatibility?.capabilities ?? []
   if (!capabilities.includes(REQUIRED_INSTANCE_CAPABILITY)) {

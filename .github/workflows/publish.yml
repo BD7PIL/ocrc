@@ -29,8 +29,10 @@ jobs:
       - name: Upgrade npm (Trusted Publishing requires npm >= 11.5.1)
         run: npm install -g npm@11.5.1
 
-      - name: Install
-        run: npm ci
+      - name: Install (cli + extensions)
+        run: |
+          npm ci
+          npm --prefix extensions/ocrc ci
 
       - name: Check the tag matches package.json
         run: |

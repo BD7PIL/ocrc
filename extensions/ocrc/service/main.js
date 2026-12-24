@@ -828,17 +828,8 @@ async function extractBinary(tgzPath, destDir) {
   chmodSync(bin, 493);
   return bin;
 }
-function readManifest() {
-  const p = join4(binCacheRoot(), "manifest.json");
-  if (!existsSync2(p)) return void 0;
-  try {
-    return JSON.parse(readFileSync2(p, "utf-8"));
-  } catch {
-    return void 0;
-  }
-}
 function resolveV2Pin() {
-  return readManifest()?.opencodePin ?? process.env.OCRC_V2_PIN ?? void 0;
+  return process.env.OCRC_V2_PIN ?? void 0;
 }
 var log3, REGISTRY;
 var init_bin_cache = __esm({
@@ -1222,8 +1213,8 @@ function controlEngineMemoized() {
 function resolveEnginePinWithSource(explicit, deps) {
   const named = explicit?.trim();
   if (named) return { version: named, source: "explicit" };
-  const manifestPin = resolveV2Pin();
-  if (manifestPin) return { version: manifestPin, source: "manifest" };
+  const envPin = resolveV2Pin();
+  if (envPin) return { version: envPin, source: "env" };
   const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized();
   if (probe) return { version: probe.version, source: probe.via };
   return { version: DEFAULT_ENGINE_PIN, source: "fallback" };
@@ -1235,8 +1226,8 @@ function enginePinSourceNote(source) {
   switch (source) {
     case "explicit":
       return "--engine-version \u663E\u5F0F\u6307\u5B9A";
-    case "manifest":
-      return "bin-cache manifest / OCRC_V2_PIN \u9489\u7248";
+    case "env":
+      return "OCRC_V2_PIN \u73AF\u5883\u53D8\u91CF\u9489\u7248";
     case "control-desktop":
       return "\u8DDF\u968F\u63A7\u5236\u673A OpenChamber \u684C\u9762\u5185\u5D4C\u5F15\u64CE";
     case "control-path":
@@ -5137,9 +5128,9 @@ ${err.message}` }));
         const terminal = parseTerminalProbe(termProbe.stdout);
         rt(id).terminal = terminal.ok ? { ok: true } : { ok: false, reason: terminal.reason };
       }
-      const storePin = instance.engineVersion?.trim() || void 0;
-      const derivedPin = storePin ? void 0 : resolveEnginePinWithSource();
-      const enginePinNote = storePin ? { pin: storePin, note: "\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72" } : { pin: derivedPin.version, note: enginePinSourceNote(derivedPin.source) };
+      const derivedPin = resolveEnginePinWithSource();
+      const recordPin = instance.engineVersion?.trim() || void 0;
+      const enginePinNote = recordPin && recordPin !== derivedPin.version ? { pin: derivedPin.version, note: `${enginePinSourceNote(derivedPin.source)}\uFF1B\u4E0A\u6B21\u90E8\u7F72\u8BB0\u5F55 ${recordPin} \u5C06\u88AB\u53D6\u4EE3\u5E76\u56DE\u5199` } : { pin: derivedPin.version, note: enginePinSourceNote(derivedPin.source) };
       actions.push(...provisionActions({
         provision: instance.provision,
         runtime,
@@ -5150,7 +5141,7 @@ ${err.message}` }));
         enginePin: enginePinNote.pin,
         engineSourceNote: enginePinNote.note
       }));
-      if (!pick.ok && !storePin) {
+      if (!pick.ok) {
         const hint = engineGlibcHintLine(enginePinNote.pin, appPackTierForGlibc(env.glibc));
         if (hint) actions.push(hint);
       }
@@ -5387,6 +5378,9 @@ ${err.message}` }));
       applyOpts.onLog?.(`OpenChamber \u5305\u517C\u5BB9\u6863\uFF1A${tier}${inspected?.glibc ? `\uFF08\u8FDC\u7A0B\u673A\u5668 glibc ${inspected.glibc}\uFF09` : ""}`);
       const ourEngine = `${instancePaths("x").engineDir}/opencode`;
       const foreignPin = instance.enginePath && instance.enginePath !== ourEngine ? instance.enginePath : void 0;
+      const cliPin = applyOpts.engineVersion?.trim() || void 0;
+      const derived = !cliPin && !foreignPin ? resolveEnginePinWithSource() : void 0;
+      const recordPin = derived ? instance.engineVersion?.trim() || void 0 : void 0;
       if (foreignPin) {
         setState(id, "provisioning", "\u6821\u9A8C\u9501\u5B9A\u7248\u672C\u7684 OpenCode");
         const pick = await resolveEngine(instance);
@@ -5397,25 +5391,26 @@ ${err.message}` }));
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version };
       } else {
         setState(id, "provisioning", "\u63A8\u9001\u8FD0\u884C\u65F6 / OpenCode / OpenChamber");
-        const cliPin = applyOpts.engineVersion?.trim() || void 0;
-        const storePin = cliPin ? void 0 : instance.engineVersion?.trim() || void 0;
-        const derived = cliPin || storePin ? void 0 : resolveEnginePinWithSource();
         const sayPin = (line) => {
           pushLog(id, line);
           applyOpts.onLog?.(line);
         };
         if (cliPin) sayPin(`\u5F15\u64CE\u7248\u672C ${cliPin}\uFF08--engine-version \u663E\u5F0F\u6307\u5B9A\uFF09`);
-        else if (storePin) sayPin(`\u5F15\u64CE\u7248\u672C ${storePin}\uFF08\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72\uFF09`);
-        else if (derived) sayPin(enginePinLine(derived.version, derived.source));
+        else if (derived) {
+          sayPin(enginePinLine(derived.version, derived.source));
+          if (recordPin && recordPin !== derived.version) {
+            sayPin(`\u4E0A\u6B21\u90E8\u7F72\u8BB0\u5F55\u662F ${recordPin}\uFF0C\u4E0E\u672C\u6B21\u63A8\u5BFC\u4E0D\u4E00\u81F4\u2014\u2014\u4EE5\u63A8\u5BFC\u4E3A\u51C6\uFF0C\u5B8C\u6210\u540E\u56DE\u5199\u8BB0\u5F55`);
+          }
+        }
         const hint = derived ? engineGlibcHintLine(derived.version, tier) : void 0;
         if (hint) sayPin(hint);
       }
       const result = await provisionOffline(instance, instance.appVersion, {
         force: applyOpts.force,
         skipEngine: !!foreignPin,
-        // 已装引擎的 pin 延续（升级交给 upgrade 的渠道跟随；普通 apply 不许把
-        // 已装引擎悄悄换版本，也不许在 store 有 pin 时退回全局常量）。
-        engineVersion: applyOpts.engineVersion ?? instance.engineVersion,
+        // 显式点名最高；无点名时用推导（控制机跟随链）——record 旧值不再压过
+        // 推导（foreignPin 时 skipEngine，这个值不会被用来安装）。
+        engineVersion: cliPin ?? derived?.version ?? instance.engineVersion,
         guard: applyOpts.guard,
         trace: applyOpts.trace,
         tier,
@@ -5457,10 +5452,9 @@ ${err.message}` }));
           if (upOpts.noProvision === true) {
             pushLog(id, "--no-provision\uFF1A\u8DF3\u8FC7\u81EA\u52A8\u5907\u8D27\uFF0C\u76F4\u63A5\u542F\u52A8");
           } else {
-            const upPin = live.engineVersion?.trim() ? { pin: live.engineVersion.trim(), note: "\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72" } : (() => {
-              const r2 = resolveEnginePinWithSource();
-              return { pin: r2.version, note: enginePinSourceNote(r2.source) };
-            })();
+            const upDerived = resolveEnginePinWithSource();
+            const upRecord = live.engineVersion?.trim();
+            const upPin = upRecord && upRecord !== upDerived.version ? { pin: upDerived.version, note: `${enginePinSourceNote(upDerived.source)}\uFF1B\u4E0A\u6B21\u90E8\u7F72\u8BB0\u5F55 ${upRecord} \u5C06\u88AB\u53D6\u4EE3\u5E76\u56DE\u5199` } : { pin: upDerived.version, note: enginePinSourceNote(upDerived.source) };
             const actions = provisionActions({
               provision: live.provision,
               runtime: runtimeMissing ? void 0 : runtimeRaw,

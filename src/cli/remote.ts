@@ -165,19 +165,45 @@ USAGE:
   ocrc remote --help              这段文字
 `
 
-function parseFlags(args: string[]): { _: string[]; flags: Map<string, string | true> } {
+/**
+ * 已知无值布尔旗标全名单——对齐各子命令的 `flags.has(...)`（逐处盘点）。
+ * 解析时命中即恒为 `true`，绝不把下一个 token 当值吞掉：否则 `up --yes <id>`
+ * 的实例 id 会被当成 `--yes` 的值吃掉，位置参数为空，报「需要实例 id 或
+ * --target user@host[:port]」（布尔旗标只有写在位置参数之后才碰巧能活）。
+ */
+const BOOL_FLAGS: ReadonlySet<string> = new Set([
+  'help', 'yes', 'dry-run', 'force', 'json', 'open',
+  'no-proxy', 'no-provision', 'offline-guard', 'keep-old', 'allow-local',
+  'no-sync-auth', 'no-sync-config', 'no-pairlink', 'with-components',
+  'prefer-commented-target',
+])
+
+/** 导出仅为测试（纯函数，无副作用）。 */
+export function parseFlags(args: string[], boolFlags: ReadonlySet<string> = BOOL_FLAGS): { _: string[]; flags: Map<string, string | true> } {
   const flags = new Map<string, string | true>()
   const rest: string[] = []
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]
     if (a.startsWith('--')) {
-      const name = a.slice(2)
-      const next = args[i + 1]
-      if (next !== undefined && !next.startsWith('--')) {
-        flags.set(name, next)
-        i += 1
-      } else {
+      const body = a.slice(2)
+      const eq = body.indexOf('=')
+      const name = eq === -1 ? body : body.slice(0, eq)
+      const inline = eq === -1 ? undefined : body.slice(eq + 1)
+      if (boolFlags.has(name)) {
+        // 布尔旗标恒为 true：不吞下一个 token，也不认内联值（`--yes=false` 仍算
+        // true——这批旗标没有反义写法，要否就不给，或用对应的 no-* 旗标）。
         flags.set(name, true)
+      } else if (inline !== undefined) {
+        // 有值旗标的内联写法：`--app-version=2.11.2` 等价 `--app-version 2.11.2`。
+        flags.set(name, inline)
+      } else {
+        const next = args[i + 1]
+        if (next !== undefined && !next.startsWith('--')) {
+          flags.set(name, next)
+          i += 1
+        } else {
+          flags.set(name, true)
+        }
       }
     } else {
       rest.push(a)
@@ -199,13 +225,18 @@ function flagStr(flags: Map<string, string | true>, name: string): string | unde
   return v === undefined || v === true ? undefined : v
 }
 
-/** Every value of a repeatable flag (`--component a --component b`). */
-function flagAll(argv: string[], name: string): string[] {
+/** Every value of a repeatable flag — both `--component a --component b` and
+ *  `--component=a` spellings, so parseFlags accepting the inline form can't
+ *  strand a component between the two scanners. */
+export function flagAll(argv: string[], name: string): string[] {
   const out: string[] = []
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === `--${name}` && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith('--')) {
+    const a = argv[i]
+    if (a === `--${name}` && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith('--')) {
       out.push(argv[i + 1]!)
       i += 1
+    } else if (a.startsWith(`--${name}=`)) {
+      out.push(a.slice(name.length + 3))
     }
   }
   return out

@@ -1,7 +1,7 @@
 import { resolveComponentSources } from './components.js'
 import type { ComponentSourceResolution } from './components.js'
 import { instanceIdFor, type RemoteInstance } from './remote-instance.js'
-import type { InstancePlan, RemoteInstanceManager } from './remote-instance-bridge.js'
+import type { InstancePlan, RemoteInstanceManager, SyncAuthOutcome } from './remote-instance-bridge.js'
 import type { RemoteInstancesStore } from './remote-instances.js'
 
 /**
@@ -18,8 +18,13 @@ import type { RemoteInstancesStore } from './remote-instances.js'
  * `~/.ocrc`, and `plan` is read-only.
  */
 
-export type BootstrapStepName = 'record' | 'plan' | 'apply' | 'sync-auth' | 'sync-config' | 'up' | 'pairlink'
+export type BootstrapStepName = 'record' | 'plan' | 'apply' | 'sync-auth' | 'sync-config' | 'up' | 'verify-auth' | 'pairlink'
 export type BootstrapStepStatus = 'ok' | 'warn' | 'failed' | 'skipped'
+
+/** 就绪的唯一生产者是 verify-auth/bootstrap（规格 §6）：verified = 运行中引擎
+ *  逐项读回一致；unverified = 预置/部分/不能确认；refused = 同步被拒绝；
+ *  n/a = --no-sync-auth 跳过。`up`/pairlink/plan 不得自行计算 readiness。 */
+export type BootstrapReady = 'verified' | 'unverified' | 'refused' | 'n/a'
 
 export interface BootstrapStep {
   name: BootstrapStepName
@@ -69,6 +74,10 @@ export interface BootstrapResult {
   dryRun: boolean
   /** True when `confirm` said no — a cancellation, not a failure. */
   cancelled?: boolean
+  /** 凭据就绪（四值枚举，verify-auth 唯一生产）。`credentialNote` 是完成行的
+   *  人读 clause：verified = `N/N；Provider/默认模型未核验`，其余 = 原因。 */
+  ready: BootstrapReady
+  credentialNote: string
 }
 
 /** Drop `undefined` so a patch can never erase a stored field. */
@@ -129,6 +138,10 @@ export async function bootstrapRemoteInstance(args: {
   const opts = args.opts ?? {}
   const dryRun = opts.dryRun === true
   const steps: BootstrapStep[] = []
+  // 就绪出口单一化（规格 §6）：只有 verify-auth 能把它升到 verified；
+  // 失败/取消路径如实停在 unverified，dry-run 与 --no-sync-auth 是 n/a。
+  let ready: BootstrapReady = 'unverified'
+  let credentialNote = 'bootstrap 未完成凭据承接'
   const record = (step: BootstrapStep): void => {
     steps.push(step)
     opts.onStep?.(step)
@@ -143,12 +156,12 @@ export async function bootstrapRemoteInstance(args: {
     record({ name: 'record', status: 'ok', fatal: true, detail: `已登记 ${merged.id} → ${merged.host}:${merged.port}` })
   } catch (err) {
     record({ name: 'record', status: 'failed', fatal: true, detail: (err as Error).message })
-    return { ok: false, id: input.id ?? '', steps, dryRun }
+    return { ok: false, id: input.id ?? '', steps, dryRun, ready, credentialNote }
   }
   const id = merged.id
 
   const skipRest = (from: BootstrapStepName, detail: string): void => {
-    const order: BootstrapStepName[] = ['apply', 'sync-auth', 'sync-config', 'up', 'pairlink']
+    const order: BootstrapStepName[] = ['apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink']
     for (const name of order.slice(order.indexOf(from))) skipped(name, name === 'apply' || name === 'up', detail)
   }
 
@@ -159,12 +172,12 @@ export async function bootstrapRemoteInstance(args: {
   } catch (err) {
     record({ name: 'plan', status: 'failed', fatal: true, detail: (err as Error).message })
     skipRest('apply', 'plan 失败，未执行')
-    return { ok: false, id, record: merged, steps, dryRun }
+    return { ok: false, id, record: merged, steps, dryRun, ready, credentialNote }
   }
   if (!plan.reachable) {
     record({ name: 'plan', status: 'failed', fatal: true, detail: plan.sshError?.trim() || '远程机器不可达' })
     skipRest('apply', '远程机器不可达，未执行')
-    return { ok: false, id, record: merged, plan, steps, dryRun }
+    return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
   }
   record({ name: 'plan', status: 'ok', fatal: true, detail: `可达：${plan.target}（${plan.actions.length} 项动作）` })
   if (dryRun) {
@@ -180,7 +193,7 @@ export async function bootstrapRemoteInstance(args: {
       }
     }
     skipRest('apply', '--dry-run：试运行，未写远程机器')
-    return { ok: true, id, record: merged, plan, steps, dryRun: true }
+    return { ok: true, id, record: merged, plan, steps, dryRun: true, ready: 'n/a', credentialNote: '试运行不承接凭据' }
   }
 
   if (opts.confirm) {
@@ -193,12 +206,12 @@ export async function bootstrapRemoteInstance(args: {
     } catch (err) {
       record({ name: 'apply', status: 'failed', fatal: true, detail: `确认失败：${(err as Error).message}` })
       skipRest('sync-auth', '确认失败')
-      return { ok: false, id, record: merged, plan, steps, dryRun }
+      return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
     }
     if (!yes) {
       record({ name: 'apply', status: 'skipped', fatal: true, detail: '已取消（未写远程机器）' })
       skipRest('sync-auth', '已取消')
-      return { ok: false, id, record: merged, plan, steps, dryRun, cancelled: true }
+      return { ok: false, id, record: merged, plan, steps, dryRun, cancelled: true, ready, credentialNote }
     }
   }
 
@@ -218,16 +231,26 @@ export async function bootstrapRemoteInstance(args: {
   record({ name: 'apply', status: applied.ok ? 'ok' : 'failed', fatal: true, detail: applied.detail })
   if (!applied.ok) {
     skipRest('sync-auth', 'apply 失败，未执行')
-    return { ok: false, id, record: merged, plan, steps, dryRun }
+    return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
   }
 
   // ── warnings: credentials and config ───────────────────────────────────────
+  /** 首连冻结的推送载荷指纹（内存传递给 verify-auth；规格 §4.3，不落盘）。 */
+  let frozenFps: Record<string, string> | undefined
   if (opts.syncAuth === false) {
     skipped('sync-auth', false, '按 --no-sync-auth 跳过')
   } else {
     try {
-      const auth = await manager.syncAuth(id)
-      record({ name: 'sync-auth', status: auth.ok ? 'ok' : 'warn', fatal: false, detail: auth.detail })
+      const auth: SyncAuthOutcome = await manager.syncAuth(id)
+      // 规格 §5.5：步骤 mark 按 credentialState 分支——staged 不是 ok（既往
+      // auth.ok 会把 staged 记成 ok 步，已完成单一出口改造）。
+      record({
+        name: 'sync-auth',
+        status: auth.credentialState === 'verified' ? 'ok' : 'warn',
+        fatal: false,
+        detail: auth.detail,
+      })
+      frozenFps = auth.pushedFp
     } catch (err) {
       record({ name: 'sync-auth', status: 'warn', fatal: false, detail: (err as Error).message })
     }
@@ -256,8 +279,40 @@ export async function bootstrapRemoteInstance(args: {
   }
   record({ name: 'up', status: up.ok ? 'ok' : 'failed', fatal: true, detail: up.detail })
   if (!up.ok) {
+    skipped('verify-auth', false, '实例没起来，无法承接凭据')
     skipped('pairlink', false, '实例没起来，配对链接未生成')
-    return { ok: false, id, record: merged, plan, steps, dryRun }
+    return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
+  }
+
+  // ── verify-auth（首连承接，规格 §5）：非致命，ready 的唯一生产者 ──────────
+  if (opts.syncAuth === false) {
+    skipped('verify-auth', false, '按 --no-sync-auth 跳过')
+    ready = 'n/a'
+    credentialNote = '按 --no-sync-auth 跳过'
+  } else {
+    try {
+      const v: SyncAuthOutcome = await manager.verifyAuth(id, { pushed: frozenFps })
+      record({
+        name: 'verify-auth',
+        status: v.credentialState === 'verified' ? 'ok' : 'warn',
+        fatal: false,
+        detail: v.detail,
+      })
+      if (v.credentialState === 'verified') {
+        ready = 'verified'
+        credentialNote = `${v.effective.length}/${totalPushed(v, frozenFps)}；Provider/默认模型未核验`
+      } else if (v.credentialState === 'refused') {
+        ready = 'refused'
+        credentialNote = v.detail
+      } else {
+        ready = 'unverified'
+        credentialNote = v.credentialState === 'staged' ? '预置待验证——启动实例后复核' : v.detail
+      }
+    } catch (err) {
+      record({ name: 'verify-auth', status: 'warn', fatal: false, detail: (err as Error).message })
+      ready = 'unverified'
+      credentialNote = (err as Error).message
+    }
   }
 
   // ── pairlink ───────────────────────────────────────────────────────────────
@@ -282,5 +337,10 @@ export async function bootstrapRemoteInstance(args: {
     }
   }
 
-  return { ok: true, id, record: store.get(id) ?? merged, plan, steps, link, expiresAt, url, dryRun }
+  return { ok: true, id, record: store.get(id) ?? merged, plan, steps, link, expiresAt, url, dryRun, ready, credentialNote }
+}
+
+/** verified 完成行的 N/N 分母：首连推送的条目数（优先冻结基准，退回核对结果）。 */
+function totalPushed(v: SyncAuthOutcome, frozen: Record<string, string> | undefined): number {
+  return frozen ? Object.keys(frozen).length : v.effective.length
 }

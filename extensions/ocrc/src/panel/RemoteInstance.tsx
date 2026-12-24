@@ -1276,7 +1276,13 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       clearSyncResult(id)
       throw new Error(r.detail || '同步凭据失败——远程机器没有返回原因')
     }
-    patchCard(id, (c) => (c.config ? { syncResult: `成功：${r.detail}` } : {}))
+    // 文案映射（规格 §6.5，零 UI 改版）：staged/partial/unknown 不是「成功」，
+    // 前缀词如实降级；verified 才是成功。
+    const word = (r as { credentialState?: string }).credentialState === 'staged' ? '预置待验证'
+      : (r as { credentialState?: string }).credentialState === 'partial' ? '部分生效'
+        : (r as { credentialState?: string }).credentialState === 'unknown' ? '不能确认'
+          : '成功'
+    patchCard(id, (c) => (c.config ? { syncResult: `${word}：${r.detail}` } : {}))
   }, id)
 
   const copy = async (label: string, text: string, scope = 'page') => {

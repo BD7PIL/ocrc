@@ -156,7 +156,7 @@ USAGE:
                   [--component <dir|tgz|npm-spec>]... [--with-components]
                   [--no-sync-auth] [--no-sync-config] [--no-pairlink] [--no-open-pairlink]
                   [--dry-run] [--yes] [--force] [--open]
-                                   一条命令接管：记录 → plan → apply → sync-auth → sync-config → up → pairlink
+                                   一条命令接管：记录 → plan → apply → sync-auth → sync-config → up → verify-auth → pairlink
                                    只覆盖你显式给出的字段（uiPassword/端口/引擎锁定版本/既有密码都保留）；
                                    告警步骤（sync-auth/sync-config/pairlink）不中断；不动远程机器已 adopt 的引擎
                                    --no-pairlink：跳过配对链接整步；--no-open-pairlink：不自动调起系统打开器
@@ -350,8 +350,20 @@ function printStatus(s: InstanceStatus): void {
   if (s.auth) {
     const at = new Date(s.auth.at).toLocaleString()
     if (s.auth.sync === 'drift') console.log(`    凭据    不一致（${s.auth.reason ?? '引擎凭据与控制端不同'}）· 上次检查 ${at}——sync-auth 可对齐，引擎运行时立即生效`)
-    else if (s.auth.sync === 'match') console.log(`    凭据    一致 · 上次检查 ${at}${s.auth.reason ? `（${s.auth.reason}）` : ''}`)
+    // 规格降级文案：引擎只回凭据指纹，Provider/默认模型没有只读自省端点（未接），
+    // 指纹一致也只能说到「凭据已验证」，不得无限定地宣称全就绪。
+    else if (s.auth.sync === 'match') console.log(`    凭据    已验证（指纹一致）· Provider/默认模型未核验 · 上次检查 ${at}${s.auth.reason ? `（${s.auth.reason}）` : ''}`)
     else console.log(`    凭据    未定（${s.auth.reason ?? '探测失败'}）· 上次检查 ${at}`)
+  }
+  // 最近一次凭据同步/复核的六态（内存态）：staged/partial 的最小状态行。
+  if (s.cred && s.cred.state !== 'verified') {
+    const word = s.cred.state === 'staged' ? '预置待验证——启动实例后复核，当前不可当作已就绪'
+      : s.cred.state === 'partial' ? '部分生效——重跑 sync-auth 补齐'
+        : s.cred.state === 'refused' ? '被拒绝——按 detail 的修法处理后再试'
+          : s.cred.state === 'failed' ? '失败——按 detail 的原因处理'
+            : '不能确认——重跑 sync-auth/verify-auth 复核'
+    const at = new Date(s.cred.at).toLocaleString()
+    console.log(`    凭据同步 ${s.cred.state}（${word}）· ${at}`)
   }
   console.log(`    engine  ${engine}`)
   if (s.inspected) console.log(`    host    ${s.inspected.uname ?? '?'} glibc ${s.inspected.glibc ?? '?'}`)
@@ -538,7 +550,12 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
 
     const warnings = result.steps.filter((step) => step.status === 'warn')
     console.log('')
-    console.log(`完成：${result.id}${warnings.length ? `（${warnings.length} 条告警，见上方 WARN）` : ''}`)
+    // 完成行两形态（规格 §6.2）：ready 是 verify-auth 唯一生产的四值枚举——
+    // verified 也必须带「Provider/默认模型未核验」降级文案（引擎自省端点未接）。
+    const credClause = result.ready === 'verified'
+      ? `凭据已验证 ${result.credentialNote}`
+      : `凭据未核验——不可当作已就绪：${result.credentialNote}`
+    console.log(`完成：${result.id}（${credClause}${warnings.length ? `；${warnings.length} 条告警见上方 WARN` : ''}）`)
     if (result.link) {
       console.log('配对链接（一次性）：')
       console.log(result.link)
@@ -979,8 +996,14 @@ export async function main(argv: string[]): Promise<void> {
     const m = manager()
     const r = await m.syncAuth(instance.id)
     m.dispose()
-    console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
-    if (!r.ok) process.exit(1)
+    // 单一就绪出口（规格 §6.3）：前缀按 credentialState，不看 ok。
+    if (r.credentialState === 'staged') {
+      console.log('STAGED 预置待验证——启动后复核，当前不可当作已就绪')
+      console.log(`  ${r.detail}`)
+      return
+    }
+    console.log(`${r.credentialState === 'verified' ? 'OK  ' : 'FAIL'} ${r.detail}`)
+    if (r.credentialState !== 'verified') process.exit(1)
     return
   }
 

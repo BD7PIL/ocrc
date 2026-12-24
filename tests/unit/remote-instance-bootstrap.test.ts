@@ -36,16 +36,20 @@ function planFor(id: string, reachable = true): InstancePlan {
 interface FakeOptions {
   reachable?: boolean
   apply?: { ok: boolean; detail: string }
-  auth?: { ok: boolean; detail: string }
+  auth?: { ok: boolean; credentialState?: 'refused' | 'staged' | 'verified' | 'partial' | 'unknown' | 'failed'; effective?: string[]; detail?: string }
+  verify?: { ok: boolean; credentialState?: 'refused' | 'staged' | 'verified' | 'partial' | 'unknown' | 'failed'; effective?: string[]; detail?: string }
+  verifyThrow?: boolean
   config?: { ok: boolean; detail: string }
   up?: { ok: boolean; detail: string }
   pair?: { ok: boolean; detail: string; link?: string }
-  throwOn?: 'apply' | 'syncAuth' | 'syncConfig' | 'up' | 'pairLink' | 'plan'
+  throwOn?: 'apply' | 'syncAuth' | 'syncConfig' | 'up' | 'pairLink' | 'plan' | 'verifyAuth'
 }
+
+const VERIFIED_AUTH = { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2' }
 
 function fakeManager(opts: FakeOptions = {}) {
   const calls: string[] = []
-  const seen: { apply?: Record<string, unknown>; config?: Record<string, unknown> } = {}
+  const seen: { apply?: Record<string, unknown>; config?: Record<string, unknown>; verify?: Record<string, unknown> } = {}
   const manager = {
     async plan(id: string) {
       calls.push('plan')
@@ -61,7 +65,7 @@ function fakeManager(opts: FakeOptions = {}) {
     async syncAuth() {
       calls.push('sync-auth')
       if (opts.throwOn === 'syncAuth') throw new Error('auth exploded')
-      return opts.auth ?? { ok: true, detail: '凭据已同步' }
+      return opts.auth ?? { ...VERIFIED_AUTH, pushedFp: { 'synth-a': 'aa12', 'synth-b': 'bb12' } }
     },
     async syncConfig(_id: string, configOpts?: Record<string, unknown>) {
       calls.push('sync-config')
@@ -73,6 +77,12 @@ function fakeManager(opts: FakeOptions = {}) {
       calls.push('up')
       if (opts.throwOn === 'up') throw new Error('up exploded')
       return opts.up ?? { ok: true, detail: '实例已上线' }
+    },
+    async verifyAuth(_id: string, vopts?: Record<string, unknown>) {
+      calls.push('verify-auth')
+      seen.verify = vopts
+      if (opts.verifyThrow || opts.throwOn === 'verifyAuth') throw new Error('verify exploded')
+      return opts.verify ?? { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2' }
     },
     async pairLink() {
       calls.push('pairlink')
@@ -94,8 +104,8 @@ describe('bootstrap sequence', () => {
       expect(result.ok).toBe(true)
       expect(result.dryRun).toBe(true)
       expect(calls).toEqual(['plan'])
-      expect(result.steps.map((s) => s.name)).toEqual(['record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'pairlink'])
-      expect(result.steps.filter((s) => s.status === 'skipped').map((s) => s.name)).toEqual(['apply', 'sync-auth', 'sync-config', 'up', 'pairlink'])
+      expect(result.steps.map((s) => s.name)).toEqual(['record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(result.steps.filter((s) => s.status === 'skipped').map((s) => s.name)).toEqual(['apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -166,7 +176,7 @@ describe('bootstrap sequence', () => {
       const { manager, calls } = fakeManager({ auth: { ok: false, detail: '本地没有 auth.json' } })
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ok).toBe(true)
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'pairlink'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
       expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('warn')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -198,6 +208,7 @@ describe('bootstrap sequence', () => {
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ok).toBe(false)
       expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up'])
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('skipped')
       expect(result.steps.find((s) => s.name === 'pairlink')?.status).toBe('skipped')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -221,13 +232,96 @@ describe('bootstrap sequence', () => {
     const { store, dir } = tempStore()
     try {
       const { manager, calls } = fakeManager()
-      await bootstrapRemoteInstance({
+      const result = await bootstrapRemoteInstance({
         store,
         manager,
         input,
         opts: { syncAuth: false, syncConfig: false, pairlink: false },
       })
       expect(calls).toEqual(['plan', 'apply', 'up'])
+      // A11：--no-sync-auth → verify-auth 一并跳过，ready = n/a
+      expect(result.ready).toBe('n/a')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('skipped')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('A11 ready=verified：sync-auth verified → up 后 verify-auth → pairlink；两步 mark ok', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager, calls, seen } = fakeManager()
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('verified')
+      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('ok')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('ok')
+      // 冻结的推送载荷指纹（进程内存传递）进了 verify-auth
+      expect(seen.verify).toMatchObject({ pushed: { 'synth-a': 'aa12', 'synth-b': 'bb12' } })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('A11 staged 步骤 WARN（不再误记 ok）→ verify-auth 收口后 ready 跟随终态', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        auth: { ok: true, credentialState: 'staged', effective: [], detail: '凭据已预置；启动后复核' },
+        verify: { ok: true, credentialState: 'verified', effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2' },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      // sync-auth 本身是 staged → mark warn（既往 auth.ok 会把它记成 ok——已修）
+      expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('warn')
+      // up 后 verify-auth 补读回 → 终态 verified
+      expect(result.ready).toBe('verified')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('ok')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('A11 verify-auth 仍 staged → ready=unverified；步骤 warn', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        auth: { ok: true, credentialState: 'staged', effective: [], detail: '凭据已预置' },
+        verify: { ok: true, credentialState: 'staged', effective: [], detail: '引擎仍未初始化' },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('unverified')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
+      expect(result.ok).toBe(true) // 非致命：bootstrap 本体仍完成
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('A11 ready=refused：sync-auth refused → verify-auth 同 refusal；完成仍不 fatal', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        auth: { ok: false, credentialState: 'refused', effective: [], detail: '引擎库已初始化' },
+        verify: { ok: false, credentialState: 'refused', effective: [], detail: '引擎库已初始化' },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('refused')
+      expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('warn')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
+      expect(result.ok).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('A11 verify-auth 抛错 → ready=unverified（步骤 warn，不炸 bootstrap）', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({ verifyThrow: true })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('unverified')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
+      expect(result.ok).toBe(true)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -348,9 +442,9 @@ describe('bootstrap sequence', () => {
     try {
       const { manager, calls } = fakeManager()
       const result = await bootstrapRemoteInstance({ store, manager, input })
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'pairlink'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
       expect(result.steps.map((s) => s.name as BootstrapStepName)).toEqual([
-        'record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'pairlink',
+        'record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink',
       ])
     } finally {
       rmSync(dir, { recursive: true, force: true })

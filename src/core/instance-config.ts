@@ -1137,19 +1137,95 @@ export function buildConfigApplyScript(deletes: readonly string[] = []): string 
 }
 
 /** Credentials travel over ssh stdin and land 0600 — never in a config file,
- *  never echoed back. The peer's copy is replaced wholesale on purpose: it is
- *  one small document whose whole content is the credential set. */
-export function buildAuthPushScript(): string {
+ *  never echoed back. 2026-12-25 契约起不再是整份替换：对端既有条目保留、仅
+ *  本次授权的 api 条目同名覆盖（见 authMergeProgram / buildAuthPushScript）。 */
+/** 对端 auth.json 白名单合并程序（2026-12-25 契约 §4.2）：stdin 吃
+ *  `{entries:{id:key}}`——**仅本次授权的 api 条目**（oauth/不受支持条目不进任何
+ *  下行载荷）。读对端既有 auth.json，**保留远端独有条目**、同名授权 id 覆盖
+ *  （原对象上的未知字段随条目保留）。CAS：mv 前对指纹（AUTH_PATH 当前 sha256
+ *  vs CAS_EXPECT，'missing'=应不存在），不符 → `CONFLICT` 零写入退出；不做
+ *  进程级互斥。0600 + `.ocrc-bak` 备份保留。源码经本函数导出——真机跑在
+ *  EL7 的 node 上，单测在宿主 node 上**原样执行**（auth-merge-script.test.ts）。 */
+export function authMergeProgram(): string {
+  return [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const crypto = require('node:crypto');",
+    "let raw = '';",
+    'process.stdin.on("data", (d) => { raw += d });',
+    'process.stdin.on("end", () => {',
+    '  const out = (s) => process.stdout.write(s + "\\n");',
+    '  const A = process.env.AUTH_PATH;',
+    '  const expect = process.env.CAS_EXPECT || "missing";',
+    '  const shaOf = () => { try { return crypto.createHash("sha256").update(fs.readFileSync(A)).digest("hex"); } catch { return "missing"; } };',
+    '  let doc;',
+    '  try { doc = JSON.parse(raw); } catch { out("PAYLOAD-PARSE-FAIL"); return; }',
+    '  const entries = doc && typeof doc.entries === "object" && doc.entries ? doc.entries : null;',
+    '  if (!entries || Object.keys(entries).length === 0) { out("EMPTY-PAYLOAD"); return; }',
+    '  const current = shaOf();',
+    '  if (current !== expect) { out("CONFLICT " + current.slice(0, 12)); return; }',
+    '  let peer = {};',
+    '  if (current !== "missing") {',
+    '    try {',
+    '      const parsed = JSON.parse(fs.readFileSync(A, "utf8"));',
+    '      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) peer = parsed;',
+    '    } catch { peer = {}; }',
+    '  }',
+    '  let updated = 0;',
+    '  for (const [id, key] of Object.entries(entries)) {',
+    '    if (typeof key !== "string" || !key) continue;',
+    '    const prev = peer[id];',
+    '    peer[id] = { ...(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {}), type: "api", key };',
+    '    updated += 1;',
+    '  }',
+    '  const recheck = shaOf();',
+    '  if (recheck !== expect) { out("CONFLICT " + recheck.slice(0, 12)); return; }',
+    '  fs.mkdirSync(path.dirname(A), { recursive: true });',
+    '  if (current !== "missing") { try { fs.copyFileSync(A, A + ".ocrc-bak"); } catch {} }',
+    '  const T = A + ".ocrc-tmp." + process.pid;',
+    '  fs.writeFileSync(T, JSON.stringify(peer, null, 2));',
+    '  fs.chmodSync(T, 0o600);',
+    '  fs.renameSync(T, A);',
+    '  const kept = Object.keys(peer).length - updated;',
+    '  out("MERGED updated=" + updated + " kept=" + kept);',
+    '});',
+  ].join('\n')
+}
+
+export type AuthMergeResult =
+  | { kind: 'merged'; updated: number; kept: number }
+  | { kind: 'conflict' }
+  | { kind: 'node-missing' }
+  | { kind: 'bad-payload' }
+  | { kind: 'unknown' }
+
+/** 解析合并脚本的**状态行**（只有这些行是契约；其余是噪音）。 */
+export function parseAuthMergeResult(out: string): AuthMergeResult {
+  for (const lineRaw of out.split('\n')) {
+    const t = lineRaw.trim()
+    const m = /^MERGED updated=(\d+) kept=(\d+)$/.exec(t)
+    if (m) return { kind: 'merged', updated: Number(m[1]), kept: Number(m[2]) }
+    if (t === 'CONFLICT' || t.startsWith('CONFLICT ')) return { kind: 'conflict' }
+    if (t === 'NODE-MISSING') return { kind: 'node-missing' }
+    if (t === 'PAYLOAD-PARSE-FAIL' || t === 'EMPTY-PAYLOAD') return { kind: 'bad-payload' }
+  }
+  return { kind: 'unknown' }
+}
+
+/** auth.json 下行：白名单合并写 + 对端脚本内 sha256 CAS。stdin 只承载授权
+ *  条目（`{entries:{id:key}}`）——坏 JSON/纯 OAuth 在控制端**写入前**就早拒绝
+ *  （零写入），对端程序见 §authMergeProgram。`casExpect` 来自写入前的探测
+ *  （AUTHFILE 全 sha256，或 'missing'=对端应无文件）。 */
+export function buildAuthPushScript(nodeVersion: string, casExpect: string): string {
+  const b64 = Buffer.from(authMergeProgram(), 'utf8').toString('base64')
+  const expect = /^[0-9a-f]{64}$/.test(casExpect) || casExpect === 'missing' ? casExpect : 'missing'
   return [
     'set -e',
     `A="${PEER_AUTH_PATH}"`,
-    'mkdir -p "$(dirname "$A")"',
-    'T="$A.ocrc-tmp.$$"',
-    'cat > "$T"',
-    'chmod 600 "$T"',
-    'if [ -f "$A" ]; then cp -p "$A" "$A.ocrc-bak"; fi',
-    'mv "$T" "$A"',
-    'echo "sync-auth: written 0600"',
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    // 没有运行时 node 就无法安全合并 JSON——零写入回报；绝不退回整份覆盖。
+    'if [ ! -x "$N" ]; then echo NODE-MISSING; exit 0; fi',
+    `AUTH_PATH="$A" CAS_EXPECT='${expect}' "$N" -e "$(echo '${b64}' | base64 -d)"`,
   ].join('\n')
 }
 
@@ -1269,6 +1345,9 @@ export function decideAuthSyncV2(o: {
   local: Array<{ id: string; fp: string }>
   probe: AuthSyncProbeView
 }): { sync: AuthSyncState; reason?: string } {
+  // 2026-12-25 契约前置：控制端没有可推送的 api 凭据（纯 OAuth/空文件）时
+  // **不能**因循环零次而判 match——那是把「没得比」当成「已一致」。
+  if (o.local.length === 0) return { sync: 'unknown', reason: '控制端没有可推送的 api 凭据' }
   if (o.probe.engine !== 'running') {
     const why: Record<Exclude<EnginePresence, 'running'>, string> = {
       'not-running': '引擎未运行（启动后跑一次检查或同步即可核对）',
@@ -1279,6 +1358,20 @@ export function decideAuthSyncV2(o: {
     return { sync: 'unknown', reason: why[o.probe.engine] }
   }
   if (o.probe.credsParseFail) return { sync: 'unknown', reason: '引擎 /api/credential 输出解析失败' }
+  // 同 id 多行不同指纹：生效值不能确认（Map 的后写覆盖前写会把假 match 写回
+  // 来）——点名行数，按 drift 处理（不是 match）。
+  const fpsById = new Map<string, string[]>()
+  for (const c of o.probe.creds) {
+    if (!c.fp) continue
+    const list = fpsById.get(c.id) ?? []
+    list.push(c.fp)
+    fpsById.set(c.id, list)
+  }
+  for (const [id, fps] of fpsById) {
+    if (fps.length > 1 && new Set(fps).size > 1) {
+      return { sync: 'drift', reason: `引擎里 ${id} 有 ${fps.length} 行不同指纹的凭据，生效值不能确认` }
+    }
+  }
   const byId = new Map(o.probe.creds.map((c) => [c.id, c]))
   const problems: string[] = []
   for (const want of o.local) {

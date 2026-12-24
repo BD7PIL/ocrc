@@ -2650,6 +2650,7 @@ __export(instance_config_exports, {
   PEER_AUTH_PATH: () => PEER_AUTH_PATH,
   PEER_CONFIG_DIR: () => PEER_CONFIG_DIR,
   applyKeyDeletes: () => applyKeyDeletes,
+  authMergeProgram: () => authMergeProgram,
   buildAuthPushScript: () => buildAuthPushScript,
   buildAuthSyncProbeScript: () => buildAuthSyncProbeScript,
   buildConfigApplyScript: () => buildConfigApplyScript,
@@ -2667,6 +2668,7 @@ __export(instance_config_exports, {
   isSafeConfigRel: () => isSafeConfigRel,
   listStaged: () => listStaged,
   mergeConfigLayers: () => mergeConfigLayers,
+  parseAuthMergeResult: () => parseAuthMergeResult,
   parseAuthSyncProbe: () => parseAuthSyncProbe,
   parseEngineCredentialPush: () => parseEngineCredentialPush,
   parsePeerConfigRead: () => parsePeerConfigRead,
@@ -3344,17 +3346,72 @@ function buildConfigApplyScript(deletes = []) {
   lines.push('echo "sync-config: applied"');
   return lines.join("\n");
 }
-function buildAuthPushScript() {
+function authMergeProgram() {
+  return [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const crypto = require('node:crypto');",
+    "let raw = '';",
+    'process.stdin.on("data", (d) => { raw += d });',
+    'process.stdin.on("end", () => {',
+    '  const out = (s) => process.stdout.write(s + "\\n");',
+    "  const A = process.env.AUTH_PATH;",
+    '  const expect = process.env.CAS_EXPECT || "missing";',
+    '  const shaOf = () => { try { return crypto.createHash("sha256").update(fs.readFileSync(A)).digest("hex"); } catch { return "missing"; } };',
+    "  let doc;",
+    '  try { doc = JSON.parse(raw); } catch { out("PAYLOAD-PARSE-FAIL"); return; }',
+    '  const entries = doc && typeof doc.entries === "object" && doc.entries ? doc.entries : null;',
+    '  if (!entries || Object.keys(entries).length === 0) { out("EMPTY-PAYLOAD"); return; }',
+    "  const current = shaOf();",
+    '  if (current !== expect) { out("CONFLICT " + current.slice(0, 12)); return; }',
+    "  let peer = {};",
+    '  if (current !== "missing") {',
+    "    try {",
+    '      const parsed = JSON.parse(fs.readFileSync(A, "utf8"));',
+    '      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) peer = parsed;',
+    "    } catch { peer = {}; }",
+    "  }",
+    "  let updated = 0;",
+    "  for (const [id, key] of Object.entries(entries)) {",
+    '    if (typeof key !== "string" || !key) continue;',
+    "    const prev = peer[id];",
+    '    peer[id] = { ...(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {}), type: "api", key };',
+    "    updated += 1;",
+    "  }",
+    "  const recheck = shaOf();",
+    '  if (recheck !== expect) { out("CONFLICT " + recheck.slice(0, 12)); return; }',
+    "  fs.mkdirSync(path.dirname(A), { recursive: true });",
+    '  if (current !== "missing") { try { fs.copyFileSync(A, A + ".ocrc-bak"); } catch {} }',
+    '  const T = A + ".ocrc-tmp." + process.pid;',
+    "  fs.writeFileSync(T, JSON.stringify(peer, null, 2));",
+    "  fs.chmodSync(T, 0o600);",
+    "  fs.renameSync(T, A);",
+    "  const kept = Object.keys(peer).length - updated;",
+    '  out("MERGED updated=" + updated + " kept=" + kept);',
+    "});"
+  ].join("\n");
+}
+function parseAuthMergeResult(out) {
+  for (const lineRaw of out.split("\n")) {
+    const t = lineRaw.trim();
+    const m = /^MERGED updated=(\d+) kept=(\d+)$/.exec(t);
+    if (m) return { kind: "merged", updated: Number(m[1]), kept: Number(m[2]) };
+    if (t === "CONFLICT" || t.startsWith("CONFLICT ")) return { kind: "conflict" };
+    if (t === "NODE-MISSING") return { kind: "node-missing" };
+    if (t === "PAYLOAD-PARSE-FAIL" || t === "EMPTY-PAYLOAD") return { kind: "bad-payload" };
+  }
+  return { kind: "unknown" };
+}
+function buildAuthPushScript(nodeVersion, casExpect) {
+  const b64 = Buffer.from(authMergeProgram(), "utf8").toString("base64");
+  const expect = /^[0-9a-f]{64}$/.test(casExpect) || casExpect === "missing" ? casExpect : "missing";
   return [
     "set -e",
     `A="${PEER_AUTH_PATH}"`,
-    'mkdir -p "$(dirname "$A")"',
-    'T="$A.ocrc-tmp.$$"',
-    'cat > "$T"',
-    'chmod 600 "$T"',
-    'if [ -f "$A" ]; then cp -p "$A" "$A.ocrc-bak"; fi',
-    'mv "$T" "$A"',
-    'echo "sync-auth: written 0600"'
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    // 没有运行时 node 就无法安全合并 JSON——零写入回报；绝不退回整份覆盖。
+    'if [ ! -x "$N" ]; then echo NODE-MISSING; exit 0; fi',
+    `AUTH_PATH="$A" CAS_EXPECT='${expect}' "$N" -e "$(echo '${b64}' | base64 -d)"`
   ].join("\n");
 }
 function buildAuthSyncProbeScript(nodeVersion) {
@@ -3422,6 +3479,7 @@ function parseAuthSyncProbe(out) {
   return view;
 }
 function decideAuthSyncV2(o) {
+  if (o.local.length === 0) return { sync: "unknown", reason: "\u63A7\u5236\u7AEF\u6CA1\u6709\u53EF\u63A8\u9001\u7684 api \u51ED\u636E" };
   if (o.probe.engine !== "running") {
     const why = {
       "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u6216\u540C\u6B65\u5373\u53EF\u6838\u5BF9\uFF09",
@@ -3432,6 +3490,18 @@ function decideAuthSyncV2(o) {
     return { sync: "unknown", reason: why[o.probe.engine] };
   }
   if (o.probe.credsParseFail) return { sync: "unknown", reason: "\u5F15\u64CE /api/credential \u8F93\u51FA\u89E3\u6790\u5931\u8D25" };
+  const fpsById = /* @__PURE__ */ new Map();
+  for (const c of o.probe.creds) {
+    if (!c.fp) continue;
+    const list = fpsById.get(c.id) ?? [];
+    list.push(c.fp);
+    fpsById.set(c.id, list);
+  }
+  for (const [id, fps] of fpsById) {
+    if (fps.length > 1 && new Set(fps).size > 1) {
+      return { sync: "drift", reason: `\u5F15\u64CE\u91CC ${id} \u6709 ${fps.length} \u884C\u4E0D\u540C\u6307\u7EB9\u7684\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4` };
+    }
+  }
   const byId = new Map(o.probe.creds.map((c) => [c.id, c]));
   const problems = [];
   for (const want of o.local) {
@@ -4170,6 +4240,89 @@ function configDocNote(plan, local) {
 }
 var EXTERNAL_MONITOR_MS = 2e4;
 var LOG_CAP = 200;
+var fp12 = (key) => createHash5("sha256").update(key).digest("hex").slice(0, 12);
+function indexReadback(creds) {
+  const m = /* @__PURE__ */ new Map();
+  for (const c of creds) {
+    if (!c.fp) continue;
+    const list = m.get(c.id) ?? [];
+    list.push(c.fp);
+    m.set(c.id, list);
+  }
+  return m;
+}
+function classifyAuthSync(o) {
+  const ids = Object.keys(o.pushedFp);
+  const readback = indexReadback(o.post.creds);
+  const failedById = new Map(o.push.failed.map((f) => [f.id, f.reason]));
+  const effective = [];
+  const failed = [];
+  const pending = [];
+  const notes = [];
+  let ambiguous = false;
+  const finishUnknown = () => ({ credentialState: "unknown", effective, failed, pending, notes });
+  if (o.push.engine !== "running") {
+    if (o.post.engine === "not-running" && o.post.db === "missing") {
+      return { credentialState: "staged", effective: [], failed, pending: ids, notes };
+    }
+    if (o.post.engine === "not-running" && o.post.db === "present") {
+      return {
+        credentialState: o.phase === "sync" ? "refused" : "unknown",
+        effective: [],
+        failed,
+        pending: o.phase === "sync" ? [] : ids,
+        notes: o.phase === "sync" ? ["\u5F15\u64CE\u5728\u5199\u5165\u540E\u672A\u8FD0\u884C\u4E14\u5E93\u5DF2\u521D\u59CB\u5316\u2014\u2014auth.json \u5BF9\u5B83\u662F\u6B7B\u4FE1"] : ["\u5F15\u64CE\u672A\u8FD0\u884C\uFF0C\u65E0\u6CD5\u8BFB\u56DE"]
+      };
+    }
+    notes.push("\u63A8\u9001\u540E\u5F15\u64CE\u72B6\u6001/\u8BFB\u56DE\u4E0D\u53EF\u7528\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+    return finishUnknown();
+  }
+  if (o.post.engine !== "running" || o.post.credsParseFail) {
+    notes.push(o.post.credsParseFail ? "\u5F15\u64CE /api/credential \u8BFB\u56DE\u89E3\u6790\u5931\u8D25" : "\u63A8\u9001\u540E\u8BFB\u56DE\u4E0D\u53EF\u7528\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+    return finishUnknown();
+  }
+  for (const id of ids) {
+    const reason = failedById.get(id);
+    if (reason !== void 0) {
+      failed.push({ id, reason });
+      continue;
+    }
+    if (!o.push.updated.includes(id)) {
+      failed.push({ id, reason: "\u672A\u51FA\u73B0\u5728\u5F15\u64CE\u5E94\u7B54\u7684 updated \u5217\u8868" });
+      continue;
+    }
+    const fps = readback.get(id);
+    if (!fps || fps.length === 0) {
+      pending.push(id);
+      notes.push(`${id}\uFF1A\u63A8\u9001\u5E94\u7B54 OK \u4F46\u8BFB\u56DE\u7F3A\u5931\u2014\u2014\u5F15\u64CE\u4FA7\u72B6\u6001\u5F85\u786E\u8BA4`);
+      continue;
+    }
+    const uniq = [...new Set(fps)];
+    if (uniq.length > 1) {
+      ambiguous = true;
+      notes.push(`${id}\uFF1A\u5F15\u64CE\u91CC\u6709 ${fps.length} \u884C\u4E0D\u540C\u6307\u7EB9\u7684\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4`);
+      continue;
+    }
+    const a = uniq[0] === o.pushedFp[id];
+    const b = uniq[0] === o.controlFp[id];
+    if (a && b) effective.push(id);
+    else if (!a && b) {
+      effective.push(id);
+      notes.push(`${id}\uFF1A\u5BF9\u7AEF\u5DF2\u662F\u5F53\u524D key\uFF08\u53E6\u4E00\u5199\u5165\u65B9\u751F\u6548\uFF09\uFF0C\u672C\u6B21\u63A8\u9001\u672A\u6838\u2014\u2014\u65E0\u9700\u91CD\u8DD1`);
+    } else if (a && !b) {
+      pending.push(id);
+      notes.push(`${id}\uFF1A\u5BF9\u7AEF\u5DF2\u751F\u6548\u9996\u8FDE\u65F6\u7684 key\uFF0C\u63A7\u5236\u7AEF\u671F\u95F4\u5DF2\u66F4\u6362\uFF08${id}\uFF09\u2014\u2014\u91CD\u8DD1 sync-auth`);
+    } else {
+      ambiguous = true;
+      notes.push(`${id}\uFF1A\u8BFB\u56DE\u6307\u7EB9\u4E0E\u63A8\u9001\u8F7D\u8377\u3001\u63A7\u5236\u7AEF\u90FD\u4E0D\u4E00\u81F4`);
+    }
+  }
+  if (ambiguous) return finishUnknown();
+  if (failed.length > 0 || pending.length > 0) {
+    return { credentialState: "partial", effective, failed, pending, notes };
+  }
+  return { credentialState: "verified", effective, failed, pending, notes };
+}
 var EGRESS_TTL_MS = 5 * 6e4;
 var COLD_PROBE_COOLDOWN_MS = 5 * 6e4;
 var coldProbeAt = /* @__PURE__ */ new Map();
@@ -4408,7 +4561,7 @@ ${err.message}` }));
       const tail = await tailRemoteLog(instance);
       return { ok: false, detail: `\u5B9E\u4F8B\u542F\u52A8\u540E\u5065\u5EB7\u68C0\u67E5\u672A\u901A\u8FC7${tail ? `\uFF1B\u8FDC\u7AEF\u65E5\u5FD7\u5C3E\uFF1A${tail}` : ""}` };
     }
-    return { ok: true, detail: `\u5B9E\u4F8B\u5728 :${instance.instancePort} \u5C31\u7EEA` };
+    return { ok: true, detail: `\u5B9E\u4F8B\u5728 :${instance.instancePort} HTTP \u5065\u5EB7\uFF08\u51ED\u636E\u9762\u4EE5 sync-auth/verify-auth \u7684 credentialState \u4E3A\u51C6\uFF09` };
   }
   async function tailRemoteLog(instance) {
     const p = instancePaths(instance.appVersion);
@@ -4701,7 +4854,7 @@ ${err.message}` }));
         return;
       }
       await ensureExternalRelayAsync(fresh);
-      if (here.state !== "online") setState(id, "online", "\u8FDC\u7A0B\u5B9E\u4F8B\u5DF2\u5C31\u7EEA\uFF08\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF09");
+      if (here.state !== "online") setState(id, "online", "\u8FDC\u7A0B\u5B9E\u4F8B HTTP \u5065\u5EB7\uFF08\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709\uFF09");
     };
     const timer = setInterval(() => {
       void tick().catch(() => {
@@ -5659,7 +5812,7 @@ ${err.message}` }));
         const version = probe2.ok ? probe2.version : void 0;
         noteLiveApp(id, version);
         const ui = await isListening(instance.localPort) ? `\uFF1B\u672C\u5730\u8F6C\u53D1 :${instance.localPort} \u4E5F\u5728\u542C` : "\uFF1B\u8F6C\u53D1\u7531\u684C\u9762\u5E94\u7528\u6301\u6709";
-        if (r.state !== "online") setState(id, "online", version ? `OpenChamber ${version}\uFF08\u8FDC\u7AEF\u5B9E\u6D4B\uFF09` : `\u8FDC\u7A0B\u673A\u5668\u5C31\u7EEA${ui}`);
+        if (r.state !== "online") setState(id, "online", version ? `OpenChamber ${version}\uFF08\u8FDC\u7AEF\u5B9E\u6D4B\uFF09` : `\u8FDC\u7A0B\u673A\u5668 HTTP \u5065\u5EB7${ui}`);
         return { online: true, version, detail: `\u8FDC\u7A0B\u5B9E\u4F8B\u5728\u7EBF${ui}` };
       }
       const probe = await probeThroughForward(instance);
@@ -5741,6 +5894,7 @@ ${err.message}` }));
         },
         egress: egressView(instance),
         auth: authView(instance),
+        cred: r?.lastCred,
         logTail: r?.logs.slice(-40) ?? []
       };
     },
@@ -5994,63 +6148,202 @@ ${err.message}` }));
       const instance = need(id);
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
       if (!local.authPresent) {
-        return { ok: false, detail: `\u672C\u673A\u6CA1\u6709 ${local.authPath}\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider\uFF08opencode auth login\uFF09` };
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: `\u672C\u673A\u6CA1\u6709 ${local.authPath}\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider\uFF08opencode auth login\uFF09` };
+      }
+      const raw = readFileSync7(local.authPath);
+      let doc;
+      try {
+        doc = JSON.parse(raw.toString("utf8"));
+      } catch (err) {
+        const detail2 = `\u63A7\u5236\u7AEF auth.json \u4E0D\u662F\u5408\u6CD5 JSON\uFF08${err.message}\uFF09\u2014\u2014\u96F6\u5199\u5165\u62D2\u7EDD\uFF1B\u5148\u4FEE\u597D\u672C\u673A\u6587\u4EF6\u518D\u540C\u6B65`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2 };
+      }
+      if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+        const detail2 = "\u63A7\u5236\u7AEF auth.json \u9876\u5C42\u4E0D\u662F\u5BF9\u8C61\u2014\u2014\u96F6\u5199\u5165\u62D2\u7EDD";
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2 };
+      }
+      const entries = enginePushEntries(JSON.stringify(doc));
+      if (entries.providers.length === 0) {
+        const named = entries.skippedOauth.length ? `\uFF08\u8DF3\u8FC7 oauth \u7C7B\uFF1A${entries.skippedOauth.join("\u3001")}\uFF09` : "";
+        const detail2 = `\u63A7\u5236\u7AEF\u6CA1\u6709\u53EF\u63A8\u9001\u7684 api \u51ED\u636E${named}\u2014\u2014\u96F6\u5199\u5165\u62D2\u7EDD\uFF08oauth \u51ED\u636E\u4E0D\u5728\u540C\u6B65\u9762\uFF09`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
       const pre = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
       if (pre.engine === "not-running" && pre.db === "present") {
         const detail2 = `\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5E93\u5DF2\u521D\u59CB\u5316\uFF0C\u5F15\u64CE\u4E0D\u518D\u8BFB auth.json\u2014\u2014\u8FD9\u6B21\u5199\u4E86\u4E5F\u4E0D\u4F1A\u751F\u6548\u3002\u542F\u52A8\u5B9E\u4F8B\u540E\u518D\u540C\u6B65\u4E00\u6B21\uFF0C\u51ED\u636E\u5C06\u76F4\u63A5\u5199\u8FDB\u5F15\u64CE`;
         pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, detail: detail2 };
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
       if (pre.engine === "no-password") {
         const detail2 = "\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u65E0\u6CD5\u5199\u5165\uFF0C\u53EA\u5199 auth.json \u4E0D\u4F1A\u751F\u6548";
         pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, detail: detail2 };
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      const content = readFileSync7(local.authPath);
-      const result = await sshRunWithStdin(instance, buildAuthPushScript(), content, { timeoutMs: 45e3 });
-      if (result.code !== 0) {
-        const detail2 = `\u51ED\u636E\u540C\u6B65\u5931\u8D25\uFF08exit ${result.code}\uFF09\uFF1A${cleanSshNoise(result.stderr || result.stdout).trim().split("\n").pop() ?? ""}`;
+      const pushedFp = {};
+      for (const p of entries.providers) pushedFp[p.id] = fp12(p.key);
+      const total = entries.providers.length;
+      const skippedNote = entries.skippedOauth.length ? `\uFF1B\u8DF3\u8FC7 oauth \u7C7B\uFF1A${entries.skippedOauth.join("\u3001")}` : "";
+      const casExpect = pre.authFile === "missing" ? "missing" : pre.authFile?.sha ?? "missing";
+      const merge = await sshRunWithStdin(
+        instance,
+        buildAuthPushScript(NODE_RUNTIME.version, casExpect),
+        JSON.stringify({ entries: Object.fromEntries(entries.providers.map((p) => [p.id, p.key])) }),
+        { timeoutMs: 45e3 }
+      );
+      if (merge.code !== 0) {
+        const detail2 = `\u51ED\u636E\u540C\u6B65\u5931\u8D25\uFF1Aauth.json \u5408\u5E76\u5199\u5165\u5931\u8D25\uFF08exit ${merge.code}\uFF09\uFF1A${cleanSshNoise(merge.stderr || merge.stdout).trim().split("\n").pop() ?? ""}`;
         pushLog(id, detail2);
-        return { ok: false, detail: detail2 };
+        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      pushLog(id, "sync-auth: \u51ED\u636E\u5DF2\u5199\u5230\u8FDC\u7A0B\u673A\u5668\uFF080600\uFF0C\u65E7\u6587\u4EF6\u5DF2\u5148\u5907\u4EFD\uFF09");
-      let engineNote;
+      const merged = parseAuthMergeResult(merge.stdout);
+      if (merged.kind === "conflict") {
+        const detail2 = "\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5BF9\u7AEF\u6587\u4EF6\u5728\u5408\u5E76\u671F\u95F4\u88AB\u6539\u52A8\uFF08sha256 CAS \u4E0D\u7B26\uFF09\u2014\u2014\u96F6\u5199\u5165\uFF1B\u91CD\u8DD1 sync-auth \u4F1A\u91CD\u8BFB\u5BF9\u7AEF\u5E76\u91CD\u8BD5";
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+      }
+      if (merged.kind === "node-missing") {
+        const detail2 = "\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\uFF0C\u65E0\u6CD5\u5B89\u5168\u5408\u5E76 auth.json\uFF08\u96F6\u5199\u5165\uFF09\u2014\u2014\u5148\u5B89\u88C5\uFF08apply/upgrade\uFF09";
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+      }
+      if (merged.kind !== "merged") {
+        const detail2 = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A\u5408\u5E76\u811A\u672C\u5E94\u7B54\u5F02\u5E38\uFF08${merged.kind}\uFF09\u2014\u2014\u96F6\u5199\u5165`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+      }
+      pushLog(id, `sync-auth: auth.json \u767D\u540D\u5355\u5408\u5E76\u5199\u5165\uFF080600\uFF0C\u65E7\u6587\u4EF6\u5DF2\u5907\u4EFD\uFF1B\u66F4\u65B0 ${merged.updated}\u3001\u4FDD\u7559\u8FDC\u7AEF\u72EC\u6709 ${merged.kept}\uFF09`);
+      let push;
       try {
-        const entries = enginePushEntries(content.toString("utf8"));
-        const push = await sshRunWithStdin(
+        const reply = await sshRunWithStdin(
           instance,
           buildEngineCredentialPushScript(NODE_RUNTIME.version),
           JSON.stringify({ providers: entries.providers }),
           { timeoutMs: 9e4 }
         );
-        const parsed = parseEngineCredentialPush(push.stdout);
-        if (parsed.engine === "running") {
-          const parts = [`\u5F15\u64CE\u51ED\u636E\uFF1A${parsed.updated.length}/${entries.providers.length} \u4E2A provider \u5DF2\u66F4\u65B0`];
-          if (parsed.failed.length) parts.push(`\u5931\u8D25 ${parsed.failed.map((f) => `${f.id}(${f.reason})`).join("\u3001")}`);
-          if (entries.skippedOauth.length) parts.push(`\u8DF3\u8FC7 oauth \u7C7B\uFF1A${entries.skippedOauth.join("\u3001")}`);
-          engineNote = parts.join("\uFF1B");
-          pushLog(id, `sync-auth: ${engineNote}`);
-        } else {
-          const why = {
-            // 库还没初始化的对端：auth.json 会在实例首次启动时迁入——这里说的
-            // 是事实与后续动作，而不是一句像失败的「未更新」。
-            "not-running": pre.db === "missing" ? "\u5F15\u64CE\u5C1A\u672A\u521D\u59CB\u5316\u2014\u2014auth.json \u5DF2\u5199\u597D\uFF0C\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u65F6\u8FD9\u6279\u51ED\u636E\u4F1A\u8FC1\u5165\u5F15\u64CE\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u590D\u6838\uFF09" : "\u5F15\u64CE\u672A\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF0C\u542F\u52A8\u540E\u518D\u540C\u6B65\u4E00\u6B21",
-            "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5176 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0",
-            "runtime-missing": "\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\u2014\u2014OpenCode \u51ED\u636E\u672A\u66F4\u65B0",
-            "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5F02\u5E38\u2014\u2014\u672A\u66F4\u65B0"
-          };
-          engineNote = why[parsed.engine] ?? "\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF08\u539F\u56E0\u672A\u77E5\uFF09";
-          pushLog(id, `sync-auth: ${engineNote}`);
-        }
+        push = parseEngineCredentialPush(reply.stdout);
       } catch (err) {
-        engineNote = `\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5931\u8D25\uFF08${err.message}\uFF09\u2014\u2014auth.json \u5DF2\u5199\uFF0C\u5F15\u64CE\u4FA7\u672A\u66F4\u65B0`;
-        pushLog(id, `sync-auth: ${engineNote}`);
+        const detail2 = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014auth.json \u5DF2\u5408\u5E76\u5199\u5165\uFF0C\u5F15\u64CE\u4FA7\u672A\u786E\u8BA4\uFF1B\u91CD\u8DD1 sync-auth \u6536\u53E3`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      const verified = await authSyncFor(instance, { bust: true });
-      const detail = `\u51ED\u636E\u5DF2\u540C\u6B65\uFF08${content.length} \u5B57\u8282 \u2192 \u8FDC\u7A0B\u673A\u5668 0600\uFF09\uFF1B${engineNote}${verified.sync === "match" ? "\uFF1B\u6307\u7EB9\u590D\u6838\u4E00\u81F4" : `\uFF1B\u590D\u6838 ${verified.sync}\uFF08${verified.reason ?? "\u539F\u56E0\u672A\u77E5"}\uFF09`}`;
-      pushLog(id, `sync-auth: \u590D\u6838 ${verified.sync}${verified.reason ? `\uFF08${verified.reason}\uFF09` : ""}`);
-      return { ok: true, detail };
+      const post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
+      const controlFp = {};
+      try {
+        for (const p of enginePushEntries(readFileSync7(local.authPath, "utf8")).providers) controlFp[p.id] = fp12(p.key);
+      } catch {
+      }
+      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: "sync" });
+      rt(id).lastCred = { state: c.credentialState, at: Date.now() };
+      const live = opts.store.get(instance.id) ?? instance;
+      opts.store.update(instance.id, {
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: Object.entries(controlFp).map(([pid, fp]) => ({ id: pid, fp })), probe: post }).sync, at: Date.now() } }
+      });
+      const engineNote = push.engine === "running" ? `\u5F15\u64CE\u51ED\u636E\uFF1A${push.updated.length}/${total} \u4E2A provider \u5DF2\u66F4\u65B0${push.failed.length ? `\uFF1B\u5931\u8D25 ${push.failed.map((f) => `${f.id}(${f.reason})`).join("\u3001")}` : ""}` : "\u5F15\u64CE\u672A\u5728\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u4FA7\u672A\u66F4\u65B0";
+      let detail;
+      switch (c.credentialState) {
+        case "verified":
+          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08auth.json \u767D\u540D\u5355\u5408\u5E76\u5199\u5165 0600\uFF09\uFF1B${engineNote}${skippedNote}\uFF1B\u6307\u7EB9\u590D\u6838\u4E00\u81F4${c.notes.length ? `\uFF1B${c.notes.join("\uFF1B")}` : ""}`;
+          break;
+        case "staged":
+          detail = `\u51ED\u636E\u5DF2\u9884\u7F6E\uFF08${raw.length} \u5B57\u8282 \u2192 \u8FDC\u7A0B\u673A\u5668 auth.json 0600\uFF0C\u767D\u540D\u5355\u5408\u5E76\uFF09\uFF1B\u5F15\u64CE\u5C1A\u672A\u521D\u59CB\u5316\u2014\u2014\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u65F6\u8FD9\u6279\u51ED\u636E\u4F1A\u8FC1\u5165\u5F15\u64CE\uFF1B\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u540C\u6B65\u51ED\u636E\u6216 verify-auth \u6536\u53E3${skippedNote}`;
+          break;
+        case "partial":
+          detail = `\u51ED\u636E\u90E8\u5206\u751F\u6548 ${c.effective.length}/${total}\uFF1B${[...c.notes, engineNote].filter(Boolean).join("\uFF1B")}${skippedNote}`;
+          break;
+        case "unknown":
+          detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${[...c.notes].join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}\u2014\u2014auth.json \u5DF2\u5408\u5E76\u5199\u5165\uFF1B\u91CD\u8DD1 sync-auth \u590D\u6838${skippedNote}`;
+          break;
+        default:
+          detail = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A${c.notes.join("\uFF1B") || "\u5F15\u64CE\u4FA7\u672A\u786E\u8BA4"}${skippedNote}`;
+      }
+      pushLog(id, `sync-auth: ${detail}`);
+      const ok = c.credentialState === "verified" || c.credentialState === "staged";
+      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: entries.skippedOauth, detail, pushedFp };
+    },
+    /** verify-auth（首连承接，规格 §5）：bootstrap 在 up 健康后、pairlink 前调用。
+     *  以首连冻结的推送载荷指纹为基准读回；缺失/失败子集做**一次**有界引擎推送
+     *  （不循环、不写 auth.json）→ 再读回 → 终态。只推引擎面，任何情况都不把
+     *  「读回缺失」粉饰成 verified。 */
+    async verifyAuth(id, vopts = {}) {
+      const instance = need(id);
+      const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
+      const controlFp = {};
+      let controlProviders = [];
+      if (local.authPresent) {
+        try {
+          controlProviders = enginePushEntries(readFileSync7(local.authPath, "utf8")).providers;
+          for (const p of controlProviders) controlFp[p.id] = fp12(p.key);
+        } catch {
+        }
+      }
+      const pushedFp = vopts.pushed && Object.keys(vopts.pushed).length > 0 ? { ...vopts.pushed } : controlFp;
+      const total = Object.keys(pushedFp).length;
+      const refused = (detail2) => ({ ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2 });
+      if (total === 0) {
+        return refused("verify-auth\uFF1A\u6CA1\u6709\u53EF\u6838\u5BF9\u7684\u51ED\u636E\u57FA\u51C6\uFF08\u9996\u8FDE\u6CA1\u6709\u63A8\u9001\u3001\u63A7\u5236\u7AEF\u4E5F\u6CA1\u6709 api \u51ED\u636E\uFF09");
+      }
+      const read1 = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
+      const readback = indexReadback(read1.creds);
+      const missing = Object.keys(pushedFp).filter((pid) => {
+        const fps = readback.get(pid) ?? [];
+        return fps.length !== 1 || fps[0] !== pushedFp[pid];
+      });
+      let post = read1;
+      let push = { engine: read1.engine === "running" ? "running" : read1.engine, updated: Object.keys(pushedFp), failed: [] };
+      if (missing.length > 0 && read1.engine === "running") {
+        const subset = controlProviders.filter((p) => missing.includes(p.id));
+        if (subset.length > 0) {
+          try {
+            const reply = await sshRunWithStdin(
+              instance,
+              buildEngineCredentialPushScript(NODE_RUNTIME.version),
+              JSON.stringify({ providers: subset }),
+              { timeoutMs: 9e4 }
+            );
+            push = parseEngineCredentialPush(reply.stdout);
+            const subsetIds = new Set(subset.map((p) => p.id));
+            push = {
+              ...push,
+              updated: [...push.updated, ...Object.keys(pushedFp).filter((pid) => !subsetIds.has(pid))]
+            };
+          } catch (err) {
+            const detail2 = `verify-auth\uFF1A\u5F15\u64CE\u63A8\u9001\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014\u4E00\u6B21\u6709\u754C\u63A8\u9001\u672A\u5B8C\u6210\uFF0C\u91CD\u8DD1\u6536\u53E3`;
+            pushLog(id, `verify-auth: ${detail2}`);
+            rt(id).lastCred = { state: "unknown", at: Date.now() };
+            return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail: detail2 };
+          }
+          post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
+        }
+      }
+      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: "verify" });
+      rt(id).lastCred = { state: c.credentialState, at: Date.now() };
+      const live = opts.store.get(instance.id) ?? instance;
+      opts.store.update(instance.id, {
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id] })).filter((x) => x.fp), probe: post }).sync, at: Date.now() } }
+      });
+      let detail;
+      switch (c.credentialState) {
+        case "verified":
+          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08\u9996\u8FDE\u8F7D\u8377\u8BFB\u56DE\u4E00\u81F4\uFF09${c.notes.length ? `\uFF1B${c.notes.join("\uFF1B")}` : ""}`;
+          break;
+        case "staged":
+          detail = `\u51ED\u636E\u4ECD\u672A\u751F\u6548\uFF1A\u5F15\u64CE\u672A\u521D\u59CB\u5316\uFF08\u5E93\u7F3A\u5931\uFF09\u2014\u2014auth.json \u5728\uFF0C\u7B49\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u8FC1\u79FB\u540E\u91CD\u8DD1 verify-auth`;
+          break;
+        case "partial":
+          detail = `\u51ED\u636E\u90E8\u5206\u751F\u6548 ${c.effective.length}/${total}\uFF1B${[...c.notes].join("\uFF1B")}`;
+          break;
+        case "refused":
+          detail = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A${c.notes.join("\uFF1B") || "\u5F15\u64CE\u5E93\u5DF2\u521D\u59CB\u5316\u4F46\u672A\u8FD0\u884C"}`;
+          break;
+        default:
+          detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${c.notes.join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}`;
+      }
+      pushLog(id, `verify-auth: ${detail}`);
+      const ok = c.credentialState === "verified";
+      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: [], detail, pushedFp };
     },
     logs(id) {
       return rt(id).logs.slice(-LOG_CAP);

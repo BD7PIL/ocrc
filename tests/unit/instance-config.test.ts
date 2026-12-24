@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import {
-  buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
+  authMergeProgram, buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
   buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, INSTANCE_SYNC_ENTRIES, isSafeConfigRel,
-  parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
+  parseAuthMergeResult, parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
   diffConfig,
   findShadowedKeys, planConfigSync, readLocalConfig, stageConfigFiles, syncEntrySources,
 } from '../../src/core/instance-config.js'
@@ -980,11 +980,23 @@ describe('staging and the peer-side scripts', () => {
     expect(plain).not.toContain('rm -f "$tgt"')
   })
 
-  it('the auth push writes 0600 and keeps one backup', () => {
-    const script = buildAuthPushScript()
-    expect(script).toContain('chmod 600 "$T"')
-    expect(script).toContain('.ocrc-bak')
-    expect(script).toContain('cat > "$T"')   // content arrives on stdin
+  it('the auth push is a whitelist merge with in-script sha256 CAS (0600 + backup)', () => {
+    const script = buildAuthPushScript('24.22.0', '1'.repeat(64))
+    // CAS 期望指纹进脚本环境（全 sha 或 missing）；命令行不出现 key 形态
+    expect(script).toContain(`CAS_EXPECT='${'1'.repeat(64)}'`)
+    expect(script).not.toMatch(/sk-|apiKey/)
+    // 对端 node 缺失 → 零写入回报，绝不退回整份覆盖
+    expect(script.indexOf('NODE-MISSING')).toBeGreaterThan(-1)
+    expect(script).not.toContain('cat >')
+    // 合并程序本体 base64 内嵌：0600/备份/CAS 在程序源码里
+    const prog = authMergeProgram()
+    expect(prog).toContain('.ocrc-bak')
+    expect(prog).toContain('0o600')
+    expect(prog).toContain('CONFLICT')
+    expect(parseAuthMergeResult('MERGED updated=2 kept=1')).toEqual({ kind: 'merged', updated: 2, kept: 1 })
+    expect(parseAuthMergeResult('CONFLICT cafe')).toEqual({ kind: 'conflict' })
+    expect(parseAuthMergeResult('NODE-MISSING')).toEqual({ kind: 'node-missing' })
+    expect(parseAuthMergeResult('nothing')).toEqual({ kind: 'unknown' })
   })
 })
 

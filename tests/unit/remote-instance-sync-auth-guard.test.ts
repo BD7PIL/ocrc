@@ -42,16 +42,17 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
       for (const [id, key] of Object.entries(peer.creds)) lines.push(`CRED ${id} ${sha12(key)} ${key.length} ${key.slice(-4)}`)
       return { code: 0, stdout: lines.join('\n'), stderr: '' }
     }
+    if (command.includes('CAS_EXPECT')) {
+      // 白名单合并写（2026-12-25 契约）：对端脚本按授权条目合并 + CAS
+      peer.pushedAuth.push(String(input))
+      return { code: 0, stdout: 'MERGED updated=1 kept=0', stderr: '' }
+    }
     if (command.includes('OC_PW') || command.includes('OC_PORT')) {
       peer.enginePushCalls += 1
       if (peer.engine !== 'running') return { code: 0, stdout: `ENGINE=${peer.engine}`, stderr: '' }
       const providers = (JSON.parse(String(input)) as { providers: Array<{ id: string; key: string }> }).providers
       for (const p of providers) peer.creds[p.id] = p.key
       return { code: 0, stdout: providers.map((p) => `OK ${p.id}`).join('\n'), stderr: '' }
-    }
-    if (command.includes('cat > "$T"')) {
-      peer.pushedAuth.push(String(input))
-      return { code: 0, stdout: 'sync-auth: written 0600', stderr: '' }
     }
     return { code: 0, stdout: '', stderr: '' }
   }
@@ -101,6 +102,7 @@ describe('sync-auth 不静默半执行（引擎 DB 已初始化时，引擎没�
     peer.engine = 'running'
     peer.dbPresent = true
     const r = await manager().syncAuth('demo@peer')
+    expect(r.credentialState).toBe('verified')
     expect(r.ok).toBe(true)
     expect(r.detail).toContain('引擎凭据：2/2 个 provider 已更新')
     expect(r.detail).toContain('指纹复核一致')
@@ -138,10 +140,11 @@ describe('sync-auth 不静默半执行（引擎 DB 已初始化时，引擎没�
     expect(peer.pushedAuth).toHaveLength(0)
   })
 
-  it('ssh 不通：拒绝路径不变（推送失败原样上抛）', async () => {
+  it('ssh 不通：合并写入失败原样上抛（failed，不吞成成功）', async () => {
     peer.sshDown = true
     const r = await manager().syncAuth('demo@peer')
+    expect(r.credentialState).toBe('failed')
     expect(r.ok).toBe(false)
-    expect(r.detail).toContain('凭据同步失败')
+    expect(r.detail).toContain('合并写入失败')
   })
 })

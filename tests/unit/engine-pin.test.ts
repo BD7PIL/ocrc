@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   controlDesktopEngineManifestPath, controlDesktopEnginePath, engineGlibcHintLine, enginePinLine, enginePinSourceNote,
   parseDesktopEngineManifestText, parseOpenCodeVersionOutput, probeControlEngineVersion, resolveEnginePinWithSource,
@@ -14,15 +17,23 @@ import { DEFAULT_ENGINE_PIN } from '../../src/core/remote-instance.js'
  * OpenChamber desktop engine was already 2.6.6 while DEFAULT_ENGINE_PIN said
  * 2.6.4, and a fresh install pushed the stale pin onto a wiped controlled host.
  * The chain now follows the control machine's own opencode (desktop ≥ PATH),
- * with explicit/manifest pins above it and the constant as probe-failure
- * fallback only. Every world here is injected (fs/exec deps) — no test talks
+ * with person-written declarations (CLI flag, OCRC_V2_PIN env) above it and the
+ * constant as probe-failure fallback only. **Tool-written records never beat
+ * inference**: bin-cache manifest 的 opencodePin（上一次解析的残留）已从链中
+ * 移除——残留压过探测、provision 又把解析回写 record，自我延续（2026-12-24
+ * 缺陷 2 实锤）。Every world here is injected (fs/exec deps) — no test talks
  * to the real desktop binary, so the suite is machine-independent.
  */
 
 afterEach(() => {
   delete process.env.OCRC_V2_PIN
+  if (originalOcrcHome === undefined) delete process.env.OCRC_HOME
+  else process.env.OCRC_HOME = originalOcrcHome
   resetControlEngineProbeCacheForTests()
 })
+
+/** OCRC_HOME 的模块载入时原值（合成 bin-cache manifest fixture 会改它，测后恢复）。 */
+const originalOcrcHome = process.env.OCRC_HOME
 
 interface WorldOpts {
   platform?: string
@@ -108,13 +119,33 @@ describe('parseDesktopEngineManifestText (desktop manifest parse)', () => {
 })
 
 describe('resolveEnginePinWithSource (the full derivation chain)', () => {
-  it('显式点名最高（含空白修剪），探测再多也不越权', () => {
+  it('显式点名最高（含空白修剪），env/探测再多也不越权', () => {
+    process.env.OCRC_V2_PIN = '2.5.0'
     expect(resolveEnginePinWithSource('  2.0.30  ', world())).toEqual({ version: '2.0.30', source: 'explicit' })
   })
-  it('manifest/OCRC_V2_PIN 钉版压过探测（CI 声明式契约不被运行时推断覆盖）', () => {
+  it('OCRC_V2_PIN env（人显式写下的环境声明）压过控制机探测', () => {
     process.env.OCRC_V2_PIN = '2.5.0'
     expect(resolveEnginePinWithSource(undefined, world({ desktopVersion: '2.6.6' })))
-      .toEqual({ version: '2.5.0', source: 'manifest' })
+      .toEqual({ version: '2.5.0', source: 'env' })
+  })
+  it('bin-cache manifest 的 opencodePin 不再是 pin 来源（缺陷 2 实锤：残留不得压过探测）', () => {
+    // 合成 fixture：<OCRC_HOME>/bin-cache/manifest.json 带过期残留（真实文件不碰）。
+    const fixtureHome = mkdtempSync(join(tmpdir(), 'ocrc-pin-fixture-'))
+    process.env.OCRC_HOME = fixtureHome
+    const dir = join(fixtureHome, 'bin-cache')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({
+      opencodePin: '2.6.4', // 当年残留——控制机明明已在跑 2.6.6
+      integrity: { 'linux-x64': 'sha512-xxx' },
+      createdAt: new Date().toISOString(),
+    }))
+    // 探测照常胜出：残留 2.6.4 不得把 control-desktop 2.6.6 屏蔽掉
+    expect(resolveEnginePinWithSource(undefined, world({ desktopVersion: '2.6.6' })))
+      .toEqual({ version: '2.6.6', source: 'control-desktop' })
+    // 探测一无所获时也不许落到残留上——走兜底常量，不认 manifest
+    expect(resolveEnginePinWithSource(undefined, world({ hasDesktop: false })))
+      .toEqual({ version: DEFAULT_ENGINE_PIN, source: 'fallback' })
+    rmSync(fixtureHome, { recursive: true, force: true })
   })
   it('无点名无钉版 → 跟随控制机桌面内嵌引擎', () => {
     expect(resolveEnginePinWithSource(undefined, world({ desktopVersion: '2.6.6' })))
@@ -131,7 +162,7 @@ describe('visible derivation (source notes / lines / glibc hint)', () => {
     expect(enginePinSourceNote('control-desktop')).toBe('跟随控制机 OpenChamber 桌面内嵌引擎')
     expect(enginePinSourceNote('control-path')).toBe('跟随控制机 PATH 上的 opencode')
     expect(enginePinSourceNote('fallback')).toContain('兜底')
-    expect(enginePinSourceNote('manifest')).toContain('OCRC_V2_PIN')
+    expect(enginePinSourceNote('env')).toContain('OCRC_V2_PIN')
     expect(enginePinSourceNote('explicit')).toContain('--engine-version')
     expect(enginePinLine('2.6.6', 'control-desktop')).toBe('引擎版本 2.6.6（跟随控制机 OpenChamber 桌面内嵌引擎）')
   })

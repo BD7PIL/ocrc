@@ -62,16 +62,15 @@ describe('verifyIntegrity (registry sha512-base64 contract)', () => {
   })
 })
 
-describe('pin resolution (manifest declarative > env > dynamic-follow)', () => {
-  it('returns undefined with no manifest and no env (dynamic-follow legacy)', () => {
+describe('pin resolution (OCRC_V2_PIN env only — manifest 残留不再是 pin 来源)', () => {
+  it('returns undefined with no env (dynamic-follow legacy)', () => {
     expect(resolveV2Pin()).toBeUndefined()
   })
-  it('honors OCRC_V2_PIN without a manifest', () => {
+  it('honors OCRC_V2_PIN', () => {
     process.env.OCRC_V2_PIN = '2.0.27'
     expect(resolveV2Pin()).toBe('2.0.27')
   })
-  it('manifest wins over env', () => {
-    process.env.OCRC_V2_PIN = '2.0.27'
+  it('bin-cache manifest 的 opencodePin 不再影响解析（2026-12-24 缺陷 2：残留不是意愿）', () => {
     const dir = join(home, 'bin-cache')
     const { mkdirSync } = require('node:fs') as typeof import('node:fs')
     mkdirSync(dir, { recursive: true })
@@ -80,7 +79,12 @@ describe('pin resolution (manifest declarative > env > dynamic-follow)', () => {
       integrity: { 'linux-x64': 'sha512-xxx' },
       createdAt: new Date().toISOString(),
     }))
-    expect(resolveV2Pin()).toBe('2.0.28')
+    // 无 env：残留不顶上（曾排在最前——残留 2.6.4 压过控制机探测即此缺陷）
+    expect(resolveV2Pin()).toBeUndefined()
+    // 有 env：env 赢（manifest 退回 bin-cache 内容的元数据）
+    process.env.OCRC_V2_PIN = '2.0.27'
+    expect(resolveV2Pin()).toBe('2.0.27')
+    // 元数据访问器照常可用（integrity 仍是它的职责）
     expect(readManifest()?.integrity['linux-x64']).toBe('sha512-xxx')
   })
   it('readManifest survives a corrupt manifest file', () => {

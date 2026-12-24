@@ -117,7 +117,7 @@ export function planUpgradeRun(o: {
   decision: { action: 'upgrade' | 'noop' | 'refuse'; to: string; detail?: string }
   /** store 里已装的引擎 pin（undefined = 这台还没装过引擎）。 */
   engineCurrent?: string
-  /** 生效兜底 pin（manifest / OCRC_V2_PIN / 常量，resolveEnginePin 的产物）。 */
+  /** 生效兜底 pin（OCRC_V2_PIN / 控制机跟随 / 常量，resolveEnginePin 的产物）。 */
   enginePin: string
   /** npm 渠道最新；探测失败就不传（decideEngineTarget 会沿用 current）。 */
   engineLatest?: string

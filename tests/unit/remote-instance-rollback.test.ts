@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   assertOfflineSafe, buildAppPushScript, buildListAppSlotsCommand, buildPruneAppSlotsCommand,
-  parseAppSlots, pickRollbackTarget, pruneVictims,
+  parseAppSlots, pickRollbackTarget, pruneVictims, resolveEnginePinWithSource,
 } from '../../src/core/remote-instance-push.js'
 
 /**
@@ -52,6 +52,10 @@ const world = vi.hoisted(() => ({
   peerPort: 'open' as 'open' | 'closed',
   serveStarts: 0,
   stops: 0,
+  /** provisionOffline 每次被请求安装的引擎版本（pin 优先级的证据在此）。 */
+  provisionEngineRequests: [] as (string | undefined)[],
+  /** true = 仿真真 provisionOffline 的「装请求的版本」契约（回声）；false = 旧罐头 2.6.4。 */
+  provisionEchoEngine: false,
   /** 本轮收到的全部 ssh 命令（"没删过旧槽位"的证据在此）。 */
   commands: [] as string[],
 }))
@@ -111,12 +115,16 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
     sshRunWithStdin: async () => {
       throw new Error('unexpected sshRunWithStdin in §2.4 scenarios')
     },
-    provisionOffline: async (_target: unknown, appVersion: string) => ({
-      ok: world.provisionOk,
-      runtime: { ok: true, detail: '已推送 v24.22.0（仿真）' },
-      engine: { ok: true, detail: '已推送 opencode v2.6.4（仿真）', version: '2.6.4', path: '$HOME/.ocrc/remote/engine/opencode' },
-      app: { ok: world.provisionOk, detail: world.provisionOk ? `已推送 ${appVersion}（仿真）` : `应用推送失败（${appVersion}）` },
-    }),
+    provisionOffline: async (_target: unknown, appVersion: string, opts: { engineVersion?: string } = {}) => {
+      world.provisionEngineRequests.push(opts.engineVersion)
+      const deployed = world.provisionEchoEngine ? opts.engineVersion ?? '2.6.4' : '2.6.4'
+      return {
+        ok: world.provisionOk,
+        runtime: { ok: true, detail: '已推送 v24.22.0（仿真）' },
+        engine: { ok: true, detail: `已推送 opencode v${deployed}（仿真）`, version: deployed, path: '$HOME/.ocrc/remote/engine/opencode' },
+        app: { ok: world.provisionOk, detail: world.provisionOk ? `已推送 ${appVersion}（仿真）` : `应用推送失败（${appVersion}）` },
+      }
+    },
   }
 })
 
@@ -156,6 +164,8 @@ beforeEach(() => {
   world.peerPort = 'open'
   world.serveStarts = 0
   world.stops = 0
+  world.provisionEngineRequests = []
+  world.provisionEchoEngine = false
   world.commands = []
 })
 
@@ -695,6 +705,37 @@ describe('§2.4 邻接分支收口之二（up 复用对齐 / apply 强推 / stop
       expect(r.ok, r.detail).toBe(true) // force → 不走复用检查，走推送（mock 成功）
       // 外部 pin 断言过门禁后原样保留（引擎探测回的是我们自己的路径，也不写回 store）
       expect(store.get(id)?.enginePath).toBe('/usr/local/bin/opencode')
+    } finally { m.dispose() }
+  })
+
+  it('apply：record pin 与推导不一致 → 推导胜出，按推导安装并回写 record（缺陷 1）', async () => {
+    const { m, store, id } = tempManager('2.11.0')
+    store.update(id, { engineVersion: '2.0.0' }) // 上次部署留下的陈旧事实（≠ 任何可能的推导值）
+    world.provisionEchoEngine = true // 仿真「装的就是请求的版本」
+    const logs: string[] = []
+    try {
+      const r = await m.apply(id, { onLog: (l) => logs.push(l) })
+      expect(r.ok, r.detail).toBe(true)
+      const derived = resolveEnginePinWithSource().version // 与 apply 同一条链（同一 memo）
+      expect(derived).not.toBe('2.0.0') // 前置：record 与推导确实不一致
+      expect(world.provisionEngineRequests.at(-1)).toBe(derived) // provision 拿到的是推导值，不是 record
+      expect(store.get(id)?.engineVersion).toBe(derived) // 完成后 record 回写为实际部署（推导）值
+      expect(logs.some((l) => l.includes('上次部署记录是 2.0.0') && l.includes('以推导为准'))).toBe(true) // 偏差要说出声
+    } finally { m.dispose() }
+  })
+
+  it('apply：显式 --engine-version 仍最高——点名 2.0.30 就装 2.0.30（缺陷 1 之 ②）', async () => {
+    const { m, store, id } = tempManager('2.11.0')
+    store.update(id, { engineVersion: '2.6.6' }) // 既有 record；显式点名压过推导与 record
+    world.provisionEchoEngine = true
+    const logs: string[] = []
+    try {
+      const r = await m.apply(id, { engineVersion: '2.0.30', onLog: (l) => logs.push(l) })
+      expect(r.ok, r.detail).toBe(true)
+      expect(world.provisionEngineRequests.at(-1)).toBe('2.0.30')
+      expect(store.get(id)?.engineVersion).toBe('2.0.30') // record 跟随实际部署（点名值）
+      expect(logs.some((l) => l.includes('2.0.30（--engine-version 显式指定）'))).toBe(true)
+      expect(logs.some((l) => l.includes('以推导为准'))).toBe(false) // 点名场景没有 record 偏差行
     } finally { m.dispose() }
   })
 

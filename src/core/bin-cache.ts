@@ -198,8 +198,14 @@ export function readManifest(): Manifest | undefined {
   try { return JSON.parse(readFileSync(p, 'utf-8')) as Manifest } catch { return undefined }
 }
 
-/** The effective V2 pin: manifest first (declarative, PRODUCT 第零点六条),
- *  then the OCRC_V2_PIN env, else undefined (dynamic-follow legacy path). */
+/** The effective V2 pin: the `OCRC_V2_PIN` env, else undefined (dynamic-follow
+ *  legacy path). The bin-cache manifest's `opencodePin` is deliberately **not**
+ *  a pin source anymore (2026-12-24 缺陷 2 实锤): it is metadata about what the
+ *  cache holds — the residue of the *previous* resolution — and while it
+ *  outranked the control-machine probe it perpetuated itself（残留 2.6.4 压过
+ *  控制机真实在跑的 2.6.6，provision 又把解析结果回写 record，自我延续）。
+ *  readManifest() keeps serving the metadata（integrity / createdAt）to its
+ *  readers; only its pin role is gone. */
 export function resolveV2Pin(): string | undefined {
-  return readManifest()?.opencodePin ?? process.env.OCRC_V2_PIN ?? undefined
+  return process.env.OCRC_V2_PIN ?? undefined
 }

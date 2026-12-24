@@ -1661,13 +1661,15 @@ export function createRemoteInstanceManager(opts: {
 
       // The "将要做的" list is a pure function of what the peer already has, so
       // 推包 and 复用档 can never describe the same peer differently.
-      // 引擎 pin 与来源（2026-12-24）：store 钉定 > 推导（桌面/PATH/兜底）。
-      // plan 没有 CLI 旗标，两级就够；来源写进行内，让默认值在跟随谁可见。
-      const storePin = instance.engineVersion?.trim() || undefined
-      const derivedPin = storePin ? undefined : resolveEnginePinWithSource()
-      const enginePinNote = storePin
-        ? { pin: storePin, note: '实例钉定，沿用上次部署' }
-        : { pin: derivedPin!.version, note: enginePinSourceNote(derivedPin!.source) }
+      // 引擎 pin 与来源（2026-12-24）：推导（桌面/PATH/兜底）> record——
+      // record 是上次部署的事实，不是意愿 pin，apply 会以推导部署并回写
+      // （2026-12-24 缺陷 1 修复）。plan 没有 CLI 旗标，就一级推导；来源写进
+      // 行内，让默认值在跟随谁可见，record 偏差也要预告出来。
+      const derivedPin = resolveEnginePinWithSource()
+      const recordPin = instance.engineVersion?.trim() || undefined
+      const enginePinNote = recordPin && recordPin !== derivedPin.version
+        ? { pin: derivedPin.version, note: `${enginePinSourceNote(derivedPin.source)}；上次部署记录 ${recordPin} 将被取代并回写` }
+        : { pin: derivedPin.version, note: enginePinSourceNote(derivedPin.source) }
       actions.push(...provisionActions({
         provision: instance.provision,
         runtime,
@@ -1678,8 +1680,9 @@ export function createRemoteInstanceManager(opts: {
         enginePin: enginePinNote.pin,
         engineSourceNote: enginePinNote.note,
       }))
-      if (!pick.ok && !storePin) {
+      if (!pick.ok) {
         // 推导的版本 ≠ 已验证基线时提前说清 legacy 档的兼容性代价（规划阶段就听见，别等 apply）。
+        // record 不再豁免：部署用的是推导值，record 旧值管不了这次装什么。
         const hint = engineGlibcHintLine(enginePinNote.pin, appPackTierForGlibc(env.glibc))
         if (hint) actions.push(hint)
       }
@@ -1957,6 +1960,17 @@ export function createRemoteInstanceManager(opts: {
       // default path deploys **our own** pinned v2 into our namespace, which is
       // what makes a controlled host with only a v1 usable at all (R12).
       const foreignPin = instance.enginePath && instance.enginePath !== ourEngine ? instance.enginePath : undefined
+      // 引擎 pin 解析（provision/apply 链，2026-12-24 缺陷 1 修复）：显式点名
+      // （--engine-version）最高；无点名时**推导**（控制机跟随链）胜过 record——
+      // record 的 engineVersion 是「上次部署的事实记录」，不是意愿 pin。此前
+      // record 残留压过推导、provision 又把解析结果回写 record，自我延续：
+      // 显式修复（apply --engine-version 2.6.6）会被下一次无 override 的
+      // apply/up 静默回滚（实锤）。foreignPin（显式 --engine-path）走断言
+      // 门禁，不在这解析。provision 完成后照旧把**实际部署**的版本回写
+      // record（下面的 store.update——保留既有行为）。
+      const cliPin = applyOpts.engineVersion?.trim() || undefined
+      const derived = !cliPin && !foreignPin ? resolveEnginePinWithSource() : undefined
+      const recordPin = derived ? instance.engineVersion?.trim() || undefined : undefined
       if (foreignPin) {
         setState(id, 'provisioning', '校验锁定版本的 OpenCode')
         const pick = await resolveEngine(instance)
@@ -1967,26 +1981,27 @@ export function createRemoteInstanceManager(opts: {
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version }
       } else {
         setState(id, 'provisioning', '推送运行时 / OpenCode / OpenChamber')
-        // 引擎版本来源可见（2026-12-24）：CLI 点名 / store 钉定 / 推导，各说
-        // 各的来源；推导场景的「引擎版本 X（跟随…）」明细行由 ensureEngineBinary
-        // 打（这里只补 CLI/store 两种点名 + glibc 提醒，避免同一行打两份）。
-        const cliPin = applyOpts.engineVersion?.trim() || undefined
-        const storePin = cliPin ? undefined : instance.engineVersion?.trim() || undefined
-        const derived = cliPin || storePin ? undefined : resolveEnginePinWithSource()
+        // 引擎版本来源可见：CLI 点名 / 推导，各说各的来源；推导场景的
+        // 「引擎版本 X（跟随…）」明细行由 ensureEngineBinary 打（这里只补
+        // CLI 点名 + record 偏差说明 + glibc 提醒，避免同一行打两份）。
         const sayPin = (line: string) => { pushLog(id, line); applyOpts.onLog?.(line) }
         if (cliPin) sayPin(`引擎版本 ${cliPin}（--engine-version 显式指定）`)
-        else if (storePin) sayPin(`引擎版本 ${storePin}（实例钉定，沿用上次部署）`)
-        else if (derived) sayPin(enginePinLine(derived.version, derived.source))
-        // glibc 提醒只挂在**推导**出来的版本上：显式点名/沿用既有部署是用户已做的决定。
+        else if (derived) {
+          sayPin(enginePinLine(derived.version, derived.source))
+          if (recordPin && recordPin !== derived.version) {
+            sayPin(`上次部署记录是 ${recordPin}，与本次推导不一致——以推导为准，完成后回写记录`)
+          }
+        }
+        // glibc 提醒只挂在**推导**出来的版本上：显式点名是用户已做的决定。
         const hint = derived ? engineGlibcHintLine(derived.version, tier) : undefined
         if (hint) sayPin(hint)
       }
       const result = await provisionOffline(instance, instance.appVersion, {
         force: applyOpts.force,
         skipEngine: !!foreignPin,
-        // 已装引擎的 pin 延续（升级交给 upgrade 的渠道跟随；普通 apply 不许把
-        // 已装引擎悄悄换版本，也不许在 store 有 pin 时退回全局常量）。
-        engineVersion: applyOpts.engineVersion ?? instance.engineVersion,
+        // 显式点名最高；无点名时用推导（控制机跟随链）——record 旧值不再压过
+        // 推导（foreignPin 时 skipEngine，这个值不会被用来安装）。
+        engineVersion: cliPin ?? derived?.version ?? instance.engineVersion,
         guard: applyOpts.guard,
         trace: applyOpts.trace,
         tier,
@@ -2034,10 +2049,13 @@ export function createRemoteInstanceManager(opts: {
             // 只启动：缺件让启动自己失败在真实错误上，不在这挡。
             pushLog(id, '--no-provision：跳过自动备货，直接启动')
           } else {
-            // 同意卡里的引擎 pin 与来源也要可见（与 plan/apply 同一套推导）。
-            const upPin = live.engineVersion?.trim()
-              ? { pin: live.engineVersion.trim(), note: '实例钉定，沿用上次部署' }
-              : (() => { const r = resolveEnginePinWithSource(); return { pin: r.version, note: enginePinSourceNote(r.source) } })()
+            // 同意卡里的引擎 pin 与来源也要可见（与 apply 同一套解析：推导 >
+            // record，record 是事实不是意愿——2026-12-24 缺陷 1 修复）。
+            const upDerived = resolveEnginePinWithSource()
+            const upRecord = live.engineVersion?.trim()
+            const upPin = upRecord && upRecord !== upDerived.version
+              ? { pin: upDerived.version, note: `${enginePinSourceNote(upDerived.source)}；上次部署记录 ${upRecord} 将被取代并回写` }
+              : { pin: upDerived.version, note: enginePinSourceNote(upDerived.source) }
             const actions = provisionActions({
               provision: live.provision,
               runtime: runtimeMissing ? undefined : runtimeRaw,

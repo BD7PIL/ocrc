@@ -432,13 +432,16 @@ export function engineBinaryPath(version: string, target: string = ENGINE_TARGET
 // machine's own engine (OpenChamber desktop, 2.6.6) drifted ahead of
 // DEFAULT_ENGINE_PIN (2.6.4) and a fresh install pushed the stale pin onto a
 // wiped controlled host (2026-12-24 实锤). The chain now follows the control
-// machine's own opencode. Order = how much a user trusts the value: a pin
-// somebody wrote down (CLI flag, bin-cache manifest) beats inference;
-// inference (desktop ≥ PATH) beats the frozen constant; the constant stays as
-// last-resort only.
+// machine's own opencode. Order = how much the value deserves trust: a
+// declaration a **person** wrote down (CLI flag, OCRC_V2_PIN env) beats
+// inference; inference (desktop ≥ PATH) beats the frozen constant; the
+// constant stays as last-resort only. A value the **tool itself** wrote down
+// (bin-cache manifest 的 opencodePin、实例 record 的 engineVersion) never beats
+// inference — those are records of the last resolution, and letting a record
+// outrank live probing made it perpetuate itself（2026-12-24 缺陷 1/2 实锤）.
 
 /** Where a resolved engine pin came from — the plan/log must say this out loud. */
-export type EnginePinSource = 'explicit' | 'manifest' | 'control-desktop' | 'control-path' | 'fallback'
+export type EnginePinSource = 'explicit' | 'env' | 'control-desktop' | 'control-path' | 'fallback'
 
 export interface EnginePinResolution {
   version: string
@@ -559,28 +562,36 @@ function controlEngineMemoized() {
   return controlEngineMemo ?? undefined
 }
 
-/** The full derivation chain: explicit > manifest/OCRC_V2_PIN > control
+/** The full derivation chain: explicit > OCRC_V2_PIN env > control
  *  desktop > control PATH > DEFAULT_ENGINE_PIN. `deps` (tests) bypasses the
- *  memo so every call probes fresh against the injected world. */
+ *  memo so every call probes fresh against the injected world.
+ *
+ *  bin-cache manifest 的 opencodePin **不在链上**（2026-12-24 缺陷 2 实锤）：
+ *  那是上一次解析留下的残留，不是人写下的意愿——残留 2.6.4 压过控制机探测的
+ *  2.6.6，provision 再把解析结果回写 record，自我延续。manifest 退回
+ *  bin-cache 内容的元数据（resolveV2Pin 也不再读它）。留在链上的
+ *  `OCRC_V2_PIN` env 排在探测**之前**：它是人显式写下的环境声明（本工具从不
+ *  把任何解析结果写进用户环境，不存在自我延续），按「显式声明压过现场推断」
+ *  归入 explicit 一侧；排在探测之后会让这个变量在探测成功时永远失效，形同虚设。 */
 export function resolveEnginePinWithSource(explicit?: string, deps?: ControlEngineProbeDeps): EnginePinResolution {
   const named = explicit?.trim()
   if (named) return { version: named, source: 'explicit' }
-  const manifestPin = resolveV2Pin()
-  if (manifestPin) return { version: manifestPin, source: 'manifest' }
+  const envPin = resolveV2Pin()
+  if (envPin) return { version: envPin, source: 'env' }
   const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized()
   if (probe) return { version: probe.version, source: probe.via }
   return { version: DEFAULT_ENGINE_PIN, source: 'fallback' }
 }
 
-/** Which engine to deploy: explicit > `manifest.json`/`OCRC_V2_PIN` > the
+/** Which engine to deploy: explicit > `OCRC_V2_PIN` env > the
  *  control machine's own opencode > the declared default pin. Never "latest" —
  *  the pin is the contract (R12).
  *  裁决之二（2026-10-24）：在 upgrade 的语境里，这条链整体只是**兜底**——
  *  它上面还有一层「npm 渠道发现」（app-pack-registry 的 latestEngineVersion，
  *  只升不降）。末位的 `DEFAULT_ENGINE_PIN` 是**仅探测失败时的兜底，人工随大
  *  版本对齐**：follow CI 的 bump-pin job 只写 GitHub repo 变量 `OCRC_V2_PIN`，
- *  从不改这个常量，且 repo 变量与本函数经 resolveV2Pin 读到的运行时同名环境
- *  变量并不相通——常量不会自动更新（2026-12-21 订正此处失实注释）。 */
+ *  从不改这个常量，且 repo 变量与本函数读到的运行时同名环境变量并不相通——
+ *  常量不会自动更新（2026-12-21 订正此处失实注释）。 */
 export function resolveEnginePin(explicit?: string): string {
   return resolveEnginePinWithSource(explicit).version
 }
@@ -589,7 +600,7 @@ export function resolveEnginePin(explicit?: string): string {
 export function enginePinSourceNote(source: EnginePinSource): string {
   switch (source) {
     case 'explicit': return '--engine-version 显式指定'
-    case 'manifest': return 'bin-cache manifest / OCRC_V2_PIN 钉版'
+    case 'env': return 'OCRC_V2_PIN 环境变量钉版'
     case 'control-desktop': return '跟随控制机 OpenChamber 桌面内嵌引擎'
     case 'control-path': return '跟随控制机 PATH 上的 opencode'
     case 'fallback': return '兜底 pin（控制机引擎探测失败）'
@@ -1055,7 +1066,7 @@ export async function deployAppToRemote(
 export async function ensureEngineBinary(opts: { version?: string; target?: string; force?: boolean; onLog?: (line: string) => void } = {}): Promise<PrepareResult & { version: string; target: string }> {
   const resolution = resolveEnginePinWithSource(opts.version)
   // 版本从哪来必须可见。显式点名（CLI/store pin）由调用方标注来源；这里只
-  // 为**自行推导**的结果说话（manifest 钉版 / 跟随控制机 / 兜底 pin）。
+  // 为**自行推导**的结果说话（OCRC_V2_PIN 钉版 / 跟随控制机 / 兜底 pin）。
   if (!opts.version?.trim()) opts.onLog?.(enginePinLine(resolution.version, resolution.source))
   const version = resolution.version
   const target = opts.target ?? npmTargetFor('linux', 'x64')

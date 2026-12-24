@@ -400,10 +400,12 @@ export const ENGINE_MAJOR = 2
 
 /** Engine version we deploy to a controlled host (R12: a **pin**, never
  *  "latest"). 优先级链（resolveEnginePinWithSource，2026-12-24 增加探测层）：
- *  **显式指定（CLI 可点名）> bin-cache manifest.json（`<OCRC_HOME>/bin-cache/
- *  manifest.json` 的 opencodePin，仓内无生产者）/ 运行时环境变量 `OCRC_V2_PIN`
- *  > 控制机自己的 opencode（OpenChamber 桌面内嵌引擎 ≥ PATH 上的 opencode）>
- *  本常量**。探测层的由来（2026-12-24 实锤）：桌面内嵌引擎已 2.6.6 而本常量
+ *  **显式指定（CLI 可点名）> 运行时环境变量 `OCRC_V2_PIN`（人显式写下的环境
+ *  声明）> 控制机自己的 opencode（OpenChamber 桌面内嵌引擎 ≥ PATH 上的
+ *  opencode）> 本常量**。bin-cache manifest.json 的 opencodePin 已从链中移除
+ *  （2026-12-24 缺陷 2：那是上一次解析的残留，不是人写下的意愿，残留压过
+ *  探测会自我延续）；manifest 只作为 bin-cache 内容的元数据。
+ *  探测层的由来（2026-12-24 实锤）：桌面内嵌引擎已 2.6.6 而本常量
  *  仍 2.6.4，全新装机把 2.6.4 推上刚清空的受管机 → 控制机/受管机版本偏斜——
  *  默认值跟着控制机自己的引擎走，才不会再漂。
  *  本常量是**仅探测失败时的兜底**（人工随大版本对齐；最后验证版本 2.6.4，

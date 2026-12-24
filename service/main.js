@@ -33,7 +33,9 @@ function provisionActions(f) {
   if (!appOk) out.push(`\u63A8\u9001 OpenChamber ${f.targetAppVersion} \u5230 ~/.ocrc/remote/openchamber/${f.targetAppVersion}\uFF08\u6309\u7248\u672C\u5206\u76EE\u5F55\uFF1B\u5347\u7EA7\u6210\u529F\u540E\u81EA\u52A8\u6E05\u7406\u65E7\u7248\u672C\u69FD\u4F4D\uFF0C--keep-old \u53EF\u4FDD\u7559\uFF09`);
   if (f.runtime && appOk) out.push("\u8FD0\u884C\u65F6\u4E0E OpenChamber \u90FD\u5728\u4F4D\uFF0C\u63A8\u9001\u4F1A\u8DF3\u8FC7");
   if (!f.engineOk) {
-    out.push(`\u5B89\u88C5\u9501\u5B9A\u7248\u672C\u7684 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} \u5230 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
+    const pin = f.enginePin ?? DEFAULT_ENGINE_PIN;
+    const tail = f.engineSourceNote ? `\uFF08${f.engineSourceNote}\uFF1B\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09` : "\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09";
+    out.push(`\u5B89\u88C5\u9501\u5B9A\u7248\u672C\u7684 OpenCode ${pin} \u5230 ~/.ocrc/remote/engine/opencode${tail}`);
   }
   return out;
 }
@@ -660,10 +662,74 @@ var init_remote_common = __esm({
   }
 });
 
+// ../../src/utils/tar.ts
+import { mkdirSync as mkdirSync3 } from "node:fs";
+import { spawn } from "node:child_process";
+function parseTarVersionOutput(output) {
+  const text = output ?? "";
+  if (/gnu tar/i.test(text)) return "gnu";
+  if (/bsdtar|libarchive/i.test(text)) return "bsd";
+  return "unknown";
+}
+function tarPath(p, platform) {
+  return platform === "win32" ? p.replaceAll("\\", "/") : p;
+}
+function buildTarExtractArgs(tgzPath, destDir, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const forceLocal = platform === "win32" && opts.dialect === "gnu" ? ["--force-local"] : [];
+  return [
+    ...forceLocal,
+    "-xzf",
+    tarPath(tgzPath, platform),
+    "-C",
+    tarPath(destDir, platform),
+    ...opts.members ?? []
+  ];
+}
+function detectTarDialect(bin = "tar") {
+  const hit = dialectCache.get(bin);
+  if (hit) return hit;
+  const probe = new Promise((resolve2) => {
+    const child = spawn(bin, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout?.on("data", (d) => {
+      out += d.toString();
+    });
+    child.stderr?.on("data", (d) => {
+      out += d.toString();
+    });
+    child.on("error", () => resolve2("unknown"));
+    child.on("close", () => resolve2(parseTarVersionOutput(out)));
+  });
+  dialectCache.set(bin, probe);
+  return probe;
+}
+async function extractTarArchive(opts) {
+  const bin = opts.bin ?? "tar";
+  const dialect = await detectTarDialect(bin);
+  const args = buildTarExtractArgs(opts.tgzPath, opts.destDir, { dialect, members: opts.members });
+  mkdirSync3(opts.destDir, { recursive: true });
+  await new Promise((resolve2, reject) => {
+    const child = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr?.on("data", (d) => {
+      err += d.toString();
+    });
+    child.on("error", (e) => reject(e));
+    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`tar extract failed: ${err.trim()}`)));
+  });
+}
+var dialectCache;
+var init_tar = __esm({
+  "../../src/utils/tar.ts"() {
+    "use strict";
+    dialectCache = /* @__PURE__ */ new Map();
+  }
+});
+
 // ../../src/core/bin-cache.ts
 import { createHash } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync2, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync2, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { join as join4 } from "node:path";
 function bundleDir() {
@@ -731,7 +797,7 @@ async function cacheArtifact(version, target, timeoutMs = 3e5) {
     log3.info(`cache hit: ${dest}`);
     return dest;
   }
-  mkdirSync3(dir, { recursive: true });
+  mkdirSync4(dir, { recursive: true });
   const bundled = takeBundleArtifact(version, target);
   if (bundled) {
     writeFileSync2(dest, readFileSync2(bundled.file), { mode: 420 });
@@ -754,23 +820,9 @@ async function cacheArtifact(version, target, timeoutMs = 3e5) {
   rmSync(tmp, { force: true });
   return dest;
 }
-function tarPath(p) {
-  return process.platform === "win32" ? p.replaceAll("\\", "/") : p;
-}
 async function extractBinary(tgzPath, destDir) {
-  mkdirSync3(destDir, { recursive: true });
-  const forceLocal = process.platform === "win32" ? ["--force-local"] : [];
-  await new Promise((resolve2, reject) => {
-    const child = spawn("tar", [...forceLocal, "-xzf", tarPath(tgzPath), "-C", tarPath(destDir), "package/bin/opencode"], {
-      stdio: ["ignore", "ignore", "pipe"]
-    });
-    let err = "";
-    child.stderr?.on("data", (d) => {
-      err += d.toString();
-    });
-    child.on("error", (e) => reject(e));
-    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`tar extract failed: ${err.trim()}`)));
-  });
+  mkdirSync4(destDir, { recursive: true });
+  await extractTarArchive({ tgzPath, destDir, members: ["package/bin/opencode"] });
   const bin = join4(destDir, "package", "bin", "opencode");
   if (!existsSync2(bin)) throw new Error(`binary missing after extract: ${bin}`);
   chmodSync(bin, 493);
@@ -793,13 +845,14 @@ var init_bin_cache = __esm({
   "../../src/core/bin-cache.ts"() {
     "use strict";
     init_logger();
+    init_tar();
     log3 = createLogger("bin-cache");
     REGISTRY = "https://registry.npmjs.org";
   }
 });
 
 // ../../src/core/ssh-askpass.ts
-import { chmodSync as chmodSync2, mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { chmodSync as chmodSync2, mkdirSync as mkdirSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join5 } from "node:path";
 function needsAskpass(spec) {
   return spec.sshAuth === "password" && !!spec.sshPassword;
@@ -837,7 +890,7 @@ function askpassDir(home = ocrcHome()) {
 function ensureAskpassFiles(dir = askpassDir(), platform = process.platform) {
   const wrapper = platform === "win32" ? join5(dir, "askpass.cmd") : join5(dir, "askpass.sh");
   if (written.has(wrapper)) return wrapper;
-  mkdirSync4(dir, { recursive: true, mode: 448 });
+  mkdirSync5(dir, { recursive: true, mode: 448 });
   if (platform === "win32") {
     writeFileSync3(join5(dir, "askpass.ps1"), askpassPowerShellScript());
     writeFileSync3(wrapper, askpassCmdWrapper());
@@ -871,12 +924,12 @@ var init_ssh_askpass = __esm({
 
 // ../../src/core/remote-instance-push.ts
 import { createHash as createHash2 } from "node:crypto";
-import { spawn as spawn2 } from "node:child_process";
+import { execFileSync, spawn as spawn2 } from "node:child_process";
 import {
   copyFileSync,
   createReadStream,
   existsSync as existsSync3,
-  mkdirSync as mkdirSync5,
+  mkdirSync as mkdirSync6,
   readFileSync as readFileSync3,
   renameSync as renameSync3,
   rmSync as rmSync2,
@@ -933,7 +986,7 @@ async function ensureAppPack(appVersion, tier, opts = {}) {
     const candidate = join6(dir, appPackName(appVersion, tier));
     if (!existsSync3(candidate)) continue;
     const sha = sha512Base64(candidate);
-    mkdirSync5(dirname2(file), { recursive: true });
+    mkdirSync6(dirname2(file), { recursive: true });
     copyFileSync(candidate, file);
     writeFileSync4(marker, `${sha}
 `);
@@ -953,7 +1006,7 @@ async function ensureAppPack(appVersion, tier, opts = {}) {
     const bytes = Buffer.from(await dl.arrayBuffer());
     const sha = createHash2("sha512").update(bytes).digest("base64");
     if (sha !== entry.sha512Base64) throw new Error("pack sha512 mismatch");
-    mkdirSync5(dirname2(file), { recursive: true });
+    mkdirSync6(dirname2(file), { recursive: true });
     writeFileSync4(file, bytes);
     writeFileSync4(marker, `${sha}
 `);
@@ -1013,7 +1066,7 @@ function normalizeTreeLayout(treeDir) {
   if (app.startsWith(join6(treeDir, "lib"))) return { appPackageDir: app, moved: false };
   const src = join6(treeDir, "node_modules");
   const dest = join6(treeDir, "lib", "node_modules");
-  mkdirSync5(join6(treeDir, "lib"), { recursive: true });
+  mkdirSync6(join6(treeDir, "lib"), { recursive: true });
   if (existsSync3(dest)) rmSync2(dest, { recursive: true, force: true });
   renameSync3(src, dest);
   for (const shim of ["openchamber", "openchamber.cmd", "openchamber.ps1"]) {
@@ -1123,8 +1176,82 @@ function engineCacheDir(version, target = ENGINE_TARGET) {
 function engineBinaryPath(version, target = ENGINE_TARGET) {
   return join6(engineCacheDir(version, target), "package", "bin", "opencode");
 }
+function controlDesktopEngineManifestPath(deps) {
+  if (deps.platform !== "win32") return void 0;
+  const localAppData = deps.env.LOCALAPPDATA;
+  if (!localAppData) return void 0;
+  return join6(localAppData, "Programs", "@openchamberelectron", "resources", "opencode-server", "assets", "manifest.json");
+}
+function controlDesktopEnginePath(deps) {
+  if (deps.platform !== "win32") return void 0;
+  const localAppData = deps.env.LOCALAPPDATA;
+  if (!localAppData) return void 0;
+  return join6(localAppData, "Programs", "@openchamberelectron", "OpenCode.exe");
+}
+function parseDesktopEngineManifestText(text) {
+  if (!text) return void 0;
+  try {
+    const v = JSON.parse(text).version;
+    return typeof v === "string" && v ? parseOpenCodeVersionOutput(v) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseOpenCodeVersionOutput(text) {
+  return /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(text ?? "")?.[1];
+}
+function probeControlEngineVersion(deps = defaultControlEngineDeps) {
+  const manifest = controlDesktopEngineManifestPath(deps);
+  if (manifest && deps.exists(manifest)) {
+    const v = parseDesktopEngineManifestText(deps.readText(manifest));
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
+  }
+  const desktop = controlDesktopEnginePath(deps);
+  if (desktop && deps.exists(desktop)) {
+    const v = parseOpenCodeVersionOutput(deps.versionOut(desktop, "desktop"));
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
+  }
+  const fromPath = parseOpenCodeVersionOutput(deps.versionOut("opencode", "path"));
+  if (fromPath && isSupportedEngineVersion(fromPath)) return { version: fromPath, via: "control-path" };
+  return void 0;
+}
+function controlEngineMemoized() {
+  if (controlEngineMemo === void 0) controlEngineMemo = probeControlEngineVersion() ?? null;
+  return controlEngineMemo ?? void 0;
+}
+function resolveEnginePinWithSource(explicit, deps) {
+  const named = explicit?.trim();
+  if (named) return { version: named, source: "explicit" };
+  const manifestPin = resolveV2Pin();
+  if (manifestPin) return { version: manifestPin, source: "manifest" };
+  const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized();
+  if (probe) return { version: probe.version, source: probe.via };
+  return { version: DEFAULT_ENGINE_PIN, source: "fallback" };
+}
 function resolveEnginePin(explicit) {
-  return explicit?.trim() || resolveV2Pin() || DEFAULT_ENGINE_PIN;
+  return resolveEnginePinWithSource(explicit).version;
+}
+function enginePinSourceNote(source) {
+  switch (source) {
+    case "explicit":
+      return "--engine-version \u663E\u5F0F\u6307\u5B9A";
+    case "manifest":
+      return "bin-cache manifest / OCRC_V2_PIN \u9489\u7248";
+    case "control-desktop":
+      return "\u8DDF\u968F\u63A7\u5236\u673A OpenChamber \u684C\u9762\u5185\u5D4C\u5F15\u64CE";
+    case "control-path":
+      return "\u8DDF\u968F\u63A7\u5236\u673A PATH \u4E0A\u7684 opencode";
+    case "fallback":
+      return "\u515C\u5E95 pin\uFF08\u63A7\u5236\u673A\u5F15\u64CE\u63A2\u6D4B\u5931\u8D25\uFF09";
+  }
+}
+function enginePinLine(version, source) {
+  return `\u5F15\u64CE\u7248\u672C ${version}\uFF08${enginePinSourceNote(source)}\uFF09`;
+}
+function engineGlibcHintLine(version, tier) {
+  if (version === DEFAULT_ENGINE_PIN) return void 0;
+  if (tier !== "legacy-glibc217") return void 0;
+  return `\u6CE8\u610F\uFF1A\u5F15\u64CE ${version} \u5BF9 legacy-glibc217\uFF08glibc 2.17\uFF09\u76EE\u6807\u7684\u517C\u5BB9\u6027\u9700\u76EE\u6807\u673A\u9A8C\u8BC1\uFF08\u5DF2\u9A8C\u8BC1\u57FA\u7EBF\u662F ${DEFAULT_ENGINE_PIN}\uFF09`;
 }
 function buildDeployedEngineProbeCommand() {
   const e = `${instancePaths("x").engineDir}/opencode`;
@@ -1319,7 +1446,7 @@ async function ensureAppTree(appVersion, opts = {}) {
     if (layout2.moved) opts.onLog?.(`tree \u5DF2\u5F52\u4E00\u5230 lib/node_modules\uFF1A${layout2.appPackageDir}`);
     return { treeDir, installed: false };
   }
-  mkdirSync5(dirname2(treeDir), { recursive: true });
+  mkdirSync6(dirname2(treeDir), { recursive: true });
   const inv = buildCrossInstallInvocation(appVersion, treeDir);
   opts.onLog?.(`$ ${inv.cmd} ${inv.args.join(" ")}`);
   await runInvocation(inv, dirname2(treeDir));
@@ -1358,7 +1485,7 @@ async function ensureRuntimePayload(opts = {}) {
     opts.onLog?.(`\u7F13\u5B58\u6821\u9A8C\u4E0D\u7B26\uFF0C\u91CD\u65B0\u53D6\u4EF6\uFF1A${file}`);
     rmSync2(file, { force: true });
   }
-  mkdirSync5(runtimeCacheDir(), { recursive: true });
+  mkdirSync6(runtimeCacheDir(), { recursive: true });
   const fetchTo = async (url, dest) => {
     opts.onLog?.(`$ curl -fsSL ${url}`);
     const res = await fetch(url, { signal: AbortSignal.timeout(6e5) });
@@ -1430,7 +1557,9 @@ async function deployAppToRemote(target, appVersion, opts = {}) {
   return { ok: true, detail: `\u5DF2\u63A8\u9001 ${version}` };
 }
 async function ensureEngineBinary(opts = {}) {
-  const version = resolveEnginePin(opts.version);
+  const resolution = resolveEnginePinWithSource(opts.version);
+  if (!opts.version?.trim()) opts.onLog?.(enginePinLine(resolution.version, resolution.source));
+  const version = resolution.version;
   const target = opts.target ?? npmTargetFor("linux", "x64");
   const bin = engineBinaryPath(version, target);
   const marker = `${bin}.sha256`;
@@ -1492,7 +1621,7 @@ async function provisionOffline(target, appVersion, opts = {}) {
   }
   return { ok, runtime, engine, app };
 }
-var log4, APP_PACKAGE, APP_SLOT_NAME, ENGINE_TARGET, EGRESS_PATTERNS;
+var log4, APP_PACKAGE, APP_SLOT_NAME, ENGINE_TARGET, defaultControlEngineDeps, controlEngineMemo, EGRESS_PATTERNS;
 var init_remote_instance_push = __esm({
   "../../src/core/remote-instance-push.ts"() {
     "use strict";
@@ -1505,6 +1634,29 @@ var init_remote_instance_push = __esm({
     APP_PACKAGE = "@openchamber/web";
     APP_SLOT_NAME = /^(\d+\.\d+\.\d+)(\.ocrc-bak)?$/;
     ENGINE_TARGET = "linux-x64";
+    defaultControlEngineDeps = {
+      platform: process.platform,
+      env: process.env,
+      exists: (p) => existsSync3(p),
+      readText: (p) => {
+        try {
+          return readFileSync3(p, "utf8");
+        } catch {
+          return void 0;
+        }
+      },
+      versionOut: (bin, via) => {
+        try {
+          const stdio = ["ignore", "pipe", "pipe"];
+          if (via === "path" && process.platform === "win32") {
+            return execFileSync(`${bin} --version`, { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio, shell: true });
+          }
+          return execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio });
+        } catch {
+          return void 0;
+        }
+      }
+    };
     EGRESS_PATTERNS = [
       ["curl", /\bcurl\b/],
       ["wget", /\bwget\b/],
@@ -1641,9 +1793,9 @@ var init_config_merge = __esm({
 });
 
 // ../../src/core/components.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync as execFileSync2 } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
-import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync6, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync7, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir3, tmpdir } from "node:os";
 import { basename, dirname as dirname3, isAbsolute, join as join8, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1757,6 +1909,9 @@ function parseComponentManifest(raw, source = "provision.json") {
 function tarBinary() {
   return process.platform === "win32" ? join8(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 }
+function tarReadMember(tarball, member) {
+  return execFileSync2(tarBinary(), ["-xOf", tarball, member], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
 function reconcileVersion(manifest, packageJsonText) {
   if (!packageJsonText) return manifest;
   try {
@@ -1776,14 +1931,14 @@ function readManifestFromDir(dir) {
 function readManifestFromTarball(tarball) {
   let text;
   try {
-    text = execFileSync(tarBinary(), ["-xOf", tarball, "package/provision.json"], { encoding: "utf8" });
+    text = tarReadMember(tarball, "package/provision.json");
   } catch {
     throw new Error(`${tarball}: \u5305\u91CC\u6CA1\u6709 package/provision.json`);
   }
   const manifest = parseComponentManifest(JSON.parse(text), `${tarball}:package/provision.json`);
   let pkgText = null;
   try {
-    pkgText = execFileSync(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8" });
+    pkgText = tarReadMember(tarball, "package/package.json");
   } catch {
   }
   return reconcileVersion(manifest, pkgText);
@@ -1798,7 +1953,7 @@ function sha256File(file) {
 function packDirectory(dir) {
   const staging = join8(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
   const target = join8(staging, "package");
-  mkdirSync6(target, { recursive: true });
+  mkdirSync7(target, { recursive: true });
   cpSync(dir, target, {
     recursive: true,
     filter: (src) => {
@@ -1807,15 +1962,15 @@ function packDirectory(dir) {
     }
   });
   const out = `${staging}.tgz`;
-  execFileSync(tarBinary(), ["-czf", out, "-C", staging, "package"]);
+  execFileSync2(tarBinary(), ["-czf", out, "-C", staging, "package"]);
   rmSync3(staging, { recursive: true, force: true });
   return out;
 }
 function packNpmSpec(spec) {
   const dir = join8(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
-  mkdirSync6(dir, { recursive: true });
+  mkdirSync7(dir, { recursive: true });
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  execFileSync(npm, ["pack", spec, "--silent", "--pack-destination", dir], {
+  execFileSync2(npm, ["pack", spec, "--silent", "--pack-destination", dir], {
     stdio: ["ignore", "ignore", "pipe"],
     // Node 24 on Windows refuses to spawn .cmd files without a shell.
     shell: process.platform === "win32"
@@ -1827,7 +1982,7 @@ function packNpmSpec(spec) {
 function probeTarball(tarball) {
   let provision = null;
   try {
-    provision = execFileSync(tarBinary(), ["-xOf", tarball, "package/provision.json"], { encoding: "utf8" });
+    provision = tarReadMember(tarball, "package/provision.json");
   } catch {
   }
   if (provision !== null) {
@@ -1838,7 +1993,7 @@ function probeTarball(tarball) {
     }
   }
   try {
-    execFileSync(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8" });
+    execFileSync2(tarBinary(), ["-xOf", tarball, "package/package.json"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     return { kind: "corrupt", message: "tgz \u635F\u574F\u6216\u4E0D\u662F npm \u6253\u5305\u5E03\u5C40\uFF08\u5E94\u6709 package/ \u524D\u7F00\uFF09" };
   }
@@ -1863,7 +2018,7 @@ function fetchNpmSpec(spec) {
   const packed = packNpmSpec(spec);
   const probe = probeTarball(packed);
   if (probe.kind === "corrupt") throw new Error(`${spec}: ${probe.message}`);
-  mkdirSync6(cache2, { recursive: true });
+  mkdirSync7(cache2, { recursive: true });
   if (probe.kind === "component") {
     const cached = join8(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
     if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
@@ -1872,7 +2027,7 @@ function fetchNpmSpec(spec) {
     return { kind: "component", manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) };
   }
   try {
-    const pkg = JSON.parse(execFileSync(tarBinary(), ["-xOf", packed, "package/package.json"], { encoding: "utf8" }));
+    const pkg = JSON.parse(tarReadMember(packed, "package/package.json"));
     const name = typeof pkg.name === "string" && pkg.name ? pkg.name.includes("/") ? pkg.name.split("/").pop() : pkg.name : void 0;
     if (name && typeof pkg.version === "string" && pkg.version) {
       const cached = join8(cache2, `${name}-${pkg.version}.tgz`);
@@ -1905,7 +2060,7 @@ async function prepareComponent(source) {
     tarball = fetched.tarball;
   }
   const cache2 = componentCacheDir();
-  mkdirSync6(cache2, { recursive: true });
+  mkdirSync7(cache2, { recursive: true });
   const cached = join8(cache2, `${manifest.name}-${manifest.version}.tgz`);
   if (!existsSync5(cached) || sha256File(cached) !== sha256File(tarball)) {
     writeFileSync5(cached, readFileSync4(tarball), { mode: 420 });
@@ -2209,7 +2364,7 @@ async function remoteSha(target, dest) {
 }
 async function fetchArtifact(artifact) {
   const cache2 = join8(componentCacheDir(), "artifacts");
-  mkdirSync6(cache2, { recursive: true });
+  mkdirSync7(cache2, { recursive: true });
   const dest = join8(cache2, `${artifact.id}-${artifact.version}`);
   if (existsSync5(dest) && sha256File(dest) === artifact.sha256) return dest;
   const buf = /^https?:/.test(artifact.url) ? await (async () => {
@@ -2231,7 +2386,7 @@ async function installPreparedComponent(target, component, opts) {
   const { manifest } = component;
   const dir = componentRemoteDir(manifest);
   const tarballName = `${manifest.name}-${manifest.version}.tgz`;
-  mkdirSync6(componentCacheDir(), { recursive: true });
+  mkdirSync7(componentCacheDir(), { recursive: true });
   const push = await pushFileOverSsh(target, component.tarball, [
     "set -e",
     `mkdir -p "${dir}"`,
@@ -2480,7 +2635,7 @@ __export(instance_config_exports, {
   syncEntryCovering: () => syncEntryCovering,
   syncEntrySources: () => syncEntrySources
 });
-import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync7, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync8, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync6 } from "node:fs";
 import { createHash as createHash4 } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { dirname as dirname4, join as join9, relative, sep as sep2 } from "node:path";
@@ -2983,7 +3138,7 @@ function isSafeConfigRel(rel) {
   return segs.every((s) => s.length > 0 && s !== "." && s !== "..");
 }
 function stageConfigFiles(opts) {
-  mkdirSync7(opts.destDir, { recursive: true });
+  mkdirSync8(opts.destDir, { recursive: true });
   const staged = [];
   for (const rel of opts.files) {
     if (!isSafeConfigRel(rel)) continue;
@@ -2993,7 +3148,7 @@ function stageConfigFiles(opts) {
     const src = join9(mapped ? mapped.root : opts.sourceDir, sub);
     if (!existsSync6(src)) continue;
     const dest = join9(opts.destDir, rel);
-    mkdirSync7(dirname4(dest), { recursive: true });
+    mkdirSync8(dirname4(dest), { recursive: true });
     copyFileSync2(src, dest);
     staged.push(rel);
   }
@@ -3627,7 +3782,7 @@ init_remote_common();
 import { spawn as spawn3 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
 import net2 from "node:net";
-import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync9, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync10, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { dirname as dirname5, join as join11 } from "node:path";
 
@@ -3890,7 +4045,7 @@ init_ssh_askpass();
 
 // ../../src/core/forward-ownership.ts
 init_paths();
-import { existsSync as existsSync7, mkdirSync as mkdirSync8, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
+import { existsSync as existsSync7, mkdirSync as mkdirSync9, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
 import { join as join10 } from "node:path";
 function forwardMarkerDir(home = ocrcHome()) {
   return join10(home, "forwards");
@@ -3910,7 +4065,7 @@ function isAlive(pid) {
 }
 function writeForwardMarker(marker, home = ocrcHome()) {
   try {
-    mkdirSync8(forwardMarkerDir(home), { recursive: true });
+    mkdirSync9(forwardMarkerDir(home), { recursive: true });
     writeFileSync7(forwardMarkerPath(marker.instanceId, marker.kind, home), `${JSON.stringify(marker, null, 2)}
 `);
   } catch {
@@ -4982,14 +5137,23 @@ ${err.message}` }));
         const terminal = parseTerminalProbe(termProbe.stdout);
         rt(id).terminal = terminal.ok ? { ok: true } : { ok: false, reason: terminal.reason };
       }
+      const storePin = instance.engineVersion?.trim() || void 0;
+      const derivedPin = storePin ? void 0 : resolveEnginePinWithSource();
+      const enginePinNote = storePin ? { pin: storePin, note: "\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72" } : { pin: derivedPin.version, note: enginePinSourceNote(derivedPin.source) };
       actions.push(...provisionActions({
         provision: instance.provision,
         runtime,
         app,
         targetAppVersion: instance.appVersion,
         engineOk: pick.ok,
-        engineError: pick.ok ? void 0 : pick.error
+        engineError: pick.ok ? void 0 : pick.error,
+        enginePin: enginePinNote.pin,
+        engineSourceNote: enginePinNote.note
       }));
+      if (!pick.ok && !storePin) {
+        const hint = engineGlibcHintLine(enginePinNote.pin, appPackTierForGlibc(env.glibc));
+        if (hint) actions.push(hint);
+      }
       const term = rt(id).terminal;
       if (term && term.ok === false) {
         actions.push(`\u6CE8\u610F\uFF1A\u7EC8\u7AEF\u6682\u4E0D\u53EF\u7528\uFF08${term.reason ?? "\u539F\u56E0\u672A\u77E5"}\uFF09\u2014\u2014\u5B9E\u4F8B\u5176\u4F59\u529F\u80FD\u4E0D\u53D7\u5F71\u54CD`);
@@ -4997,7 +5161,7 @@ ${err.message}` }));
       if (pick.ok) {
         actions.push(`\u542F\u52A8\u5B9E\u4F8B\uFF1AOpenChamber \u76D1\u542C ${instance.bind === "lan" ? "0.0.0.0" : "127.0.0.1"}:${instance.instancePort}\uFF08OpenCode ${pick.candidate.path} \u2192 ${pick.candidate.version}\uFF09`);
       } else if (instance.provision !== "reuse") {
-        actions.push(`\u542F\u52A8\u5B9E\u4F8B\u524D\u5148\u88C5 OpenCode\uFF1Aopencode ${DEFAULT_ENGINE_PIN} \u2192 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
+        actions.push(`\u542F\u52A8\u5B9E\u4F8B\u524D\u5148\u88C5 OpenCode\uFF1Aopencode ${enginePinNote.pin}\uFF08${enginePinNote.note}\uFF09\u2192 ~/.ocrc/remote/engine/opencode\uFF08\u8FDC\u7A0B\u673A\u5668\u73B0\u6709 v1 \u4E00\u5F8B\u4E0D\u52A8\uFF09`);
       }
       actions.push(`\u5EFA\u8F6C\u53D1\uFF1A\u672C\u673A 127.0.0.1:${instance.localPort} \u2192 \u8FDC\u7A0B\u673A\u5668 127.0.0.1:${instance.instancePort}\uFF08\u6253\u5F00 ${url}\uFF09`);
       if (instance.bind === "lan") {
@@ -5233,6 +5397,18 @@ ${err.message}` }));
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version };
       } else {
         setState(id, "provisioning", "\u63A8\u9001\u8FD0\u884C\u65F6 / OpenCode / OpenChamber");
+        const cliPin = applyOpts.engineVersion?.trim() || void 0;
+        const storePin = cliPin ? void 0 : instance.engineVersion?.trim() || void 0;
+        const derived = cliPin || storePin ? void 0 : resolveEnginePinWithSource();
+        const sayPin = (line) => {
+          pushLog(id, line);
+          applyOpts.onLog?.(line);
+        };
+        if (cliPin) sayPin(`\u5F15\u64CE\u7248\u672C ${cliPin}\uFF08--engine-version \u663E\u5F0F\u6307\u5B9A\uFF09`);
+        else if (storePin) sayPin(`\u5F15\u64CE\u7248\u672C ${storePin}\uFF08\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72\uFF09`);
+        else if (derived) sayPin(enginePinLine(derived.version, derived.source));
+        const hint = derived ? engineGlibcHintLine(derived.version, tier) : void 0;
+        if (hint) sayPin(hint);
       }
       const result = await provisionOffline(instance, instance.appVersion, {
         force: applyOpts.force,
@@ -5281,13 +5457,19 @@ ${err.message}` }));
           if (upOpts.noProvision === true) {
             pushLog(id, "--no-provision\uFF1A\u8DF3\u8FC7\u81EA\u52A8\u5907\u8D27\uFF0C\u76F4\u63A5\u542F\u52A8");
           } else {
+            const upPin = live.engineVersion?.trim() ? { pin: live.engineVersion.trim(), note: "\u5B9E\u4F8B\u9489\u5B9A\uFF0C\u6CBF\u7528\u4E0A\u6B21\u90E8\u7F72" } : (() => {
+              const r2 = resolveEnginePinWithSource();
+              return { pin: r2.version, note: enginePinSourceNote(r2.source) };
+            })();
             const actions = provisionActions({
               provision: live.provision,
               runtime: runtimeMissing ? void 0 : runtimeRaw,
               app: appMissing ? void 0 : appRaw,
               targetAppVersion: live.appVersion,
               engineOk: pick.ok,
-              engineError: pick.ok ? void 0 : pick.error
+              engineError: pick.ok ? void 0 : pick.error,
+              enginePin: upPin.pin,
+              engineSourceNote: upPin.note
             });
             const missing = [
               runtimeMissing ? "\u8FD0\u884C\u65F6" : "",
@@ -5780,11 +5962,11 @@ ${err.message}` }));
         const dest = join11(local.dir, f.rel);
         if (existsSync8(dest)) {
           const bak = join11(backupRoot, f.rel);
-          mkdirSync9(dirname5(bak), { recursive: true });
+          mkdirSync10(dirname5(bak), { recursive: true });
           copyFileSync3(dest, bak);
           backedUp.push(f.rel);
         }
-        mkdirSync9(dirname5(dest), { recursive: true });
+        mkdirSync10(dirname5(dest), { recursive: true });
         writeFileSync8(dest, f.content);
         pulled.push(f.rel);
       }
@@ -6150,7 +6332,9 @@ function createRemoteInstanceOps({
               instancePort: DEFAULT_INSTANCE_PORT,
               appVersion: DEFAULT_APP_VERSION,
               latestPack: latest.ok ? { version: latest.pack.version } : { error: latest.error },
-              enginePin: DEFAULT_ENGINE_PIN,
+              // add 表单的默认 pin 走同一条推导链（跟随控制机自己的引擎），
+              // 不再是会过期的写死常量——面板与 CLI 的默认值得一致。
+              enginePin: resolveEnginePin(),
               engineLatest: engineLatest.ok ? { version: engineLatest.version } : { error: engineLatest.error },
               nodeRuntime: NODE_RUNTIME.version,
               // Two records must not share the control-side forward port, so the

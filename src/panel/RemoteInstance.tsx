@@ -23,6 +23,10 @@ import { post, type RequestFn } from '../shared/service-client.js'
  * 写远程机器的动作里，安装/升级/移除要一次显式确认；同步配置/
  * 同步凭据**没有二次确认弹步**——开口即「这次同步将执行」的常显预览块（推什么、
  * 拉回什么、凭据去哪，开门见山；拉回另有「拉回所选 → 确认拉回」的武装两段）。
+ * 启动的确认走**结果侧**（0ec0540c 握手）：up 缺备件回 needsConsent（零写入），
+ * 卡片摆「将推送的组件」清单 +「先备货再启动」确认钮，确认才带 confirm:true
+ * 重发；升级确认块里「保留旧版本槽位」开关 = CLI --keep-old 等价物（默认关 =
+ * 升级成功后自动清理旧版本槽位）。
  *
  * 操作台（0.10.0）：plan/apply/upgrade/up/down 这类 job 运行时，卡片里自动展开
  * 实时控制台——阶段轨道（轮询里实测到的状态迁移，不是编的）+ 默认折叠的等宽
@@ -329,6 +333,14 @@ interface ServerCards {
    *  禁用原因读这同一份事实，失败后不再滞留旧的 observed 口径。成功的启动/
    *  停止/检查/安装/升级都会清掉它。 */
   lastFail?: { op: 'up'; label: string; message: string }
+  /** 启动前置备货的同意卡（0ec0540c 握手）：up 缺备件时桥端回 needsConsent +
+   *  actions 清单（零写入），面板摆清单等显式确认——确认才带 confirm:true 重发
+   *  up，取消即清卡；绝不自动重试。不是 lastFail：没写任何东西，启动键不该被
+   *  锁成「上次启动失败」。 */
+  upConsent?: { actions: string[]; detail?: string }
+  /** 升级确认块里的「保留旧版本槽位」开关（CLI --keep-old 等价物）。默认关 =
+   *  升级成功后自动清理旧版本槽位（口径同 CLI 默认）；开确认块时重置回默认。 */
+  upgradeKeepOld?: boolean
   /** 配置差异树的交互状态：住在 config 卡的名下，收起随卡消亡（下次打开重置）。 */
   tree: {
     checkedDeletes: Record<string, boolean>
@@ -1030,7 +1042,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // 那不是"弄清原因"，启动失败闸不许被一次没达成的对账放掉；只有可达的对账才清。
     patchCard(id, {
       plan: { reply }, confirmInstall: false, confirmUpgrade: false,
-      ...(reply.reachable ? { lastFail: undefined } : {}),
+      // 检查是对账出口：可达的对账让「上次启动失败」与缺备件同意卡一并向最新
+      // 事实让位（同意卡的清单来自上一次 up 的实测，检查后可能已过期）。
+      ...(reply.reachable ? { lastFail: undefined, upConsent: undefined } : {}),
     })
   }, id)
 
@@ -1038,23 +1052,29 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     const r = await op<{ ok: boolean; detail: string }>({ op: 'apply', id: row.id, payload: { confirm: true } }, { id: row.id, label: reuse ? '复用检查' : '安装' }, actx)
     // ok:false 过去被静默丢弃（只有徽章小字）——现在就是这张卡该喊出来的错误。
     if (r && r.ok === false) throw new Error(r.detail || (reuse ? '复用检查未通过' : '安装未通过'))
-    patchCard(row.id, { confirmInstall: false, plan: undefined, lastFail: undefined })
+    patchCard(row.id, { confirmInstall: false, plan: undefined, lastFail: undefined, upConsent: undefined })
   }, row.id)
 
-  const upgradeNow = (row: InstanceRow, to: string) => run(`upgrade:${row.id}`, async (actx) => {
+  const upgradeNow = (row: InstanceRow, to: string, keepOld = false) => run(`upgrade:${row.id}`, async (actx) => {
     const r = await op<{ ok: boolean; detail: string } & { from?: string; to?: string }>(
-      { op: 'upgrade', id: row.id, payload: { to } }, { id: row.id, label: `升级到 ${to}` }, actx)
+      // keepOld 仅在打开「保留旧版本槽位」开关时携带（service 同款条件透传：
+      // 默认路径保持 {}，manager 走「升级成功后自动清理旧版本槽位」）。
+      { op: 'upgrade', id: row.id, payload: { to, ...(keepOld ? { keepOld: true } : {}) } }, { id: row.id, label: `升级到 ${to}` }, actx)
     if (r && r.ok === false) throw new Error(r.detail || '升级未通过')
     patchCard(row.id, { confirmUpgrade: false, plan: undefined, lastFail: undefined })
   }, row.id)
 
-  const upNow = (id: string) => run(`up:${id}`, async (actx) => {
-    let r: { ok?: boolean; detail?: string }
+  const upNow = (id: string, confirm = false) => run(`up:${id}`, async (actx) => {
+    let r: { ok?: boolean; detail?: string; needsConsent?: boolean; actions?: string[] }
     // 终审R8#1：停用是配置事实，不是「启动失败」——409 不写 lastFail，避免把启动键
     // 锁成面板内没有出口的「上次启动失败」（检查更新对停用同样 409）。
     const disabledReply = (msg?: string) => Boolean(msg && msg.includes('实例已停用'))
     try {
-      r = await op<{ ok: boolean; detail: string }>({ op: 'up', id }, { id, label: '启动' }, actx)
+      // confirm === true 是同意卡（下方 upConsent 块）确认后的重发——service 把它
+      // 变成 yes:true，桥端缺备件时直接备货（不再回 needsConsent，无自动循环）。
+      r = await op<{ ok: boolean; detail: string; needsConsent?: boolean; actions?: string[] }>(
+        { op: 'up', id, ...(confirm ? { payload: { confirm: true } } : {}) },
+        { id, label: confirm ? '启动（先备货）' : '启动' }, actx)
     } catch (err) {
       // 终审R5#3：轮询丢失 ≠ 启动失败（job 可能仍在对端跑完）——不写 lastFail
       // （不把启动键锁死成「上次启动失败」），只报结果未知。
@@ -1067,12 +1087,25 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       patchCard(id, { lastFail: { op: 'up', label: '启动', message: (err as Error).message } })
       throw err
     }
+    if (r && r.needsConsent === true) {
+      // needsConsent ≠ 失败（0ec0540c 握手）：缺备件、一个字节都没写。不写
+      // lastFail（启动键不被锁成「上次启动失败」），摆出清单 + 确认控件等用户
+      // 点头；取消即清卡。绝不在这里自动重发——写远程机器必须过人手。
+      // 操作台摘要换面板口径：桥端 detail 是「加 --yes 执行」的 CLI 话术，面板
+      // 有自己的确认控件，不让 CLI 旗子上屏。
+      patchCard(id, (c) => ({
+        upConsent: { actions: r.actions ?? [], detail: r.detail },
+        lastFail: undefined,
+        ...(c.console && c.console.phase !== 'running' ? { console: { ...c.console, summary: '缺启动备件——先备货再启动（等确认）' } } : {}),
+      }))
+      return
+    }
     if (r && r.ok === false) {
       if (disabledReply(r.detail)) throw new Error(r.detail || '启动未通过')
-      patchCard(id, { lastFail: { op: 'up', label: '启动', message: r.detail || '启动未通过' } })
+      patchCard(id, { lastFail: { op: 'up', label: '启动', message: r.detail || '启动未通过' }, upConsent: undefined })
       throw new Error(r.detail || '启动未通过')
     }
-    patchCard(id, { lastFail: undefined })
+    patchCard(id, { lastFail: undefined, upConsent: undefined })
   }, id)
 
   const downNow = (id: string) => run(`down:${id}`, async (actx) => {
@@ -1666,6 +1699,35 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               />
             ) : null}
 
+            {/* 启动缺备件的同意卡（0ec0540c 握手的面板半边）：up 回 needsConsent
+                （零写入）时摆出「将推送什么」的清单与一枚确认钮——确认带 confirm:true
+                重发 up，取消即清卡；实例一旦在线或已停用，卡随事实消失。写互斥照常
+                生效（up 在 WRITE_BUSY_TEXT 键表里，确认钮与启动键同一把锁）。 */}
+            {c.upConsent && !isUp && !isDisabled ? (
+              <div className="oc-col oc-in" data-testid={`up-consent-${row.id}`}>
+                <KitBanner
+                  tone="warning"
+                  title="启动缺备件——先备货再启动？"
+                  body="远程机器缺启动备件，刚才没有写入任何东西。确认后先把下面这些组件推送过去（与「安装」相同的写盘路径，已有文件先备份），随后自动启动；取消则什么也不做。"
+                />
+                <div className="oc-preview">
+                  <div className="oc-preview-head">将推送的组件</div>
+                  {c.upConsent.actions.map((a, i) => <Row key={String(i)} lead="步骤" title={a} />)}
+                </div>
+                <div className="oc-row">
+                  <KitButton
+                    size="sm"
+                    label="先备货再启动"
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `up:${row.id}`)}
+                    onClick={() => void upNow(row.id, true)}
+                  />
+                  <KitButton size="sm" variant="ghost" label="取消" onClick={() => patchCard(row.id, { upConsent: undefined })} />
+                </div>
+              </div>
+            ) : null}
+
             <div className="oc-card-rule" />
 
             {/* ⑤ 动作行（H7 U3b⑤）：每卡至多 3 枚实按钮——主动作按状态推进
@@ -1743,7 +1805,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   size="sm"
                   items={menuItems}
                   onSelect={(id) => {
-                    if (id === 'upgrade') patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false })
+                    if (id === 'upgrade') patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false, upgradeKeepOld: false })
                     else if (id === 'stop') void downNow(row.id)
                     else if (id === 'plan') void plan(row.id)
                     else if (id === 'configdiff') void showConfigDiff(row.id)
@@ -1761,14 +1823,27 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               />
             </div>
 
-            {/* 升级确认（写盘 + 重启实例，PRODUCT 零点四的一次显式确认）。 */}
+            {/* 升级确认（写盘 + 重启实例，PRODUCT 零点四的一次显式确认）。
+                「保留旧版本槽位」开关 = CLI upgrade --keep-old 的面板等价物：默认关
+                （升级成功后自动清理旧版本槽位——CLI/面板既有口径），打开则保留、
+                出问题可走 rollback 回退；横幅文案随开关联动，不摆静态一句话。 */}
             {c.confirmUpgrade && upgradeTo ? (
               <div className="oc-col oc-in">
                 <KitBanner
                   tone="warning"
                   title={`升级到 ${upgradeTo}？`}
-                  body={`会在远程机器写盘（升级成功后自动清理旧版本槽位；要保留旧版用 CLI upgrade --keep-old），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：${row.appVersion}。${engineUpgradeTo ? `OpenCode 将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : 'OpenCode 跟随渠道（已是最新时不动）。'}`}
+                  body={`会在远程机器写盘（升级成功后${c.upgradeKeepOld ? '保留旧版本槽位——出问题可回退到旧版' : '自动清理旧版本槽位'}），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：${row.appVersion}。${engineUpgradeTo ? `OpenCode 将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : 'OpenCode 跟随渠道（已是最新时不动）。'}`}
                 />
+                <div className="oc-row">
+                  <KitSwitch
+                    label="保留旧版本槽位"
+                    checked={c.upgradeKeepOld === true}
+                    title={c.upgradeKeepOld
+                      ? '升级成功后保留旧版本槽位——出问题可回退到旧版'
+                      : '默认关闭：升级成功后自动清理旧版本槽位；打开则保留（CLI upgrade --keep-old 等价）'}
+                    onChange={(v) => patchCard(row.id, { upgradeKeepOld: v })}
+                  />
+                </div>
                 <div className="oc-row">
                   <KitButton
                     size="sm"
@@ -1776,7 +1851,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     disabled={writeBusy !== undefined}
                     title={writeLockTitle}
                     loading={busyHas(row.id, `upgrade:${row.id}`)}
-                    onClick={() => void upgradeNow(row, upgradeTo)}
+                    onClick={() => void upgradeNow(row, upgradeTo, c.upgradeKeepOld === true)}
                   />
                   <KitButton size="sm" variant="ghost" label="取消" onClick={() => patchCard(row.id, { confirmUpgrade: false })} />
                 </div>

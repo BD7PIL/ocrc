@@ -155,6 +155,11 @@ export const SCENARIOS: Record<string, PreviewRow[]> = {
   /** 复用档干净 plan（终审R7#6，audit 55）：不写远程机器 → 确认行是「确认检查」。
    *  应答在 sdk-shim（覆盖 opRoutes 的 reuse FAIL 档）。 */
   reuseok: [FRESH],
+  /** 启动缺备件同意卡（audit 56，0ec0540c 面板补齐）：push 档已装记录、up 回
+   *  needsConsent（零写入）→「将推送的组件」清单 +「先备货再启动」。needsConsent
+   *  只在 push 档出现（复用档不推送），所以记录的 provision 覆写为 push。
+   *  应答在 sdk-shim。 */
+  upconsent: [{ ...STOPPED, provision: 'push' as const }],
   /** 远程机器日志失败（audit 44，H5§6.2#4）：peerlog ok:false + 控制端日志空 →
    *  失败横幅与「（空）」占位。 */
   logpeerfail: [ONLINE],

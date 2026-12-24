@@ -2649,6 +2649,7 @@ __export(instance_config_exports, {
   MAX_PULL_BYTES: () => MAX_PULL_BYTES,
   PEER_AUTH_PATH: () => PEER_AUTH_PATH,
   PEER_CONFIG_DIR: () => PEER_CONFIG_DIR,
+  PROVIDER_PROBE_MARKER: () => PROVIDER_PROBE_MARKER,
   applyKeyDeletes: () => applyKeyDeletes,
   authMergeProgram: () => authMergeProgram,
   buildAuthPushScript: () => buildAuthPushScript,
@@ -2657,6 +2658,7 @@ __export(instance_config_exports, {
   buildEngineCredentialPushScript: () => buildEngineCredentialPushScript,
   buildPeerConfigReadScript: () => buildPeerConfigReadScript,
   buildPeerPullScript: () => buildPeerPullScript,
+  buildProviderProbeScript: () => buildProviderProbeScript,
   decideAuthSyncV2: () => decideAuthSyncV2,
   diffConfig: () => diffConfig,
   discardStaging: () => discardStaging,
@@ -2672,9 +2674,11 @@ __export(instance_config_exports, {
   parseAuthSyncProbe: () => parseAuthSyncProbe,
   parseEngineCredentialPush: () => parseEngineCredentialPush,
   parsePeerConfigRead: () => parsePeerConfigRead,
+  parseProviderProbe: () => parseProviderProbe,
   parsePullFailures: () => parsePullFailures,
   parsePullSize: () => parsePullSize,
   planConfigSync: () => planConfigSync,
+  providerProbeProgram: () => providerProbeProgram,
   readLocalConfig: () => readLocalConfig,
   readLocalEffectiveConfig: () => readLocalEffectiveConfig,
   stageConfigFiles: () => stageConfigFiles,
@@ -3478,6 +3482,240 @@ function parseAuthSyncProbe(out) {
   }
   return view;
 }
+function providerProbeProgram() {
+  return [
+    "const http = require('node:http');",
+    "const crypto = require('node:crypto');",
+    "let expected = { pairs: [], providerIds: [] };",
+    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    'const token = (v) => (typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined);',
+    'const field = (v) => (v === undefined || v === null ? "-" : (token(v) ?? "?"));',
+    'const sha8 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 8);',
+    "const get = (path) => new Promise((resolve) => {",
+    '  const req = http.get({ host: "127.0.0.1", port: Number(process.env.OC_PORT), path, headers: { authorization: "Basic " + Buffer.from("opencode:" + process.env.OC_PW).toString("base64") } }, (res) => {',
+    '    let body = "";',
+    '    res.on("data", (d) => { body += d });',
+    '    res.on("end", () => resolve({ code: res.statusCode, body }));',
+    "  });",
+    '  req.on("error", () => resolve({ code: 0, body: "" }));',
+    '  req.setTimeout(15000, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
+    "});",
+    "(async () => {",
+    "  {",
+    '    const r = await get("/api/config");',
+    '    if (r.code !== 200) out("ENDPROBE /api/config " + r.code);',
+    "    else {",
+    "      let arr;",
+    '      try { arr = JSON.parse(r.body); } catch { out("CFGDOC_BAD"); arr = undefined; }',
+    "      if (arr !== undefined) {",
+    '        if (!Array.isArray(arr)) out("CFGDOC_BAD");',
+    "        else {",
+    "          let docs = 0;",
+    "          let lines = 0;",
+    "          for (const e of arr) {",
+    '            const p = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
+    "            const h = sha8(p);",
+    '            if (e && e.type === "directory") { if (lines < 16) { out("CFGDOC " + h + " DIR - -"); lines++; } continue; }',
+    "            docs++;",
+    "            if (docs <= 16) {",
+    '              const info = e && typeof e.info === "object" && e.info ? e.info : {};',
+    "              const hasModel = info.model !== undefined && info.model !== null;",
+    '              const mv = hasModel ? (token(String(info.model)) ?? "?") : "-";',
+    '              const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
+    '              let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
+    '              if (pk.length > 4096) pk = "?";',
+    '              out("CFGDOC " + h + " " + (hasModel ? 1 : 0) + " " + mv + " " + pk);',
+    "              lines++;",
+    "            }",
+    "          }",
+    '          out("CFGDOC_DONE " + docs);',
+    '          if (docs > 16) out("CFGDOC_TRUNC " + docs);',
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "  {",
+    '    const r = await get("/api/provider");',
+    '    if (r.code !== 200) out("ENDPROBE /api/provider " + r.code);',
+    "    else {",
+    "      let j;",
+    '      try { j = JSON.parse(r.body); } catch { out("PROV_BAD"); j = undefined; }',
+    "      if (j !== undefined) {",
+    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
+    '        if (rows === null) out("PROV_BAD");',
+    "        else {",
+    "          const wanted = new Set(expected.providerIds);",
+    "          let bad = false;",
+    "          let n = 0;",
+    "          for (const row of rows) {",
+    '            if (!row || typeof row.id !== "string") { bad = true; continue; }',
+    "            if (!wanted.has(row.id)) continue;",
+    '            out("PROV " + row.id + " " + (token(row.activation) ?? "?") + " " + field(row.package) + " " + field(row.integrationID));',
+    "            n++;",
+    "          }",
+    '          if (bad) out("PROV_BAD");',
+    '          else out("PROVDONE " + n);',
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "  {",
+    '    const r = await get("/api/model");',
+    '    if (r.code !== 200) out("ENDPROBE /api/model " + r.code);',
+    "    else {",
+    "      let j;",
+    '      try { j = JSON.parse(r.body); } catch { out("MODEL_BAD"); j = undefined; }',
+    "      if (j !== undefined) {",
+    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
+    '        if (rows === null) out("MODEL_BAD");',
+    "        else {",
+    '          const pairs = new Set(expected.pairs.map((p) => p[0] + "/" + p[1]));',
+    "          for (const row of rows) {",
+    '            const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
+    '            const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
+    "            if (!pid || !mid) continue;",
+    '            if (!pairs.has(pid + "/" + mid)) continue;',
+    '            const en = typeof row.enabled === "boolean" ? (row.enabled ? 1 : 0) : "?";',
+    '            out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
+    "          }",
+    "        }",
+    "      }",
+    "    }",
+    "  }",
+    "  {",
+    '    const r = await get("/api/model/default");',
+    '    if (r.code !== 200) out("ENDPROBE /api/model/default " + r.code);',
+    "    else {",
+    "      let j;",
+    '      try { j = JSON.parse(r.body); } catch { out("DEF ? ?"); j = undefined; }',
+    "      if (j !== undefined) {",
+    '        const d = j && typeof j === "object" ? j.data : undefined;',
+    '        if (!d || typeof d !== "object") out("DEF -");',
+    '        else if (typeof d.providerID === "string" && typeof d.modelID === "string") out("DEF " + (token(d.providerID) ?? "?") + " " + (token(d.modelID) ?? "?"));',
+    '        else out("DEF ? ?");',
+    "      }",
+    "    }",
+    "  }",
+    "})();"
+  ].join("\n");
+}
+function buildProviderProbeScript(nodeVersion, expected) {
+  const b64 = Buffer.from(providerProbeProgram(), "utf8").toString("base64");
+  const expectedB64 = Buffer.from(JSON.stringify(expected), "utf8").toString("base64");
+  return [
+    "# " + PROVIDER_PROBE_MARKER,
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
+    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
+    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
+    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
+    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
+    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
+    `echo 'ENGINE=running'`,
+    `OC_PORT="$PORT" OC_PW="$PW" EXPECTED_B64='${expectedB64}' "$N" -e "$(echo '${b64}' | base64 -d)"`
+  ].join("\n");
+}
+function parseProviderProbe(out) {
+  const view = {
+    engine: "probe-fail",
+    docs: [],
+    providers: [],
+    models: [],
+    endpoints: []
+  };
+  for (const lineRaw of out.split("\n")) {
+    const line = lineRaw.trim();
+    if (!line) continue;
+    if (line.startsWith("ENGINE=")) {
+      const v = line.slice("ENGINE=".length);
+      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
+      continue;
+    }
+    if (line === "CFGDOC_BAD") {
+      view.docsBad = true;
+      continue;
+    }
+    let m = /^CFGDOC_DONE (\d+)$/.exec(line);
+    if (m) {
+      view.docsDone = Number(m[1]);
+      continue;
+    }
+    m = /^CFGDOC_TRUNC (\d+)$/.exec(line);
+    if (m) {
+      view.truncated = Number(m[1]);
+      continue;
+    }
+    m = /^CFGDOC (\S+) (DIR|0|1) (\S+) (\S+)$/.exec(line);
+    if (m) {
+      if (m[2] === "DIR") view.docs.push({ sha8: m[1], dir: true, hasModel: false, providerKeys: [] });
+      else {
+        view.docs.push({
+          sha8: m[1],
+          dir: false,
+          hasModel: m[2] === "1",
+          model: m[3] === "-" ? void 0 : m[3],
+          providerKeys: m[4] === "-" ? [] : m[4].split(",")
+        });
+      }
+      continue;
+    }
+    if (line === "PROV_BAD") {
+      view.provBad = true;
+      continue;
+    }
+    m = /^PROVDONE (\d+)$/.exec(line);
+    if (m) {
+      view.provDone = Number(m[1]);
+      continue;
+    }
+    m = /^PROV (\S+) (\S+) (\S+) (\S+)$/.exec(line);
+    if (m) {
+      view.providers.push({
+        id: m[1],
+        activation: m[2] === "-" || m[2] === "?" ? void 0 : m[2],
+        package: m[3] === "-" ? void 0 : m[3],
+        integrationID: m[4] === "-" ? void 0 : m[4]
+      });
+      continue;
+    }
+    if (line === "MODEL_BAD") {
+      view.modelBad = true;
+      continue;
+    }
+    m = /^MODEL (\S+) (\S+) (\S+) (\S+)$/.exec(line);
+    if (m) {
+      view.models.push({
+        providerID: m[1],
+        modelID: m[2],
+        enabled: m[3] === "1" ? true : m[3] === "0" ? false : void 0,
+        status: m[4] === "?" ? void 0 : m[4]
+      });
+      continue;
+    }
+    m = /^DEF -$/.exec(line);
+    if (m) {
+      view.def = { missing: true };
+      continue;
+    }
+    m = /^DEF \? \?$/.exec(line);
+    if (m) {
+      view.def = { unusable: true };
+      continue;
+    }
+    m = /^DEF (\S+) (\S+)$/.exec(line);
+    if (m) {
+      view.def = { providerID: m[1], modelID: m[2] };
+      continue;
+    }
+    m = /^ENDPROBE (\S+) (\S+)$/.exec(line);
+    if (m) {
+      view.endpoints.push({ endpoint: m[1], code: m[2] });
+      continue;
+    }
+  }
+  return view;
+}
 function decideAuthSyncV2(o) {
   if (o.local.length === 0) return { sync: "unknown", reason: "\u63A7\u5236\u7AEF\u6CA1\u6709\u53EF\u63A8\u9001\u7684 api \u51ED\u636E" };
   if (o.probe.engine !== "running") {
@@ -3582,7 +3820,7 @@ function listStaged(dir) {
   if (existsSync6(dir)) walk(dir);
   return out.sort();
 }
-var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, PEER_CRED_FINGERPRINTER, PEER_CRED_PUSHER;
+var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, PEER_CRED_FINGERPRINTER, PROVIDER_PROBE_MARKER, PEER_CRED_PUSHER;
 var init_instance_config = __esm({
   "../../src/core/instance-config.ts"() {
     "use strict";
@@ -3630,6 +3868,7 @@ process.stdin.on('end', () => {
   } catch { console.log('CREDS parse-fail') }
 })
 `;
+    PROVIDER_PROBE_MARKER = "OCRC-PROVIDER-PROBE";
     PEER_CRED_PUSHER = `
 let raw = ''
 process.stdin.on('data', (d) => { raw += d })
@@ -4240,6 +4479,170 @@ function configDocNote(plan, local) {
 }
 var EXTERNAL_MONITOR_MS = 2e4;
 var LOG_CAP = 200;
+var PROVIDER_PROBE_ENDPOINTS = ["/api/config", "/api/provider", "/api/model", "/api/model/default"];
+function extractProviderExpectation(local) {
+  if (local.layerErrors.length > 0) {
+    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF\u914D\u7F6E\u89E3\u6790\u5931\u8D25\uFF08${local.layerErrors.join("\uFF1B")}\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
+  }
+  const providerKeys = /* @__PURE__ */ new Set();
+  const npmById = {};
+  for (const coll of ["provider", "providers"]) {
+    const node = local.effective[coll];
+    if (!node || typeof node !== "object" || Array.isArray(node)) continue;
+    for (const [id, entry] of Object.entries(node)) {
+      providerKeys.add(id);
+      if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.npm === "string") {
+        npmById[id] = entry.npm;
+      }
+    }
+  }
+  const rawModel = local.effective.model;
+  if (rawModel === void 0 || rawModel === null) {
+    if (providerKeys.size === 0) return { state: "n/a", providerKeys: [], npmById: {} };
+    return { state: "ok", providerKeys: [...providerKeys], npmById };
+  }
+  if (typeof rawModel !== "string") {
+    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF model \u5F62\u72B6\u4E0D\u652F\u6301\uFF08${Array.isArray(rawModel) ? "\u6570\u7EC4" : typeof rawModel}\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
+  }
+  const m = /^([^/]+)\/([^/]+)$/.exec(rawModel);
+  if (!m || !m[1] || !m[2]) {
+    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF model \u5F62\u72B6\u4E0D\u652F\u6301\uFF08${JSON.stringify(rawModel)}\uFF1A\u987B\u4E3A <provider>/<model> \u975E\u7A7A\u4E24\u6BB5\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
+  }
+  return { state: "ok", providerKeys: [...providerKeys], npmById, model: { raw: rawModel, providerID: m[1], modelID: m[2] } };
+}
+function classifyProviderVerify(o) {
+  const checks = [];
+  let state = "verified";
+  const probe = o.probe;
+  const exp = o.expectation;
+  const failPartial = (id, reason) => {
+    checks.push({ id, ok: false, reason });
+    if (state !== "unknown") state = "partial";
+  };
+  const unknownBecause = (id, reason) => {
+    checks.push({ id, ok: false, reason });
+    state = "unknown";
+  };
+  const note = (id, reason) => {
+    checks.push({ id, ok: true, reason });
+  };
+  const finish = () => {
+    const failures = checks.filter((c) => !c.ok);
+    const detail = state === "verified" ? "Provider/\u9ED8\u8BA4\u6A21\u578B\u5B9A\u4E49\u5DF2\u6838\u9A8C\uFF08\u8FD0\u884C\u4E2D\u5F15\u64CE\u9010\u9879\u8BFB\u56DE\u4E00\u81F4\uFF09" : state === "n/a" ? "\u63A7\u5236\u7AEF\u672A\u914D\u7F6E Provider/\u9ED8\u8BA4\u6A21\u578B\u2014\u2014\u5B9A\u4E49\u9762\u7A7A\u96C6\uFF0C\u65E0\u53EF\u6838\u9A8C" : state === "refused" ? exp.refusedReason ?? "\u5B9A\u4E49\u9762\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316" : state === "unknown" ? `\u5B9A\u4E49\u6838\u9A8C\u8BC1\u636E\u4E0D\u53EF\u5F97\uFF1A${[...failures, ...checks.filter((c) => c.ok && c.reason)].slice(0, 3).map((c) => c.reason ?? c.id).join("\uFF1B") || "\u7AEF\u70B9\u5E94\u7B54\u4E0D\u53EF\u7528"}` : `\u5B9A\u4E49\u6838\u9A8C\u672A\u5168\u8FC7\uFF1A${failures.map((c) => `${c.id}\uFF08${c.reason ?? ""}\uFF09`).join("\uFF1B")}`;
+    return { state, checks, detail };
+  };
+  if (exp.state === "refused") {
+    state = "refused";
+    return finish();
+  }
+  if (exp.state === "n/a") {
+    state = "n/a";
+    return finish();
+  }
+  if (probe.engine !== "running") {
+    unknownBecause("engine", probe.engine === "not-running" ? "\u5F15\u64CE\u672A\u8FD0\u884C\uFF0C\u5B9A\u4E49\u6838\u9A8C\u4E0D\u53EF\u7528" : `\u5F15\u64CE\u72B6\u6001\u4E0D\u53EF\u7528\uFF08${probe.engine}\uFF09`);
+    return finish();
+  }
+  const badEndpoint = probe.endpoints.find((e) => PROVIDER_PROBE_ENDPOINTS.includes(e.endpoint));
+  if (badEndpoint) {
+    const wording = badEndpoint.code === "404" ? "\u5F15\u64CE\u7248\u672C\u65E0\u6B64\u81EA\u7701\u7AEF\u70B9" : badEndpoint.code === "503" ? "\u5F15\u64CE\u672A\u5C31\u7EEA\uFF08HTTP 503\uFF09\uFF0C\u7A0D\u540E\u91CD\u8DD1 verify-auth" : `\u5F15\u64CE\u7AEF\u70B9 HTTP ${badEndpoint.code}`;
+    unknownBecause(`endpoint:${badEndpoint.endpoint}`, `${wording}\uFF08${badEndpoint.endpoint}\uFF09`);
+    return finish();
+  }
+  if (probe.docsBad || probe.docsDone === void 0) {
+    unknownBecause("cfgdoc", "/api/config \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    return finish();
+  }
+  if (probe.provBad || probe.provDone === void 0) {
+    unknownBecause("providers", "/api/provider \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    return finish();
+  }
+  if (probe.modelBad) {
+    unknownBecause("model", "/api/model \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    return finish();
+  }
+  if (probe.def === void 0) {
+    unknownBecause("model", "/api/model/default \u8BFB\u56DE\u7F3A\u5931");
+    return finish();
+  }
+  if (probe.truncated !== void 0) {
+    unknownBecause("cfgdoc", `\u914D\u7F6E\u6587\u6863 ${probe.truncated} \u6761\u8D85\u51FA 16 \u6761\u4E0A\u9650\uFF0C\u8BC1\u636E\u88AB\u622A\u65AD\uFF08CFGDOC_TRUNC\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
+  } else {
+    const docs = probe.docs.filter((d) => !d.dir);
+    const declaring = docs.filter((d) => d.hasModel);
+    if (exp.model) {
+      for (const d of declaring) {
+        if (d.model !== exp.model.raw) failPartial("cfgdoc", `\u914D\u7F6E\u6587\u6863 model \u51B2\u7A81\uFF1Adoc ${d.sha8} \u58F0\u660E ${d.model ?? "?"} \u2260 \u671F\u671B ${exp.model.raw}`);
+      }
+    } else {
+      for (const d of declaring) failPartial("cfgdoc", `\u63A7\u5236\u7AEF\u672A\u914D\u7F6E model\uFF0C\u4F46\u914D\u7F6E\u6587\u6863 ${d.sha8} \u58F0\u660E\u4E86 model\u2014\u2014\u5BF9\u7AEF\u914D\u7F6E\u6F02\u79FB`);
+    }
+    const union = new Set(docs.flatMap((d) => d.providerKeys));
+    for (const key of exp.providerKeys) {
+      if (!union.has(key)) failPartial("cfgdoc", `\u914D\u7F6E\u6587\u6863 providers \u5E76\u96C6\u7F3A\u5C11\u671F\u671B\u952E ${key}`);
+    }
+    if (!checks.some((c) => c.id === "cfgdoc")) note("cfgdoc", `\u914D\u7F6E\u6587\u6863 model/providers \u4E0E\u671F\u671B\u4E00\u81F4\uFF08${docs.length} \u4E2A\u6587\u6863\uFF09`);
+  }
+  for (const key of exp.providerKeys) {
+    const row = probe.providers.find((p) => p.id === key);
+    if (!row) {
+      failPartial(`provider:${key}`, `provider ${key} \u4E0D\u5728\u5F15\u64CE /api/provider`);
+      continue;
+    }
+    if (row.activation !== void 0 && row.activation !== "active") {
+      failPartial(`provider:${key}`, `provider ${key} activation=${row.activation} \u975E active`);
+    } else if (row.activation === void 0) {
+      note(`provider:${key}`, `provider ${key} \u7F3A activation\uFF08\u6CE8\u8BB0\uFF0C\u4E0D\u963B\u65AD\uFF09`);
+    }
+    const npm = exp.npmById[key];
+    if (npm !== void 0) {
+      if (row.package === void 0) unknownBecause(`provider:${key}`, `provider ${key} \u914D\u7F6E\u4E86 npm=${npm} \u4F46\u5F15\u64CE package \u7F3A\u5931`);
+      else if (row.package !== npm) failPartial(`provider:${key}`, `provider ${key} package=${row.package} \u2260 \u914D\u7F6E npm=${npm}`);
+      else note(`provider:${key}`, `provider ${key} package \u4E0E\u914D\u7F6E npm \u4E00\u81F4`);
+    } else {
+      note(`provider:${key}`, `provider ${key} \u672A\u914D\u7F6E npm\u2014\u2014package=${row.package ?? "-"}\uFF08\u6CE8\u8BB0\uFF0C\u4E0D\u5224\u5931\u8D25\uFF09`);
+    }
+  }
+  for (const key of exp.providerKeys) {
+    if (!o.credentialIds.includes(key)) {
+      note(`hook:${key}`, `provider ${key} \u65E0\u5BF9\u5E94\u63A7\u5236\u7AEF api \u51ED\u636E\u2014\u2014\u6302\u63A5\u4E0D\u9002\u7528\uFF08\u6CE8\u8BB0\uFF09`);
+      continue;
+    }
+    const row = probe.providers.find((p) => p.id === key);
+    const hookKey = row?.integrationID ?? key;
+    if (o.effectiveIds.includes(hookKey)) {
+      note(`hook:${key}`, `provider ${key} \u6302\u63A5\u51ED\u636E ${hookKey} \u5728\u672C\u6B21\u751F\u6548\u5217\u8868`);
+    } else {
+      failPartial(`hook:${key}`, `provider ${key} \u6302\u63A5\u51ED\u636E ${hookKey} \u4E0D\u5728\u672C\u6B21\u751F\u6548\u5217\u8868\u2014\u2014\u91CD\u8DD1 sync-auth/verify-auth`);
+    }
+  }
+  if (exp.model) {
+    const pair = exp.model;
+    const row = probe.models.find((mo) => mo.providerID === pair.providerID && mo.modelID === pair.modelID);
+    if (!row) {
+      failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} \u5728 /api/model 200 \u5E94\u7B54\u4E2D\u65E0\u884C`);
+    } else if (row.enabled === false) {
+      failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} enabled=0`);
+    } else if (row.enabled === void 0) {
+      const defOk = probe.def !== void 0 && !("missing" in probe.def) && !("unusable" in probe.def) && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID;
+      const cfgOk = !checks.some((c2) => c2.id === "cfgdoc" && !c2.ok);
+      if (defOk && cfgOk) note("default-model", `MODEL \u884C\u7F3A enabled\u2014\u2014\u964D\u7EA7 DEF+CFGDOC \u8054\u5224\u901A\u8FC7`);
+      else failPartial("default-model", `MODEL \u884C\u7F3A enabled \u4E14 DEF/CFGDOC \u8054\u5224\u4E0D\u901A\u8FC7`);
+    }
+    if (probe.def === void 0) {
+      unknownBecause("default-model", "/api/model/default \u8BFB\u56DE\u7F3A\u5931");
+    } else if ("missing" in probe.def) {
+      failPartial("default-model", `\u5F15\u64CE\u6CA1\u6709\u9ED8\u8BA4\u6A21\u578B\uFF08DEF -\uFF09\u2014\u2014\u4E0E\u671F\u671B ${pair.raw} \u4E0D\u4E00\u81F4`);
+    } else if ("unusable" in probe.def) {
+      unknownBecause("default-model", "DEF \u5B57\u6BB5\u7F3A\u5931\uFF0C\u5B9E\u9645\u9ED8\u8BA4\u6A21\u578B\u4E0D\u80FD\u786E\u8BA4");
+    } else if (probe.def.providerID !== pair.providerID || probe.def.modelID !== pair.modelID) {
+      failPartial("default-model", `\u5B9E\u9645\u9ED8\u8BA4\u6A21\u578B DEF ${probe.def.providerID}/${probe.def.modelID} \u2260 \u671F\u671B ${pair.raw}`);
+    }
+  } else {
+    note("default-model", "\u63A7\u5236\u7AEF\u672A\u914D\u7F6E model\u2014\u2014\u9ED8\u8BA4\u6A21\u578B\u4E0D\u505A\u5B9A\u4E49\u7EA7\u6838\u9A8C\uFF08P3\uFF1A\u56DE\u9000\u94FE\u9ED8\u8BA4\u4E0D\u6784\u6210\u51B2\u7A81\uFF09");
+  }
+  return finish();
+}
 var fp12 = (key) => createHash5("sha256").update(key).digest("hex").slice(0, 12);
 function indexReadback(creds) {
   const m = /* @__PURE__ */ new Map();
@@ -6270,6 +6673,7 @@ ${err.message}` }));
     async verifyAuth(id, vopts = {}) {
       const instance = need(id);
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
+      const providerSkipped = (reason) => ({ state: "unknown", checks: [], detail: reason });
       const controlFp = {};
       let controlProviders = [];
       if (local.authPresent) {
@@ -6281,7 +6685,7 @@ ${err.message}` }));
       }
       const pushedFp = vopts.pushed && Object.keys(vopts.pushed).length > 0 ? { ...vopts.pushed } : controlFp;
       const total = Object.keys(pushedFp).length;
-      const refused = (detail2) => ({ ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2 });
+      const refused = (detail2) => ({ ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2, provider: providerSkipped("\u51ED\u636E\u9762\u62D2\u7EDD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") });
       if (total === 0) {
         return refused("verify-auth\uFF1A\u6CA1\u6709\u53EF\u6838\u5BF9\u7684\u51ED\u636E\u57FA\u51C6\uFF08\u9996\u8FDE\u6CA1\u6709\u63A8\u9001\u3001\u63A7\u5236\u7AEF\u4E5F\u6CA1\u6709 api \u51ED\u636E\uFF09");
       }
@@ -6313,13 +6717,34 @@ ${err.message}` }));
             const detail2 = `verify-auth\uFF1A\u5F15\u64CE\u63A8\u9001\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014\u4E00\u6B21\u6709\u754C\u63A8\u9001\u672A\u5B8C\u6210\uFF0C\u91CD\u8DD1\u6536\u53E3`;
             pushLog(id, `verify-auth: ${detail2}`);
             rt(id).lastCred = { state: "unknown", at: Date.now() };
-            return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail: detail2 };
+            return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail: detail2, provider: providerSkipped("\u5F15\u64CE\u63A8\u9001\u5F02\u5E38\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };
           }
           post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
         }
       }
       const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: "verify" });
-      rt(id).lastCred = { state: c.credentialState, at: Date.now() };
+      const expectation = extractProviderExpectation(local);
+      const credentialIds = controlProviders.map((p) => p.id);
+      let provider;
+      if (expectation.state === "refused" || expectation.state === "n/a") {
+        provider = classifyProviderVerify({
+          expectation,
+          probe: { engine: "probe-fail", docs: [], providers: [], models: [], endpoints: [] },
+          effectiveIds: c.effective,
+          credentialIds
+        });
+      } else {
+        const probe = parseProviderProbe((await ssh(
+          instance,
+          buildProviderProbeScript(NODE_RUNTIME.version, {
+            pairs: expectation.model ? [[expectation.model.providerID, expectation.model.modelID]] : [],
+            providerIds: expectation.providerKeys
+          }),
+          45e3
+        )).stdout);
+        provider = classifyProviderVerify({ expectation, probe, effectiveIds: c.effective, credentialIds });
+      }
+      rt(id).lastCred = { state: c.credentialState, providerState: provider.state, at: Date.now() };
       const live = opts.store.get(instance.id) ?? instance;
       opts.store.update(instance.id, {
         observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id] })).filter((x) => x.fp), probe: post }).sync, at: Date.now() } }
@@ -6341,9 +6766,9 @@ ${err.message}` }));
         default:
           detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${c.notes.join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}`;
       }
-      pushLog(id, `verify-auth: ${detail}`);
+      pushLog(id, `verify-auth: ${detail}\uFF1B\u5B9A\u4E49\u9762 ${provider.state}`);
       const ok = c.credentialState === "verified";
-      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: [], detail, pushedFp };
+      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: [], detail, pushedFp, provider };
     },
     logs(id) {
       return rt(id).logs.slice(-LOG_CAP);

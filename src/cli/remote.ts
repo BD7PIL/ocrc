@@ -350,20 +350,29 @@ function printStatus(s: InstanceStatus): void {
   if (s.auth) {
     const at = new Date(s.auth.at).toLocaleString()
     if (s.auth.sync === 'drift') console.log(`    凭据    不一致（${s.auth.reason ?? '引擎凭据与控制端不同'}）· 上次检查 ${at}——sync-auth 可对齐，引擎运行时立即生效`)
-    // 规格降级文案：引擎只回凭据指纹，Provider/默认模型没有只读自省端点（未接），
-    // 指纹一致也只能说到「凭据已验证」，不得无限定地宣称全就绪。
-    else if (s.auth.sync === 'match') console.log(`    凭据    已验证（指纹一致）· Provider/默认模型未核验 · 上次检查 ${at}${s.auth.reason ? `（${s.auth.reason}）` : ''}`)
+    // 指纹一致只说到「凭据已验证」；Provider/默认模型定义面由 verify-auth 的
+    // providerState 决定措辞（下面 cred 行），这里不再无限定地宣称。
+    else if (s.auth.sync === 'match') console.log(`    凭据    已验证（指纹一致）· 上次检查 ${at}${s.auth.reason ? `（${s.auth.reason}）` : ''}`)
     else console.log(`    凭据    未定（${s.auth.reason ?? '探测失败'}）· 上次检查 ${at}`)
   }
-  // 最近一次凭据同步/复核的六态（内存态）：staged/partial 的最小状态行。
-  if (s.cred && s.cred.state !== 'verified') {
-    const word = s.cred.state === 'staged' ? '预置待验证——启动实例后复核，当前不可当作已就绪'
+  // 最近一次凭据同步/复核的六态（内存态）：staged/partial 最小状态行 +
+  // 定义面（providerState）措辞——与 bootstrap 完成行同一词汇。
+  if (s.cred) {
+    const at = new Date(s.cred.at).toLocaleString()
+    const pState = s.cred.providerState
+    const pWord = pState === undefined ? '未核'
+      : pState === 'verified' ? '定义已核验'
+        : pState === 'n/a' ? '控制端未配置（运行面按引擎默认）'
+          : pState === 'partial' ? '定义未全过——重跑 verify-auth'
+            : pState === 'refused' ? '期望不可公式化——修配置后重跑'
+              : '证据不可得——稍后重跑 verify-auth'
+    const stateWord = s.cred.state === 'staged' ? '预置待验证——启动实例后复核，当前不可当作已就绪'
       : s.cred.state === 'partial' ? '部分生效——重跑 sync-auth 补齐'
         : s.cred.state === 'refused' ? '被拒绝——按 detail 的修法处理后再试'
           : s.cred.state === 'failed' ? '失败——按 detail 的原因处理'
-            : '不能确认——重跑 sync-auth/verify-auth 复核'
-    const at = new Date(s.cred.at).toLocaleString()
-    console.log(`    凭据同步 ${s.cred.state}（${word}）· ${at}`)
+            : s.cred.state === 'unknown' ? '不能确认——重跑 sync-auth/verify-auth 复核'
+              : '已验证'
+    console.log(`    凭据同步 ${s.cred.state}（${stateWord}）· Provider/默认模型定义：${pWord} · ${at}`)
   }
   console.log(`    engine  ${engine}`)
   if (s.inspected) console.log(`    host    ${s.inspected.uname ?? '?'} glibc ${s.inspected.glibc ?? '?'}`)
@@ -550,10 +559,11 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
 
     const warnings = result.steps.filter((step) => step.status === 'warn')
     console.log('')
-    // 完成行两形态（规格 §6.2）：ready 是 verify-auth 唯一生产的四值枚举——
-    // verified 也必须带「Provider/默认模型未核验」降级文案（引擎自省端点未接）。
+    // 完成行两形态（规格 §6.2）：ready 是 verify-auth 唯一生产的四值枚举。
+    // verified 的 credentialNote 自带「凭据已验证…」前缀（Provider/默认模型
+    // 按定义面状态生成，不再有固定「未核验」文案）。
     const credClause = result.ready === 'verified'
-      ? `凭据已验证 ${result.credentialNote}`
+      ? result.credentialNote
       : `凭据未核验——不可当作已就绪：${result.credentialNote}`
     console.log(`完成：${result.id}（${credClause}${warnings.length ? `；${warnings.length} 条告警见上方 WARN` : ''}）`)
     if (result.link) {

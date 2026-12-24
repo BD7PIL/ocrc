@@ -51,6 +51,7 @@ import {
   syncEntryCovering, syncEntrySources,
   type AuthSyncState, type LocalConfigState, type PeerConfigState, type ConfigFileState,
   type EngineCredPushResult, type AuthSyncProbeView, type EngineCredView, parseAuthMergeResult,
+  buildProviderProbeScript, parseProviderProbe, type ProviderProbeView,
 } from './instance-config.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
 import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, pluginEntryFor, registerPeerPlugins, resolveComponentSources } from './components.js'
@@ -109,7 +110,7 @@ export interface InstanceStatus {
   auth?: { sync: AuthSyncState; reason?: string; at: number }
   /** 最近一次凭据同步/复核的六态结论（内存态，跟着 status 走；供 CLI 状态行
    *  点名 staged/partial）。ready 语义以 credentialState 为准（规格 §3）。 */
-  cred?: { state: CredentialState; at: number }
+  cred?: { state: CredentialState; providerState?: ProviderVerifyState; at: number }
   /** D1: the egress **decision** (not just the relay config) with its reason, so
    *  a peer that is direct by design never looks like a missing relay. */
   egress?: { mode: EgressMode; relay: boolean; reason: string; probe?: EgressProbe; cached: boolean }
@@ -298,8 +299,11 @@ export interface RemoteInstanceManager {
   syncAuth(id: string): Promise<SyncAuthOutcome>
   /** verify-auth（首连承接）：以 `opts.pushed`（首连冻结的推送载荷指纹，进程
    *  内存传递）为基准读回运行中引擎的凭据；缺失/失败子集做**一次**有界引擎
-   *  推送 → 再读回 → 终态。只推引擎面，不写 auth.json，不循环。 */
-  verifyAuth(id: string, opts?: { pushed?: Record<string, string> }): Promise<SyncAuthOutcome>
+   *  推送 → 再读回 → 终态。只推引擎面，不写 auth.json，不循环。
+   *  `provider` = 运行中引擎的定义面核验（/api/config|provider|model|default
+   *  只读端点，仅 verifyAuth 探测）；就绪 = credentialState verified ∧
+   *  provider ∈ {verified, n/a}。 */
+  verifyAuth(id: string, opts?: { pushed?: Record<string, string> }): Promise<SyncAuthOutcome & { provider: ProviderVerifyOutcome }>
   logs(id: string): string[]
   /** D3: the **peer-side** logs (our serve redirect + the instance's own), in one
    *  round trip. `logs` is the control side's tunnel log — different machine,
@@ -339,6 +343,214 @@ export interface SyncAuthOutcome {
    *  进程内存传递——不落盘、不进 store/日志、不存明文；bootstrap 的
    *  verify-auth 以它为读回基准（A6 元数据 == 推送字节哈希）。 */
   pushedFp?: Record<string, string>
+}
+
+// ── Provider/默认模型定义核验（2026-12-25 规格 v2，§4）──────────────────────
+// 独立于凭据六态：verifyAuth 返回值新增 provider 面；syncAuth 不带 provider
+// 字段；provider outcome 不落 store（observed.auth.sync 仍三值）。
+
+export type ProviderVerifyState = 'verified' | 'partial' | 'unknown' | 'refused' | 'n/a'
+
+export interface ProviderVerifyOutcome {
+  state: ProviderVerifyState
+  checks: Array<{ id: string; ok: boolean; reason?: string }>
+  detail: string
+}
+
+/** 控制端期望（extractProviderExpectation 产物）。`refused` = 期望不可公式化
+ *  （model 形状不支持 / 配置层解析失败）——零副作用，不发起任何引擎请求。 */
+export interface ProviderExpectation {
+  state: 'ok' | 'n/a' | 'refused'
+  /** 期望 provider 键并集（控制端 `provider` + `providers` 两个形状） */
+  providerKeys: string[]
+  /** 配置了 npm 的 provider（§4 Provider 定义检查用） */
+  npmById: Record<string, string>
+  /** 控制端 model（仅接受 `<非空>/<非空>` 字符串） */
+  model?: { raw: string; providerID: string; modelID: string }
+  refusedReason?: string
+}
+
+const PROVIDER_PROBE_ENDPOINTS = ['/api/config', '/api/provider', '/api/model', '/api/model/default'] as const
+
+/** 期望提取（§4）：来源 = 控制端 opencode.json(c) 的生效值（与 sync-config 同
+ *  源）。model 仅接受 `<非空>/<非空>` 字符串——对象/无斜杠/空段 → refused。 */
+export function extractProviderExpectation(local: {
+  layers: unknown[]
+  layerErrors: string[]
+  effective: Record<string, unknown>
+}): ProviderExpectation {
+  if (local.layerErrors.length > 0) {
+    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端配置解析失败（${local.layerErrors.join('；')}）——期望不可公式化，定义面零请求拒绝` }
+  }
+  const providerKeys = new Set<string>()
+  const npmById: Record<string, string> = {}
+  for (const coll of ['provider', 'providers'] as const) {
+    const node = local.effective[coll]
+    if (!node || typeof node !== 'object' || Array.isArray(node)) continue
+    for (const [id, entry] of Object.entries(node as Record<string, unknown>)) {
+      providerKeys.add(id)
+      if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as Record<string, unknown>).npm === 'string') {
+        npmById[id] = (entry as Record<string, unknown>).npm as string
+      }
+    }
+  }
+  const rawModel = local.effective.model
+  if (rawModel === undefined || rawModel === null) {
+    if (providerKeys.size === 0) return { state: 'n/a', providerKeys: [], npmById: {} }
+    return { state: 'ok', providerKeys: [...providerKeys], npmById }
+  }
+  if (typeof rawModel !== 'string') {
+    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端 model 形状不支持（${Array.isArray(rawModel) ? '数组' : typeof rawModel}）——期望不可公式化，定义面零请求拒绝` }
+  }
+  const m = /^([^/]+)\/([^/]+)$/.exec(rawModel)
+  if (!m || !m[1] || !m[2]) {
+    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端 model 形状不支持（${JSON.stringify(rawModel)}：须为 <provider>/<model> 非空两段）——期望不可公式化，定义面零请求拒绝` }
+  }
+  return { state: 'ok', providerKeys: [...providerKeys], npmById, model: { raw: rawModel, providerID: m[1], modelID: m[2] } }
+}
+
+/** 六面判定（纯函数，规格 §4 检查表 + 归并）。`effectiveIds` = 本次 verifyAuth
+ *  凭据读回生效列表；`credentialIds` = 控制端 api 凭据 id（挂接适用范围）。 */
+export function classifyProviderVerify(o: {
+  expectation: ProviderExpectation
+  probe: ProviderProbeView
+  effectiveIds: string[]
+  credentialIds: string[]
+}): ProviderVerifyOutcome {
+  const checks: Array<{ id: string; ok: boolean; reason?: string }> = []
+  let state: ProviderVerifyState = 'verified'
+  const probe = o.probe
+  const exp = o.expectation
+
+  const failPartial = (id: string, reason: string): void => {
+    checks.push({ id, ok: false, reason })
+    if (state !== 'unknown') state = 'partial'
+  }
+  const unknownBecause = (id: string, reason: string): void => {
+    checks.push({ id, ok: false, reason })
+    state = 'unknown'
+  }
+  const note = (id: string, reason: string): void => {
+    checks.push({ id, ok: true, reason })
+  }
+  const finish = (): ProviderVerifyOutcome => {
+    const failures = checks.filter((c) => !c.ok)
+    const detail = state === 'verified' ? 'Provider/默认模型定义已核验（运行中引擎逐项读回一致）'
+      : state === 'n/a' ? '控制端未配置 Provider/默认模型——定义面空集，无可核验'
+        : state === 'refused' ? exp.refusedReason ?? '定义面期望不可公式化'
+          : state === 'unknown' ? `定义核验证据不可得：${[...failures, ...checks.filter((c) => c.ok && c.reason)].slice(0, 3).map((c) => c.reason ?? c.id).join('；') || '端点应答不可用'}`
+            : `定义核验未全过：${failures.map((c) => `${c.id}（${c.reason ?? ''}）`).join('；')}`
+    return { state, checks, detail }
+  }
+
+  if (exp.state === 'refused') {
+    state = 'refused'
+    return finish()
+  }
+  if (exp.state === 'n/a') { state = 'n/a'; return finish() }
+
+  // 证据可得性（§4 I3 + 端点 404/5xx/解析失败）
+  if (probe.engine !== 'running') {
+    unknownBecause('engine', probe.engine === 'not-running' ? '引擎未运行，定义核验不可用' : `引擎状态不可用（${probe.engine}）`)
+    return finish()
+  }
+  const badEndpoint = probe.endpoints.find((e) => (PROVIDER_PROBE_ENDPOINTS as readonly string[]).includes(e.endpoint))
+  if (badEndpoint) {
+    const wording = badEndpoint.code === '404' ? '引擎版本无此自省端点'
+      : badEndpoint.code === '503' ? '引擎未就绪（HTTP 503），稍后重跑 verify-auth'
+        : `引擎端点 HTTP ${badEndpoint.code}`
+    unknownBecause(`endpoint:${badEndpoint.endpoint}`, `${wording}（${badEndpoint.endpoint}）`)
+    return finish()
+  }
+  if (probe.docsBad || probe.docsDone === undefined) { unknownBecause('cfgdoc', '/api/config 证据缺失或不可解析'); return finish() }
+  if (probe.provBad || probe.provDone === undefined) { unknownBecause('providers', '/api/provider 证据缺失或不可解析'); return finish() }
+  if (probe.modelBad) { unknownBecause('model', '/api/model 证据缺失或不可解析'); return finish() }
+  if (probe.def === undefined) { unknownBecause('model', '/api/model/default 读回缺失'); return finish() }
+
+  // ── 配置文档检查 ──
+  if (probe.truncated !== undefined) {
+    unknownBecause('cfgdoc', `配置文档 ${probe.truncated} 条超出 16 条上限，证据被截断（CFGDOC_TRUNC）——不能判定`)
+  } else {
+    const docs = probe.docs.filter((d) => !d.dir)
+    const declaring = docs.filter((d) => d.hasModel)
+    if (exp.model) {
+      for (const d of declaring) {
+        if (d.model !== exp.model.raw) failPartial('cfgdoc', `配置文档 model 冲突：doc ${d.sha8} 声明 ${d.model ?? '?'} ≠ 期望 ${exp.model.raw}`)
+      }
+    } else {
+      for (const d of declaring) failPartial('cfgdoc', `控制端未配置 model，但配置文档 ${d.sha8} 声明了 model——对端配置漂移`)
+    }
+    const union = new Set(docs.flatMap((d) => d.providerKeys))
+    for (const key of exp.providerKeys) {
+      if (!union.has(key)) failPartial('cfgdoc', `配置文档 providers 并集缺少期望键 ${key}`)
+    }
+    if (!checks.some((c) => c.id === 'cfgdoc')) note('cfgdoc', `配置文档 model/providers 与期望一致（${docs.length} 个文档）`)
+  }
+
+  // ── Provider 定义检查 ──
+  for (const key of exp.providerKeys) {
+    const row = probe.providers.find((p) => p.id === key)
+    if (!row) { failPartial(`provider:${key}`, `provider ${key} 不在引擎 /api/provider`); continue }
+    if (row.activation !== undefined && row.activation !== 'active') {
+      failPartial(`provider:${key}`, `provider ${key} activation=${row.activation} 非 active`)
+    } else if (row.activation === undefined) {
+      note(`provider:${key}`, `provider ${key} 缺 activation（注记，不阻断）`)
+    }
+    const npm = exp.npmById[key]
+    if (npm !== undefined) {
+      if (row.package === undefined) unknownBecause(`provider:${key}`, `provider ${key} 配置了 npm=${npm} 但引擎 package 缺失`)
+      else if (row.package !== npm) failPartial(`provider:${key}`, `provider ${key} package=${row.package} ≠ 配置 npm=${npm}`)
+      else note(`provider:${key}`, `provider ${key} package 与配置 npm 一致`)
+    } else {
+      note(`provider:${key}`, `provider ${key} 未配置 npm——package=${row.package ?? '-'}（注记，不判失败）`)
+    }
+  }
+
+  // ── 凭据挂接检查（适用范围 = 期望 provider ∩ 控制端 api 凭据 id）──
+  for (const key of exp.providerKeys) {
+    if (!o.credentialIds.includes(key)) {
+      note(`hook:${key}`, `provider ${key} 无对应控制端 api 凭据——挂接不适用（注记）`)
+      continue
+    }
+    const row = probe.providers.find((p) => p.id === key)
+    const hookKey = row?.integrationID ?? key
+    if (o.effectiveIds.includes(hookKey)) {
+      note(`hook:${key}`, `provider ${key} 挂接凭据 ${hookKey} 在本次生效列表`)
+    } else {
+      failPartial(`hook:${key}`, `provider ${key} 挂接凭据 ${hookKey} 不在本次生效列表——重跑 sync-auth/verify-auth`)
+    }
+  }
+
+  // ── 默认模型检查（仅控制端配置了 model 时）──
+  if (exp.model) {
+    const pair = exp.model
+    const row = probe.models.find((mo) => mo.providerID === pair.providerID && mo.modelID === pair.modelID)
+    if (!row) {
+      failPartial('default-model', `期望对 ${pair.raw} 在 /api/model 200 应答中无行`)
+    } else if (row.enabled === false) {
+      failPartial('default-model', `期望对 ${pair.raw} enabled=0`)
+    } else if (row.enabled === undefined) {
+      // 降级：DEF + CFGDOC 联判 + 注记（DEF 等于期望已是有效态证明）
+      const defOk = probe.def !== undefined && !('missing' in probe.def) && !('unusable' in probe.def)
+        && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID
+      const cfgOk = !checks.some((c2) => c2.id === 'cfgdoc' && !c2.ok)
+      if (defOk && cfgOk) note('default-model', `MODEL 行缺 enabled——降级 DEF+CFGDOC 联判通过`)
+      else failPartial('default-model', `MODEL 行缺 enabled 且 DEF/CFGDOC 联判不通过`)
+    }
+    if (probe.def === undefined) {
+      unknownBecause('default-model', '/api/model/default 读回缺失')
+    } else if ('missing' in probe.def) {
+      failPartial('default-model', `引擎没有默认模型（DEF -）——与期望 ${pair.raw} 不一致`)
+    } else if ('unusable' in probe.def) {
+      unknownBecause('default-model', 'DEF 字段缺失，实际默认模型不能确认')
+    } else if (probe.def.providerID !== pair.providerID || probe.def.modelID !== pair.modelID) {
+      failPartial('default-model', `实际默认模型 DEF ${probe.def.providerID}/${probe.def.modelID} ≠ 期望 ${pair.raw}`)
+    }
+  } else {
+    note('default-model', '控制端未配置 model——默认模型不做定义级核验（P3：回退链默认不构成冲突）')
+  }
+
+  return finish()
 }
 
 /** 指纹化：与对端指纹化器（PEER_CRED_FINGERPRINTER）同一形状——sha256 前 12 位。 */
@@ -548,7 +760,7 @@ interface InstanceRuntime {
   /** Cached auth-drift verdict (see authSyncFor): 只比哈希，凭据内容不落任何缓存。 */
   authSync?: { sync: AuthSyncState; reason?: string; at: number }
   /** 最近一次凭据同步/复核的六态结论（内存态；status 的 cred 字段来源）。 */
-  lastCred?: { state: CredentialState; at: number }
+  lastCred?: { state: CredentialState; providerState?: ProviderVerifyState; at: number }
   /** An `-R` relay adoption check is in flight (see ensureExternalRelayAsync). */
   relayPending?: boolean
   /** External-mode re-check timer (no child process to watch in that mode). */
@@ -2926,9 +3138,11 @@ async probe(id) {
      *  以首连冻结的推送载荷指纹为基准读回；缺失/失败子集做**一次**有界引擎推送
      *  （不循环、不写 auth.json）→ 再读回 → 终态。只推引擎面，任何情况都不把
      *  「读回缺失」粉饰成 verified。 */
-    async verifyAuth(id: string, vopts: { pushed?: Record<string, string> } = {}): Promise<SyncAuthOutcome> {
+    async verifyAuth(id: string, vopts: { pushed?: Record<string, string> } = {}): Promise<SyncAuthOutcome & { provider: ProviderVerifyOutcome }> {
       const instance = need(id)
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath })
+      // 定义面在凭据面拒绝时一并搁置（ready 由 refused 传染，不需要 provider 证据）
+      const providerSkipped = (reason: string): ProviderVerifyOutcome => ({ state: 'unknown', checks: [], detail: reason })
       const controlFp: Record<string, string> = {}
       let controlProviders: Array<{ id: string; key: string }> = []
       if (local.authPresent) {
@@ -2939,7 +3153,7 @@ async probe(id) {
       }
       const pushedFp = vopts.pushed && Object.keys(vopts.pushed).length > 0 ? { ...vopts.pushed } : controlFp
       const total = Object.keys(pushedFp).length
-      const refused = (detail: string): SyncAuthOutcome => ({ ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: [], detail })
+      const refused = (detail: string): SyncAuthOutcome & { provider: ProviderVerifyOutcome } => ({ ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: [], detail, provider: providerSkipped('凭据面拒绝——定义面未核验') })
       if (total === 0) {
         return refused('verify-auth：没有可核对的凭据基准（首连没有推送、控制端也没有 api 凭据）')
       }
@@ -2974,13 +3188,35 @@ async probe(id) {
             const detail = `verify-auth：引擎推送异常（${(err as Error).message}）——一次有界推送未完成，重跑收口`
             pushLog(id, `verify-auth: ${detail}`)
             rt(id).lastCred = { state: 'unknown', at: Date.now() }
-            return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail }
+            return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail, provider: providerSkipped('引擎推送异常——定义面未核验') }
           }
           post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
         }
       }
       const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: 'verify' })
-      rt(id).lastCred = { state: c.credentialState, at: Date.now() }
+      // ── 定义面（规格 §4–§5）：仅在 verifyAuth 内探测；refused/n/a 零引擎请求 ──
+      const expectation = extractProviderExpectation(local)
+      const credentialIds = controlProviders.map((p) => p.id)
+      let provider: ProviderVerifyOutcome
+      if (expectation.state === 'refused' || expectation.state === 'n/a') {
+        provider = classifyProviderVerify({
+          expectation,
+          probe: { engine: 'probe-fail', docs: [], providers: [], models: [], endpoints: [] },
+          effectiveIds: c.effective,
+          credentialIds,
+        })
+      } else {
+        const probe = parseProviderProbe((await ssh(
+          instance,
+          buildProviderProbeScript(NODE_RUNTIME.version, {
+            pairs: expectation.model ? [[expectation.model.providerID, expectation.model.modelID]] : [],
+            providerIds: expectation.providerKeys,
+          }),
+          45_000,
+        )).stdout)
+        provider = classifyProviderVerify({ expectation, probe, effectiveIds: c.effective, credentialIds })
+      }
+      rt(id).lastCred = { state: c.credentialState, providerState: provider.state, at: Date.now() }
       const live = opts.store.get(instance.id) ?? instance
       opts.store.update(instance.id, {
         observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id]! })).filter((x) => x.fp), probe: post }).sync, at: Date.now() } },
@@ -3002,9 +3238,9 @@ async probe(id) {
         default:
           detail = `凭据状态不能确认：${c.notes.join('；') || '读回证据不可用'}`
       }
-      pushLog(id, `verify-auth: ${detail}`)
+      pushLog(id, `verify-auth: ${detail}；定义面 ${provider.state}`)
       const ok = c.credentialState === 'verified'
-      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: [], detail, pushedFp }
+      return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: [], detail, pushedFp, provider }
     },
 
     logs(id) {

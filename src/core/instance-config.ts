@@ -1337,6 +1337,281 @@ export function parseAuthSyncProbe(out: string): AuthSyncProbeView {
   return view
 }
 
+// ── Provider/默认模型定义核验（2026-12-25 规格 v2，§2–§3）────────────────────
+// 只读自省端点：/api/config、/api/provider、/api/model、/api/model/default，
+// 与 /api/credential 同一 Basic 认证（-u opencode:$OPENCODE_SERVER_PASSWORD）。
+// **只在 verifyAuth 内运行**（独立 syncAuth 不跑、plan/status 零新请求）。
+// 白名单挑字段（§2 风险）：settings/headers/body 绝不回传；非 200 只回
+// ENDPROBE <端点> <状态码>，绝不回应答体。
+
+export interface ProviderProbeDoc {
+  sha8: string
+  dir: boolean
+  hasModel: boolean
+  model?: string
+  providerKeys: string[]
+}
+
+export interface ProviderProbeRow {
+  id: string
+  activation?: string
+  package?: string
+  integrationID?: string
+}
+
+export interface ProviderProbeModel {
+  providerID: string
+  modelID: string
+  enabled?: boolean
+  status?: string
+}
+
+export interface ProviderProbeDef {
+  providerID: string
+  modelID: string
+}
+
+export interface ProviderProbeView {
+  engine: EnginePresence
+  docs: ProviderProbeDoc[]
+  /** CFGDOC_DONE n：/api/config 200 且解析为数组的 document 总数；缺失 = 段落不可用 */
+  docsDone?: number
+  docsBad?: boolean
+  /** CFGDOC_TRUNC n：document 超过 16 条的截断标记 */
+  truncated?: number
+  providers: ProviderProbeRow[]
+  provDone?: number
+  provBad?: boolean
+  models: ProviderProbeModel[]
+  modelBad?: boolean
+  /** DEF 行：- → {missing:true}；? ? → {unusable:true}；缺失（无 DEF 行）→ undefined */
+  def?: ProviderProbeDef | { missing: true } | { unusable: true }
+  endpoints: Array<{ endpoint: string; code: string }>
+}
+
+/** 对端 node 内嵌程序：四个只读端点 → 白名单状态行。字段值非 token（含空白等）
+ *  写 `?`；CFGDOC 每 document 一行不去重、封顶 16 条（超出 CFGDOC_TRUNC n），
+ *  directory 条目只作应答证据；MODEL 只回期望对（EXPECTED_B64 有界）；
+ *  ENDPROBE 只含端点与状态码。 */
+export function providerProbeProgram(): string {
+  return [
+    "const http = require('node:http');",
+    "const crypto = require('node:crypto');",
+    'let expected = { pairs: [], providerIds: [] };',
+    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    'const token = (v) => (typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined);',
+    'const field = (v) => (v === undefined || v === null ? "-" : (token(v) ?? "?"));',
+    'const sha8 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 8);',
+    'const get = (path) => new Promise((resolve) => {',
+    '  const req = http.get({ host: "127.0.0.1", port: Number(process.env.OC_PORT), path, headers: { authorization: "Basic " + Buffer.from("opencode:" + process.env.OC_PW).toString("base64") } }, (res) => {',
+    '    let body = "";',
+    '    res.on("data", (d) => { body += d });',
+    '    res.on("end", () => resolve({ code: res.statusCode, body }));',
+    '  });',
+    '  req.on("error", () => resolve({ code: 0, body: "" }));',
+    '  req.setTimeout(15000, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
+    '});',
+    '(async () => {',
+    '  {',
+    '    const r = await get("/api/config");',
+    '    if (r.code !== 200) out("ENDPROBE /api/config " + r.code);',
+    '    else {',
+    '      let arr;',
+    '      try { arr = JSON.parse(r.body); } catch { out("CFGDOC_BAD"); arr = undefined; }',
+    '      if (arr !== undefined) {',
+    '        if (!Array.isArray(arr)) out("CFGDOC_BAD");',
+    '        else {',
+    '          let docs = 0;',
+    '          let lines = 0;',
+    '          for (const e of arr) {',
+    '            const p = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
+    '            const h = sha8(p);',
+    '            if (e && e.type === "directory") { if (lines < 16) { out("CFGDOC " + h + " DIR - -"); lines++; } continue; }',
+    '            docs++;',
+    '            if (docs <= 16) {',
+    '              const info = e && typeof e.info === "object" && e.info ? e.info : {};',
+    '              const hasModel = info.model !== undefined && info.model !== null;',
+    '              const mv = hasModel ? (token(String(info.model)) ?? "?") : "-";',
+    '              const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
+    '              let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
+    '              if (pk.length > 4096) pk = "?";',
+    '              out("CFGDOC " + h + " " + (hasModel ? 1 : 0) + " " + mv + " " + pk);',
+    '              lines++;',
+    '            }',
+    '          }',
+    '          out("CFGDOC_DONE " + docs);',
+    '          if (docs > 16) out("CFGDOC_TRUNC " + docs);',
+    '        }',
+    '      }',
+    '    }',
+    '  }',
+    '  {',
+    '    const r = await get("/api/provider");',
+    '    if (r.code !== 200) out("ENDPROBE /api/provider " + r.code);',
+    '    else {',
+    '      let j;',
+    '      try { j = JSON.parse(r.body); } catch { out("PROV_BAD"); j = undefined; }',
+    '      if (j !== undefined) {',
+    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
+    '        if (rows === null) out("PROV_BAD");',
+    '        else {',
+    '          const wanted = new Set(expected.providerIds);',
+    '          let bad = false;',
+    '          let n = 0;',
+    '          for (const row of rows) {',
+    '            if (!row || typeof row.id !== "string") { bad = true; continue; }',
+    '            if (!wanted.has(row.id)) continue;',
+    '            out("PROV " + row.id + " " + (token(row.activation) ?? "?") + " " + field(row.package) + " " + field(row.integrationID));',
+    '            n++;',
+    '          }',
+    '          if (bad) out("PROV_BAD");',
+    '          else out("PROVDONE " + n);',
+    '        }',
+    '      }',
+    '    }',
+    '  }',
+    '  {',
+    '    const r = await get("/api/model");',
+    '    if (r.code !== 200) out("ENDPROBE /api/model " + r.code);',
+    '    else {',
+    '      let j;',
+    '      try { j = JSON.parse(r.body); } catch { out("MODEL_BAD"); j = undefined; }',
+    '      if (j !== undefined) {',
+    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
+    '        if (rows === null) out("MODEL_BAD");',
+    '        else {',
+    '          const pairs = new Set(expected.pairs.map((p) => p[0] + "/" + p[1]));',
+    '          for (const row of rows) {',
+    '            const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
+    '            const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
+    '            if (!pid || !mid) continue;',
+    '            if (!pairs.has(pid + "/" + mid)) continue;',
+    '            const en = typeof row.enabled === "boolean" ? (row.enabled ? 1 : 0) : "?";',
+    '            out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
+    '          }',
+    '        }',
+    '      }',
+    '    }',
+    '  }',
+    '  {',
+    '    const r = await get("/api/model/default");',
+    '    if (r.code !== 200) out("ENDPROBE /api/model/default " + r.code);',
+    '    else {',
+    '      let j;',
+    '      try { j = JSON.parse(r.body); } catch { out("DEF ? ?"); j = undefined; }',
+    '      if (j !== undefined) {',
+    '        const d = j && typeof j === "object" ? j.data : undefined;',
+    '        if (!d || typeof d !== "object") out("DEF -");',
+    '        else if (typeof d.providerID === "string" && typeof d.modelID === "string") out("DEF " + (token(d.providerID) ?? "?") + " " + (token(d.modelID) ?? "?"));',
+    '        else out("DEF ? ?");',
+    '      }',
+    '    }',
+    '  }',
+    '})();',
+  ].join('\n')
+}
+
+export const PROVIDER_PROBE_MARKER = 'OCRC-PROVIDER-PROBE'
+
+/** 对端探测脚本：同一 ssh 会话 / 同一 Basic 凭据；引擎门（PID/runtime/密码）
+ *  沿用凭据探测同款 ENGINE= 语义。`expected` 有界化 MODEL 与 PROV 的回传面。 */
+export function buildProviderProbeScript(
+  nodeVersion: string,
+  expected: { pairs: Array<[string, string]>; providerIds: string[] },
+): string {
+  const b64 = Buffer.from(providerProbeProgram(), 'utf8').toString('base64')
+  const expectedB64 = Buffer.from(JSON.stringify(expected), 'utf8').toString('base64')
+  return [
+    '# ' + PROVIDER_PROBE_MARKER,
+    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
+    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
+    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
+    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
+    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
+    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
+    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
+    `echo 'ENGINE=running'`,
+    `OC_PORT="$PORT" OC_PW="$PW" EXPECTED_B64='${expectedB64}' "$N" -e "$(echo '${b64}' | base64 -d)"`,
+  ].join('\n')
+}
+
+export function parseProviderProbe(out: string): ProviderProbeView {
+  const view: ProviderProbeView = {
+    engine: 'probe-fail',
+    docs: [],
+    providers: [],
+    models: [],
+    endpoints: [],
+  }
+  for (const lineRaw of out.split('\n')) {
+    const line = lineRaw.trim()
+    if (!line) continue
+    if (line.startsWith('ENGINE=')) {
+      const v = line.slice('ENGINE='.length)
+      view.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)
+        ? (v as EnginePresence)
+        : 'probe-fail'
+      continue
+    }
+    if (line === 'CFGDOC_BAD') { view.docsBad = true; continue }
+    let m = /^CFGDOC_DONE (\d+)$/.exec(line)
+    if (m) { view.docsDone = Number(m[1]); continue }
+    m = /^CFGDOC_TRUNC (\d+)$/.exec(line)
+    if (m) { view.truncated = Number(m[1]); continue }
+    m = /^CFGDOC (\S+) (DIR|0|1) (\S+) (\S+)$/.exec(line)
+    if (m) {
+      if (m[2] === 'DIR') view.docs.push({ sha8: m[1], dir: true, hasModel: false, providerKeys: [] })
+      else {
+        view.docs.push({
+          sha8: m[1],
+          dir: false,
+          hasModel: m[2] === '1',
+          model: m[3] === '-' ? undefined : m[3],
+          providerKeys: m[4] === '-' ? [] : m[4].split(','),
+        })
+      }
+      continue
+    }
+    if (line === 'PROV_BAD') { view.provBad = true; continue }
+    m = /^PROVDONE (\d+)$/.exec(line)
+    if (m) { view.provDone = Number(m[1]); continue }
+    m = /^PROV (\S+) (\S+) (\S+) (\S+)$/.exec(line)
+    if (m) {
+      view.providers.push({
+        id: m[1],
+        activation: m[2] === '-' || m[2] === '?' ? undefined : m[2],
+        package: m[3] === '-' ? undefined : m[3],
+        integrationID: m[4] === '-' ? undefined : m[4],
+      })
+      continue
+    }
+    if (line === 'MODEL_BAD') { view.modelBad = true; continue }
+    m = /^MODEL (\S+) (\S+) (\S+) (\S+)$/.exec(line)
+    if (m) {
+      view.models.push({
+        providerID: m[1],
+        modelID: m[2],
+        enabled: m[3] === '1' ? true : m[3] === '0' ? false : undefined,
+        status: m[4] === '?' ? undefined : m[4],
+      })
+      continue
+    }
+    m = /^DEF -$/.exec(line)
+    if (m) { view.def = { missing: true }; continue }
+    m = /^DEF \? \?$/.exec(line)
+    if (m) { view.def = { unusable: true }; continue }
+    m = /^DEF (\S+) (\S+)$/.exec(line)
+    if (m) {
+      view.def = { providerID: m[1], modelID: m[2] }
+      continue
+    }
+    m = /^ENDPROBE (\S+) (\S+)$/.exec(line)
+    if (m) { view.endpoints.push({ endpoint: m[1], code: m[2] }); continue }
+  }
+  return view
+}
+
 /** v2 漂移判定（引擎真实凭据为准——引擎用哪把算哪把）：
  *  · 引擎没跑/取不到 → unknown（不是对端的错，也不是 match）；
  *  · 控制端任一 provider 在引擎里缺行或指纹不等 → drift（点名）；

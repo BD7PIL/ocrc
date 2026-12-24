@@ -37,7 +37,7 @@ interface FakeOptions {
   reachable?: boolean
   apply?: { ok: boolean; detail: string }
   auth?: { ok: boolean; credentialState?: 'refused' | 'staged' | 'verified' | 'partial' | 'unknown' | 'failed'; effective?: string[]; detail?: string }
-  verify?: { ok: boolean; credentialState?: 'refused' | 'staged' | 'verified' | 'partial' | 'unknown' | 'failed'; effective?: string[]; detail?: string }
+  verify?: { ok: boolean; credentialState?: 'refused' | 'staged' | 'verified' | 'partial' | 'unknown' | 'failed'; effective?: string[]; detail?: string; provider?: { state: 'verified' | 'partial' | 'unknown' | 'refused' | 'n/a'; checks?: Array<{ id: string; ok: boolean; reason?: string }>; detail?: string } }
   verifyThrow?: boolean
   config?: { ok: boolean; detail: string }
   up?: { ok: boolean; detail: string }
@@ -45,7 +45,8 @@ interface FakeOptions {
   throwOn?: 'apply' | 'syncAuth' | 'syncConfig' | 'up' | 'pairLink' | 'plan' | 'verifyAuth'
 }
 
-const VERIFIED_AUTH = { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2' }
+const PROVIDER_VERIFIED = { state: 'verified' as const, checks: [], detail: 'Provider/默认模型定义已核验' }
+const VERIFIED_AUTH = { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2', provider: PROVIDER_VERIFIED }
 
 function fakeManager(opts: FakeOptions = {}) {
   const calls: string[] = []
@@ -82,7 +83,7 @@ function fakeManager(opts: FakeOptions = {}) {
       calls.push('verify-auth')
       seen.verify = vopts
       if (opts.verifyThrow || opts.throwOn === 'verifyAuth') throw new Error('verify exploded')
-      return opts.verify ?? { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2' }
+      return { ok: true, credentialState: 'verified' as const, effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2', provider: PROVIDER_VERIFIED, ...opts.verify }
     },
     async pairLink() {
       calls.push('pairlink')
@@ -321,6 +322,62 @@ describe('bootstrap sequence', () => {
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ready).toBe('unverified')
       expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
+      expect(result.ok).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('P9/P16 凭据 verified + 定义面 partial → ready=unverified；verify-auth 步骤 WARN 且与 ready 同源', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        verify: {
+          ok: true, credentialState: 'verified', effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2',
+          provider: {
+            state: 'partial', checks: [
+              { id: 'cfgdoc', ok: false, reason: '配置文档 model 冲突：doc a1b2c3d4 声明 x/1 ≠ 期望 synth-a/mx' },
+              { id: 'provider:synth-a', ok: true },
+            ], detail: '定义核验未全过',
+          },
+        },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('unverified')
+      // I4：步骤 mark 与 ready 同源（不再是凭据单面决定）
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
+      // credentialNote 点名定义面未过项
+      expect(result.credentialNote).toContain('凭据已验证；Provider/默认模型：partial')
+      expect(result.credentialNote).toContain('cfgdoc')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('P20 凭据 verified + 定义面 n/a → ready=verified + 固定 credentialNote', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        verify: { ok: true, credentialState: 'verified', effective: ['synth-a'], detail: '凭据已验证 1/2', provider: { state: 'n/a', checks: [], detail: '' } },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('verified')
+      expect(result.credentialNote).toBe('凭据已验证；控制端未配置 Provider/默认模型——运行面按引擎默认，未做定义级核验')
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('ok')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('P17 定义面 refused → ready=refused（credentialNote 用定义面 detail；bootstrap 非致命完成）', async () => {
+    const { store, dir } = tempStore()
+    try {
+      const { manager } = fakeManager({
+        verify: { ok: true, credentialState: 'verified', effective: ['synth-a'], detail: '凭据已验证', provider: { state: 'refused', checks: [], detail: '控制端 model 形状不支持——零请求拒绝' } },
+      })
+      const result = await bootstrapRemoteInstance({ store, manager, input })
+      expect(result.ready).toBe('refused')
+      expect(result.credentialNote).toContain('model 形状不支持')
       expect(result.ok).toBe(true)
     } finally {
       rmSync(dir, { recursive: true, force: true })

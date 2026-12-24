@@ -75,7 +75,8 @@ export interface BootstrapResult {
   /** True when `confirm` said no — a cancellation, not a failure. */
   cancelled?: boolean
   /** 凭据就绪（四值枚举，verify-auth 唯一生产）。`credentialNote` 是完成行的
-   *  人读 clause：verified = `N/N；Provider/默认模型未核验`，其余 = 原因。 */
+   *  人读 clause：按定义面状态生成——verified = `凭据已验证 N/N；Provider/
+   *  默认模型定义已核验` 或 n/a 固定文案，其余 = 原因。 */
   ready: BootstrapReady
   credentialNote: string
 }
@@ -291,23 +292,33 @@ export async function bootstrapRemoteInstance(args: {
     credentialNote = '按 --no-sync-auth 跳过'
   } else {
     try {
-      const v: SyncAuthOutcome = await manager.verifyAuth(id, { pushed: frozenFps })
+      const v = await manager.verifyAuth(id, { pushed: frozenFps })
+      // 就绪口径（规格 v2 §5）：verified ⇔ 凭据 verified ∧ 定义面 ∈ {verified, n/a}；
+      // refused 传染；其余 unverified。步骤 mark 与 ready **同源**（I4）。
+      const providerState = v.provider?.state ?? 'unknown'
+      if (v.credentialState === 'refused' || providerState === 'refused') {
+        ready = 'refused'
+        credentialNote = providerState === 'refused' && v.provider ? v.provider.detail : v.detail
+      } else if (v.credentialState === 'verified' && (providerState === 'verified' || providerState === 'n/a')) {
+        ready = 'verified'
+        credentialNote = providerState === 'n/a'
+          ? `凭据已验证；控制端未配置 Provider/默认模型——运行面按引擎默认，未做定义级核验`
+          : `凭据已验证 ${v.effective.length}/${totalPushed(v, frozenFps)}；Provider/默认模型定义已核验`
+      } else {
+        ready = 'unverified'
+        const failedNamed = (v.provider?.checks ?? []).filter((c2) => !c2.ok).map((c2) => `${c2.id}（${c2.reason ?? ''}）`).slice(0, 3).join('、')
+        credentialNote = v.credentialState === 'staged'
+          ? '预置待验证——启动实例后复核'
+          : v.credentialState === 'verified'
+            ? `凭据已验证；Provider/默认模型：${providerState}——${failedNamed || '定义面未通过'}`
+            : v.detail
+      }
       record({
         name: 'verify-auth',
-        status: v.credentialState === 'verified' ? 'ok' : 'warn',
+        status: ready === 'verified' ? 'ok' : 'warn',
         fatal: false,
         detail: v.detail,
       })
-      if (v.credentialState === 'verified') {
-        ready = 'verified'
-        credentialNote = `${v.effective.length}/${totalPushed(v, frozenFps)}；Provider/默认模型未核验`
-      } else if (v.credentialState === 'refused') {
-        ready = 'refused'
-        credentialNote = v.detail
-      } else {
-        ready = 'unverified'
-        credentialNote = v.credentialState === 'staged' ? '预置待验证——启动实例后复核' : v.detail
-      }
     } catch (err) {
       record({ name: 'verify-auth', status: 'warn', fatal: false, detail: (err as Error).message })
       ready = 'unverified'

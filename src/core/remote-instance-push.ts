@@ -27,7 +27,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
@@ -37,7 +37,7 @@ import { binCacheRoot, cacheArtifact, extractBinary, npmTargetFor, resolveV2Pin 
 import { compareSemver } from './remote-common.js'
 import { askpassEnv } from './ssh-askpass.js'
 import {
-  APP_CLI_REL, DEFAULT_ENGINE_PIN, NODE_RUNTIME, buildSshExecArgs, instancePaths, type SshTargetRef,
+  APP_CLI_REL, DEFAULT_ENGINE_PIN, NODE_RUNTIME, buildSshExecArgs, instancePaths, isSupportedEngineVersion, type SshTargetRef,
 } from './remote-instance.js'
 
 const log = createLogger('remote-instance-push')
@@ -427,16 +427,183 @@ export function engineBinaryPath(version: string, target: string = ENGINE_TARGET
   return join(engineCacheDir(version, target), 'package', 'bin', 'opencode')
 }
 
+// ── engine pin derivation (control side) ─────────────────────────────────────
+// The tail of this chain used to be just the frozen constant: the control
+// machine's own engine (OpenChamber desktop, 2.6.6) drifted ahead of
+// DEFAULT_ENGINE_PIN (2.6.4) and a fresh install pushed the stale pin onto a
+// wiped controlled host (2026-12-24 实锤). The chain now follows the control
+// machine's own opencode. Order = how much a user trusts the value: a pin
+// somebody wrote down (CLI flag, bin-cache manifest) beats inference;
+// inference (desktop ≥ PATH) beats the frozen constant; the constant stays as
+// last-resort only.
+
+/** Where a resolved engine pin came from — the plan/log must say this out loud. */
+export type EnginePinSource = 'explicit' | 'manifest' | 'control-desktop' | 'control-path' | 'fallback'
+
+export interface EnginePinResolution {
+  version: string
+  source: EnginePinSource
+}
+
+export interface ControlEngineProbeDeps {
+  platform: string
+  env: Record<string, string | undefined>
+  exists(path: string): boolean
+  /** File text or undefined on any failure (desktop engine manifest read). */
+  readText(path: string): string | undefined
+  /** `<bin> --version` stdout; undefined on ANY failure (missing binary, nonzero exit, timeout). */
+  versionOut(bin: string, via: 'desktop' | 'path'): string | undefined
+}
+
+/** The OpenChamber desktop's embedded-engine manifest — the deterministic
+ *  declaration of the engine this very desktop runs. 实机 2026-12-24 实测：
+ *  `resources/opencode-server/assets/manifest.json` 写着 `"version": "2.6.6"`。 */
+export function controlDesktopEngineManifestPath(deps: Pick<ControlEngineProbeDeps, 'platform' | 'env'>): string | undefined {
+  if (deps.platform !== 'win32') return undefined
+  const localAppData = deps.env.LOCALAPPDATA
+  if (!localAppData) return undefined
+  return join(localAppData, 'Programs', '@openchamberelectron', 'resources', 'opencode-server', 'assets', 'manifest.json')
+}
+
+/** The OpenChamber desktop shell itself. Windows-only well-known path — the
+ *  `--version` probe against it is only a *fallback*: 实机实测 Electron 壳对
+ *  `--version` 静默（stdout 空、exit 0），清单层才是权威。 */
+export function controlDesktopEnginePath(deps: Pick<ControlEngineProbeDeps, 'platform' | 'env'>): string | undefined {
+  if (deps.platform !== 'win32') return undefined
+  const localAppData = deps.env.LOCALAPPDATA
+  if (!localAppData) return undefined
+  return join(localAppData, 'Programs', '@openchamberelectron', 'OpenCode.exe')
+}
+
+/** The desktop engine manifest's `version`. A corrupt manifest is not a guess. */
+export function parseDesktopEngineManifestText(text: string | undefined): string | undefined {
+  if (!text) return undefined
+  try {
+    const v = (JSON.parse(text) as { version?: unknown }).version
+    return typeof v === 'string' && v ? parseOpenCodeVersionOutput(v) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Tolerant `--version` parse: the first x.y.z(-prerelease) token anywhere in
+ *  the output — "2.6.6", "opencode 2.6.6", banner lines all parse. */
+export function parseOpenCodeVersionOutput(text: string | undefined): string | undefined {
+  return /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(text ?? '')?.[1]
+}
+
+const defaultControlEngineDeps: ControlEngineProbeDeps = {
+  platform: process.platform,
+  env: process.env,
+  exists: (p) => existsSync(p),
+  readText: (p) => {
+    try {
+      return readFileSync(p, 'utf8')
+    } catch {
+      return undefined
+    }
+  },
+  versionOut: (bin, via) => {
+    try {
+      const stdio: ['ignore', 'pipe', 'pipe'] = ['ignore', 'pipe', 'pipe']
+      // PATH 探测在 Windows 必须借 shell 才能命中 npm 的 .cmd/.ps1 shim
+      // （CreateProcess 只找 .exe）。bin 是内部常量 'opencode'，用单命令串
+      // 形式——既无注入面，也避开 Node 对「args 数组 + shell」的 DEP0190 告警。
+      if (via === 'path' && process.platform === 'win32') {
+        return execFileSync(`${bin} --version`, { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio, shell: true })
+      }
+      return execFileSync(bin, ['--version'], { encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio })
+    } catch {
+      return undefined
+    }
+  },
+}
+
+/** Probe the control machine's own engine, desktop first (it is the engine
+ *  this very app runs), then whatever `opencode` is on PATH. **Every layer
+ *  passes the same v2 gate** (`isSupportedEngineVersion`) that serve candidates
+ *  must pass: PATH 完全可能是旧 v1（实机 1.18.31），跟随 v1 等于把 v1 推上
+ *  受管机。Pure given `deps`; undefined when no layer answers — the caller
+ *  falls back to the pin. */
+export function probeControlEngineVersion(
+  deps: ControlEngineProbeDeps = defaultControlEngineDeps,
+): { version: string; via: 'control-desktop' | 'control-path' } | undefined {
+  const manifest = controlDesktopEngineManifestPath(deps)
+  if (manifest && deps.exists(manifest)) {
+    const v = parseDesktopEngineManifestText(deps.readText(manifest))
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: 'control-desktop' }
+  }
+  const desktop = controlDesktopEnginePath(deps)
+  if (desktop && deps.exists(desktop)) {
+    const v = parseOpenCodeVersionOutput(deps.versionOut(desktop, 'desktop'))
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: 'control-desktop' }
+  }
+  const fromPath = parseOpenCodeVersionOutput(deps.versionOut('opencode', 'path'))
+  if (fromPath && isSupportedEngineVersion(fromPath)) return { version: fromPath, via: 'control-path' }
+  return undefined
+}
+
+let controlEngineMemo: { version: string; via: 'control-desktop' | 'control-path' } | null | undefined
+// undefined = not probed yet; null = probed and absent. Both falsy — compare with ===.
+
+export function resetControlEngineProbeCacheForTests(): void {
+  controlEngineMemo = undefined
+}
+
+function controlEngineMemoized() {
+  if (controlEngineMemo === undefined) controlEngineMemo = probeControlEngineVersion() ?? null
+  return controlEngineMemo ?? undefined
+}
+
+/** The full derivation chain: explicit > manifest/OCRC_V2_PIN > control
+ *  desktop > control PATH > DEFAULT_ENGINE_PIN. `deps` (tests) bypasses the
+ *  memo so every call probes fresh against the injected world. */
+export function resolveEnginePinWithSource(explicit?: string, deps?: ControlEngineProbeDeps): EnginePinResolution {
+  const named = explicit?.trim()
+  if (named) return { version: named, source: 'explicit' }
+  const manifestPin = resolveV2Pin()
+  if (manifestPin) return { version: manifestPin, source: 'manifest' }
+  const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized()
+  if (probe) return { version: probe.version, source: probe.via }
+  return { version: DEFAULT_ENGINE_PIN, source: 'fallback' }
+}
+
 /** Which engine to deploy: explicit > `manifest.json`/`OCRC_V2_PIN` > the
- *  declared default pin. Never "latest" — the pin is the contract (R12).
+ *  control machine's own opencode > the declared default pin. Never "latest" —
+ *  the pin is the contract (R12).
  *  裁决之二（2026-10-24）：在 upgrade 的语境里，这条链整体只是**兜底**——
  *  它上面还有一层「npm 渠道发现」（app-pack-registry 的 latestEngineVersion，
- *  只升不降）。末位的 `DEFAULT_ENGINE_PIN` 是**末位兜底，人工随大版本对齐**：
- *  follow CI 的 bump-pin job 只写 GitHub repo 变量 `OCRC_V2_PIN`，从不改这个
- *  常量，且 repo 变量与本函数经 resolveV2Pin 读到的运行时同名环境变量并不
- *  相通——常量不会自动更新（2026-12-21 订正此处失实注释）。 */
+ *  只升不降）。末位的 `DEFAULT_ENGINE_PIN` 是**仅探测失败时的兜底，人工随大
+ *  版本对齐**：follow CI 的 bump-pin job 只写 GitHub repo 变量 `OCRC_V2_PIN`，
+ *  从不改这个常量，且 repo 变量与本函数经 resolveV2Pin 读到的运行时同名环境
+ *  变量并不相通——常量不会自动更新（2026-12-21 订正此处失实注释）。 */
 export function resolveEnginePin(explicit?: string): string {
-  return explicit?.trim() || resolveV2Pin() || DEFAULT_ENGINE_PIN
+  return resolveEnginePinWithSource(explicit).version
+}
+
+/** The parenthetical that says where a pin came from. */
+export function enginePinSourceNote(source: EnginePinSource): string {
+  switch (source) {
+    case 'explicit': return '--engine-version 显式指定'
+    case 'manifest': return 'bin-cache manifest / OCRC_V2_PIN 钉版'
+    case 'control-desktop': return '跟随控制机 OpenChamber 桌面内嵌引擎'
+    case 'control-path': return '跟随控制机 PATH 上的 opencode'
+    case 'fallback': return '兜底 pin（控制机引擎探测失败）'
+  }
+}
+
+/** 「引擎版本 X（来源）」 — the one line apply/prepare print so a user can see
+ *  what the deploy is about to pin and why that version. */
+export function enginePinLine(version: string, source: EnginePinSource): string {
+  return `引擎版本 ${version}（${enginePinSourceNote(source)}）`
+}
+
+/** 推导出的版本 ≠ 已验证基线且目标走 legacy-glibc217 档（glibc 2.17）时的提醒：
+ *  新引擎没在 glibc 2.17 上验证过。modern 档（glibc ≥2.31）与基线本身不提醒。 */
+export function engineGlibcHintLine(version: string, tier: AppPackTier): string | undefined {
+  if (version === DEFAULT_ENGINE_PIN) return undefined
+  if (tier !== 'legacy-glibc217') return undefined
+  return `注意：引擎 ${version} 对 legacy-glibc217（glibc 2.17）目标的兼容性需目标机验证（已验证基线是 ${DEFAULT_ENGINE_PIN}）`
 }
 
 /** Remote: is our engine in place? */
@@ -882,7 +1049,11 @@ export async function deployAppToRemote(
  *  tarball → sha512 verified → extracted, chmod 755). Cached per version+target,
  *  re-verified by sha256 on every reuse. */
 export async function ensureEngineBinary(opts: { version?: string; target?: string; force?: boolean; onLog?: (line: string) => void } = {}): Promise<PrepareResult & { version: string; target: string }> {
-  const version = resolveEnginePin(opts.version)
+  const resolution = resolveEnginePinWithSource(opts.version)
+  // 版本从哪来必须可见。显式点名（CLI/store pin）由调用方标注来源；这里只
+  // 为**自行推导**的结果说话（manifest 钉版 / 跟随控制机 / 兜底 pin）。
+  if (!opts.version?.trim()) opts.onLog?.(enginePinLine(resolution.version, resolution.source))
+  const version = resolution.version
   const target = opts.target ?? npmTargetFor('linux', 'x64')
   const bin = engineBinaryPath(version, target)
   const marker = `${bin}.sha256`

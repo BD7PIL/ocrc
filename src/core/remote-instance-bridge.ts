@@ -25,7 +25,7 @@ import { createLogger } from '../utils/logger.js'
 import { parseGlibcVersion, nextRetryDelay } from './remote-common.js'
 import { createInstanceProxy, type InstanceProxy } from './remote-instance-proxy.js'
 import {
-  DEFAULT_ENGINE_CANDIDATES, DEFAULT_ENGINE_PIN, PROXY_DEFAULTS, buildEngineProbeCommand,
+  DEFAULT_ENGINE_CANDIDATES, PROXY_DEFAULTS, buildEngineProbeCommand,
   buildForwardArgs, buildRelayForwardArgs, buildInstanceServeCommand, buildInstanceStopCommand, buildRemotePortProbeCommand, buildSshExecArgs,
   buildPeerPortProbeCommand, parsePortProbe, provisionActions, buildPeerLogCommand, parsePeerLogs, type PeerLogs,
   buildInstanceProxyProbeCommand, parseInstanceProxyProbe, relayProxyUrl,
@@ -41,7 +41,7 @@ import {
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
-import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, parseAppSlots, pickRollbackTarget, provisionOffline, pruneVictims, resolveEnginePin, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
+import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
 import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
 import {
   buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
@@ -1661,6 +1661,13 @@ export function createRemoteInstanceManager(opts: {
 
       // The "将要做的" list is a pure function of what the peer already has, so
       // 推包 and 复用档 can never describe the same peer differently.
+      // 引擎 pin 与来源（2026-12-24）：store 钉定 > 推导（桌面/PATH/兜底）。
+      // plan 没有 CLI 旗标，两级就够；来源写进行内，让默认值在跟随谁可见。
+      const storePin = instance.engineVersion?.trim() || undefined
+      const derivedPin = storePin ? undefined : resolveEnginePinWithSource()
+      const enginePinNote = storePin
+        ? { pin: storePin, note: '实例钉定，沿用上次部署' }
+        : { pin: derivedPin!.version, note: enginePinSourceNote(derivedPin!.source) }
       actions.push(...provisionActions({
         provision: instance.provision,
         runtime,
@@ -1668,7 +1675,14 @@ export function createRemoteInstanceManager(opts: {
         targetAppVersion: instance.appVersion,
         engineOk: pick.ok,
         engineError: pick.ok ? undefined : pick.error,
+        enginePin: enginePinNote.pin,
+        engineSourceNote: enginePinNote.note,
       }))
+      if (!pick.ok && !storePin) {
+        // 推导的版本 ≠ 已验证基线时提前说清 legacy 档的兼容性代价（规划阶段就听见，别等 apply）。
+        const hint = engineGlibcHintLine(enginePinNote.pin, appPackTierForGlibc(env.glibc))
+        if (hint) actions.push(hint)
+      }
       const term = rt(id).terminal
       if (term && term.ok === false) {
         actions.push(`注意：终端暂不可用（${term.reason ?? '原因未知'}）——实例其余功能不受影响`)
@@ -1678,7 +1692,7 @@ export function createRemoteInstanceManager(opts: {
       } else if (instance.provision !== 'reuse') {
         // 终审R7#5：复用档不写远程机器，不能再承诺「启动前先装 OpenCode」——
         // 缺失已由 provisionActions 的 FAIL 行说清；这里只给推送安装档补安装步骤。
-        actions.push(`启动实例前先装 OpenCode：opencode ${DEFAULT_ENGINE_PIN} → ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
+        actions.push(`启动实例前先装 OpenCode：opencode ${enginePinNote.pin}（${enginePinNote.note}）→ ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
       }
       actions.push(`建转发：本机 127.0.0.1:${instance.localPort} → 远程机器 127.0.0.1:${instance.instancePort}（打开 ${url}）`)
       // bind=lan 是显式 opt-in 的暴露面：plan 必须把代价连着地址一次说清。
@@ -1953,6 +1967,19 @@ export function createRemoteInstanceManager(opts: {
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version }
       } else {
         setState(id, 'provisioning', '推送运行时 / OpenCode / OpenChamber')
+        // 引擎版本来源可见（2026-12-24）：CLI 点名 / store 钉定 / 推导，各说
+        // 各的来源；推导场景的「引擎版本 X（跟随…）」明细行由 ensureEngineBinary
+        // 打（这里只补 CLI/store 两种点名 + glibc 提醒，避免同一行打两份）。
+        const cliPin = applyOpts.engineVersion?.trim() || undefined
+        const storePin = cliPin ? undefined : instance.engineVersion?.trim() || undefined
+        const derived = cliPin || storePin ? undefined : resolveEnginePinWithSource()
+        const sayPin = (line: string) => { pushLog(id, line); applyOpts.onLog?.(line) }
+        if (cliPin) sayPin(`引擎版本 ${cliPin}（--engine-version 显式指定）`)
+        else if (storePin) sayPin(`引擎版本 ${storePin}（实例钉定，沿用上次部署）`)
+        else if (derived) sayPin(enginePinLine(derived.version, derived.source))
+        // glibc 提醒只挂在**推导**出来的版本上：显式点名/沿用既有部署是用户已做的决定。
+        const hint = derived ? engineGlibcHintLine(derived.version, tier) : undefined
+        if (hint) sayPin(hint)
       }
       const result = await provisionOffline(instance, instance.appVersion, {
         force: applyOpts.force,
@@ -2007,6 +2034,10 @@ export function createRemoteInstanceManager(opts: {
             // 只启动：缺件让启动自己失败在真实错误上，不在这挡。
             pushLog(id, '--no-provision：跳过自动备货，直接启动')
           } else {
+            // 同意卡里的引擎 pin 与来源也要可见（与 plan/apply 同一套推导）。
+            const upPin = live.engineVersion?.trim()
+              ? { pin: live.engineVersion.trim(), note: '实例钉定，沿用上次部署' }
+              : (() => { const r = resolveEnginePinWithSource(); return { pin: r.version, note: enginePinSourceNote(r.source) } })()
             const actions = provisionActions({
               provision: live.provision,
               runtime: runtimeMissing ? undefined : runtimeRaw,
@@ -2014,6 +2045,8 @@ export function createRemoteInstanceManager(opts: {
               targetAppVersion: live.appVersion,
               engineOk: pick.ok,
               engineError: pick.ok ? undefined : pick.error,
+              enginePin: upPin.pin,
+              engineSourceNote: upPin.note,
             })
             const missing = [
               runtimeMissing ? '运行时' : '',

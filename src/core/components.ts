@@ -217,6 +217,14 @@ function tarBinary(): string {
     : 'tar'
 }
 
+/** `tar -xOf` 单成员读取，专供「探一下有没有」的探针：成员不存在是**预期
+ *  分支**（引擎等 B 类工件本就没有 provision.json），tar 的 stderr 直通父进程
+ *  会让每次 apply 都刷一行 "Not found in archive" 噪音——静默它，失败语义
+ *  由调用方的 catch 分支负责说清（2026-12-24）。 */
+function tarReadMember(tarball: string, member: string): string {
+  return execFileSync(tarBinary(), ['-xOf', tarball, member], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+}
+
 /** npm 的版本权威是 `package.json`；`provision.json` 只是安装契约，它的 version 会漂。
  * 真实事故（reeve 0.2.9）：契约里还写着 0.2.8，于是 `ocrc remote apply` 装的是 0.2.9、
  * 日志与缓存名却报 0.2.8 —— 运维据此反复重装。这里以 package.json 为准。 */
@@ -242,14 +250,14 @@ export function readManifestFromDir(dir: string): ComponentManifest {
 export function readManifestFromTarball(tarball: string): ComponentManifest {
   let text: string
   try {
-    text = execFileSync(tarBinary(), ['-xOf', tarball, 'package/provision.json'], { encoding: 'utf8' })
+    text = tarReadMember(tarball, 'package/provision.json')
   } catch {
     throw new Error(`${tarball}: 包里没有 package/provision.json`)
   }
   const manifest = parseComponentManifest(JSON.parse(text), `${tarball}:package/provision.json`)
   let pkgText: string | null = null
   try {
-    pkgText = execFileSync(tarBinary(), ['-xOf', tarball, 'package/package.json'], { encoding: 'utf8' })
+    pkgText = tarReadMember(tarball, 'package/package.json')
   } catch {
     /* 没有 package.json：沿用契约版本 */
   }
@@ -311,7 +319,7 @@ export type TarballProbe =
 export function probeTarball(tarball: string): TarballProbe {
   let provision: string | null = null
   try {
-    provision = execFileSync(tarBinary(), ['-xOf', tarball, 'package/provision.json'], { encoding: 'utf8' })
+    provision = tarReadMember(tarball, 'package/provision.json')
   } catch {
     /* 没有 package/provision.json，或包根本不是 tarball */
   }
@@ -323,7 +331,7 @@ export function probeTarball(tarball: string): TarballProbe {
     }
   }
   try {
-    execFileSync(tarBinary(), ['-xOf', tarball, 'package/package.json'], { encoding: 'utf8' })
+    execFileSync(tarBinary(), ['-xOf', tarball, 'package/package.json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
   } catch {
     return { kind: 'corrupt', message: 'tgz 损坏或不是 npm 打包布局（应有 package/ 前缀）' }
   }
@@ -369,7 +377,7 @@ export function fetchNpmSpec(
     return { kind: 'component', manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) }
   }
   try {
-    const pkg = JSON.parse(execFileSync(tarBinary(), ['-xOf', packed, 'package/package.json'], { encoding: 'utf8' })) as { name?: unknown; version?: unknown }
+    const pkg = JSON.parse(tarReadMember(packed, 'package/package.json')) as { name?: unknown; version?: unknown }
     const name = typeof pkg.name === 'string' && pkg.name ? (pkg.name.includes('/') ? pkg.name.split('/').pop()! : pkg.name) : undefined
     if (name && typeof pkg.version === 'string' && pkg.version) {
       const cached = join(cache, `${name}-${pkg.version}.tgz`)

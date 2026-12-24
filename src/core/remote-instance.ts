@@ -105,6 +105,9 @@ export interface ProvisionFacts {
   engineError?: string
   /** Engine pin we deploy when the peer has none. */
   enginePin?: string
+  /** 这个 pin 从哪来（"跟随控制机 OpenChamber 桌面内嵌引擎" 等）。版本从
+   *  哪来必须可见——plan 不写来源，用户就没法发现默认值在跟随谁。 */
+  engineSourceNote?: string
 }
 
 /**
@@ -138,7 +141,9 @@ export function provisionActions(f: ProvisionFacts): string[] {
   if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；升级成功后自动清理旧版本槽位，--keep-old 可保留）`)
   if (f.runtime && appOk) out.push('运行时与 OpenChamber 都在位，推送会跳过')
   if (!f.engineOk) {
-    out.push(`安装锁定版本的 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
+    const pin = f.enginePin ?? DEFAULT_ENGINE_PIN
+    const tail = f.engineSourceNote ? `（${f.engineSourceNote}；远程机器现有 v1 一律不动）` : '（远程机器现有 v1 一律不动）'
+    out.push(`安装锁定版本的 OpenCode ${pin} 到 ~/.ocrc/remote/engine/opencode${tail}`)
   }
   return out
 }
@@ -394,17 +399,21 @@ export const MIN_ENGINE_VERSION = '2.0.20'
 export const ENGINE_MAJOR = 2
 
 /** Engine version we deploy to a controlled host (R12: a **pin**, never
- *  "latest"). 优先级链（resolveEnginePin）：**显式指定（CLI 可点名）>
- *  bin-cache manifest.json（`<OCRC_HOME>/bin-cache/manifest.json` 的
- *  opencodePin，仓内无生产者）/ 运行时环境变量 `OCRC_V2_PIN` > 本常量**。
- *  本常量是**末位兜底，人工随大版本对齐**：follow CI 的 bump-pin job 只写
- *  GitHub repo 变量 `OCRC_V2_PIN`，从不触碰这个常量（本值曾长期停在
+ *  "latest"). 优先级链（resolveEnginePinWithSource，2026-12-24 增加探测层）：
+ *  **显式指定（CLI 可点名）> bin-cache manifest.json（`<OCRC_HOME>/bin-cache/
+ *  manifest.json` 的 opencodePin，仓内无生产者）/ 运行时环境变量 `OCRC_V2_PIN`
+ *  > 控制机自己的 opencode（OpenChamber 桌面内嵌引擎 ≥ PATH 上的 opencode）>
+ *  本常量**。探测层的由来（2026-12-24 实锤）：桌面内嵌引擎已 2.6.6 而本常量
+ *  仍 2.6.4，全新装机把 2.6.4 推上刚清空的受管机 → 控制机/受管机版本偏斜——
+ *  默认值跟着控制机自己的引擎走，才不会再漂。
+ *  本常量是**仅探测失败时的兜底**（人工随大版本对齐；最后验证版本 2.6.4，
+ *  K8：RHEL7 实测 `--version` 与 serve HTTP 200 通过）：follow CI 的 bump-pin
+ *  job 只写 GitHub repo 变量 `OCRC_V2_PIN`，从不触碰这个常量（本值曾长期停在
  *  '2.1.4' 即为证），且 repo 变量与运行时同名环境变量并不相通——指望
  *  CI 代改是错的（2026-12-21 订正此处失实注释）。
  *  历史对齐：'2.1.4' ↔ openchamber 2.5.1（上游 `MINIMUM_OPENCODE_VERSION`
  *  = '2.1.0'，2.1.0 加了 `archived` 语义，钉过的 2.0.32 被判 incompatible，
- *  2026-10-24 实测，门禁正确拦截）；'2.6.4' ↔ 当前代（K8：RHEL7 实测
- *  `--version` 与 serve HTTP 200 通过）。 */
+ *  2026-10-24 实测，门禁正确拦截）。 */
 export const DEFAULT_ENGINE_PIN = '2.6.4'
 
 /** The runtime we ship to the controlled host (verdict §二): unofficial

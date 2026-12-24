@@ -10,8 +10,8 @@
 import { randomUUID } from 'node:crypto'
 import net from 'node:net'
 import {
-  DEFAULT_APP_VERSION, DEFAULT_ENGINE_PIN, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
-  latestEngineVersion, latestPublishedPack, redactInstance, sanitizeIgnorePaths,
+  DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
+  latestEngineVersion, latestPublishedPack, redactInstance, resolveEnginePin, sanitizeIgnorePaths,
   type InstanceStatus, type RemoteInstance, type RemoteInstanceManager, type RemoteInstancesStore,
 } from '../../../../src/remote-instance/index.js'
 
@@ -394,7 +394,9 @@ export function createRemoteInstanceOps({
               instancePort: DEFAULT_INSTANCE_PORT,
               appVersion: DEFAULT_APP_VERSION,
               latestPack: latest.ok ? { version: latest.pack.version } : { error: latest.error },
-              enginePin: DEFAULT_ENGINE_PIN,
+              // add 表单的默认 pin 走同一条推导链（跟随控制机自己的引擎），
+              // 不再是会过期的写死常量——面板与 CLI 的默认值得一致。
+              enginePin: resolveEnginePin(),
               engineLatest: engineLatest.ok ? { version: engineLatest.version } : { error: engineLatest.error },
               nodeRuntime: NODE_RUNTIME.version,
               // Two records must not share the control-side forward port, so the

@@ -612,6 +612,93 @@ describe('远程服务器卡片', () => {
     expect(screen.getAllByText('成功：凭据已写到远程 0600')).toHaveLength(1)
   })
 
+  // ── up 健康后的只读核验回显（2026-12-25「后续接入」）────────────────────────
+  // 文案纪律：unknown 一律信息性（「证据不可得」，不上错误横幅）；n/a 是
+  // 「未比对——控制端未配置」；「定义已核验」只在凭据 verified ∧ 定义面
+  // verified 时出现；全行无无限定的「就绪」，HTTP 可达只说「HTTP 健康」。
+
+  it('启动后的核验回显：provider unknown 是信息性「证据不可得」——不出错误横幅', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: '实例已在线',
+            verify: { ok: false, credentialState: 'unknown', detail: 'verify-auth：读回不能确认', provider: { state: 'unknown', checks: [], detail: '读回中断——定义面未核验' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: '启动' })).toBeTruthy())
+    // 先开配置卡（syncResult 的唯一渲染点在配置卡动作区），再启动。
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('配置差异与同步').click() })
+    await waitFor(() => expect(screen.getByText('同步凭据（auth.json）')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: '启动' }).click() })
+    await waitFor(() => expect(screen.getByText('HTTP 健康；凭据不能确认；Provider/默认模型证据不可得——稍后重跑 verify-auth')).toBeTruthy())
+    // 信息性基调：up 本身成功——无任何错误横幅，行里也没有「失败/就绪」字样。
+    expect(screen.queryByText('出错了')).toBeNull()
+    expect(screen.queryByText(/就绪/)).toBeNull()
+  })
+
+  it('启动后的核验回显：providerState n/a 说「未比对——控制端未配置」，不粉饰成已核验', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: '实例已在线',
+            verify: { ok: true, credentialState: 'verified', detail: '凭据已验证 1/1', provider: { state: 'n/a', checks: [], detail: '控制端未配置——定义面零请求' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: '启动' })).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('配置差异与同步').click() })
+    await waitFor(() => expect(screen.getByText('同步凭据（auth.json）')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: '启动' }).click() })
+    await waitFor(() => expect(screen.getByText('HTTP 健康；凭据已验证；Provider/默认模型未比对——控制端未配置')).toBeTruthy())
+    expect(screen.queryByText(/定义已核验/)).toBeNull()
+  })
+
+  it('启动后的核验回显：凭据 verified ∧ 定义面 verified 才有「定义已核验」', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: '实例已在线',
+            verify: { ok: true, credentialState: 'verified', detail: '凭据已验证 1/1', provider: { state: 'verified', checks: [{ id: 'synth-a', ok: true }], detail: '定义面已核验' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: '启动' })).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('配置差异与同步').click() })
+    await waitFor(() => expect(screen.getByText('同步凭据（auth.json）')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: '启动' }).click() })
+    await waitFor(() => expect(screen.getByText('HTTP 健康；凭据已验证；Provider/默认模型定义已核验')).toBeTruthy())
+    // 口径红线：即使全绿也不出现无限定的「就绪」。
+    expect(screen.queryByText(/就绪/)).toBeNull()
+  })
+
   // ── 0.11.4 归属模型：每台服务器自己的卡自己的状态 ──────────────────────────
 
   it('归属：两台机器各开日志卡互不顶掉（旧模型同类卡会静默搬家）', async () => {

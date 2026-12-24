@@ -62,6 +62,13 @@ function makeManager(): RemoteInstanceManager {
     syncConfig: vi.fn(async () => ({ ok: true, detail: '同步 2 个文件' })),
     pullFiles: vi.fn(async () => ({ ok: true, detail: '拉回 1 个文件', pulled: ['agent/old.md'] })),
     syncAuth: vi.fn(async () => ({ ok: true, detail: '凭据已同步（512 字节 → 对端 0600）' })),
+    // 只读复核（规格 2026-12-25「后续接入」）：up 健康后的挂接点。默认全绿——
+    // 各用例按需覆盖成 refused/抛错；断言「零调用」的用例见 up 核验挂接组。
+    verifyAuth: vi.fn(async () => ({
+      ok: true, credentialState: 'verified', effective: ['synth-a'], failed: [], pending: [], skippedOauth: [],
+      detail: '凭据已验证 1/1（绑定同一实例同代际只读复核）',
+      provider: { state: 'verified' as const, checks: [{ id: 'synth-a', ok: true }], detail: '定义面已核验' },
+    })),
     status: (id: string) => ({ id, state: 'online' as const, url: 'http://127.0.0.1:4610', tunnelOwner: 'external' as const, logTail: [] }),
     statusAll: () => [],
     logs: () => ['line 1', 'line 2'],
@@ -271,14 +278,87 @@ describe('remote-instance ops', () => {
     expect(manager.up).toHaveBeenCalledWith('user@h', { yes: true })
   })
 
+  // ── up 健康后的只读 verifyAuth 挂接（规格 2026-12-25「后续接入」）──────────
+  // 注入方式与既有 remote-instance-ops 套件一致：ssh/引擎都住在 manager 背后，
+  // 这里 mock manager（verifyAuth 即被挂接的接缝），不触网、零真实 SSH。
+
+  it('up 健康后恰好一次只读 verifyAuth，六态 + provider 结果透传进 job result', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'up', id: 'user@h' })
+    expect(started.status).toBe(202)
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(job.state).toBe('done')
+    // 恰一次：up 的核验挂接不重试、不补推。
+    expect(manager.verifyAuth).toHaveBeenCalledTimes(1)
+    expect(manager.verifyAuth).toHaveBeenCalledWith('user@h')
+    const result = job.result as {
+      ok?: boolean; detail?: string
+      verify?: { ok?: boolean; credentialState?: string; detail?: string; provider?: { state?: string; detail?: string } }
+    }
+    // up 自己的结果原样保留；verify 载荷整体挂在 result 上。
+    expect(result.ok).toBe(true)
+    expect(result.detail).toBe('online')
+    expect(result.verify).toMatchObject({
+      ok: true,
+      credentialState: 'verified',
+      provider: { state: 'verified' },
+    })
+  })
+
+  it('verifyAuth 抛错时 up 照常成功收尾，verify 降级为信息性 unknown（不 fatal）', async () => {
+    const manager = makeManager()
+    manager.verifyAuth = vi.fn(async () => { throw new Error('ssh 45s 超时（合成）') })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'up', id: 'user@h' })
+    expect(started.status).toBe(202)
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    // job 是 done 不是 error：核验失败不改变 up 的成败。
+    expect(job.state).toBe('done')
+    expect((job.error as string | undefined) ?? null).toBeNull()
+    const result = job.result as {
+      ok?: boolean
+      verify?: { ok?: boolean; credentialState?: string; detail?: string; provider?: { state?: string; detail?: string } }
+    }
+    expect(result.ok).toBe(true)
+    expect(result.verify?.credentialState).toBe('unknown')
+    expect(result.verify?.provider?.state).toBe('unknown')
+    // 信息性文案，不含「失败/错误」定性，指路重跑。
+    expect(result.verify?.detail).toContain('ssh 45s 超时（合成）')
+    expect(result.verify?.detail).toContain('稍后可重跑 verify-auth')
+    expect(result.verify?.provider?.detail).toContain('证据不可得')
+  })
+
+  it('up 没起来（needsConsent / ok:false）时零 verifyAuth——没有可核验的运行目标', async () => {
+    // needsConsent：缺备件零写入，实例没起，核验不该发起。
+    const consentManager = makeManager()
+    consentManager.up = vi.fn(async () => ({ ok: false, needsConsent: true, actions: ['推送 OpenCode 2'], detail: '缺启动备件' }))
+    const ops1 = createRemoteInstanceOps({ store: makeStore([instance()]), manager: consentManager })
+    const s1 = await ops1.handle({ op: 'up', id: 'user@h' })
+    await waitJob(ops1, (s1.body as { jobId: string }).jobId)
+    expect(consentManager.verifyAuth).not.toHaveBeenCalled()
+    // 启动失败：同样零核验。
+    const failManager = makeManager()
+    failManager.up = vi.fn(async () => ({ ok: false, detail: '隧道端口被占' }))
+    const ops2 = createRemoteInstanceOps({ store: makeStore([instance()]), manager: failManager })
+    const s2 = await ops2.handle({ op: 'up', id: 'user@h' })
+    const job2 = await waitJob(ops2, (s2.body as { jobId: string }).jobId)
+    expect(failManager.verifyAuth).not.toHaveBeenCalled()
+    // 失败路径不带 verify 字段——面板按 up 自己的 ok:false 渲染。
+    expect((job2.result as { verify?: unknown }).verify).toBeUndefined()
+  })
+
   it('op:job streams the instance log tail (the operation console feed)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
     const started = await ops.handle({ op: 'up', id: 'user@h' })
     const jobId = (started.body as { jobId: string }).jobId
+    // up 现在带健康后的只读核验挂接（≥两个 await），job 不再在同 tick 落地——
+    // 等 settle 后再取最后一次轮询的 logTail（终态那次也带 logTail）。
+    const job = await waitJob(ops, jobId)
+    expect(job.state).toBe('done')
     const reply = await ops.handle({ op: 'job', jobId })
     const body = reply.body as { job: { state: string }; logTail?: string[] }
-    expect(body.job.state).toBe('done')
     expect(body.logTail).toEqual(['line 1', 'line 2'])
   })
 

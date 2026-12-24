@@ -22,9 +22,9 @@ npm `@bd7pil/ocrc@next` · CLI `ocrc` · state `~/.ocrc/` · extension `extensio
 
 | Artifact | Current |
 |---|---|
-| CLI / npm (`next`) | `2.0.0-alpha.24` |
-| OpenChamber extension | `0.11.8` |
-| OpenChamber pack | `2.5.3` |
+| CLI / npm (`next`) | `2.0.0-alpha.26` |
+| OpenChamber extension | `0.12.1` |
+| OpenChamber pack | `2.11.2` |
 | Components | whatever the control side's `opencode.json(c)` `plugins` lists (`--with-components`); entries with a `provision.json` ship as packages |
 
 ## What it does
@@ -139,6 +139,13 @@ What it does differently from running the seven commands yourself:
   and the rest still runs.
 - **No silent writes.** Without `--yes`, a TTY asks `[y/N]`; a non-TTY run refuses (use
   `--dry-run` to preview).
+- **The pairing link pops the desktop.** When the `pairlink` step succeeds, the one-time link is
+  handed straight to the OS protocol handler (`cmd /c start` on Windows — reaching the registered
+  `openchamber://` handler — `open` on macOS, `xdg-open` elsewhere), so the OpenChamber desktop
+  opens its pair confirmation without a manual copy-paste. Headless boxes: `--no-open-pairlink`.
+  A failed launch is one stderr line, never a failed takeover. This is CLI-only by design: the
+  panel host validates extension open-url payloads as http(s), so a `openchamber://` deep link can
+  only ever be fired from here.
 
 It does **not** touch an engine the host already adopted (the instance lives under `~/.ocrc`), does
 not install a desktop extension, and cannot make Windows the controlled side — the peer must be

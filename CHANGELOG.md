@@ -1,45 +1,54 @@
 # Changelog
 
-## Unreleased — 面板补齐 up 同意卡与升级保留旧版开关（fix/panel-up-consent）
+## 2.0.0-alpha.26 — bootstrap 配对链接自动弹出 + up 自动备货线（2026-12-24，扩展 0.12.1）
 
-- **面板「启动」接住 needsConsent（0ec0540c 的面板半边）**：up 缺备件时不再只把
-  CLI 明细当错误抛出——卡片摆出「将推送的组件」清单（与 core `provisionActions`
-  同形）+ 一枚「先备货再启动」确认钮；确认带 `confirm:true` 重发 up（service 换成
-  `yes:true` 直接备货），取消即清卡、一个字节都不写。needsConsent 不记「上次启动
-  失败」（启动键不被锁），也**没有自动重试**：写远程机器只发生在人手确认之后。
-  操作台摘要换面板口径（「缺启动备件——先备货再启动（等确认）」），CLI 的
-  「加 --yes 执行」话术不上屏。
-- **面板「升级」给 `--keep-old` 等价开关**：升级确认块加「保留旧版本槽位」开关，
-  默认关 = 升级成功后自动清理旧版本槽位（CLI/面板既有口径）；打开则保留旧版本
-  槽位（出问题可回退到旧版），横幅文案随开关联动，payload 仅在打开时透传
-  `keepOld:true`（不推翻 service 既有握手）。检查（可达）/安装/升级/启动成功后
-  过期的同意卡随手清掉。
-- 审计清单补 56/57 两项并单拍复核 pass（21 随文案/开关重拍）；面板测试 +5、
-  service op 层补 `up confirm → yes` / `upgrade keepOld` 透传测试。
-
-## Unreleased — up 自动备货 + 升级自动清尾 + 日志尾取 Error 行（fix/remote-up-provision）
-
-- **up 自动备货（全新设备 `add` 之后 `up` 直接可用）**：实例没在跑时先核对备件
-  （运行时 / 目标 OpenChamber 槽位 / 引擎 v2 门禁），缺了就走与 apply 完全相同的
-  provision 路径再启动——修掉「运行时与引擎都在、应用槽位没装照样强起，/health
-  永远不就绪，instance.log 里才是 `Cannot find module …/cli.js`」的失败形态
-  （2.11.2 现场实锤）。同意门沿用 bootstrap 三态：交互终端先列清单确认；
-  非交互无 `--yes` 退出码 2（信息明确说「将推送 X 到远端，加 --yes 执行（或
-  --dry-run 预演）」，一个字节都不写）；`--no-provision` 跳过备货只启动。
-  面板 service `up` 接受 `payload.confirm` 作为写同意（同 apply 握手）。
-- **升级成功后自动清尾**：升级成功（apply 过 / 重启装载健康检查过）默认自动
-  执行既有 prune 清掉旧版本槽位（用户指令「旧版不保留」）；`upgrade --keep-old`
-  显式保留。失败路径不清（旧槽位在，`rollback` 回退路仍在）。装机成功路径
-  结构性清扫 `.staging`（残留只可能来自上一次被杀的 apply；失败路径保留续传）。
-- **日志尾取真错**：启动失败的「远端日志尾」优先取首个 Error/异常行
-  （`errorLineFromLog` 纯函数），不再被 `requireStack: []` / `}` /
-  `Node.js v24.22.0` 这类收尾噪音挤掉（旧实现恰好取末 3 行）。
-- **pty.node 误报修复（ocrc 侧）**：终端探测改为嵌套/提升双路径查找——2.11.2
-  实测包把 node-pty **提升**到 `lib/node_modules/node-pty`（`web/node_modules/`
-  下只有 bun-pty），旧探测只查嵌套路径，把装好的机器误报成「终端暂不可用
-  （Cannot find module …/web/node_modules/node-pty/…/pty.node）」；pack 本身
-  无缺件（legacy 档 pty.node GLIBC 上限 2.14、零 GLIBCXX 动态引用）。plan 的
-  终端探测只对**在位的应用树**做——对没装的版本探测只会得到误导性报错。
+- **CLI · bootstrap 配对链接自动弹出（默认开，`--no-open-pairlink` 关）**：pairlink
+  步骤一生成一次性链接就交给 OS 协议处理器——win32 `cmd /c start ""`（空标题占位
+  保住裸 argv URL，`openchamber://` 深链直达注册表处理器）、macOS `open`、其余
+  `xdg-open`；OpenChamber 桌面自动弹出配对确认页，不再手动复制粘贴。调起失败只落
+  一行提示、接管不中断（链接已打印在终端，手动路径照旧可用）；无头环境用
+  `--no-open-pairlink` 关掉。spawn 逻辑抽成共享 util（`src/utils/open-url.ts`），
+  `pairlink --open` 与 bootstrap 两处共用；显式 `--open` 与默认自动调起互斥（一次性
+  链接不拉起两遍）。**面板（扩展）侧不做这件事**——宿主对扩展 open-url 载荷强制
+  http(s) 校验，`openchamber://` 深链在面板侧永远被拒，自动调起只有 CLI 能递。
+- **CLI/核心（up 自动备货线 + 今天三项修复）**：
+  - **up 自动备货（全新设备 `add` 之后 `up` 直接可用）**：实例没在跑时先核对备件
+    （运行时 / 目标 OpenChamber 槽位 / 引擎 v2 门禁），缺了就走与 apply 完全相同的
+    provision 路径再启动——修掉「运行时与引擎都在、应用槽位没装照样强起，/health
+    永远不就绪，instance.log 里才是 `Cannot find module …/cli.js`」的失败形态
+    （2.11.2 现场实锤）。同意门沿用 bootstrap 三态：交互终端先列清单确认；非交互
+    无 `--yes` 退出码 2（一个字节都不写）；`--no-provision` 跳过备货只启动。
+    面板 service `up` 接受 `payload.confirm` 作为写同意（同 apply 握手）。
+  - **升级成功后自动清尾**：升级成功（apply 过 / 重启装载健康检查过）默认自动执行
+    既有 prune 清掉旧版本槽位（用户指令「旧版不保留」）；`upgrade --keep-old` 显式
+    保留。失败路径不清（旧槽位在，`rollback` 回退路仍在）。装机成功路径结构性清扫
+    `.staging`（残留只可能来自上一次被杀的 apply；失败路径保留续传）。
+  - **日志尾取真错**：启动失败的「远端日志尾」优先取首个 Error/异常行
+    （`errorLineFromLog` 纯函数），不再被 `requireStack: []` / `}` /
+    `Node.js v24.22.0` 这类收尾噪音挤掉（旧实现恰好取末 3 行）。
+  - **pty.node 误报修复（ocrc 侧）**：终端探测改为嵌套/提升双路径查找——2.11.2
+    实测包把 node-pty **提升**到 `lib/node_modules/node-pty`（`web/node_modules/`
+    下只有 bun-pty），旧探测只查嵌套路径，把装好的机器误报成「终端暂不可用
+    （Cannot find module …/web/node_modules/node-pty/…/pty.node）」；pack 本身
+    无缺件（legacy 档 pty.node GLIBC 上限 2.14、零 GLIBCXX 动态引用）。plan 的
+    终端探测只对**在位的应用树**做——对没装的版本探测只会得到误导性报错。
+  - **parseFlags 布尔旗标不吞值**：`up --yes <id>` 的实例 id 不再被 `--yes` 当值
+    吃掉（不再报「需要实例 id 或 --target」）；有值旗标额外收 `--flag=value` 内联
+    写法（两种写法等价，布尔旗标无反义写法不认 `--yes=false`）。
+  - **tar 解包不再绑定 GNU 方言**：bsdtar（Windows 自带 tar）上下文不再因
+    `--force-local` 中止——解包前探测一次方言（`tar --version`），GNU 才带
+    `--force-local`，Windows 路径一律转正斜杠。
+  - **默认引擎 pin 跟随控制机自己的 opencode**：不再往对端推会过期的写死常量
+    （控制端装什么版本，对端默认锁什么版本）。
+- **扩展 0.12.1 · 面板同意卡**：up 缺备件回 needsConsent 时不再当错误抛——卡片摆
+  「将推送的组件」清单 +「先备货再启动」确认钮（确认带 `confirm:true` 重发、取消即
+  清卡、零自动写入；不记「上次启动失败」，启动键不被锁）；升级确认块加「保留旧版本
+  槽位」开关（`--keep-old` 等价物，payload 仅打开时透传 `keepOld:true`）；检查/
+  安装/升级/启动成功后过期同意卡随手清掉。审计清单补 56/57 两项并单拍复核。
+- **验证**：`npm test` / `lint` / `typecheck` / `preflight` / `check:links` 全绿；
+  npm dist-tag alpha.26 ∈ `next`（与 alpha.25 同通道）；tarball 200 验证（元数据与
+  CDN 有时差，按 30s 重探到 200 为止）；扩展 0.12.1 随发布通道走（dispatch
+  `ocrc-extension.yml` 重建 zip + `ocrc` 镜像分支）。
 
 ## 2.0.0-alpha.25 — H7 UI 全量线 + 11 轮多角度评审清扫（2026-12-23，扩展 0.12.0）
 

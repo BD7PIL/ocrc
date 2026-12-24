@@ -300,6 +300,27 @@ describe('remote-instance ops', () => {
     expect(body2.latestPack).toEqual({ error: 'HTTP 403' })
   })
 
+  it('defaults 的两个渠道探测并发起（串行最坏 2×15s 会顶穿宿主代理 20s 请求预算）', async () => {
+    const events: string[] = []
+    const slow = (name: string) => async () => {
+      events.push(`start:${name}`)
+      await new Promise((r) => setTimeout(r, 30))
+      events.push(`end:${name}`)
+      return { ok: false, error: name } as const
+    }
+    const ops = createRemoteInstanceOps({
+      store: makeStore(), manager: makeManager(),
+      latestPack: slow('pack'),
+      latestEngine: slow('engine'),
+    })
+    const body = (await ops.handle({ op: 'defaults' })).body as { latestPack: { error: string } }
+    expect(body.latestPack.error).toBe('pack')
+    // 两个 start 都在任何 end 之前 = 并发（串行实现会得到 pack 完整跑完再起 engine）
+    expect(events.indexOf('end:pack')).toBeGreaterThan(events.indexOf('start:engine'))
+    expect(events[0]).toBe('start:pack')
+    expect(events[1]).toBe('start:engine')
+  })
+
   it('defaults also exposes the engine channel-latest (裁决之二：面板要能说"OpenCode 可升级")', async () => {
     const ops = createRemoteInstanceOps({
       store: makeStore(), manager: makeManager(),

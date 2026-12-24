@@ -1176,6 +1176,8 @@ export type EnginePresence = 'running' | 'not-running' | 'no-password' | 'runtim
 
 export interface AuthSyncProbeView {
   authFile: AuthFingerprint | 'missing' | undefined
+  /** 引擎 DB（v2 的真实凭据存储）在不在。undefined = 探测没到这一步（ssh 失败）。 */
+  db?: 'present' | 'missing'
   engine: EnginePresence
   creds: EngineCredView[]
   credsParseFail?: boolean
@@ -1212,6 +1214,10 @@ export function buildAuthSyncProbeScript(nodeVersion: string): string {
   return [
     `A="${PEER_AUTH_PATH}"`,
     `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
+    // v2 的真实凭据存储是引擎 DB；auth.json 对已迁移的库是死信。DB 在不在
+    // 决定「引擎没跑」时一次 sync-auth 到底能不能生效（sync-auth 的护栏位，
+    // 2026-12-24 面板症状 2）。放在引擎早退之前——没跑也要如实报。
+    `if [ -f "$HOME/.local/share/opencode/opencode.db" ]; then echo 'DB=present'; else echo 'DB=missing'; fi`,
     `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
     `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
     `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
@@ -1236,6 +1242,8 @@ export function parseAuthSyncProbe(out: string): AuthSyncProbeView {
       ;(view.authFile as { mtime?: number }).mtime = Number(line)
       continue
     }
+    if (line === 'DB=present') { view.db = 'present'; continue }
+    if (line === 'DB=missing') { view.db = 'missing'; continue }
     if (line.startsWith('ENGINE=')) {
       const v = line.slice('ENGINE='.length)
       view.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)

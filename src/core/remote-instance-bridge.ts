@@ -41,7 +41,7 @@ import {
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
-import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
+import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, pipeTarOverSsh, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
 import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
 import {
   buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
@@ -49,7 +49,7 @@ import {
   parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
   diffConfig, discardStaging, planConfigSync, readLocalConfig, stageConfigFiles, MAX_PULL_BYTES,
   syncEntryCovering, syncEntrySources,
-  type AuthSyncState, type LocalConfigState, type PeerConfigState,
+  type AuthSyncState, type LocalConfigState, type PeerConfigState, type ConfigFileState,
 } from './instance-config.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
 import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, pluginEntryFor, registerPeerPlugins, resolveComponentSources } from './components.js'
@@ -61,6 +61,15 @@ import { clearForwardMarker, describeHolders, findHolder, writeForwardMarker, ty
 import type { RemoteInstancesStore } from './remote-instances.js'
 
 const log = createLogger('remote-instance')
+
+/** 配置文档这一面的结论（症状1护栏，2026-12-24）：sync-config 的 detail 除文件
+ *  数外必须点名 opencode.json(c) 的去向——「已合并写入」或「无差异未重写」。
+ *  本地没有配置层时不猜（那不是无差异，是没得比，planConfigSync 已另有提示）。 */
+function configDocNote(plan: { configChanged: boolean; basename: string }, local?: { layers: ConfigFileState[] }): string {
+  if (plan.configChanged) return `；配置文档已合并写入 ${plan.basename}`
+  if (local && local.layers.length === 0) return ''
+  return '；配置文档无差异（provider 等键远程机器已与控制端一致，未重写）'
+}
 
 /** How often external mode re-checks the far side it cannot watch. */
 const EXTERNAL_MONITOR_MS = 20_000
@@ -591,39 +600,10 @@ export function createRemoteInstanceManager(opts: {
    * failure has to reach the caller too — an empty archive still extracts
    * "successfully", so a tar error would otherwise look like a clean sync.
    */
+  /** Config-sync apply 的运载层（实现挪到 remote-instance-push 与 sshRun 同排，
+   *  测试可在同一 ssh 缝上拦截）：staged 目录 → gzip tar → 对端脚本 stdin。 */
   function pipeTarToSsh(instance: SshTargetRef, dir: string, script: string, timeoutMs = 120_000): Promise<SshResult> {
-    return new Promise((resolve) => {
-      const tar = spawn('tar', ['-czf', '-', '-C', dir, '.'], { stdio: ['ignore', 'pipe', 'pipe'] })
-      const remote = spawn('ssh', buildSshExecArgs(instance, script), {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: askpassEnv(instance),
-      })
-      let stdout = ''
-      let stderr = ''
-      let settled = false
-      const done = (r: SshResult) => {
-        if (settled) return
-        settled = true
-        if (timer) clearTimeout(timer)
-        resolve(r)
-      }
-      const timer = setTimeout(() => {
-        try { remote.kill('SIGKILL') } catch { /* gone */ }
-        try { tar.kill('SIGKILL') } catch { /* gone */ }
-        done({ code: null, stdout, stderr: `${stderr}\ntimeout after ${timeoutMs}ms` })
-      }, timeoutMs)
-      remote.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
-      remote.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-      remote.on('error', (err) => done({ code: null, stdout, stderr: `${stderr}\n${err.message}` }))
-      remote.on('close', (code) => done({ code, stdout, stderr }))
-      remote.stdin?.on('error', () => { /* the remote side's stderr is the story */ })
-      tar.on('error', (err) => {
-        try { remote.kill() } catch { /* gone */ }
-        done({ code: null, stdout, stderr: `${stderr}\ntar: ${err.message}` })
-      })
-      tar.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
-      tar.stdout?.pipe(remote.stdin!)
-    })
+    return pipeTarOverSsh(instance, dir, script, timeoutMs)
   }
 
   /** ssh with **binary** stdout — a pull streams a gzipped tar there, so the
@@ -2500,7 +2480,7 @@ async probe(id) {
       if (syncOpts.dryRun) {
         return {
           ok: true,
-          detail: `试运行：将写 ${plan.files.length} 个文件${plan.deletes.length ? `、删 ${plan.deletes.length} 个` : ''}；${plan.notes.join('；')}`,
+          detail: `试运行：将写 ${plan.files.length} 个文件${plan.deletes.length ? `、删 ${plan.deletes.length} 个` : ''}${configDocNote(plan, local)}；${plan.notes.join('；')}`,
         }
       }
       // Staging, not a copy of the local dir: the peer's config file must receive
@@ -2535,7 +2515,10 @@ async probe(id) {
         const written = result.stdout.split('\n').filter((l) => l.startsWith('new:') || l.startsWith('backup:')).length
         const backedUp = result.stdout.split('\n').filter((l) => l.startsWith('backup:')).length
         const deleted = result.stdout.split('\n').filter((l) => l.startsWith('deleted:')).length
-        const detail = withNotes(`同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧文件已先备份）` : ''}${deleted ? `，删 ${deleted} 个（删前也已备份）` : ''}`
+        // 症状1（2026-12-24 面板）：bootstrap 推齐之后，普通同步的差异常常只剩
+        // skills——detail 只说「同步 N 个文件」，用户读到的是「provider/openchamber
+        // 都没同步」。配置文档这一面的结论必须点名：已合并写入，或无差异未重写。
+        const detail = withNotes(`同步 ${written} 个文件${backedUp ? `（${backedUp} 个旧文件已先备份）` : ''}${deleted ? `，删 ${deleted} 个（删前也已备份）` : ''}${configDocNote(plan, local)}`
           + (plan.droppedManagedKeys.length ? `；跳过 ${plan.droppedManagedKeys.join('/')}（远程机器自己的插件层）` : ''))
         pushLog(id, detail)
         for (const note of notes) pushLog(id, note)
@@ -2673,6 +2656,22 @@ async probe(id) {
       if (!local.authPresent) {
         return { ok: false, detail: `本机没有 ${local.authPath}——先在本机登录 provider（opencode auth login）` }
       }
+      // 症状2护栏（2026-12-24 面板）：v2 的真实凭据存储是引擎 DB（credential 表），
+      // auth.json 只在**全新库**首次启动时被迁移一次。引擎写不进去时（没跑但库已
+      // 初始化 / 在跑但取不到密码），这次同步**不可能生效**——拒绝并点名修法，
+      // 不再「auth.json 已写 + 引擎未运行」地 ok:true 静默半执行。探测失败
+      // （ssh 不通等）不在这里拦：下面的推送会原样失败在真实错误上。
+      const pre = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
+      if (pre.engine === 'not-running' && pre.db === 'present') {
+        const detail = `本机凭据未同步：引擎库已初始化，引擎不再读 auth.json——这次写了也不会生效。启动实例后再同步一次，凭据将直接写进引擎`
+        pushLog(id, `sync-auth: ${detail}`)
+        return { ok: false, detail }
+      }
+      if (pre.engine === 'no-password') {
+        const detail = '本机凭据未同步：引擎在跑但取不到它的 API 密码（外部实例）——引擎凭据无法写入，只写 auth.json 不会生效'
+        pushLog(id, `sync-auth: ${detail}`)
+        return { ok: false, detail }
+      }
       const content = readFileSync(local.authPath)
       const result = await sshRunWithStdin(instance, buildAuthPushScript(), content, { timeoutMs: 45_000 })
       if (result.code !== 0) {
@@ -2706,7 +2705,11 @@ async probe(id) {
           pushLog(id, `sync-auth: ${engineNote}`)
         } else {
           const why: Record<string, string> = {
-            'not-running': '引擎未运行——引擎凭据未更新，启动后再同步一次',
+            // 库还没初始化的对端：auth.json 会在实例首次启动时迁入——这里说的
+            // 是事实与后续动作，而不是一句像失败的「未更新」。
+            'not-running': pre.db === 'missing'
+              ? '引擎尚未初始化——auth.json 已写好，实例首次启动时这批凭据会迁入引擎（启动后跑一次检查复核）'
+              : '引擎未运行——引擎凭据未更新，启动后再同步一次',
             'no-password': '引擎在跑但取不到其 API 密码（外部实例）——引擎凭据未更新',
             'runtime-missing': '远程机器缺运行时 node——OpenCode 凭据未更新',
             'probe-fail': '引擎凭据推送异常——未更新',

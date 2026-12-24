@@ -872,6 +872,49 @@ export function pushFileOverSsh(
   })
 }
 
+/** Pipe a **directory** into the remote script's stdin as a gzipped tar
+ *  (`tar -czf - -C dir .` | ssh `tar -xzf -`). System `tar` on purpose, same
+ *  posture as system `ssh`: the payload is our own staged tree, the far side is
+ *  POSIX sh + coreutils, and a hand-rolled archive writer would be a second
+ *  thing to get wrong. The tar process's failure has to reach the caller too —
+ *  an empty archive still extracts "successfully", so a tar error would
+ *  otherwise look like a clean sync. (config-sync apply 的运载层；导出以便测试
+ *  在 ssh 缝上拦截整个 sync 面板。) */
+export function pipeTarOverSsh(target: SshTargetRef, dir: string, script: string, timeoutMs = 120_000): Promise<SshResult> {
+  return new Promise((resolve) => {
+    const tar = spawn('tar', ['-czf', '-', '-C', dir, '.'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const remote = spawn('ssh', buildSshExecArgs(target, script), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: askpassEnv(target),
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const done = (r: SshResult) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve(r)
+    }
+    const timer = setTimeout(() => {
+      try { remote.kill('SIGKILL') } catch { /* gone */ }
+      try { tar.kill('SIGKILL') } catch { /* gone */ }
+      done({ code: null, stdout, stderr: `${stderr}\ntimeout after ${timeoutMs}ms` })
+    }, timeoutMs)
+    remote.stdout?.on('data', (d: Buffer) => { stdout += d.toString() })
+    remote.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    remote.on('error', (err) => done({ code: null, stdout, stderr: `${stderr}\n${err.message}` }))
+    remote.on('close', (code) => done({ code, stdout, stderr }))
+    remote.stdin?.on('error', () => { /* the remote side's stderr is the story */ })
+    tar.on('error', (err) => {
+      try { remote.kill() } catch { /* gone */ }
+      done({ code: null, stdout, stderr: `${stderr}\ntar: ${err.message}` })
+    })
+    tar.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    tar.stdout?.pipe(remote.stdin!)
+  })
+}
+
 // ── preparation (control side) ────────────────────────────────────────────────
 
 export interface PrepareResult {

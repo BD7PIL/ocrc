@@ -2200,7 +2200,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     title={`${cfg.push.length} 个勾选文件${c.config.diff.plan.configChanged ? ` + 配置文档 ${c.config.diff.plan.basename}` : ''}`}
                     sub={cfg.push.length === 0 && !c.config.diff.plan.configChanged
                       ? '没有要推的（可以只同步凭据，或先在上面勾选差异）'
-                      : `合并进远程的 ${c.config.diff.plan.basename}——远程独有的键保留；被替换的文件会先备份`}
+                      : c.config.diff.plan.configChanged
+                        ? `合并进远程的 ${c.config.diff.plan.basename}——远程独有的键保留；被替换的文件会先备份`
+                        : `远程的 ${c.config.diff.plan.basename} 已与控制端一致——这次只推勾选的文件，不重写配置文档（provider 等键无差异）`}
                   />
                   <Row
                     lead="拉回"

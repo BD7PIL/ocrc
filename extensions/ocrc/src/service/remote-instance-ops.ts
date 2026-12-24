@@ -385,8 +385,9 @@ export function createRemoteInstanceOps({
           const localPort = await firstFreeLocalPort()
           // 渠道最新（add 表单的默认 pin 与「可升级」徽章都从这里来）。查不到就
           // 原样带 error，面板写「未知」而不是猜。
-          const latest = await latestPack()
-          const engineLatest = await latestEngine()
+          // 两个探测并发：各带 15s 上限，串行最坏 30s 会顶穿宿主代理 20s 的
+          // 请求预算（控制端离线时 add 表单的 defaults 就是这么死的）。
+          const [latest, engineLatest] = await Promise.all([latestPack(), latestEngine()])
           return {
             status: 200,
             body: {

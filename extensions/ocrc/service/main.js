@@ -1417,6 +1417,59 @@ stdin: ${err.message}`;
     src.pipe(child.stdin);
   });
 }
+function pipeTarOverSsh(target, dir, script, timeoutMs = 12e4) {
+  return new Promise((resolve2) => {
+    const tar = spawn2("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
+    const remote = spawn2("ssh", buildSshExecArgs(target, script), {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: askpassEnv(target)
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve2(r);
+    };
+    const timer = setTimeout(() => {
+      try {
+        remote.kill("SIGKILL");
+      } catch {
+      }
+      try {
+        tar.kill("SIGKILL");
+      } catch {
+      }
+      done({ code: null, stdout, stderr: `${stderr}
+timeout after ${timeoutMs}ms` });
+    }, timeoutMs);
+    remote.stdout?.on("data", (d) => {
+      stdout += d.toString();
+    });
+    remote.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    remote.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
+${err.message}` }));
+    remote.on("close", (code) => done({ code, stdout, stderr }));
+    remote.stdin?.on("error", () => {
+    });
+    tar.on("error", (err) => {
+      try {
+        remote.kill();
+      } catch {
+      }
+      done({ code: null, stdout, stderr: `${stderr}
+tar: ${err.message}` });
+    });
+    tar.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    tar.stdout?.pipe(remote.stdin);
+  });
+}
 async function runInvocation(inv, cwd) {
   await new Promise((resolve2, reject) => {
     const child = inv.needsShell ? spawn2(buildWindowsCommandLine(inv.cmd, inv.args), { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] }) : spawn2(inv.cmd, inv.args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
@@ -3309,6 +3362,10 @@ function buildAuthSyncProbeScript(nodeVersion) {
   return [
     `A="${PEER_AUTH_PATH}"`,
     `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
+    // v2 的真实凭据存储是引擎 DB；auth.json 对已迁移的库是死信。DB 在不在
+    // 决定「引擎没跑」时一次 sync-auth 到底能不能生效（sync-auth 的护栏位，
+    // 2026-12-24 面板症状 2）。放在引擎早退之前——没跑也要如实报。
+    `if [ -f "$HOME/.local/share/opencode/opencode.db" ]; then echo 'DB=present'; else echo 'DB=missing'; fi`,
     `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
     `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
     `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
@@ -3337,6 +3394,14 @@ function parseAuthSyncProbe(out) {
     if (/^\d{10}$/.test(line) && view.authFile && view.authFile !== "missing") {
       ;
       view.authFile.mtime = Number(line);
+      continue;
+    }
+    if (line === "DB=present") {
+      view.db = "present";
+      continue;
+    }
+    if (line === "DB=missing") {
+      view.db = "missing";
       continue;
     }
     if (line.startsWith("ENGINE=")) {
@@ -4098,6 +4163,11 @@ function describeHolders(instanceId, home = ocrcHome()) {
 
 // ../../src/core/remote-instance-bridge.ts
 var log5 = createLogger("remote-instance");
+function configDocNote(plan, local) {
+  if (plan.configChanged) return `\uFF1B\u914D\u7F6E\u6587\u6863\u5DF2\u5408\u5E76\u5199\u5165 ${plan.basename}`;
+  if (local && local.layers.length === 0) return "";
+  return "\uFF1B\u914D\u7F6E\u6587\u6863\u65E0\u5DEE\u5F02\uFF08provider \u7B49\u952E\u8FDC\u7A0B\u673A\u5668\u5DF2\u4E0E\u63A7\u5236\u7AEF\u4E00\u81F4\uFF0C\u672A\u91CD\u5199\uFF09";
+}
 var EXTERNAL_MONITOR_MS = 2e4;
 var LOG_CAP = 200;
 var EGRESS_TTL_MS = 5 * 6e4;
@@ -4251,57 +4321,7 @@ function createRemoteInstanceManager(opts) {
     }, opts.home);
   }
   function pipeTarToSsh(instance, dir, script, timeoutMs = 12e4) {
-    return new Promise((resolve2) => {
-      const tar = spawn3("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
-      const remote = spawn3("ssh", buildSshExecArgs(instance, script), {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: askpassEnv(instance)
-      });
-      let stdout = "";
-      let stderr = "";
-      let settled = false;
-      const done = (r) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        resolve2(r);
-      };
-      const timer = setTimeout(() => {
-        try {
-          remote.kill("SIGKILL");
-        } catch {
-        }
-        try {
-          tar.kill("SIGKILL");
-        } catch {
-        }
-        done({ code: null, stdout, stderr: `${stderr}
-timeout after ${timeoutMs}ms` });
-      }, timeoutMs);
-      remote.stdout?.on("data", (d) => {
-        stdout += d.toString();
-      });
-      remote.stderr?.on("data", (d) => {
-        stderr += d.toString();
-      });
-      remote.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
-${err.message}` }));
-      remote.on("close", (code) => done({ code, stdout, stderr }));
-      remote.stdin?.on("error", () => {
-      });
-      tar.on("error", (err) => {
-        try {
-          remote.kill();
-        } catch {
-        }
-        done({ code: null, stdout, stderr: `${stderr}
-tar: ${err.message}` });
-      });
-      tar.stderr?.on("data", (d) => {
-        stderr += d.toString();
-      });
-      tar.stdout?.pipe(remote.stdin);
-    });
+    return pipeTarOverSsh(instance, dir, script, timeoutMs);
   }
   function sshCaptureBinary(instance, script, timeoutMs = 12e4) {
     return new Promise((resolve2) => {
@@ -5825,7 +5845,7 @@ ${err.message}` }));
       if (syncOpts.dryRun) {
         return {
           ok: true,
-          detail: `\u8BD5\u8FD0\u884C\uFF1A\u5C06\u5199 ${plan.files.length} \u4E2A\u6587\u4EF6${plan.deletes.length ? `\u3001\u5220 ${plan.deletes.length} \u4E2A` : ""}\uFF1B${plan.notes.join("\uFF1B")}`
+          detail: `\u8BD5\u8FD0\u884C\uFF1A\u5C06\u5199 ${plan.files.length} \u4E2A\u6587\u4EF6${plan.deletes.length ? `\u3001\u5220 ${plan.deletes.length} \u4E2A` : ""}${configDocNote(plan, local)}\uFF1B${plan.notes.join("\uFF1B")}`
         };
       }
       const staging = mkdtempSync(join11(tmpdir2(), "ocrc-cfgsync-"));
@@ -5856,7 +5876,7 @@ ${err.message}` }));
         const written2 = result.stdout.split("\n").filter((l) => l.startsWith("new:") || l.startsWith("backup:")).length;
         const backedUp = result.stdout.split("\n").filter((l) => l.startsWith("backup:")).length;
         const deleted = result.stdout.split("\n").filter((l) => l.startsWith("deleted:")).length;
-        const detail = withNotes(`\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u6587\u4EF6\u5DF2\u5148\u5907\u4EFD\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u5220\u524D\u4E5F\u5DF2\u5907\u4EFD\uFF09` : ""}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : ""));
+        const detail = withNotes(`\u540C\u6B65 ${written2} \u4E2A\u6587\u4EF6${backedUp ? `\uFF08${backedUp} \u4E2A\u65E7\u6587\u4EF6\u5DF2\u5148\u5907\u4EFD\uFF09` : ""}${deleted ? `\uFF0C\u5220 ${deleted} \u4E2A\uFF08\u5220\u524D\u4E5F\u5DF2\u5907\u4EFD\uFF09` : ""}${configDocNote(plan, local)}` + (plan.droppedManagedKeys.length ? `\uFF1B\u8DF3\u8FC7 ${plan.droppedManagedKeys.join("/")}\uFF08\u8FDC\u7A0B\u673A\u5668\u81EA\u5DF1\u7684\u63D2\u4EF6\u5C42\uFF09` : ""));
         pushLog(id, detail);
         for (const note of notes) pushLog(id, note);
         if (plan.secretsReplaced.length > 0) pushLog(id, `\u5BC6\u94A5\u6539\u5199\u4E3A {env:\u2026}\uFF1A${plan.secretsReplaced.map((s) => s.env).join(", ")}\uFF08\u503C\u4E0D\u843D\u8FDC\u7A0B\u673A\u5668\u6587\u4EF6\uFF09`);
@@ -5976,6 +5996,17 @@ ${err.message}` }));
       if (!local.authPresent) {
         return { ok: false, detail: `\u672C\u673A\u6CA1\u6709 ${local.authPath}\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider\uFF08opencode auth login\uFF09` };
       }
+      const pre = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
+      if (pre.engine === "not-running" && pre.db === "present") {
+        const detail2 = `\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5E93\u5DF2\u521D\u59CB\u5316\uFF0C\u5F15\u64CE\u4E0D\u518D\u8BFB auth.json\u2014\u2014\u8FD9\u6B21\u5199\u4E86\u4E5F\u4E0D\u4F1A\u751F\u6548\u3002\u542F\u52A8\u5B9E\u4F8B\u540E\u518D\u540C\u6B65\u4E00\u6B21\uFF0C\u51ED\u636E\u5C06\u76F4\u63A5\u5199\u8FDB\u5F15\u64CE`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, detail: detail2 };
+      }
+      if (pre.engine === "no-password") {
+        const detail2 = "\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u65E0\u6CD5\u5199\u5165\uFF0C\u53EA\u5199 auth.json \u4E0D\u4F1A\u751F\u6548";
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, detail: detail2 };
+      }
       const content = readFileSync7(local.authPath);
       const result = await sshRunWithStdin(instance, buildAuthPushScript(), content, { timeoutMs: 45e3 });
       if (result.code !== 0) {
@@ -6002,7 +6033,9 @@ ${err.message}` }));
           pushLog(id, `sync-auth: ${engineNote}`);
         } else {
           const why = {
-            "not-running": "\u5F15\u64CE\u672A\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF0C\u542F\u52A8\u540E\u518D\u540C\u6B65\u4E00\u6B21",
+            // 库还没初始化的对端：auth.json 会在实例首次启动时迁入——这里说的
+            // 是事实与后续动作，而不是一句像失败的「未更新」。
+            "not-running": pre.db === "missing" ? "\u5F15\u64CE\u5C1A\u672A\u521D\u59CB\u5316\u2014\u2014auth.json \u5DF2\u5199\u597D\uFF0C\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u65F6\u8FD9\u6279\u51ED\u636E\u4F1A\u8FC1\u5165\u5F15\u64CE\uFF08\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u68C0\u67E5\u590D\u6838\uFF09" : "\u5F15\u64CE\u672A\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0\uFF0C\u542F\u52A8\u540E\u518D\u540C\u6B65\u4E00\u6B21",
             "no-password": "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5176 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u672A\u66F4\u65B0",
             "runtime-missing": "\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\u2014\u2014OpenCode \u51ED\u636E\u672A\u66F4\u65B0",
             "probe-fail": "\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5F02\u5E38\u2014\u2014\u672A\u66F4\u65B0"
@@ -6317,8 +6350,7 @@ function createRemoteInstanceOps({
         }
         case "defaults": {
           const localPort = await firstFreeLocalPort();
-          const latest = await latestPack();
-          const engineLatest = await latestEngine();
+          const [latest, engineLatest] = await Promise.all([latestPack(), latestEngine()]);
           return {
             status: 200,
             body: {

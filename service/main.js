@@ -936,7 +936,7 @@ import {
   statSync as statSync2,
   writeFileSync as writeFileSync4
 } from "node:fs";
-import { dirname as dirname2, join as join6 } from "node:path";
+import { dirname as dirname2, join as join6, win32 as win32Path } from "node:path";
 function appCacheDir(appVersion) {
   return join6(binCacheRoot(), "remote-app", appVersion);
 }
@@ -1180,13 +1180,13 @@ function controlDesktopEngineManifestPath(deps) {
   if (deps.platform !== "win32") return void 0;
   const localAppData = deps.env.LOCALAPPDATA;
   if (!localAppData) return void 0;
-  return join6(localAppData, "Programs", "@openchamberelectron", "resources", "opencode-server", "assets", "manifest.json");
+  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "resources", "opencode-server", "assets", "manifest.json");
 }
 function controlDesktopEnginePath(deps) {
   if (deps.platform !== "win32") return void 0;
   const localAppData = deps.env.LOCALAPPDATA;
   if (!localAppData) return void 0;
-  return join6(localAppData, "Programs", "@openchamberelectron", "OpenCode.exe");
+  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "OpenCode.exe");
 }
 function parseDesktopEngineManifestText(text) {
   if (!text) return void 0;

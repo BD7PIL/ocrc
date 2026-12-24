@@ -31,7 +31,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import {
   copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 as win32Path } from 'node:path'
 import { createLogger } from '../utils/logger.js'
 import { binCacheRoot, cacheArtifact, extractBinary, npmTargetFor, resolveV2Pin } from './bin-cache.js'
 import { compareSemver } from './remote-common.js'
@@ -462,7 +462,10 @@ export function controlDesktopEngineManifestPath(deps: Pick<ControlEngineProbeDe
   if (deps.platform !== 'win32') return undefined
   const localAppData = deps.env.LOCALAPPDATA
   if (!localAppData) return undefined
-  return join(localAppData, 'Programs', '@openchamberelectron', 'resources', 'opencode-server', 'assets', 'manifest.json')
+  // A Windows path is Windows-shaped no matter which host builds it: the host
+  // `join` on a Linux CI box would splice it with `/` and the manifest probe
+  // (and its test) would depend on where the process runs, not on the target.
+  return win32Path.join(localAppData, 'Programs', '@openchamberelectron', 'resources', 'opencode-server', 'assets', 'manifest.json')
 }
 
 /** The OpenChamber desktop shell itself. Windows-only well-known path — the
@@ -472,7 +475,8 @@ export function controlDesktopEnginePath(deps: Pick<ControlEngineProbeDeps, 'pla
   if (deps.platform !== 'win32') return undefined
   const localAppData = deps.env.LOCALAPPDATA
   if (!localAppData) return undefined
-  return join(localAppData, 'Programs', '@openchamberelectron', 'OpenCode.exe')
+  // 同上：win32 形状的路径用 win32 的 join 拼（Linux 宿主上 host join 会掺 `/`）。
+  return win32Path.join(localAppData, 'Programs', '@openchamberelectron', 'OpenCode.exe')
 }
 
 /** The desktop engine manifest's `version`. A corrupt manifest is not a guess. */

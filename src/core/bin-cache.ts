@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync } from 'node:fs'
-import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '../utils/logger.js'
+import { extractTarArchive } from '../utils/tar.js'
 
 const log = createLogger('bin-cache')
 
@@ -178,28 +178,13 @@ export async function cacheArtifact(version: string, target: string, timeoutMs =
   return dest
 }
 
-/** Windows paths handed to tar need forward slashes AND `--force-local`.
- *  Verified against GNU tar 1.35 on Windows by trying all four combinations:
- *  backslashes alone → "Cannot open …\002.0.27-linux-x64"; backslashes with
- *  `--force-local` → MSYS escape mangling; forward slashes without the flag →
- *  "Cannot connect to C:". Only forward + flag works. */
-function tarPath(p: string): string {
-  return process.platform === 'win32' ? p.replaceAll('\\', '/') : p
-}
-
 /** Extract the `package/bin/opencode` binary from a cached tgz into destDir. Local side only. */
 export async function extractBinary(tgzPath: string, destDir: string): Promise<string> {
   mkdirSync(destDir, { recursive: true })
-  const forceLocal = process.platform === 'win32' ? ['--force-local'] : []
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('tar', [...forceLocal, '-xzf', tarPath(tgzPath), '-C', tarPath(destDir), 'package/bin/opencode'], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-    })
-    let err = ''
-    child.stderr?.on('data', (d: Buffer) => { err += d.toString() })
-    child.on('error', (e) => reject(e))
-    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar extract failed: ${err.trim()}`))))
-  })
+  // Dialect-agnostic extraction (GNU vs bsdtar) lives in utils/tar — the old
+  // unconditional `--force-local` aborted on the bsdtar that Windows ships
+  // (2026-12-24 实锤：PowerShell 上下文 "Option --force-local is not supported").
+  await extractTarArchive({ tgzPath, destDir, members: ['package/bin/opencode'] })
   const bin = join(destDir, 'package', 'bin', 'opencode')
   if (!existsSync(bin)) throw new Error(`binary missing after extract: ${bin}`)
   chmodSync(bin, 0o755)

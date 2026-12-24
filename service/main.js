@@ -1306,6 +1306,18 @@ function sha512Hex(file) {
 function sha256Hex(file) {
   return createHash2("sha256").update(readFileSync3(file)).digest("hex");
 }
+function stdinRunTransport(script, opts = {}) {
+  const command = [
+    ...opts.marker ? [`# ${opts.marker}`] : [],
+    "T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || exit 95",
+    'base64 -d > "$T" || { rm -f "$T"; exit 95; }',
+    'sh "$T"',
+    "rc=$?",
+    'rm -f "$T"',
+    "exit $rc"
+  ].join("\n");
+  return { command, payload: Buffer.from(script, "utf8").toString("base64") };
+}
 function sshRun(target, command, opts = {}) {
   return new Promise((resolve2) => {
     const child = spawn2("ssh", buildSshExecArgs(target, command), {
@@ -4309,30 +4321,51 @@ function buildAuthSyncRunScript(nodeVersion, o) {
   const p = instancePaths(o.appVersion);
   const managed = resolveManagedPaths({ appVersion: o.appVersion, home: "$HOME", enginePath: o.enginePath });
   if (!managed) {
-    return ["# " + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", "exit 0"].join("\n");
+    return {
+      command: ["# " + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", "exit 0"].join("\n"),
+      payload: ""
+    };
   }
+  const head = "# " + AUTHSYNC_RUN_MARKER + " mode=" + o.mode + " rt=" + nodeVersion;
   const progB64 = Buffer.from(authSyncRunProgram(), "utf8").toString("base64");
   const managedB64 = Buffer.from(JSON.stringify({ ...managed, home: "$HOME" }), "utf8").toString("base64");
   const expectedB64 = Buffer.from(JSON.stringify(o.expected ?? { pairs: [], providerIds: [] }), "utf8").toString("base64");
-  return [
-    "# " + AUTHSYNC_RUN_MARKER + " mode=" + o.mode + " rt=" + nodeVersion,
+  const script = [
+    head,
     "set -u",
     "LOC=$(mktemp /tmp/.ocrc-loc.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; exit 0; }",
+    `PROG=$(mktemp /tmp/.ocrc-prog.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; rm -f "$LOC"; exit 0; }`,
     locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + ' > "$LOC"',
     `N="${p.node}"`,
-    `if [ ! -x "$N" ]; then echo 'ENGINE=runtime-missing'; rm -f "$LOC"; exit 0; fi`,
-    // stdin 直通 node：sync 模式的载荷（providers）从这里进；其余模式排空。
+    `if [ ! -x "$N" ]; then echo 'ENGINE=runtime-missing'; rm -f "$LOC" "$PROG"; exit 0; fi`,
+    // 程序体落临时文件后由 node 按文件执行：node 的 argv 里只有路径，无程序体。
+    `printf %s '${progB64}' | base64 -d > "$PROG"`,
+    // sync 的提交载荷解码后直通 node stdin（与程序体同一份 stdin 载荷）；
+    // 其余模式 node stdin 恒 EOF（启动器已排空，ssh 管道不悬）。
+    ...o.providersJson !== void 0 ? [`printf %s '${Buffer.from(o.providersJson, "utf8").toString("base64")}' | base64 -d |`] : [],
     `LOC_B64="$(base64 < "$LOC" | tr -d '\\n')" \\`,
     `OCRC_RUN_MODE='${o.mode}' \\`,
     `OCRC_PORT='${o.instancePort}' \\`,
     `OCRC_MANAGED_B64='${managedB64}' \\`,
     `OCRC_PROVIDERS='${o.providers ? 1 : 0}' \\`,
     `OCRC_EXPECTED_B64='${expectedB64}' \\`,
-    `"\\$N" -e "$(echo '${progB64}' | base64 -d)"`,
+    `"$N" "$PROG"`,
     "rc=$?",
-    'rm -f "$LOC"',
+    'rm -f "$LOC" "$PROG"',
     "exit $rc"
   ].join("\n");
+  return {
+    command: [
+      head,
+      "T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; exit 0; }",
+      `base64 -d > "$T" || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; rm -f "$T"; exit 0; }`,
+      'sh "$T"',
+      "rc=$?",
+      'rm -f "$T"',
+      "exit $rc"
+    ].join("\n"),
+    payload: Buffer.from(script, "utf8").toString("base64")
+  };
 }
 function parseAuthSyncRun(out) {
   const view = {
@@ -5669,7 +5702,8 @@ function createRemoteInstanceManager(opts) {
   }
   function sshCaptureBinary(instance, script, timeoutMs = 12e4) {
     return new Promise((resolve2) => {
-      const child = spawn3("ssh", buildSshExecArgs(instance, script), { stdio: ["ignore", "pipe", "pipe"], env: askpassEnv(instance) });
+      const run = stdinRunTransport(script, { marker: "OCRC-STDIN-RUN" });
+      const child = spawn3("ssh", buildSshExecArgs(instance, run.command), { stdio: ["pipe", "pipe", "pipe"], env: askpassEnv(instance) });
       const chunks = [];
       let stderr = "";
       let settled = false;
@@ -5695,6 +5729,9 @@ timeout after ${timeoutMs}ms` });
       child.on("error", (err) => done({ code: null, stdoutBuf: stdoutBuf(), stderr: `${stderr}
 ${err.message}` }));
       child.on("close", (code) => done({ code, stdoutBuf: stdoutBuf(), stderr }));
+      child.stdin?.on("error", () => {
+      });
+      child.stdin?.end(run.payload);
     });
   }
   async function probeEnv(instance) {
@@ -5942,13 +5979,14 @@ ${err.message}` }));
       verdict = { sync: "unknown", reason: `\u672C\u673A\u6CA1\u6709\u53EF\u7528\u7684 auth.json\uFF08${local.authPath}\uFF09\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider` };
     } else {
       try {
-        const out = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
           mode: "creds",
           appVersion: instance.appVersion,
           instancePort: instance.instancePort,
           enginePath: instance.enginePath,
           providers: false
-        }), 45e3);
+        });
+        const out = await sshRunWithStdin(instance, run.command, run.payload, { timeoutMs: 45e3 });
         const view = parseAuthSyncRun(out.stdout);
         verdict = decideAuthSyncV2({
           local: localLines,
@@ -7384,16 +7422,18 @@ ${err.message}` }));
       const skippedNote = entries.skippedOauth.length ? `\uFF1B\u8DF3\u8FC7 oauth \u7C7B\uFF1A${entries.skippedOauth.join("\u3001")}` : "";
       let reply;
       try {
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: "sync",
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: false,
+          providersJson: JSON.stringify({ providers: entries.providers })
+        });
         reply = await sshRunWithStdin(
           instance,
-          buildAuthSyncRunScript(NODE_RUNTIME.version, {
-            mode: "sync",
-            appVersion: instance.appVersion,
-            instancePort: instance.instancePort,
-            enginePath: instance.enginePath,
-            providers: false
-          }),
-          JSON.stringify({ providers: entries.providers }),
+          run.command,
+          run.payload,
           { timeoutMs: 45e3 }
         );
       } catch (err) {
@@ -7494,23 +7534,24 @@ ${err.message}` }));
       const hasProviders = expectation.state === "ok";
       let reply;
       try {
-        reply = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
           mode: "verify",
           appVersion: instance.appVersion,
           instancePort: instance.instancePort,
           enginePath: instance.enginePath,
           providers: hasProviders,
           expected: hasProviders && expectation.model ? { pairs: [[expectation.model.providerID, expectation.model.modelID]], providerIds: expectation.providerKeys } : { pairs: [], providerIds: hasProviders ? expectation.providerKeys : [] }
-        }), 45e3);
+        });
+        reply = await sshRunWithStdin(instance, run.command, run.payload, { timeoutMs: 45e3 });
       } catch (err) {
-        const detail2 = `verify-auth\uFF1A\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\u5931\u8D25\uFF08${err.message}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
+        const detail2 = `\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\u5931\u8D25\uFF08${err.message}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
         pushLog(id, `verify-auth: ${detail2}`);
         rt(id).lastCred = { state: "unknown", at: Date.now() };
         return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail: detail2, provider: providerSkipped("\u8BFB\u56DE\u4E2D\u65AD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };
       }
       const view = parseAuthSyncRun(reply.stdout);
       if (reply.code !== 0 || !view.runDone) {
-        const detail2 = `verify-auth\uFF1A\u8FDC\u7AEF\u7A0B\u5E8F\u672A\u5B8C\u6210\uFF08${reply.code === 0 ? "\u65E0 RUN_DONE" : `exit ${reply.code ?? "?"}`}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
+        const detail2 = `\u8FDC\u7AEF\u7A0B\u5E8F\u672A\u5B8C\u6210\uFF08${reply.code === 0 ? "\u65E0 RUN_DONE" : `exit ${reply.code ?? "?"}`}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
         pushLog(id, `verify-auth: ${detail2}`);
         rt(id).lastCred = { state: "unknown", at: Date.now() };
         return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail: detail2, provider: providerSkipped("\u8BFB\u56DE\u4E2D\u65AD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };

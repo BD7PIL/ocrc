@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 
 import {
@@ -11,6 +11,7 @@ import {
   parseLocatorTranscript, parseProviderProbe, providerProbeProgram, resolveManagedPaths,
   authSyncRunProgram, type LocatorTranscript,
 } from '../../src/core/instance-config.js'
+import { NODE_RUNTIME } from '../../src/core/remote-instance.js'
 
 /**
  * P1/P19 —— provider 探测的**白名单防泄漏**与**协议健壮性** + 目标绑定判定器
@@ -20,8 +21,10 @@ import {
  *   · providerProbeProgram 对**本地假引擎**真实执行（全平台，win32 可跑）；
  *   · judgeInstanceBinding 在**合成 /proc 转录**上跨平台测试；
  *   · authSyncRunProgram（绑定 + 凭据读 + 推杆）对进程级假引擎全平台实跑
- *     （LOC_B64/GEN_B64/OC_PORT/OC_PW 是测试缝，生产脚本一概不设）；
- *   · 完整 shell 定位器在 POSIX 环境标注执行（win32 skip）。
+ *     （GEN_B64/OC_PORT/OC_PW 是纯测试缝；LOC_B64/EXPECTED_B64 生产脚本也设，
+ *      与程序逐名配对，配对审计钉死）；
+ *   · 完整 shell 定位器在 POSIX 环境标注执行（win32 skip）；
+ *   · F3 env 管道回归：真实 sh 管线把 command+payload 跑通，期望值字节级送达。
  */
 
 const SECRET_KEY = 'sk-synth-SECRET-aaaaaaaaaaaaaaaa'
@@ -95,6 +98,44 @@ function runNode(prog: string, env: Record<string, string>, input?: string): Pro
     if (input !== undefined) r.stdin.end(input)
     else r.stdin.end()
     r.on('close', (code) => resolve({ stdout, stderr, code }))
+  })
+}
+
+/** POSIX sh 探测（一次性 `sh -c true`，不碰假引擎——spawnSync 不会堵事件循环）：
+ *  有 sh 才跑 F3 真实管线回归；win32 通常 PATH 上没有 sh，按候选清单找（含
+ *  Git for Windows 自带 sh），都没有才跳过该用例——启动器长度/形状断言不依赖
+ *  sh，照常全平台执行。OCRC_TEST_SH 可显式点名。 */
+const POSIX_SH: string | null = (() => {
+  const candidates = [
+    process.env.OCRC_TEST_SH,
+    'sh',
+    'C:/Program Files/Git/bin/sh.exe',
+    'C:/Program Files/Git/usr/bin/sh.exe',
+    'bash',
+  ].filter((v): v is string => !!v)
+  for (const candidate of candidates) {
+    try {
+      const r = spawnSync(candidate, ['-c', 'true'], { timeout: 5_000 })
+      if (!r.error && r.status === 0) return candidate
+    } catch { /* 试下一个候选 */ }
+  }
+  return null
+})()
+const HAS_POSIX_SH = POSIX_SH !== null
+
+/** 真实 sh 管线：command 作为**单 argv 元素**交给 `sh -c`（与 spawn('ssh', args)
+ *  把远端命令作为一个元素同构），payload 走 stdin——F1 传输的本机等价回放。 */
+function runSh(command: string, payload: string, extraEnv: Record<string, string>): Promise<{ stdout: string; code: number | null }> {
+  return new Promise((resolve) => {
+    const child = spawn(POSIX_SH!, ['-c', command], { env: { ...process.env, ...extraEnv } })
+    let stdout = ''
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
+    child.stdout.on('data', (d: Buffer) => { stdout += d.toString() })
+    child.stderr.on('data', () => { /* 噪音：stderr 不进断言 */ })
+    child.on('error', () => { clearTimeout(timer); resolve({ stdout, code: null }) })
+    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, code }) })
+    child.stdin.on('error', () => { /* 早退 = EPIPE；exit code 才是真话 */ })
+    child.stdin.end(payload)
   })
 }
 
@@ -422,7 +463,7 @@ function fakeEngine(opts: { creds?: Array<Record<string, unknown>>, onPost?: (bo
   })
 }
 
-function runSyncProgram(o: { transcript: string; gen?: number[]; targetPort: number; payload?: string; mode?: string; managedHome?: string }): Promise<{ stdout: string; code: number | null }> {
+function runSyncProgram(o: { transcript: string; gen?: number[]; targetPort: number; payload?: string; mode?: string; managedHome?: string; providers?: boolean; expectedB64?: string }): Promise<{ stdout: string; code: number | null }> {
   const dir = mkdtempSync(join(tmpdir(), 'ocrc-runprog-'))
   const prog = join(dir, 'authsync-run.cjs')
   writeFileSync(prog, authSyncRunProgram())
@@ -432,8 +473,9 @@ function runSyncProgram(o: { transcript: string; gen?: number[]; targetPort: num
     OCRC_MANAGED_B64: Buffer.from(JSON.stringify(resolveManagedPaths({ appVersion: '2.11.0', home: '$HOME', enginePath: ENGINE_PIN })), 'utf8').toString('base64'),
     OC_PORT: String(o.targetPort),
     OC_PW: 'synth-engine-pw',
-    OCRC_PROVIDERS: '0',
+    OCRC_PROVIDERS: o.providers ? '1' : '0',
   }
+  if (o.expectedB64) env.EXPECTED_B64 = o.expectedB64
   if (o.gen) env.GEN_B64 = Buffer.from(JSON.stringify(o.gen), 'utf8').toString('base64')
   return runNode(prog, env, o.payload ?? '').then((r) => { rmSync(dir, { recursive: true, force: true }); return { stdout: r.stdout, code: r.code } })
 }
@@ -554,6 +596,54 @@ describe('authSyncRunProgram（双假引擎端到端）', () => {
     }
     rmSync(dir, { recursive: true, force: true })
   })
+
+  it('F3 判定面管道回归：EXPECTED_B64 从真实 payload 提取送达程序 → 期望对的 MODEL 行出现（修复前恒「无行」）', async () => {
+    // 本地假引擎四端点（模块级 routes 服务，beforeEach 每用例清空）
+    routes.set('/api/config', { code: 200, body: JSON.stringify([
+      { type: 'document', path: '/home/u/.config/opencode/opencode.json', info: { model: 'synth-a/mx', providers: { 'synth-a': { npm: '@synth/pa' } } } },
+    ]) })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'synth-a', activation: 'enabled', package: '@synth/pa', integrationID: 'synth-a', available: true },
+    ] }) })
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'm1', providerID: 'synth-a', modelID: 'mx', name: 'MX', status: 'ready', enabled: true },
+    ] }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'mx' } }) })
+    routes.set('/api/credential', { code: 200, body: JSON.stringify({ data: [] }) })
+
+    const expected = { pairs: [['synth-a', 'mx']] as Array<[string, string]>, providerIds: ['synth-a'] }
+    // 期望值必须从**真实 buildAuthSyncRunScript 载荷**里提取（直喂 env 会重蹈
+    // 覆辙：旧缺陷正是 builder↔程序 名字错位，单测直喂绕过了它）
+    const t = buildAuthSyncRunScript('24.22.0', {
+      mode: 'verify',
+      appVersion: '2.11.0',
+      instancePort: 2610,
+      enginePath: ENGINE_PIN,
+      providers: true,
+      expected,
+    })
+    const script = Buffer.from(t.payload, 'base64').toString('utf8')
+    const m = /^EXPECTED_B64='([A-Za-z0-9+/=]+)' \\$/m.exec(script)
+    expect(m, '生产脚本必须设程序在读的 EXPECTED_B64（旧名 OCRC_EXPECTED_B64 是死名）').toBeTruthy()
+    const fromPayload = m![1]!
+    expect(Buffer.from(fromPayload, 'base64').toString('utf8')).toBe(JSON.stringify(expected))
+
+    const { stdout } = await runSyncProgram({
+      transcript: makeTranscript({ socks: GOOD_SOCKS }),
+      gen: [1, 1],
+      targetPort: port,
+      mode: 'verify',
+      providers: true,
+      expectedB64: fromPayload,
+    })
+    expect(stdout).toMatch(/^BIND ok=1 app=2000:1000 serve=1500:900 engine=3000:1100:40960$/m)
+    expect(stdout).toMatch(/^CFGDOC 1 TARGET_SYNC [0-9a-f]{8} 1 synth-a\/mx - synth-a$/m)
+    // 修复前：expected 恒空 → /api/model 无期望对可匹配 → MODEL 恒无行、DEF 缺失
+    expect(stdout).toMatch(/^MODEL synth-a mx 1 ready$/m)
+    expect(stdout).toMatch(/^DEF synth-a mx$/m)
+    expect(stdout).toMatch(/^GEN phase=post ok=1$/m)
+    expect(stdout).toContain('RUN_DONE')
+  })
 })
 
 // ── 脚本形态与完整 shell 定位器（POSIX 环境标注执行）──────────────────────────
@@ -603,7 +693,12 @@ describe('脚本形态', () => {
       expect(script).toContain(`printf %s '${Buffer.from(authSyncRunProgram(), 'utf8').toString('base64')}'`)
       expect(script).toContain("OCRC_RUN_MODE='" + mode + "'")
       expect(script).toContain("OCRC_MANAGED_B64='")
-      expect(script).toContain("OCRC_EXPECTED_B64='")
+      // F3 修复钉死：期望对进程序读的 EXPECTED_B64（旧名 OCRC_EXPECTED_B64 是
+      // 程序从不读的死名——定义面期望恒空），死名不得复活。
+      expect(script).toContain("EXPECTED_B64='")
+      expect(script).not.toContain('OCRC_EXPECTED_B64')
+      // instancePort 只进定位器（APPPORT），不进 node env（程序从不读 OCRC_PORT）
+      expect(script).not.toContain('OCRC_PORT=')
       expect(script).toContain('"$N" "$PROG"')
       // node 按文件执行程序体：argv 里只有临时文件路径，无程序体（对端 ps 零程序文本）。
       expect(script).not.toContain('-e "$(echo')
@@ -617,6 +712,86 @@ describe('脚本形态', () => {
       } else {
         expect(script).not.toContain('| base64 -d |')
       }
+    }
+  })
+
+  it('F3 env 配对审计（防再犯）：脚本设置的每个变量程序都读；程序读的每个非缝变量脚本都设', () => {
+    const t = buildAuthSyncRunScript('24.22.0', {
+      mode: 'verify',
+      appVersion: '2.11.0',
+      instancePort: 2610,
+      enginePath: ENGINE_PIN,
+      providers: true,
+      expected: { pairs: [['synth-a', 'mx']], providerIds: ['synth-a'] },
+    })
+    const script = Buffer.from(t.payload, 'base64').toString('utf8')
+    // 脚本侧：node 调用前的 env 前缀赋值块（LOC_B64= 起到 "$N" "$PROG" 止）
+    const lines = script.split('\n')
+    const blockStart = lines.findIndex((l) => l.startsWith('LOC_B64='))
+    const callIdx = lines.findIndex((l) => l === '"$N" "$PROG"')
+    expect(blockStart).toBeGreaterThan(-1)
+    expect(callIdx).toBeGreaterThan(blockStart)
+    const setVars = lines.slice(blockStart, callIdx)
+      .map((l) => /^([A-Z][A-Z0-9_]+)=/.exec(l)?.[1])
+      .filter((v): v is string => !!v)
+    // 设置面清单钉死（顺序无关）：多一个 = 死变量（旧 OCRC_PORT），少一个 = 断喂
+    expect([...setVars].sort()).toEqual(['EXPECTED_B64', 'LOC_B64', 'OCRC_MANAGED_B64', 'OCRC_PROVIDERS', 'OCRC_RUN_MODE'])
+    // 程序侧：authSyncRunProgram 全部 process.env.X 读点
+    const prog = authSyncRunProgram()
+    const readVars = [...new Set([...prog.matchAll(/process\.env\.([A-Z][A-Z0-9_]+)/g)].map((m) => m[1]!))]
+    // 缝与继承：GEN_B64/OC_PORT/OC_PW 生产不设（假引擎测试缝）；OC_DEADLINE_MS/
+    // OC_REQ_TIMEOUT_MS/OC_DELAYRE_MS 是请求预算调优缝（程序里有默认值）；
+    // HOME 登录 shell 继承
+    const seams = new Set(['GEN_B64', 'OC_PORT', 'OC_PW', 'OC_DEADLINE_MS', 'OC_REQ_TIMEOUT_MS', 'OC_DELAYRE_MS', 'HOME'])
+    for (const v of setVars) {
+      expect(readVars, `脚本设置的 ${v} 程序必须读（死变量即旧 OCRC_PORT 之病）`).toContain(v)
+    }
+    for (const v of readVars) {
+      if (!seams.has(v)) {
+        expect(setVars, `程序读的 ${v} 生产脚本必须设（断喂即旧 EXPECTED_B64 错位之病）`).toContain(v)
+      }
+    }
+  })
+
+  it('F3 管道端到端（真实 sh 管线）：command+payload 原样执行，期望值字节级到达程序环境（无 sh 环境跳过）', { skip: !HAS_POSIX_SH }, async () => {
+    const expected = { pairs: [['synth-a', 'mx']] as Array<[string, string]>, providerIds: ['synth-a', 'synth-b'] }
+    const expectedB64 = Buffer.from(JSON.stringify(expected), 'utf8').toString('base64')
+    const dir = mkdtempSync(join(tmpdir(), 'ocrc-envpipe-'))
+    try {
+      // 假 node 桩钉在受管路径上（HOME 指向临时目录）：打印收到的 env 后排空 stdin
+      const home = join(dir, 'home')
+      const nodeBin = join(home, '.ocrc', 'remote', 'runtime', `node-v${NODE_RUNTIME.version}`, 'bin', 'node')
+      mkdirSync(dirname(nodeBin), { recursive: true })
+      writeFileSync(nodeBin, [
+        '#!/bin/sh',
+        'echo "EXPECTED_B64=$EXPECTED_B64"',
+        'echo "OCRC_RUN_MODE=$OCRC_RUN_MODE"',
+        'echo "OCRC_PROVIDERS=$OCRC_PROVIDERS"',
+        'echo "MANAGED_SET=$([ -n "$OCRC_MANAGED_B64" ] && echo 1 || echo 0)"',
+        'echo "LOC_SET=$([ -n "$LOC_B64" ] && echo 1 || echo 0)"',
+        'cat > /dev/null',
+        'echo "STUB_DONE"',
+      ].join('\n'))
+      chmodSync(nodeBin, 0o755)
+      const t = buildAuthSyncRunScript('24.22.0', {
+        mode: 'verify',
+        appVersion: '2.11.0',
+        instancePort: 2610,
+        enginePath: ENGINE_PIN,
+        providers: true,
+        expected,
+      })
+      const out = await runSh(t.command, t.payload, { HOME: home })
+      expect(out.code).toBe(0)
+      // 字节级还原：opts.expected → payload → sh 管线 → 程序环境，全程无损
+      expect(out.stdout).toContain(`EXPECTED_B64=${expectedB64}`)
+      expect(out.stdout).toContain('OCRC_RUN_MODE=verify')
+      expect(out.stdout).toContain('OCRC_PROVIDERS=1')
+      expect(out.stdout).toContain('MANAGED_SET=1')
+      expect(out.stdout).toContain('LOC_SET=1')
+      expect(out.stdout).toContain('STUB_DONE')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

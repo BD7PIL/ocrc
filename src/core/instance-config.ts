@@ -1964,9 +1964,10 @@ function probeCoreJs(): string[] {
   ]
 }
 
-/** 独立探测程序（进程级假引擎全平台实跑；绑定面由 authSyncRunProgram 承担）。
- *  环境面：OC_PORT/OC_PW/EXPECTED_B64/OCRC_HOME_DIR（远端实际由
- *  buildAuthSyncRunScript 在绑定成功后注入）。 */
+/** 独立探测程序（进程级假引擎全平台实跑，**仅测试消费**；生产定义面探测由
+ *  authSyncRunProgram 内嵌的同一 probeCore 承担）。
+ *  环境面（本程序的测试缝）：OC_PORT/OC_PW/EXPECTED_B64/OCRC_HOME_DIR，
+ *  全部由测试直接喂——与生产脚本无关，生产脚本不运行本程序。 */
 export function providerProbeProgram(): string {
   return [
     'const out = (s) => process.stdout.write(s + "\\n");',
@@ -2217,9 +2218,12 @@ function credReaderJs(): string[] {
 }
 
 /** 绑定运行程序（node，base64 内嵌）：转录解析 + 同源判定器 + 凭据/定义读 +
- *  （sync）代际复验与提交。测试缝：LOC_B64（转录注入，win32 假引擎可跑）、
- *  GEN_B64（固定代际采样序列）、OC_PORT/OC_PW（假引擎端口/密码）。生产脚本
- *  一概不设这些缝。 */
+ *  （sync）代际复验与提交。env 面（与 buildAuthSyncRunScript 逐名配对，审计有
+ *  单测钉死）：生产脚本喂 LOC_B64（定位器转录）/ OCRC_RUN_MODE /
+ *  OCRC_MANAGED_B64 / OCRC_PROVIDERS / EXPECTED_B64（定义面期望对——旧名
+ *  OCRC_EXPECTED_B64 是程序从不读的死名，F3 修复）；GEN_B64（固定代际采样）、
+ *  OC_PORT/OC_PW（假引擎端口/密码）、OC_DEADLINE_MS/OC_REQ_TIMEOUT_MS/
+ *  OC_DELAYRE_MS（请求预算，有默认值）是纯测试缝/可选调优，生产脚本不设。 */
 export function authSyncRunProgram(): string {
   return [
     "const fs = require('node:fs');",
@@ -2370,7 +2374,12 @@ export interface AuthSyncRunTransport {
  *  秘密纪律加成：程序体与 sync 凭据载荷经 stdin 进载荷，不再出现在对端
  *  argv/ps（旧形态 `node -e "$(…)"` 的 shell 展开会把整个程序体摊进对端进程
  *  列表；引擎密码始终只从已绑定引擎进程的 environ 读，从未进过命令行）。
- *  转录协议（LOC/GEN/BIND/CREDS/REPLY/ENGINE/RUN_DONE）与判定语义完全不变。 */
+ *  转录协议（LOC/GEN/BIND/CREDS/REPLY/ENGINE/RUN_DONE）与判定语义完全不变。
+ *  env 管道（设置↔读取逐名配对，配对审计有单测钉死）：脚本喂
+ *  LOC_B64 / OCRC_RUN_MODE / OCRC_MANAGED_B64 / OCRC_PROVIDERS / EXPECTED_B64，
+ *  程序恰读这五个；GEN_B64 / OC_PORT / OC_PW 是纯测试缝生产不设，HOME 由登录
+ *  shell 继承。instancePort 不进 env——它只进定位器（转录 APPPORT 是程序
+ *  侧唯一的端口来源）。 */
 export function buildAuthSyncRunScript(nodeVersion: string, o: AuthSyncRunOpts): AuthSyncRunTransport {
   const p = instancePaths(o.appVersion)
   const managed = resolveManagedPaths({ appVersion: o.appVersion, home: '$HOME', enginePath: o.enginePath })
@@ -2402,10 +2411,9 @@ export function buildAuthSyncRunScript(nodeVersion: string, o: AuthSyncRunOpts):
       : []),
     `LOC_B64="$(base64 < "$LOC" | tr -d '\\n')" \\`,
     `OCRC_RUN_MODE='${o.mode}' \\`,
-    `OCRC_PORT='${o.instancePort}' \\`,
     `OCRC_MANAGED_B64='${managedB64}' \\`,
     `OCRC_PROVIDERS='${o.providers ? 1 : 0}' \\`,
-    `OCRC_EXPECTED_B64='${expectedB64}' \\`,
+    `EXPECTED_B64='${expectedB64}' \\`,
     `"$N" "$PROG"`,
     'rc=$?',
     'rm -f "$LOC" "$PROG"',

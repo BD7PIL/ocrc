@@ -100,12 +100,15 @@ ocrc remote plan <id>                # read-only dry run: ssh, environment, engi
 ocrc remote apply <id> [--force]     # push runtime + pinned opencode + app
                         [--with-components | --component <dir|tgz|spec>]
                                      # + each component's provision.json (plugin/artifacts/console)
-ocrc remote up|down <id>             # start / stop (relay leg + forwards come with it)
+ocrc remote up|down <id>             # start / stop (relay leg + forwards come with it);
+                                     # up auto-provisions missing runtime/app/engine first
+                                     # (--yes for non-interactive, --no-provision to skip)
 ocrc remote pairlink <id>            # one-time pairing link
 ocrc remote config-diff|sync-config|sync-auth <id>
 ocrc remote peerlog <id> | logs <id> | upgrade <id> | remove <id>
 ocrc remote rollback <id>             # back to the retained previous version slot + restart + health check
 ocrc remote prune <id> [--dry-run]    # drop retained old version slots; the running version is never touched
+ocrc remote upgrade <id> [--to V] [--keep-old]   # successful upgrades auto-prune old slots (--keep-old keeps them)
 ocrc remote prepare [--app-version V]        # pre-fetch packs on the control side
 ocrc remote bootstrap <id> --with-components --yes   # the whole takeover, in order
 ocrc remote offline-proof | trace-check F    # prove an install made no outbound calls

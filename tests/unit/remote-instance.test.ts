@@ -14,6 +14,7 @@ import {
   buildSshExecArgs,
   buildTerminalProbeCommand,
   decideUpgrade,
+  errorLineFromLog,
   instancePaths,
   judgeEngineCompat,
   isSupportedEngineVersion,
@@ -162,7 +163,7 @@ describe('落点与安装脚本（我们的命名空间，绝不碰用户既有�
     // 对端无出网（R6），所以远程脚本必须零联网命令。清单即真相。
     const { offlineScriptInventory, assertOfflineSafe } = await import('../../src/core/remote-instance-push.js')
     const inventory = offlineScriptInventory('2.3.3')
-    expect(inventory.map((i) => i.what)).toEqual(['runtime-probe', 'app-probe', 'engine-probe', 'runtime-push', 'engine-push', 'app-push', 'app-slots-list', 'app-slots-prune'])
+    expect(inventory.map((i) => i.what)).toEqual(['runtime-probe', 'app-probe', 'engine-probe', 'runtime-push', 'engine-push', 'app-push', 'app-slots-list', 'app-slots-prune', 'staging-cleanup'])
     for (const { what, script } of inventory) expect(() => assertOfflineSafe(script, what)).not.toThrow()
   })
 })
@@ -387,7 +388,7 @@ describe('控制端转发与实例探活', () => {
     expect(buildSshExecArgs({ host: 'h' }, 'true')).toContain('22')
   })
 
-  it('终端探测（P6）：直连 .node 取真错，并把可用性如实转成一句人能读的话', () => {
+  it('终端探测（P6）：直连 .node 取真错；node-pty 嵌套/提升两种布局都查（2.11.2 回归）', () => {
     const cmd = buildTerminalProbeCommand('2.3.3')
     // 直接 require 那个 .node，并按平台/架构拼路径（node-pty 加载器那句
     // "Cannot find module ./prebuilds/linux-x64/pty.node" 是误导信息——
@@ -397,6 +398,11 @@ describe('控制端转发与实例探活', () => {
     // $HOME 必须留给远端展开（单引住整条路径 = 测一个不存在的字面量）
     expect(cmd).toContain(`"$HOME"'/.ocrc/remote/openchamber/2.3.3/lib/node_modules/@openchamber/web/node_modules/node-pty'`)
     expect(cmd).not.toContain("'$HOME/.ocrc/remote")
+    // npm 布局不保证：npm ci 的树把 node-pty **提升**到 lib/node_modules（2.11.2
+    // 实测包只有提升布局）——只查嵌套路径会把装好的机器误报成终端不可用。
+    expect(cmd).toContain(`"$HOME"'/.ocrc/remote/openchamber/2.3.3/lib/node_modules/node-pty'`)
+    // 两个位置都不在 = 应用树没装，明说，而不是借用加载器的误导措辞
+    expect(cmd).toContain('应用树里没有 node-pty')
     expect(cmd).toContain("console.log('terminal-ok')")
     expect(cmd).toContain('terminal-unavailable: ')
     expect(cmd).toContain('运行时不在位')
@@ -410,6 +416,38 @@ describe('控制端转发与实例探活', () => {
     const noise = parseTerminalProbe('some other failure\n')
     expect(noise.ok).toBe(false)
     if (!noise.ok) expect(noise.reason).toBe('some other failure')
+  })
+})
+
+describe('errorLineFromLog — 启动失败日志里挑「人能读」的一行', () => {
+  // 2.11.2 现场原样：旧实现取末 3 行，恰好把真错筛成三行收尾噪音。
+  const fieldSample = [
+    'node:internal/modules/cjs/loader:1221',
+    '  throw err;',
+    '  ^',
+    "Error: Cannot find module '/home/demo/.ocrc/remote/openchamber/2.11.2/lib/node_modules/@openchamber/web/bin/cli.js'",
+    '    at Module._resolveFilename (node:internal/modules/cjs/loader:1219:15)',
+    '    at Module._load (node:internal/modules/cjs/loader:1043:27)',
+    '    at node:internal/main/run_main_module:23:47 {',
+    '  requireStack: []',
+    '}',
+    'Node.js v24.22.0',
+  ]
+
+  it('优先取首个 Error 行（现场回归：Cannot find module 不再被 requireStack 挤掉）', () => {
+    expect(errorLineFromLog(fieldSample))
+      .toBe("Error: Cannot find module '/home/demo/.ocrc/remote/openchamber/2.11.2/lib/node_modules/@openchamber/web/bin/cli.js'")
+  })
+
+  it('TypeError/自定义异常同判；空白与 \\r 容忍', () => {
+    expect(errorLineFromLog(['\r', 'TypeError: Cannot read properties of undefined', '    at x', '']))
+      .toBe('TypeError: Cannot read properties of undefined')
+  })
+
+  it('没有 Error 行时回首个非噪音行；全是噪音就回空', () => {
+    expect(errorLineFromLog(['', 'FATAL: 引擎启动失败', 'Node.js v24.22.0'])).toBe('FATAL: 引擎启动失败')
+    expect(errorLineFromLog(['  requireStack: []', '}', 'Node.js v24.22.0', 'node:internal/x:1', '  throw err;', '  ^'])).toBe('')
+    expect(errorLineFromLog([])).toBe('')
   })
 })
 

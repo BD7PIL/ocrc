@@ -1767,7 +1767,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 <KitBanner
                   tone="warning"
                   title={`升级到 ${upgradeTo}？`}
-                  body={`会在远程机器写盘（旧版应用 ${row.appVersion} 原样保留，可回滚），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：${row.appVersion}。${engineUpgradeTo ? `OpenCode 将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : 'OpenCode 跟随渠道（已是最新时不动）。'}`}
+                  body={`会在远程机器写盘（升级成功后自动清理旧版本槽位；要保留旧版用 CLI upgrade --keep-old），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：${row.appVersion}。${engineUpgradeTo ? `OpenCode 将跟随渠道到 ${engineUpgradeTo}（只升不降）。` : 'OpenCode 跟随渠道（已是最新时不动）。'}`}
                 />
                 <div className="oc-row">
                   <KitButton

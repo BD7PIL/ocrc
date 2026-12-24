@@ -49,8 +49,11 @@ export type RemoteInstanceOp =
   | { op: 'plan'; id: string }
   | { op: 'apply'; id: string; payload?: { confirm?: boolean; force?: boolean } }
   /** 升级到渠道最新（payload.to 钉死指定版本）；写被控端，面板必须先确认。 */
-  | { op: 'upgrade'; id: string; payload?: { to?: string } }
-  | { op: 'up'; id: string }
+  | { op: 'upgrade'; id: string; payload?: { to?: string; keepOld?: boolean } }
+  /** 启动/复用。缺备件时桥端会自动先走 apply 同款推送——那一步要写被控端，
+   *  payload.confirm === true 是面板对该写动作的显式同意（同 apply 的握手）；
+   *  未确认且缺备件时 job 结果带 needsConsent + actions，由面板引导先「安装」。 */
+  | { op: 'up'; id: string; payload?: { confirm?: boolean } }
   | { op: 'down'; id: string }
   | { op: 'probe'; id: string }
   | { op: 'status'; id: string }
@@ -266,14 +269,21 @@ export function createRemoteInstanceOps({
           }
           // Same write-to-the-peer semantics as `apply`, so the same job pattern
           // (and the same "the panel must say it is writing" rule).
-          return start(() => manager.upgrade(op.id, to ? { to } : {}), op.id)
+          // keepOld：面板侧显式保留旧版本槽位（默认升级成功后自动清尾）。
+          return start(() => manager.upgrade(op.id, {
+            ...(to ? { to } : {}),
+            ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
+          }), op.id)
         }
 
         case 'up': {
           const inst = store.get(op.id)
           if (!inst) return { status: 404, body: { error: '没有这台服务器' } }
           if (inst.enabled === false) return { status: 409, body: { error: `实例已停用——先运行 ocrc remote set ${op.id} --enabled true 启用，再启动` } }
-          return start(() => manager.up(op.id), op.id)
+          // confirm === true：面板对「自动备货要写被控端」的显式同意（up 本身
+          // 不写；写只发生在桥端的自动 provision 步骤）。未确认时桥端缺备件会
+          // 回 needsConsent——job 结果照常落到前端，由面板引导先「安装」。
+          return start(() => manager.up(op.id, op.payload?.confirm === true ? { yes: true } : {}), op.id)
         }
 
         case 'down':

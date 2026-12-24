@@ -135,7 +135,7 @@ export function provisionActions(f: ProvisionFacts): string[] {
   }
   const out: string[] = []
   if (!f.runtime) out.push(`推送运行时 node v${f.runtime ?? NODE_RUNTIME.version}（控制端已备件，离线）`)
-  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；旧版本原样保留，可回滚）`)
+  if (!appOk) out.push(`推送 OpenChamber ${f.targetAppVersion} 到 ~/.ocrc/remote/openchamber/${f.targetAppVersion}（按版本分目录；升级成功后自动清理旧版本槽位，--keep-old 可保留）`)
   if (f.runtime && appOk) out.push('运行时与 OpenChamber 都在位，推送会跳过')
   if (!f.engineOk) {
     out.push(`安装锁定版本的 OpenCode ${f.enginePin ?? DEFAULT_ENGINE_PIN} 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）`)
@@ -944,6 +944,30 @@ export function parsePeerLogs(stdout: string): PeerLogs {
   }
 }
 
+/**
+ * 启动失败的 instance.log 尾部里挑「人能读」的那一行（2.11.2 现场教训）：
+ * node 的崩溃日志以栈和收尾噪音结束——`requireStack: []`、`}`、`Node.js v24.22.0`——
+ * 旧实现取末 3 行，恰好把真正的错误行（`Error: Cannot find module '…'`）筛掉，
+ * 用户看到的是三行噪音。这里反过来：**优先取首个 Error/异常行**；没有时退回
+ * 首个非噪音行（给一两条上下文）；全是噪音就如实回空（调用方决定怎么兜）。
+ * 纯函数，便于拿现场日志直接做回归。
+ */
+export function errorLineFromLog(lines: readonly string[]): string {
+  const clean = (lines ?? []).map((l) => l.replace(/\r$/, '').trim()).filter(Boolean)
+  const isNoise = (l: string): boolean =>
+    /^requireStack:/.test(l)
+    || /^[{}]+$/.test(l)
+    || /^Node\.js v\d/.test(l)
+    || /^at /.test(l)
+    || /^node:internal\//.test(l)
+    || /^throw err;?$/.test(l)
+    || /^-+$/.test(l)
+    || /^\^+$/.test(l)
+  const errLine = clean.find((l) => /^(?:[A-Za-z_$][\w$.]*)?(?:Error|Exception)\b:? /.test(l) || /^Error$/.test(l))
+  if (errLine) return errLine
+  return clean.filter((l) => !isNoise(l)).slice(0, 2).join(' | ')
+}
+
 /** Remote: can the instance's terminal actually load? node-pty ships prebuilt
  *  binaries an EL7 host cannot dlopen. Measured on the EL7 target (P6):
  *  `pty.node` needs **GLIBC_2.28** *and* GLIBCXX_3.4.21/22, while the host has
@@ -955,13 +979,28 @@ export function parsePeerLogs(stdout: string): PeerLogs {
  *  ./prebuilds/linux-x64/pty.node" — the file is right there); requiring the
  *  .node directly surfaces the real error, which is what we want the user to
  *  read instead of a silently dead terminal button.
+ *
+ *  node-pty 的目录位置 npm 布局不保证（与 build-app-pack.mjs / 两个 pty 重建脚本
+ *  同款双查）：老布局嵌在 `@openchamber/web/node_modules/` 下，`npm ci` 的树把它
+ *  **提升**到 `lib/node_modules/`。2.11.2 的实测包只有提升布局——只查嵌套路径会把
+ *  装好的机器误报成「Cannot find module …/web/node_modules/node-pty/prebuilds/
+ *  linux-x64/pty.node」（文件其实在提升路径上，且 glibc-2.17 重建档可用）。
  *  Prints `terminal-ok` or `terminal-unavailable: <first line>`. */
 export function buildTerminalProbeCommand(appVersion: string): string {
   const p = instancePaths(appVersion)
-  const pty = `${p.appPrefix}/lib/node_modules/@openchamber/web/node_modules/node-pty`
   const node = p.node
   const js = `const f=process.argv[1]+'/prebuilds/'+process.platform+'-'+process.arch+'/pty.node';try{require(f);console.log('terminal-ok')}catch(e){console.log('terminal-unavailable: '+String(e.message).split('\\n')[0])}`
-  return `if [ -x ${node} ]; then ${node} -e "${js}" ${quoteRemotePath(pty)}; else echo terminal-unavailable: 运行时不在位; fi`
+  const nested = quoteRemotePath(`${p.appPrefix}/lib/node_modules/@openchamber/web/node_modules/node-pty`)
+  const hoisted = quoteRemotePath(`${p.appPrefix}/lib/node_modules/node-pty`)
+  return [
+    `if [ ! -x ${node} ]; then echo terminal-unavailable: 运行时不在位; exit 0; fi`,
+    `for d in ${nested} ${hoisted}; do`,
+    '  [ -d "$d" ] || continue',
+    `  ${node} -e "${js}" "$d"`,
+    '  exit 0',
+    'done',
+    'echo terminal-unavailable: 应用树里没有 node-pty',
+  ].join('\n')
 }
 
 export type TerminalProbe = { ok: true } | { ok: false; reason: string }

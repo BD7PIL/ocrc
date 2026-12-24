@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — up 自动备货 + 升级自动清尾 + 日志尾取 Error 行（fix/remote-up-provision）
+
+- **up 自动备货（全新设备 `add` 之后 `up` 直接可用）**：实例没在跑时先核对备件
+  （运行时 / 目标 OpenChamber 槽位 / 引擎 v2 门禁），缺了就走与 apply 完全相同的
+  provision 路径再启动——修掉「运行时与引擎都在、应用槽位没装照样强起，/health
+  永远不就绪，instance.log 里才是 `Cannot find module …/cli.js`」的失败形态
+  （2.11.2 现场实锤）。同意门沿用 bootstrap 三态：交互终端先列清单确认；
+  非交互无 `--yes` 退出码 2（信息明确说「将推送 X 到远端，加 --yes 执行（或
+  --dry-run 预演）」，一个字节都不写）；`--no-provision` 跳过备货只启动。
+  面板 service `up` 接受 `payload.confirm` 作为写同意（同 apply 握手）。
+- **升级成功后自动清尾**：升级成功（apply 过 / 重启装载健康检查过）默认自动
+  执行既有 prune 清掉旧版本槽位（用户指令「旧版不保留」）；`upgrade --keep-old`
+  显式保留。失败路径不清（旧槽位在，`rollback` 回退路仍在）。装机成功路径
+  结构性清扫 `.staging`（残留只可能来自上一次被杀的 apply；失败路径保留续传）。
+- **日志尾取真错**：启动失败的「远端日志尾」优先取首个 Error/异常行
+  （`errorLineFromLog` 纯函数），不再被 `requireStack: []` / `}` /
+  `Node.js v24.22.0` 这类收尾噪音挤掉（旧实现恰好取末 3 行）。
+- **pty.node 误报修复（ocrc 侧）**：终端探测改为嵌套/提升双路径查找——2.11.2
+  实测包把 node-pty **提升**到 `lib/node_modules/node-pty`（`web/node_modules/`
+  下只有 bun-pty），旧探测只查嵌套路径，把装好的机器误报成「终端暂不可用
+  （Cannot find module …/web/node_modules/node-pty/…/pty.node）」；pack 本身
+  无缺件（legacy 档 pty.node GLIBC 上限 2.14、零 GLIBCXX 动态引用）。plan 的
+  终端探测只对**在位的应用树**做——对没装的版本探测只会得到误导性报错。
+
 ## 2.0.0-alpha.25 — H7 UI 全量线 + 11 轮多角度评审清扫（2026-12-23，扩展 0.12.0）
 
 - **扩展 0.12.0 · H7 UI 全量线（U1–U4 五批）**：

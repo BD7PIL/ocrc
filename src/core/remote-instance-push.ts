@@ -403,6 +403,15 @@ export function buildPruneAppSlotsCommand(victims: readonly string[]): string {
   ].join('\n')
 }
 
+/** Remote: sweep the whole `.staging` root. 装机全绿后的结构性收尾——成功路径上
+ *  不许留字节。残留只可能来自上一次被杀的 apply（270MB 引擎推到一半进程被杀，
+ *  实测 `.staging/engine-2.6.4` 留了 156MB）；失败路径不扫（那次传输的续传语义
+ *  保留），而每个推送脚本开头都会先清掉**自己**那份 staging，所以下一次成功的
+ *  apply 会把这批残留一并扫走。 */
+export function buildStagingCleanupCommand(): string {
+  return `rm -rf "${instancePaths('x').staging}" && echo "staging: cleaned"`
+}
+
 // ── engine (the opencode v2 we deploy, R12) ───────────────────────────────────
 
 export const ENGINE_TARGET = 'linux-x64'
@@ -945,7 +954,14 @@ export async function provisionOffline(
     ? { ok: true, detail: '按显式锁定的版本跳过（用远程机器既有引擎）', version: opts.engineVersion ?? '', path: '' }
     : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion })
   const app = await deployAppToRemote(target, appVersion, opts)
-  return { ok: runtime.ok && engine.ok && app.ok, runtime, engine, app }
+  const ok = runtime.ok && engine.ok && app.ok
+  if (ok) {
+    // 成功路径必须零残留（含上一次被杀的 apply 留下的半截包）；清不掉不阻塞
+    // 装机结论——下次成功安装会再扫（脚本级 rm 只管各自主传输的那份）。
+    const r = await sshRun(target, buildStagingCleanupCommand(), { timeoutMs: 30_000 })
+    if (r.code !== 0) opts.onLog?.('staging 清理未成功（不阻塞装机；下次成功安装会再扫）')
+  }
+  return { ok, runtime, engine, app }
 }
 
 /** The exact scripts that would run on the far side — exported so the acceptance
@@ -960,6 +976,7 @@ export function offlineScriptInventory(appVersion: string, engineVersion: string
     { what: 'app-push', script: buildAppPushScript(appVersion, 'ZGVhZGJlZWY=') },
     { what: 'app-slots-list', script: buildListAppSlotsCommand() },
     { what: 'app-slots-prune', script: buildPruneAppSlotsCommand([appVersion, '1.0.0.ocrc-bak']) },
+    { what: 'staging-cleanup', script: buildStagingCleanupCommand() },
   ]
 }
 

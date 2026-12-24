@@ -433,7 +433,7 @@ describe('§2.4 ③prune 清保留槽位且不影响在跑版本', () => {
 })
 
 describe('§2.4 补：upgrade 成功路径与 rollback 重启失败（分支收口）', () => {
-  it('升级在线重启且健康检查过 → ok、无 rollback 提示、pin 指向新版', async () => {
+  it('升级在线重启且健康检查过 → ok、无 rollback 提示、pin 指向新版、旧槽位自动清掉', async () => {
     const { m, store, id, localPort } = tempManager('2.5.1')
     world.slots = ['2.5.1']
     world.appVersions.set('2.5.1', '2.5.1')
@@ -446,10 +446,30 @@ describe('§2.4 补：upgrade 成功路径与 rollback 重启失败（分支收�
       expect(r.ok, r.detail).toBe(true)
       expect(r.changed).toBe(true)
       expect(r.detail).not.toContain('可回滚')
+      expect(r.detail).toContain('清尾')
       expect(store.get(id)?.appVersion).toBe('2.11.0')
       expect(world.stops).toBe(1)
       expect(world.serveStarts).toBe(1)
-      expect(world.slots).toEqual(['2.5.1']) // 旧槽位仍在（成功也不删，留给用户验收后 prune）
+      // 用户指令「旧版不保留」：健康检查过后自动 prune，旧槽位当场清掉
+      expect(world.slots).toEqual([])
+    } finally { m.dispose() }
+  })
+
+  it('--keep-old 显式保留旧版本槽位（自动清尾的例外）', async () => {
+    const { m, store, id, localPort } = tempManager('2.5.1')
+    world.slots = ['2.5.1']
+    world.appVersions.set('2.5.1', '2.5.1')
+    world.appVersions.set('2.11.0', '2.11.0')
+    world.health = '200'
+    world.nextServeHealth = '200'
+    simulator = await startPeerSimulator(localPort, '2.11.0')
+    try {
+      const r = await m.upgrade(id, { to: '2.11.0', keepOld: true })
+      expect(r.ok, r.detail).toBe(true)
+      expect(r.detail).toContain('--keep-old')
+      expect(world.slots).toEqual(['2.5.1']) // 一个 rm 都没发
+      expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
+      expect(store.get(id)?.appVersion).toBe('2.11.0')
     } finally { m.dispose() }
   })
 

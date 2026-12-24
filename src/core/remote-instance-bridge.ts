@@ -36,7 +36,7 @@ import {
   EGRESS_DEFAULT, type EgressMode, type EgressProbe, type ProvisionMode,
   decideUpgrade,
   NODE_RUNTIME,
-  buildTerminalProbeCommand, instancePaths, parseTerminalProbe,
+  buildTerminalProbeCommand, errorLineFromLog, instancePaths, parseTerminalProbe,
   engineErrorLine, judgeEngineCompat, judgeInstanceVersion, parseEngineProbe, pickV2Engine, withCompatRetry, type EngineCandidate,
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
@@ -145,7 +145,15 @@ export interface InstancePlan {
   peerPort?: 'open' | 'closed' | 'unknown'
 }
 
-export interface InstanceOutcome { ok: boolean; detail: string }
+export interface InstanceOutcome {
+  ok: boolean
+  detail: string
+  /** up 的自动备货要写远程机器但没拿到同意（非交互、无 --yes、无确认门）——
+   *  CLI 据此走退出码 2 并打印 actions，面板据此走「安装」引导。 */
+  needsConsent?: boolean
+  /** 自动备货将做的动作清单（provisionActions 的产物，needsConsent/cancel 时带出）。 */
+  actions?: string[]
+}
 
 /** C1: what a sync would change, as the panel shows it before anything moves. */
 export interface InstanceConfigDiff {
@@ -206,8 +214,11 @@ export interface RemoteInstanceManager {
    *  升级前在线的实例升级后自动重启装载新版。
    *  计划 §2.4：健康检查（up 的 waitHealthy）通过前旧版槽位不删（现状本就
    *  不删——app 按版本分目录）；重启后健康检查不过时，返回失败并点名 rollback。
-   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s）。 */
-  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
+   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s）。
+   *  升级成功（apply 过 / 重启装载健康检查过）后默认自动执行 prune 清掉旧版本
+   *  槽位（用户指令「旧版不保留」）；`keepOld`（CLI --keep-old）显式保留。
+   *  健康检查不过时旧槽位仍在，rollback 是回退路——成功路径才清。 */
+  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number; keepOld?: boolean }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
   /** 计划 §2.4：回退到保留的旧版槽位（`openchamber/<旧版本>`）——pin 翻回去，
    *  升级前在线的实例重启装载并做健康检查。没有可回的旧版（或槽位不完整）
    *  时明确报错、不动任何东西。 */
@@ -217,8 +228,13 @@ export interface RemoteInstanceManager {
   prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; kept: string[]; dryRun?: boolean }>
   /** Ensure the instance is serving on the far side and the tunnel is up.
    *  `guard` starts it under the poisoned-egress env (§5.3 offline proof).
-   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s 的 waitHealthy 上限）。 */
-  up(id: string, opts?: { guard?: boolean; healthTimeoutMs?: number }): Promise<InstanceOutcome>
+   *  `healthTimeoutMs` 是测试缝（真机调用不传，默认 45s 的 waitHealthy 上限）。
+   *  启动前置检查（2026-12-24）：实例没跑且缺备件（目标 OpenChamber 缺失 /
+   *  运行时缺失 / 引擎不达标）时自动走与 apply 相同的 provision 路径——
+   *  `yes`（CLI --yes / 面板确认后的重试）直接备；`confirm`（bootstrap 同款
+   *  确认门）回 false 取消；两者都没有时回 needsConsent（CLI 退出码 2）。
+   *  `noProvision`（CLI --no-provision）跳过备货只启动。 */
+  up(id: string, opts?: { guard?: boolean; healthTimeoutMs?: number; noProvision?: boolean; yes?: boolean; confirm?: (actions: readonly string[]) => boolean | Promise<boolean> }): Promise<InstanceOutcome>
   /** Stop the instance and tear the tunnel down (records are kept). */
   down(id: string): Promise<InstanceOutcome>
   /** 实测（不是读内存状态）：隧道能不能通 + 实例自己报的版本。
@@ -712,15 +728,19 @@ export function createRemoteInstanceManager(opts: {
     if (r.code !== 0) return { ok: false, detail: `启动实例失败：${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}` }
     if (!(await waitHealthy(instance, healthTimeoutMs))) {
       const tail = await tailRemoteLog(instance)
-      return { ok: false, detail: `实例启动后健康检查未通过${tail ? `（日志：${tail}）` : ''}` }
+      return { ok: false, detail: `实例启动后健康检查未通过${tail ? `；远端日志尾：${tail}` : ''}` }
     }
     return { ok: true, detail: `实例在 :${instance.instancePort} 就绪` }
   }
 
+  /** 对端 instance.log 里挑一行「人能读」的错误（errorLineFromLog）：取**首个
+   *  Error/异常行**而不是末 3 行——2.11.2 现场日志的末 3 行恰好全是收尾噪音
+   *  （`requireStack: [] | } | Node.js v24.22.0`），真正的
+   *  `Error: Cannot find module '…'` 被挤掉了。多取 40 行做原料，输出仍是一行。 */
   async function tailRemoteLog(instance: RemoteInstance): Promise<string> {
     const p = instancePaths(instance.appVersion)
-    const r = await ssh(instance, `tail -n 5 ${p.log} 2>/dev/null || true`, 15_000)
-    return cleanSshNoise(r.stdout).split('\n').map((l) => l.trim()).filter(Boolean).slice(-3).join(' | ')
+    const r = await ssh(instance, `tail -n 40 ${p.log} 2>/dev/null || true`, 15_000)
+    return errorLineFromLog(cleanSshNoise(r.stdout).split('\n'))
   }
 
   /** Which egress the **running** instance carries (`none` / a URL / `unknown`).
@@ -1623,15 +1643,21 @@ export function createRemoteInstanceManager(opts: {
       const runtime = runtimeRaw && runtimeRaw !== 'MISSING' ? runtimeRaw : undefined
       rt(id).runtimeVersion = runtime
 
-      // P6：终端可用性（node-pty 的 GLIBCXX 依赖）——预演里就说清楚，别等用户点终端
-      const termProbe = await ssh(instance, buildTerminalProbeCommand(instance.appVersion), 25_000)
-      const terminal = parseTerminalProbe(termProbe.stdout)
-      rt(id).terminal = terminal.ok ? { ok: true } : { ok: false, reason: terminal.reason }
-
       const appProbe = await ssh(instance, buildAppProbeCommand(instance.appVersion), 45_000)
       const appRaw = appProbe.stdout.trim().split('\n').pop() ?? ''
       const app = appRaw && appRaw !== 'MISSING' ? appRaw : undefined
       rt(id).appVersion = app
+
+      // P6：终端可用性（node-pty 的 GLIBCXX 依赖）——预演里就说清楚，别等用户点终端。
+      // 但只对**在位的应用树**探：对没装的版本探测只会得到一句误导性的
+      // 「Cannot find module …/<版本>/…/pty.node」（2.11.2 现场：对端只有 2.5.3，
+      // 目标 2.11.2 还没推，旧路径照样报终端不可用），装机这件事 provisionActions
+      // 已经说了，这句噪音删掉。
+      if (app) {
+        const termProbe = await ssh(instance, buildTerminalProbeCommand(instance.appVersion), 25_000)
+        const terminal = parseTerminalProbe(termProbe.stdout)
+        rt(id).terminal = terminal.ok ? { ok: true } : { ok: false, reason: terminal.reason }
+      }
 
       // The "将要做的" list is a pure function of what the peer already has, so
       // 推包 and 复用档 can never describe the same peer differently.
@@ -1749,7 +1775,7 @@ export function createRemoteInstanceManager(opts: {
         pushLog(id, `引擎跟随渠道：${instance.engineVersion ?? '（未定）'} → ${run.engineTo}${engineLatest.ok ? '' : '（渠道探测失败，沿用生效的锁定版本）'}`)
       }
       if (run.kind === 'app' || run.kind === 'app+engine') {
-        pushLog(id, `升级：${from} → ${to}（旧版本原样保留，健康检查不过可回滚）`)
+        pushLog(id, `升级：${from} → ${to}（成功后自动清理旧版本槽位；--keep-old 可保留）`)
         opts.store.update(id, { appVersion: to })
       } else {
         pushLog(id, `OpenChamber 已是 ${to}——只补引擎，不重装应用`)
@@ -1758,6 +1784,17 @@ export function createRemoteInstanceManager(opts: {
       const engineTo = 'engineTo' in run ? run.engineTo : instance.engineVersion
       const result = await manager.apply(id, { force: false, engineVersion: engineTo })
       if (!result.ok) return { ...result, changed: false, from, to }
+      // 清尾只在成功路径跑（用户指令「旧版不保留」）：健康检查过了才允许删旧
+      // 版本槽位；失败路径旧槽位还在，rollback 是回退路。清尾失败不推翻升级
+      // 结论——手动 `ocrc remote prune <id>` 随时可补。
+      const sweep = async (): Promise<string> => {
+        if (upgradeOpts.keepOld) {
+          pushLog(id, '--keep-old：保留旧版本槽位（可 rollback / prune）')
+          return '；按 --keep-old 保留旧版本槽位'
+        }
+        const clean = await manager.prune(id).catch((err: unknown) => ({ ok: false, detail: (err as Error).message }))
+        return clean.ok ? `；清尾：${clean.detail}` : `；清尾失败（${clean.detail}）——可用 ocrc remote prune ${id} 手动清`
+      }
       if (wasOnline) {
         // 升级前在线 → 必须重启装载新版；"在线但跑旧版"就是撒谎（PRODUCT 零点四）。
         // 计划 §2.4：up 的 waitHealthy 就是这里的健康检查——它通过之前**没有任何
@@ -1766,10 +1803,15 @@ export function createRemoteInstanceManager(opts: {
         pushLog(id, '实例原先在线——重启装载新版本')
         await manager.down(id).catch(() => { /* 停不下来也得试着起回来 */ })
         const restarted = await manager.up(id, { healthTimeoutMs: upgradeOpts.healthTimeoutMs })
-        const hint = restarted.ok ? '' : `——健康检查未过，旧版还在：运行 ocrc remote rollback ${id} 可回滚到 ${from}`
-        return { ok: restarted.ok, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}${hint}` }
+        if (!restarted.ok) {
+          const hint = `——健康检查未过，旧版还在：运行 ocrc remote rollback ${id} 可回滚到 ${from}`
+          return { ok: false, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}${hint}` }
+        }
+        const cleanNote = await sweep()
+        return { ok: true, changed: true, from, to, detail: `${result.detail}；重启装载：${restarted.detail}${cleanNote}` }
       }
-      return { ...result, changed: true, from, to }
+      const cleanNote = await sweep()
+      return { ...result, changed: true, from, to, detail: `${result.detail}${cleanNote}` }
     },
 
     /**
@@ -1942,34 +1984,97 @@ export function createRemoteInstanceManager(opts: {
       return { ok: components ? components.ok : true, detail: full }
     },
 
-    async up(id, upOpts: { guard?: boolean; healthTimeoutMs?: number } = {}) {
+    async up(id, upOpts: { guard?: boolean; healthTimeoutMs?: number; noProvision?: boolean; yes?: boolean; confirm?: (actions: readonly string[]) => boolean | Promise<boolean> } = {}) {
       const instance = need(id)
       if (instance.enabled === false) return { ok: false, detail: `实例已停用——先运行 ocrc remote set ${id} --enabled true 启用，再启动` }
       setState(id, 'starting')
       if (externalTunnel) startExternalMonitor(id)
-      const pick = await resolveEngine(instance)
-      if (!pick.ok) {
-        setState(id, 'error', 'OpenCode 版本不符合要求（需要 v2）')
-        return { ok: false, detail: `${pick.error}（需要 OpenCode v2，不会回落到 v1）` }
-      }
-      const runtime = await ssh(instance, buildRuntimeProbeCommand(), 25_000)
-      if ((runtime.stdout.trim().split('\n').pop() ?? 'MISSING') === 'MISSING') {
-        setState(id, 'error', '运行时缺失')
-        return { ok: false, detail: '远程机器上还没有运行时/应用——先跑 ocrc remote apply <id>' }
-      }
-      if ((await remoteHealth(instance)) !== '200') {
+      let live = opts.store.get(id) ?? instance
+      let pick = await resolveEngine(live)
+      if ((await remoteHealth(live)) !== '200') {
+        // ── 启动前置备货（2026-12-24）───────────────────────────────────────
+        // 全新设备 `add` 之后 `up` 必须直接可用（用户裁定：连接不上/起不来都是
+        // ocrc 的问题）。实例没在跑时先核对备件：运行时 / 目标 OpenChamber /
+        // 引擎 v2 门禁。2.11.2 现场实锤的失败形态就是运行时与引擎都在、应用
+        // 槽位没装，旧路径照样强起 → instance.log 里
+        // `Error: Cannot find module '…/2.11.2/…/cli.js'`。
+        const runtimeRaw = (await ssh(live, buildRuntimeProbeCommand(), 25_000)).stdout.trim().split('\n').pop() ?? 'MISSING'
+        const runtimeMissing = runtimeRaw === 'MISSING'
+        const appRaw = runtimeMissing ? '' : (await ssh(live, buildAppProbeCommand(live.appVersion), 45_000)).stdout.trim().split('\n').pop() ?? ''
+        const appMissing = appRaw !== live.appVersion
+        if ((!pick.ok || runtimeMissing || appMissing) && live.provision !== 'reuse') {
+          if (upOpts.noProvision === true) {
+            // 只启动：缺件让启动自己失败在真实错误上，不在这挡。
+            pushLog(id, '--no-provision：跳过自动备货，直接启动')
+          } else {
+            const actions = provisionActions({
+              provision: live.provision,
+              runtime: runtimeMissing ? undefined : runtimeRaw,
+              app: appMissing ? undefined : appRaw,
+              targetAppVersion: live.appVersion,
+              engineOk: pick.ok,
+              engineError: pick.ok ? undefined : pick.error,
+            })
+            const missing = [
+              runtimeMissing ? '运行时' : '',
+              appMissing ? `OpenChamber ${live.appVersion}` : '',
+              pick.ok ? '' : 'OpenCode 引擎',
+            ].filter(Boolean).join(' + ')
+            // 同意门沿用 bootstrap 的三态：--yes 直接干；confirm 门交给调用方
+            // （交互终端打印动作清单再问）；两者都没有 = 非交互未授权 →
+            // needsConsent（CLI 退出码 2，面板引导先「安装」）。
+            if (!upOpts.yes && !upOpts.confirm) {
+              const detail = `启动前置条件不满足（缺 ${missing}）——将推送 ${missing} 到远端，加 --yes 执行（或 --dry-run 预演）`
+              setState(id, 'error', detail)
+              return { ok: false, needsConsent: true, actions, detail }
+            }
+            if (upOpts.confirm) {
+              const go = await upOpts.confirm(actions)
+              if (!go) {
+                const detail = '已取消（未写远程机器）'
+                setState(id, 'error', detail)
+                return { ok: false, actions, detail }
+              }
+            }
+            pushLog(id, `自动备货：缺 ${missing}——走与 apply 相同的推送路径（远程机器零联网）`)
+            const applied = await manager.apply(id, { guard: upOpts.guard, onLog: (line) => pushLog(id, line) })
+            if (!applied.ok) {
+              const detail = `自动备货失败：${applied.detail}`
+              setState(id, 'error', detail)
+              return { ok: false, detail }
+            }
+            // apply 已把部署的引擎 pin 进 store；对刷新后的记录重新过 R12 门禁，
+            // 后面的启动用刚拿到的真实路径。
+            live = opts.store.get(id) ?? live
+            pick = await resolveEngine(live)
+          }
+        }
+        if (!pick.ok) {
+          setState(id, 'error', 'OpenCode 版本不符合要求（需要 v2）')
+          return { ok: false, detail: `${pick.error}（需要 OpenCode v2，不会回落到 v1）` }
+        }
+        if (runtimeMissing) {
+          setState(id, 'error', '运行时缺失')
+          return { ok: false, detail: '远程机器上还没有运行时/应用——先跑 ocrc remote apply <id>' }
+        }
         // R9 relay must be up BEFORE the instance starts: the serve line hands the
         // engine a proxy URL, and a dead port there is a broken engine later.
-        const relay = await ensureProxy(instance)
-        if (relay !== 'off') pushLog(instance.id, `出网转发：${relay}`)
-        if (externalTunnel) ensureExternalRelay(instance)
-        const started = await startInstance(instance, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs)
+        const relay = await ensureProxy(live)
+        if (relay !== 'off') pushLog(live.id, `出网转发：${relay}`)
+        if (externalTunnel) ensureExternalRelay(live)
+        const started = await startInstance(live, pick.candidate.path, upOpts.guard, upOpts.healthTimeoutMs)
         if (!started.ok) {
           setState(id, 'error', started.detail)
           return started
         }
         pushLog(id, started.detail)
       } else {
+        // 复用路径同样要过 R12 门禁（旧实现在进函数时就拦）：出口策略不一致时
+        // 要重启装载，重启需要引擎路径——pick 不 ok 就如实拒绝，不猜路径。
+        if (!pick.ok) {
+          setState(id, 'error', 'OpenCode 版本不符合要求（需要 v2）')
+          return { ok: false, detail: `${pick.error}（需要 OpenCode v2，不会回落到 v1）` }
+        }
         // A running instance carries the egress decision it was **started** with.
         // If the peer's connectivity changed since (which is the whole point of
         // probing), "复用，不重启" leaves it online-with-no-egress — measured on EL7

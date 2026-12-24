@@ -264,7 +264,7 @@ describe('离线性是被断言的性质，不是祈祷', () => {
 
   it('清单里的每个远程脚本都离线安全（新脚本进来会被这条测试拦住）', () => {
     const inventory = offlineScriptInventory('2.3.3')
-    expect(inventory).toHaveLength(8)
+    expect(inventory).toHaveLength(9)
     for (const { what, script } of inventory) {
       expect({ what, hits: findEgressCommands(script) }).toEqual({ what, hits: [] })
     }

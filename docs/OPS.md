@@ -36,6 +36,7 @@ ocrc remote plan user@192.0.2.10
 ocrc remote apply user@192.0.2.10
 
 # 起实例 + 转发 + 出网中继，然后打开 http://127.0.0.1:4610
+# （缺备件会先自动推送：非交互要 --yes；--no-provision 只启动不备货）
 ocrc remote up user@192.0.2.10 --open
 ```
 
@@ -54,9 +55,9 @@ ocrc remote up user@192.0.2.10 --open
 | 启用/停用 | `ocrc remote set <id> --enabled true\|false`（终审R4#6） | `--enabled false` 即落盘生效（`set` 只接受闭集字段）；停用后 status 返回 `disabled`、不自动探测/恢复，probe 短路，面板主按钮变「已停用」，CLI/服务端 `plan`/`apply`/`upgrade`/`up` 拒绝并提示先 `set --enabled true`；重跑 `add` 不会撤销停用 |
 | 出网 | `ocrc remote proxy <id> on\|off` / `relay-status <id>` / `proxy-log <file>` | 中继日志 `~/.ocrc/remote-relay.log` 记每次 CONNECT |
 | 白名单 | `ocrc remote proxy <id> allow api.deepseek.com,openai.com` / `allow-clear` | 点边界后缀匹配；**空 = 只拒回环**。收紧后必须同时放行模型 provider 与引擎基础设施域名（`models.opencode.ai` 等），否则引擎能起不能用；改完要 `down`/`up` 重启中继 |
-| 升级 | `ocrc remote upgrade <id> [--to <ver>]` | 目标 = **渠道最新已发布的 pack**（`ocrc-openchamber-pack-<semver>` 七资产齐全的最新 release；裁决见 decisions/2026-10-24）。`--to` 钉死指定版；渠道查不到/目标没包/已是目标都**不写任何东西**并说明原因。**引擎跟随渠道（裁决之二）**：升级同时把 OpenCode 升到 max(已装, npm `@opencode/cli-<target>` 最新)，只升不降；app 已最新但引擎落后时**只补引擎**并重启（不重装应用）；普通 apply 延续已装锁定版本不换版本。升级前在线的实例升级后自动重启装载新版。**旧版永远保留**（计划 §2.4）：app 按版本各占 `~/.ocrc/remote/openchamber/<版本>` 一个目录，升级只写新版的目录，健康检查（重启后的 waitHealthy）通过之前没有任何步骤删旧版——检查不过时升级报失败并点名 `rollback`。镜像/代理：`OCRC_PACK_API_BASE`（API）、`OCRC_PACK_BASE`（下载）、`OCRC_NPM_REGISTRY`（引擎 npm 源） |
+| 升级 | `ocrc remote upgrade <id> [--to <ver>]` | 目标 = **渠道最新已发布的 pack**（`ocrc-openchamber-pack-<semver>` 七资产齐全的最新 release；裁决见 decisions/2026-10-24）。`--to` 钉死指定版；渠道查不到/目标没包/已是目标都**不写任何东西**并说明原因。**引擎跟随渠道（裁决之二）**：升级同时把 OpenCode 升到 max(已装, npm `@opencode/cli-<target>` 最新)，只升不降；app 已最新但引擎落后时**只补引擎**并重启（不重装应用）；普通 apply 延续已装锁定版本不换版本。升级前在线的实例升级后自动重启装载新版。**旧版不保留（用户指令 2026-12-24）**：升级成功（apply 过 / 重启装载健康检查过）后**自动执行 prune** 清掉旧版本槽位（`--keep-old` 显式保留）；健康检查（重启后的 waitHealthy）通过之前没有任何步骤删旧版——检查不过时升级报失败并点名 `rollback`（旧槽位在，回退路仍在）。镜像/代理：`OCRC_PACK_API_BASE`（API）、`OCRC_PACK_BASE`（下载）、`OCRC_NPM_REGISTRY`（引擎 npm 源） |
 | 回滚 | `ocrc remote rollback <id>`（计划 §2.4） | 升级健康检查不过时的回退路：远程机器 `openchamber/` 保留的旧版本目录里挑**严格低于当前锁定版本的最高版**、验证那棵树能自报版本，把锁定版本翻回去；升级前在线的实例自动重启装载并做健康检查。没有可回的旧版（或旧版本目录不完整/探测不到 CLI）时**明确报错、不动任何东西**（锁定版本与远程机器文件都不改）。注意：只回滚 app 版本目录；引擎保持升级后的锁定版本（引擎替换前的二进制按惯例留 `engine/opencode.ocrc-bak`，单份） |
-| 清旧版本目录 | `ocrc remote prune <id> [--dry-run]`（计划 §2.4） | 升级验收过之后的清尾（多版并存时回收磁盘）：删 `openchamber/` 里**版本形状**的旧版本目录，**在跑版本本身与其同版修复备份（`<版本>.ocrc-bak`）永远不动**，认不出的名字一律不碰。`--dry-run` 只报会删什么、什么都不删。运行时/引擎/`.staging` 不在此命令范围内 |
+| 清旧版本目录 | `ocrc remote prune <id> [--dry-run]`（计划 §2.4） | 升级后自动清尾的手动补刀（`--keep-old` 升级、或多版并存时回收磁盘）：删 `openchamber/` 里**版本形状**的旧版本目录，**在跑版本本身与其同版修复备份（`<版本>.ocrc-bak`）永远不动**，认不出的名字一律不碰。`--dry-run` 只报会删什么、什么都不删。运行时/引擎/`.staging` 不在此命令范围内（`.staging` 由装机成功路径自动扫） |
 | 一键 external | `ocrc remote connect <id> [--json] [--open]` | 桌面版 Remote Instances 要的地址/密码/端口一次给出；`--open` 直接开浏览器那档。桌面版 external 模式已实测可用（2.4.0 连自装 2.3.3）；列表由桌面外壳独占，**不自动写**（人工合并见下） |
 | 停机 | `ocrc remote down <id>` | 停实例 + 撤转发（保留档案） |
 | 删档 | `ocrc remote remove <id>` | 只删档案；远程机器 `~/.ocrc/remote` 不动（要清跑验收脚本 `--teardown --purge`） |

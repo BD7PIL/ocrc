@@ -90,7 +90,10 @@ USAGE:
                                    组件：--with-components 读控制端 opencode.json(c) 的 plugins 数组
                                    （带 provision.json 的带包安装，其余只同步条目；取件失败硬失败）；
                                    --component 显式源照旧
-  ocrc remote up <id> [--offline-guard] [--no-proxy] [--open]   启动/复用实例 + 转发 + 出网中继
+  ocrc remote up <id> [--offline-guard] [--no-proxy] [--open] [--no-provision] [--yes]
+                   启动/复用实例 + 转发 + 出网中继；缺备件（运行时/OpenChamber/引擎）时
+                   自动先走与 apply 相同的推送再启动——交互终端先列清单确认，非交互
+                   要 --yes（不给就退出码 2，只说不写）；--no-provision 跳过备货只启动
   ocrc remote relay-status <id>    中继端口与日志尾（看远程机器是否真经出网代理）
   ocrc remote down <id>            停实例 + 撤转发（保留档案）
   ocrc remote status [id]          状态（含远程机器引擎路径与版本）
@@ -120,11 +123,14 @@ USAGE:
                                    把远程机器路径拉回控制端（peerOnly 零冲突；「两边不同」覆盖前先快照到
                                    ~/.ocrc/pull-backup-<时间戳>/；512MB 上限；路径相对 ~/.config/opencode）
   ocrc remote sync-auth <id>       把本机 auth.json（provider 凭据）写到远程机器（0600，不回显）
-  ocrc remote upgrade <id>         升到控制端的 app 锁定版本（已在锁定版本上就什么都不做）
+  ocrc remote upgrade <id> [--to V] [--keep-old]
+                                    升到控制端的 app 锁定版本（已在锁定版本上就什么都不做）；
+                                    升级成功后自动清理旧版本槽位（--keep-old 显式保留）
   ocrc remote rollback <id>        回退到保留的旧版本目录并重启+健康检查；
-                                   升级健康检查不过时的回退路；没有可回的旧版就明确报错、不动任何东西
+                                   升级健康检查不过时的回退路（成功升级会自动清掉旧版，--keep-old 例外）；
+                                   没有可回的旧版就明确报错、不动任何东西
   ocrc remote prune <id> [--dry-run]
-                                   清掉保留的旧版本目录（升级验收过之后的清尾）；
+                                   清掉保留的旧版本目录（升级后自动清尾的手动补刀）；
                                    只删旧版本目录——在跑版本与其同版修复备份不动
                                    --dry-run：只列出会删什么，什么都不删
   ocrc remote open <id>            打印 URL（并尝试用系统浏览器打开）
@@ -739,10 +745,31 @@ export async function main(argv: string[]): Promise<void> {
       const relay = await ensureRelay(instance)
       if (relay === 'off') console.log('（代理已关：ocrc remote proxy <id> on 可打开）')
     }
-    const r = await m.up(instance.id, { guard: flags.has('offline-guard') })
+    const yes = flags.has('yes')
+    const r = await m.up(instance.id, {
+      guard: flags.has('offline-guard'),
+      noProvision: flags.has('no-provision'),
+      yes,
+      // 交互终端沿用 bootstrap 的确认门：先把动作清单摆出来再问。非交互没有
+      // --yes 时不给 confirm——manager 回 needsConsent，退出码 2（用法错误档）。
+      confirm: yes || !process.stdin.isTTY ? undefined : async (actions) => {
+        console.log(`将在 ${instance.id} 上先备货再启动：`)
+        for (const a of actions) console.log(`  · ${a}`)
+        return confirmTty('继续执行？')
+      },
+    })
     console.log(`${r.ok ? 'OK' : 'FAIL'}: ${r.detail}`)
+    if (r.needsConsent) {
+      // 退出码 2 = 用法错误档（同 bootstrap 非交互无 --yes）：没拿到写远程机器
+      // 的同意就退出，一个字节都不写；清单摆出来让人看清「将推送什么」。
+      for (const a of r.actions ?? []) console.log(`  · ${a}`)
+      m.dispose()
+      process.exit(2)
+      return
+    }
     if (!r.ok) {
       for (const l of m.logs(instance.id).slice(-8)) console.log(`  · ${l}`)
+      m.dispose()
       process.exit(1)
     }
     console.log(`打开：${`http://127.0.0.1:${instance.localPort}`}`)
@@ -1009,9 +1036,10 @@ export async function main(argv: string[]): Promise<void> {
     // libuv 断言（UV_HANDLE_CLOSING），实测退出码 127。
     const instance = resolveInstance(args.slice(1), flags)
     const to = flagStr(flags, 'to')
+    const keepOld = flags.has('keep-old')
     const m = manager()
-    console.log(`升级 ${instance.id}：${instance.appVersion} → ${to || '渠道最新'}`)
-    const r = await m.upgrade(instance.id, to ? { to } : {})
+    console.log(`升级 ${instance.id}：${instance.appVersion} → ${to || '渠道最新'}${keepOld ? '（--keep-old：旧版本槽位保留）' : '（成功后自动清理旧版本槽位）'}`)
+    const r = await m.upgrade(instance.id, { ...(to ? { to } : {}), ...(keepOld ? { keepOld: true } : {}) })
     m.dispose()
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
     if (!r.ok) process.exitCode = 1

@@ -624,6 +624,50 @@ function isNewerEngine(channel: string | undefined, installed: string | undefine
   return false
 }
 
+/** up 结果里 service 追加的只读核验载荷（verifyAuth：凭据六态 + provider 定义
+ *  面）。面板只消费状态做文案；providerState 不落 store（2026-12-25「后续接入」：
+ *  只走运行时 lastCred / job result——store 里 providerState 不入持久化的断言
+ *  必须保持）。 */
+interface UpVerify {
+  ok?: boolean
+  credentialState?: string
+  detail?: string
+  provider?: { state?: string; detail?: string; checks?: Array<{ id: string; ok: boolean; reason?: string }> }
+}
+
+/** 凭据六态 → 状态行用词。verified 之外一律信息性基调——unknown 是「不能确认」
+ *  （证据不可得，不是坏消息），不上「失败/错误」字样。 */
+function credStatePhrase(state: string | undefined): string {
+  switch (state) {
+    case 'verified': return '凭据已验证'
+    case 'staged': return '凭据预置待验证'
+    case 'partial': return '凭据部分生效'
+    case 'failed': return '凭据同步失败'
+    case 'refused': return '凭据未同步'
+    default: return '凭据不能确认'
+  }
+}
+
+/**
+ * up 健康后的核验回显行（落既有 syncResult 展示位——配置卡动作区）。文案口径
+ * （规格 §4 硬约束）：只有「凭据 verified ∧ 定义面 verified」才说「定义已核验」；
+ * HTTP 可达只说「HTTP 健康」，不与定义核验混同；providerState n/a 是「未比对——
+ * 控制端未配置」、unknown 是「证据不可得——稍后重跑 verify-auth」，一律信息性，
+ * 不渲染成错误；全行不出现无限定的「就绪」。verify 不在场（老 service /
+ * needsConsent 路径）返回 undefined——不渲染。
+ */
+function upVerifyLine(verify: UpVerify | undefined): string | undefined {
+  if (!verify) return undefined
+  const defState = verify.provider?.state
+  const def = defState === 'n/a' ? 'Provider/默认模型未比对——控制端未配置'
+    : defState === 'partial' ? 'Provider/默认模型定义未全过——重跑 verify-auth'
+      : defState === 'refused' ? 'Provider/默认模型期望不可公式化——修配置后重跑'
+        : defState === 'verified' && verify.credentialState === 'verified' ? 'Provider/默认模型定义已核验'
+          : defState === 'verified' ? 'Provider/默认模型定义面通过——凭据面未全过'
+            : 'Provider/默认模型证据不可得——稍后重跑 verify-auth'
+  return `HTTP 健康；${credStatePhrase(verify.credentialState)}；${def}`
+}
+
 export function RemoteInstance(props: { request: RequestFn; host: HostClient | null }) {
   const { request, host } = props
   const [rows, setRows] = useState<InstanceRow[]>([])
@@ -1065,14 +1109,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   }, row.id)
 
   const upNow = (id: string, confirm = false) => run(`up:${id}`, async (actx) => {
-    let r: { ok?: boolean; detail?: string; needsConsent?: boolean; actions?: string[] }
+    let r: { ok?: boolean; detail?: string; needsConsent?: boolean; actions?: string[]; verify?: UpVerify }
     // 终审R8#1：停用是配置事实，不是「启动失败」——409 不写 lastFail，避免把启动键
     // 锁成面板内没有出口的「上次启动失败」（检查更新对停用同样 409）。
     const disabledReply = (msg?: string) => Boolean(msg && msg.includes('实例已停用'))
     try {
       // confirm === true 是同意卡（下方 upConsent 块）确认后的重发——service 把它
       // 变成 yes:true，桥端缺备件时直接备货（不再回 needsConsent，无自动循环）。
-      r = await op<{ ok: boolean; detail: string; needsConsent?: boolean; actions?: string[] }>(
+      r = await op<{ ok: boolean; detail: string; needsConsent?: boolean; actions?: string[]; verify?: UpVerify }>(
         { op: 'up', id, ...(confirm ? { payload: { confirm: true } } : {}) },
         { id, label: confirm ? '启动（先备货）' : '启动' }, actx)
     } catch (err) {
@@ -1105,7 +1149,17 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       patchCard(id, { lastFail: { op: 'up', label: '启动', message: r.detail || '启动未通过' }, upConsent: undefined })
       throw new Error(r.detail || '启动未通过')
     }
-    patchCard(id, { lastFail: undefined, upConsent: undefined })
+    // 只读核验回显（2026-12-25「后续接入」）：service 在 up 健康后追加的
+    // verifyAuth 载荷按文案映射区渲染成一行状态文字，落既有 syncResult 展示位
+    // （配置卡动作区——终审R3#11 的唯一渲染点；配置卡未开时不写，syncauth 同
+    // 口径）。unknown/refused 一律信息性：这行永远不触发错误横幅，up 的成败
+    // 只归 manager.up 自己。
+    const verifyLine = upVerifyLine(r.verify)
+    patchCard(id, (c) => ({
+      lastFail: undefined,
+      upConsent: undefined,
+      ...(verifyLine && c.config ? { syncResult: verifyLine } : {}),
+    }))
   }, id)
 
   const downNow = (id: string) => run(`down:${id}`, async (actx) => {

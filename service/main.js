@@ -7665,6 +7665,18 @@ function validateInstancePayload(payload) {
   }
   return void 0;
 }
+function verifyUnavailable(message) {
+  return {
+    ok: false,
+    credentialState: "unknown",
+    effective: [],
+    failed: [],
+    pending: [],
+    skippedOauth: [],
+    detail: `\u542F\u52A8\u540E\u7684\u53EA\u8BFB\u6838\u9A8C\u672A\u5B8C\u6210\uFF1A${message}\u2014\u2014\u7A0D\u540E\u53EF\u91CD\u8DD1 verify-auth`,
+    provider: { state: "unknown", checks: [], detail: "\u8BC1\u636E\u4E0D\u53EF\u5F97\u2014\u2014\u7A0D\u540E\u91CD\u8DD1 verify-auth" }
+  };
+}
 var withStatus = (manager) => (i) => ({
   ...redactInstance(i),
   status: manager.status(i.id) ?? null
@@ -7772,7 +7784,16 @@ function createRemoteInstanceOps({
           const inst = store.get(op.id);
           if (!inst) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };
           if (inst.enabled === false) return { status: 409, body: { error: `\u5B9E\u4F8B\u5DF2\u505C\u7528\u2014\u2014\u5148\u8FD0\u884C ocrc remote set ${op.id} --enabled true \u542F\u7528\uFF0C\u518D\u542F\u52A8` } };
-          return start(() => manager.up(op.id, op.payload?.confirm === true ? { yes: true } : {}), op.id);
+          return start(async () => {
+            const up = await manager.up(op.id, op.payload?.confirm === true ? { yes: true } : {});
+            if (up.needsConsent === true || up.ok === false) return up;
+            try {
+              const verify = await manager.verifyAuth(op.id);
+              return { ...up, verify };
+            } catch (err) {
+              return { ...up, verify: verifyUnavailable(err.message) };
+            }
+          }, op.id);
         }
         case "down":
           if (!store.get(op.id)) return { status: 404, body: { error: "\u6CA1\u6709\u8FD9\u53F0\u670D\u52A1\u5668" } };

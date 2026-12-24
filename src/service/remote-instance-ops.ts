@@ -144,6 +144,32 @@ interface Job {
   instanceId?: string
 }
 
+/**
+ * verifyAuth（只读复核，规格 2026-12-25「后续接入」）的载荷形状：凭据六态 +
+ * provider 定义面。服务层只透传，不解释、不重试、不补推——verifyAuth 本身
+ * 无写路径，refused 时零 SSH、零引擎请求。
+ */
+type VerifyAuthPayload = Awaited<ReturnType<RemoteInstanceManager['verifyAuth']>>
+
+/**
+ * up 健康后只读核验的降级出口（verifyAuth 抛错/超时逃逸到这一层时）：合成
+ * `unknown` 六态 + provider unknown。这是**信息性**载荷——up 的成败只归
+ * manager.up 自己，核验没跑成绝不把启动变成失败（面板按 unknown 渲染
+ * 「证据不可得——稍后重跑 verify-auth」的信息行，不出错误横幅）。
+ */
+function verifyUnavailable(message: string): VerifyAuthPayload {
+  return {
+    ok: false,
+    credentialState: 'unknown',
+    effective: [],
+    failed: [],
+    pending: [],
+    skippedOauth: [],
+    detail: `启动后的只读核验未完成：${message}——稍后可重跑 verify-auth`,
+    provider: { state: 'unknown', checks: [], detail: '证据不可得——稍后重跑 verify-auth' },
+  }
+}
+
 export interface RemoteInstanceOps {
   handle(op: RemoteInstanceOp): Promise<OpsReply>
   dispose(): void
@@ -283,7 +309,23 @@ export function createRemoteInstanceOps({
           // confirm === true：面板对「自动备货要写被控端」的显式同意（up 本身
           // 不写；写只发生在桥端的自动 provision 步骤）。未确认时桥端缺备件会
           // 回 needsConsent——job 结果照常落到前端，由面板引导先「安装」。
-          return start(() => manager.up(op.id, op.payload?.confirm === true ? { yes: true } : {}), op.id)
+          return start(async () => {
+            const up = await manager.up(op.id, op.payload?.confirm === true ? { yes: true } : {})
+            // 没起来（缺备件 needsConsent / 启动失败）就没有可核验的运行目标：
+            // verifyAuth 零调用——零 SSH、零引擎请求（不是失败路径，面板按 up
+            // 自己的结果渲染）。
+            if (up.needsConsent === true || up.ok === false) return up
+            // 健康后的只读核验（规格 2026-12-25「后续接入」）：verifyAuth 无写
+            // 路径、不重试不补推；它内部已把 SSH 超时归并为 unknown 六态，这里
+            // 再兜一层——任何抛错都降级为信息性 `verify` 载荷透传给面板，绝不
+            // 反过来把 up 变 fatal。
+            try {
+              const verify = await manager.verifyAuth(op.id)
+              return { ...up, verify }
+            } catch (err) {
+              return { ...up, verify: verifyUnavailable((err as Error).message) }
+            }
+          }, op.id)
         }
 
         case 'down':

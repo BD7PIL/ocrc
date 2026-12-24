@@ -210,12 +210,12 @@ export async function bootstrapRemoteInstance(args: {
       yes = await opts.confirm(plan)
     } catch (err) {
       record({ name: 'apply', status: 'failed', fatal: true, detail: `确认失败：${(err as Error).message}` })
-      skipRest('sync-auth', '确认失败')
+      skipRest('sync-config', '确认失败')
       return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
     }
     if (!yes) {
       record({ name: 'apply', status: 'skipped', fatal: true, detail: '已取消（未写远程机器）' })
-      skipRest('sync-auth', '已取消')
+      skipRest('sync-config', '已取消')
       return { ok: false, id, record: merged, plan, steps, dryRun, cancelled: true, ready, credentialNote }
     }
   }

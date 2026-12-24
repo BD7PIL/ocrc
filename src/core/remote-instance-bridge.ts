@@ -41,7 +41,7 @@ import {
   type EngineCompatPayload, type EnginePick, type ForwardSpec, type InstanceProxyConfig,
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
-import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, pipeTarOverSsh, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
+import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, pipeTarOverSsh, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, stdinRunTransport, type AppPackTier, type SshResult } from './remote-instance-push.js'
 import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
 import {
   BINDING_REASON_TEXT, buildAuthSyncRunScript, buildConfigApplyScript, buildPeerConfigReadScript,
@@ -1174,10 +1174,14 @@ export function createRemoteInstanceManager(opts: {
   }
 
   /** ssh with **binary** stdout — a pull streams a gzipped tar there, so the
-   *  bytes must never round-trip through a string decode. */
+   *  bytes must never round-trip through a string decode.
+   *  F1 同款运载：拉取脚本的路径清单可变长（isSafeConfigRel 只限单条 ≤512 字符，
+   *  条数无上限），宽选区下单条 argv 可逼近 win32 CreateProcess 的 32,767 上限
+   *  ——脚本整体走 stdin（base64 载荷），argv 只剩 ≤2KB 启动器。 */
   function sshCaptureBinary(instance: SshTargetRef, script: string, timeoutMs = 120_000): Promise<{ code: number | null; stdoutBuf: Buffer; stderr: string }> {
     return new Promise((resolve) => {
-      const child = spawn('ssh', buildSshExecArgs(instance, script), { stdio: ['ignore', 'pipe', 'pipe'], env: askpassEnv(instance) })
+      const run = stdinRunTransport(script, { marker: 'OCRC-STDIN-RUN' })
+      const child = spawn('ssh', buildSshExecArgs(instance, run.command), { stdio: ['pipe', 'pipe', 'pipe'], env: askpassEnv(instance) })
       const chunks: Buffer[] = []
       let stderr = ''
       let settled = false
@@ -1196,6 +1200,9 @@ export function createRemoteInstanceManager(opts: {
       child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
       child.on('error', (err) => done({ code: null, stdoutBuf: stdoutBuf(), stderr: `${stderr}\n${err.message}` }))
       child.on('close', (code) => done({ code, stdoutBuf: stdoutBuf(), stderr }))
+      // EPIPE = 远端早退（脚本已消费输入或连接断）；exit code/stderr 才是真话。
+      child.stdin?.on('error', () => { /* reported through stderr/exit code */ })
+      child.stdin?.end(run.payload)
     })
   }
 
@@ -1534,13 +1541,16 @@ export function createRemoteInstanceManager(opts: {
       verdict = { sync: 'unknown', reason: `本机没有可用的 auth.json（${local.authPath}）——先在本机登录 provider` }
     } else {
       try {
-        const out = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+        // F1（win32 结构性）：程序体走 ssh stdin——单条 ssh argv 在 Windows
+        // CreateProcess 有 32,767 字符上限，旧的单 argv 形态直接 ENAMETOOLONG。
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
           mode: 'creds',
           appVersion: instance.appVersion,
           instancePort: instance.instancePort,
           enginePath: instance.enginePath,
           providers: false,
-        }), 45_000)
+        })
+        const out = await sshRunWithStdin(instance, run.command, run.payload, { timeoutMs: 45_000 })
         const view = parseAuthSyncRun(out.stdout)
         verdict = decideAuthSyncV2({
           local: localLines,
@@ -3271,16 +3281,19 @@ async probe(id) {
       // ── 绑定 + 提交 + 读回：同一远端程序、同一连接（零重连重发）──────
       let reply: SshResult
       try {
+        // F1：同一 stdin 载荷里带上提交面——程序体 + 提交载荷都只经 ssh stdin。
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: 'sync',
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: false,
+          providersJson: JSON.stringify({ providers: entries.providers }),
+        })
         reply = await sshRunWithStdin(
           instance,
-          buildAuthSyncRunScript(NODE_RUNTIME.version, {
-            mode: 'sync',
-            appVersion: instance.appVersion,
-            instancePort: instance.instancePort,
-            enginePath: instance.enginePath,
-            providers: false,
-          }),
-          JSON.stringify({ providers: entries.providers }),
+          run.command,
+          run.payload,
           { timeoutMs: 45_000 },
         )
       } catch (err) {
@@ -3382,7 +3395,8 @@ async probe(id) {
       // ── 同一绑定运行程序（只读模式）：绑定 + 凭据 + 定义面 ───────────
       let reply: SshResult
       try {
-        reply = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+        // F1：程序体走 ssh stdin（win32 CreateProcess 单 argv 32,767 上限）。
+        const run = buildAuthSyncRunScript(NODE_RUNTIME.version, {
           mode: 'verify',
           appVersion: instance.appVersion,
           instancePort: instance.instancePort,
@@ -3391,16 +3405,19 @@ async probe(id) {
           expected: hasProviders && expectation.model
             ? { pairs: [[expectation.model.providerID, expectation.model.modelID]], providerIds: expectation.providerKeys }
             : { pairs: [], providerIds: hasProviders ? expectation.providerKeys : [] },
-        }), 45_000)
+        })
+        reply = await sshRunWithStdin(instance, run.command, run.payload, { timeoutMs: 45_000 })
       } catch (err) {
-        const detail = `verify-auth：连接远程机器失败（${(err as Error).message}）——读回不能确认`
+        // pushLog 外层已带「verify-auth: 」前缀——detail 不再重复一遍（F2）。
+        const detail = `连接远程机器失败（${(err as Error).message}）——读回不能确认`
         pushLog(id, `verify-auth: ${detail}`)
         rt(id).lastCred = { state: 'unknown', at: Date.now() }
         return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail, provider: providerSkipped('读回中断——定义面未核验') }
       }
       const view = parseAuthSyncRun(reply.stdout)
       if (reply.code !== 0 || !view.runDone) {
-        const detail = `verify-auth：远端程序未完成（${reply.code === 0 ? '无 RUN_DONE' : `exit ${reply.code ?? '?'}`}）——读回不能确认`
+        // 同 F2：外层 pushLog 已带前缀，detail 内层不重复。
+        const detail = `远端程序未完成（${reply.code === 0 ? '无 RUN_DONE' : `exit ${reply.code ?? '?'}`}）——读回不能确认`
         pushLog(id, `verify-auth: ${detail}`)
         rt(id).lastCred = { state: 'unknown', at: Date.now() }
         return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail, provider: providerSkipped('读回中断——定义面未核验') }

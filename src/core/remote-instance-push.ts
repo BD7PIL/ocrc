@@ -761,6 +761,25 @@ export function sha256Hex(file: string): string {
 
 export interface SshResult { code: number | null; stdout: string; stderr: string }
 
+/** F1（win32 结构性）同款运载层：任意大小的远端脚本整体走 ssh stdin（base64），
+ *  argv 只剩极小启动器——Windows CreateProcess 对**单条 argv 元素**有 32,767
+ *  字符上限，脚本里可变长的部分（路径清单、内嵌程序体）在宽场景下会顶穿它
+ *  （sync-auth/verify-auth 旧形态实测 42,089 字符 → ENAMETOOLONG，spawn 直接失败）。
+ *  启动器：stdin 解码到临时文件 → sh 执行 → 透传退出码；运载自身失败 exit 95
+ *  （远离业务退出码——pull 面在用 3/4，成功 0）。 */
+export function stdinRunTransport(script: string, opts: { marker?: string } = {}): { command: string; payload: string } {
+  const command = [
+    ...(opts.marker ? [`# ${opts.marker}`] : []),
+    'T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || exit 95',
+    'base64 -d > "$T" || { rm -f "$T"; exit 95; }',
+    'sh "$T"',
+    'rc=$?',
+    'rm -f "$T"',
+    'exit $rc',
+  ].join('\n')
+  return { command, payload: Buffer.from(script, 'utf8').toString('base64') }
+}
+
 export function sshRun(target: SshTargetRef, command: string, opts: { timeoutMs?: number } = {}): Promise<SshResult> {
   return new Promise((resolve) => {
     // Password mode needs the askpass helper in the child's env; key mode gets

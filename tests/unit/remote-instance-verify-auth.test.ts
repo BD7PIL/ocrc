@@ -8,7 +8,9 @@ import { makeTranscript, ENGINE_PIN, APP_VERSION, INSTANCE_PORT } from './helper
 /**
  * verify-auth（只读复核，核验修正规格 §2）——全路径零写：
  *   · 缺项 / 歧义 / 读回解析失败 / 换进程 / 无冻结基准 / 期望 refused——
- *     **零 POST、零文件写、零自动重试**（sshRunWithStdin 全路径恒 0 次）；
+ *     **零 POST、零文件写、零自动重试**（提交载荷 OCRC_RUN_MODE='sync' 恒
+ *     0 份——只读核验只发 mode=verify 的 stdin 载荷；F1 后程序体本身走
+ *     stdin，stdin 传输不再是「提交」的证据）；
  *   · 读回完整才 verified；绝不把「读回缺失」粉饰成 verified。
  */
 
@@ -20,8 +22,8 @@ const fp = (key: string) => createHash('sha256').update(key).digest('hex').slice
 const peer = vi.hoisted(() => ({
   runOut: '',
   runCalls: 0,
-  stdinCalls: 0,
-  stdinInputs: [] as string[],
+  submitCalls: 0,
+  runInputs: [] as string[],
 }))
 
 vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
@@ -37,10 +39,12 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
       return { code: 0, stdout: '', stderr: '' }
     },
     sshRunWithStdin: async (_t: unknown, command: string, input: string | Buffer) => {
-      void command
-      peer.stdinCalls += 1
-      peer.stdinInputs.push(String(input))
-      return { code: 0, stdout: '', stderr: '' }
+      if (!isRun(command)) return { code: 0, stdout: '', stderr: '' }
+      peer.runCalls += 1
+      peer.runInputs.push(String(input))
+      // F1 后运行程序本体也经 stdin；只有 sync 模式载荷才算「提交」。
+      if (String(input).includes("OCRC_RUN_MODE='sync'")) peer.submitCalls += 1
+      return { code: 0, stdout: peer.runOut, stderr: '' }
     },
   }
 })
@@ -93,8 +97,8 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     authPath = join(dir, 'auth.json')
     peer.runOut = runOut()
     peer.runCalls = 0
-    peer.stdinCalls = 0
-    peer.stdinInputs = []
+    peer.submitCalls = 0
+    peer.runInputs = []
     writeFileSync(authPath, JSON.stringify({ 'synth-a': { type: 'api', key: KEY_A }, 'synth-b': { type: 'api', key: KEY_B } }))
   })
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
@@ -110,7 +114,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A), 'synth-b': fp(KEY_B) } })
     expect(r.credentialState).toBe('verified')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     expect(peer.runCalls).toBe(1)
     m.dispose()
   })
@@ -122,7 +126,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     expect(r.credentialState).toBe('partial')
     expect(r.pending).toContain('synth-b')
     expect(JSON.stringify(r)).toContain('sync-auth')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     expect(peer.runCalls).toBe(1)
     m.dispose()
   })
@@ -133,7 +137,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
     expect(r.credentialState).toBe('unknown')
     expect(r.detail).toContain('行活动凭据')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -143,7 +147,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
     expect(r.credentialState).toBe('unknown')
     expect(r.detail).toContain('解析失败')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -153,7 +157,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
     expect(r.credentialState).toBe('unknown')
     expect(r.detail).toContain('进程更换')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -163,7 +167,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const r = await m.verifyAuth('demo@peer')
     expect(r.credentialState).toBe('refused')
     expect(peer.runCalls).toBe(0)
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -176,7 +180,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     expect(r.credentialState).toBe('refused')
     expect(r.provider.state).toBe('refused')
     expect(peer.runCalls).toBe(0)
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -185,7 +189,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
     expect(r.credentialState).toBe('unknown')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -194,7 +198,7 @@ describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/�
     const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
     expect(r.credentialState).toBe('unknown')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 })

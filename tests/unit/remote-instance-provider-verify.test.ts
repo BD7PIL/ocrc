@@ -8,7 +8,8 @@ import { makeTranscript, HOME, ENGINE_PIN, APP_VERSION, INSTANCE_PORT } from './
 /**
  * verifyAuth × 定义面（核验修正规格 §1–§5）——ssh 缝集成：
  *   · verifyAuth = **一个** ssh 只读程序（绑定 + 凭据读回 + 定义面），零写、
- *     零引擎提交（sshRunWithStdin 全路径 0 次）；
+ *     零引擎提交（提交载荷 OCRC_RUN_MODE='sync' 恒 0 份；F1 后程序体本身
+ *     也走 stdin，stdin 传输不再等于「提交」）；
  *   · 期望 refused → 零 SSH（连 run 程序都不发）；n/a → 定义面零请求
  *     （OCRC_PROVIDERS=0）；
  *   · 定义面证据不落 store（A13：observed 只有三值 auth）。
@@ -22,8 +23,9 @@ const fp = (key: string) => createHash('sha256').update(key).digest('hex').slice
 const peer = vi.hoisted(() => ({
   runOut: '',
   runCalls: 0,
-  stdinCalls: 0,
+  submitCalls: 0,
   lastRunCommand: '',
+  lastRunInput: '',
 }))
 
 vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
@@ -40,10 +42,13 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
       return { code: 0, stdout: '', stderr: '' }
     },
     sshRunWithStdin: async (_t: unknown, command: string, input: string | Buffer) => {
-      void command
-      void input
-      peer.stdinCalls += 1
-      return { code: 0, stdout: '', stderr: '' }
+      if (!isRun(command)) return { code: 0, stdout: '', stderr: '' }
+      peer.runCalls += 1
+      peer.lastRunCommand = command
+      peer.lastRunInput = String(input)
+      // F1 后运行程序本体也经 stdin；只有 sync 模式载荷才算「提交」。
+      if (peer.lastRunInput.includes("OCRC_RUN_MODE='sync'")) peer.submitCalls += 1
+      return { code: 0, stdout: peer.runOut, stderr: '' }
     },
   }
 })
@@ -107,8 +112,9 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     writeFileSync(authPath, JSON.stringify({ 'synth-a': { type: 'api', key: KEY_A }, 'synth-b': { type: 'api', key: KEY_B } }))
     peer.runOut = runOut()
     peer.runCalls = 0
-    peer.stdinCalls = 0
+    peer.submitCalls = 0
     peer.lastRunCommand = ''
+    peer.lastRunInput = ''
   })
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
@@ -131,9 +137,11 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     expect(r.provider.state).toBe('verified')
     expect(r.provider.checks.every((c) => c.ok)).toBe(true)
     expect(peer.runCalls).toBe(1)
-    expect(peer.stdinCalls).toBe(0) // 只读：全路径零引擎提交
-    expect(peer.lastRunCommand).toContain("OCRC_PROVIDERS='1'")
-    expect(peer.lastRunCommand).toContain("OCRC_RUN_MODE='verify'")
+    expect(peer.submitCalls).toBe(0) // 只读：零提交载荷
+    // F1 后 lastRunInput 是 base64(编排脚本)——解码后断言选项面
+    const runScript = Buffer.from(peer.lastRunInput, 'base64').toString('utf8')
+    expect(runScript).toContain("OCRC_PROVIDERS='1'")
+    expect(runScript).toContain("OCRC_RUN_MODE='verify'")
     m.dispose()
   })
 
@@ -145,7 +153,7 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     expect(r.credentialState).toBe('refused')
     expect(r.detail).toContain('零 SSH')
     expect(peer.runCalls).toBe(0)
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -156,7 +164,7 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     expect(r.provider.state).toBe('n/a')
     expect(r.credentialState).toBe('verified')
     expect(peer.runCalls).toBe(1)
-    expect(peer.lastRunCommand).toContain("OCRC_PROVIDERS='0'")
+    expect(Buffer.from(peer.lastRunInput, 'base64').toString('utf8')).toContain("OCRC_PROVIDERS='0'")
     m.dispose()
   })
 
@@ -177,7 +185,7 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     expect(r.credentialState).toBe('unknown')
     expect(r.provider.state).toBe('unknown')
     expect(r.provider.detail).toContain('引擎候选不唯一')
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -189,7 +197,7 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     expect(r.credentialState).toBe('unknown')
     expect(r.detail).toContain('进程更换')
     expect(peer.runCalls).toBe(1)
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 
@@ -200,7 +208,7 @@ describe('verifyAuth × 定义面（只读、路径限定、refused 零 SSH）',
     const r = await m.verifyAuth('demo@peer')
     expect(r.credentialState).toBe('refused')
     expect(peer.runCalls).toBe(0)
-    expect(peer.stdinCalls).toBe(0)
+    expect(peer.submitCalls).toBe(0)
     m.dispose()
   })
 

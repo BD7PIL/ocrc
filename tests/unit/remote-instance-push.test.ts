@@ -33,6 +33,7 @@ import {
   runtimePayloadPath,
   sha512Base64,
   sha512Hex,
+  stdinRunTransport,
   wrapForTrace,
 } from '../../src/core/remote-instance-push.js'
 
@@ -298,6 +299,27 @@ describe('离线性是被断言的性质，不是祈祷', () => {
     expect(s).toContain('exit $rc')
     // 原脚本不再原样出现（它被编码进 base64 了，引号不再可能被外层 shell 吃掉）
     expect(s).not.toContain("printf '%s\\n'")
+  })
+
+  it('F1 同款 stdin 运载：启动器 <2KB 且零脚本内容；脚本整体只经 stdin（可变长路径清单/程序体不进 argv）', () => {
+    // 仿真最坏路径清单：条数无上限的 pull 选区也能安全运载（>32,767 字符 =
+    // win32 CreateProcess 单 argv 上限——旧形态直接 ENAMETOOLONG）
+    const script = [`for p in ${Array.from({ length: 1400 }, (_, i) => `'skills/dir-${i}/文件-${i}.md'`).join(' ')}; do echo "$p"; done`, 'tar czf - .'].join('\n')
+    const t = stdinRunTransport(script, { marker: 'OCRC-STDIN-RUN' })
+    // 启动器（ssh 单 argv 元素）硬上限 2KB：win32 CreateProcess 单 argv 32,767 上限
+    expect(t.command.length).toBeLessThan(2048)
+    expect(t.command).toContain('# OCRC-STDIN-RUN')
+    expect(t.command).toContain('base64 -d > "$T"')
+    expect(t.command).toContain('sh "$T"')
+    // argv 里零脚本内容、零路径、零联网命令
+    expect(t.command).not.toContain('skills/dir-')
+    expect(t.command).not.toContain('tar czf')
+    expect(findEgressCommands(t.command)).toEqual([])
+    // 载荷 base64 解码 = 原脚本（字节级还原）
+    expect(Buffer.from(t.payload, 'base64').toString('utf8')).toBe(script)
+    // 仿真规模下旧形态早已顶穿 win32 argv 上限（>32,767），新形态载荷走 stdin 不受限
+    expect(script.length).toBeGreaterThan(32_767)
+    expect(t.payload.length).toBeGreaterThan(32_767)
   })
 
   it('只有非回环 connect() 才算外联（AF_UNIX/127.0.0.1/::1 都不算）', () => {

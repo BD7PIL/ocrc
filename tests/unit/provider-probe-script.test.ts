@@ -560,19 +560,64 @@ describe('authSyncRunProgram（双假引擎端到端）', () => {
 
 describe('脚本形态', () => {
   it('运行脚本：发射器在 node 门之前；mode/providers 进环境；无 pin 直接 refused 零请求', () => {
-    const script = buildAuthSyncRunScript('24.22.0', { mode: 'sync', appVersion: '2.11.0', instancePort: 2610, enginePath: ENGINE_PIN, providers: true })
-    expect(script).toContain('OCRC-AUTHSYNC-RUN mode=sync')
+    const run = buildAuthSyncRunScript('24.22.0', { mode: 'sync', appVersion: '2.11.0', instancePort: 2610, enginePath: ENGINE_PIN, providers: true })
+    expect(run.command).toContain('OCRC-AUTHSYNC-RUN mode=sync')
+    const script = Buffer.from(run.payload, 'base64').toString('utf8')
     const gateIdx = script.indexOf('ENGINE=runtime-missing')
-    const callIdx = script.indexOf('-e "$(echo')
+    const callIdx = script.indexOf('"$N" "$PROG"')
     expect(gateIdx).toBeGreaterThan(-1)
     expect(callIdx).toBeGreaterThan(gateIdx)
     expect(script).toContain("OCRC_PROVIDERS='1'")
     // 定位器先写转录，node 才消费
     expect(script.indexOf('APPPORT')).toBeGreaterThan(-1)
-    // 无 pin：脚本层面直接 BIND=unknown，零 node 调用
+    // 无 pin：脚本层面直接 BIND=unknown，零 node 调用、零 stdin 载荷
     const noPin = buildAuthSyncRunScript('24.22.0', { mode: 'sync', appVersion: '2.11.0', instancePort: 2610, enginePath: undefined, providers: true })
-    expect(noPin).toContain('reason=no-managed-paths')
-    expect(noPin).not.toContain('-e "$(echo')
+    expect(noPin.command).toContain('reason=no-managed-paths')
+    expect(noPin.command).not.toContain('base64 -d')
+    expect(noPin.payload).toBe('')
+  })
+
+  it('F1 传输钉死（三模式）：启动器 <2KB 且零程序体；程序体与选项只经 stdin；sync 载荷内嵌 stdin（凭据明文不进 argv/载荷明文）', () => {
+    const providersJson = JSON.stringify({ providers: [{ id: 'synth-a', key: 'sk-synth-f1probe-0001' }] })
+    for (const mode of ['verify', 'sync', 'creds'] as const) {
+      const run = buildAuthSyncRunScript('24.22.0', {
+        mode,
+        appVersion: '2.11.0',
+        instancePort: 2610,
+        enginePath: ENGINE_PIN,
+        providers: mode === 'verify',
+        providersJson: mode === 'sync' ? providersJson : undefined,
+      })
+      // ① 启动器（ssh 单 argv 元素）硬上限 2KB——win32 CreateProcess 单 argv
+      //    32,767 上限的结构性保险；旧形态 ~42KB 直接 ENAMETOOLONG。
+      expect(run.command.length).toBeLessThan(2048)
+      // ② 启动器里只有「解码 + 执行」：无程序体、无定位器、无选项、无凭据。
+      expect(run.command).toContain('base64 -d > "$T"')
+      expect(run.command).toContain('sh "$T"')
+      expect(run.command).not.toContain('APPPORT')
+      expect(run.command).not.toContain('OCRC_PROVIDERS')
+      expect(run.command).not.toContain('-e "$(echo')
+      expect(run.command).not.toContain('sk-synth-')
+      // ③ 程序体（内嵌 base64）与全部选项只在 stdin 载荷里。
+      const script = Buffer.from(run.payload, 'base64').toString('utf8')
+      expect(script).toContain(`printf %s '${Buffer.from(authSyncRunProgram(), 'utf8').toString('base64')}'`)
+      expect(script).toContain("OCRC_RUN_MODE='" + mode + "'")
+      expect(script).toContain("OCRC_MANAGED_B64='")
+      expect(script).toContain("OCRC_EXPECTED_B64='")
+      expect(script).toContain('"$N" "$PROG"')
+      // node 按文件执行程序体：argv 里只有临时文件路径，无程序体（对端 ps 零程序文本）。
+      expect(script).not.toContain('-e "$(echo')
+      if (mode === 'sync') {
+        // ④ sync 提交载荷内嵌进同一份 stdin 载荷：远端解码后直通 node stdin。
+        const provB64 = Buffer.from(providersJson, 'utf8').toString('base64')
+        expect(script).toContain(`printf %s '${provB64}' | base64 -d |`)
+        // 凭据明文既不进 argv，也不以明文出现在载荷脚本里（只有 base64）。
+        expect(run.command).not.toContain('sk-synth-f1probe')
+        expect(script).not.toContain('sk-synth-f1probe')
+      } else {
+        expect(script).not.toContain('| base64 -d |')
+      }
+    }
   })
 
   it('完整 shell 定位器在 POSIX 环境执行（win32 skip）：转录可解析、引擎门早退如实', { skip: process.platform === 'win32' }, async () => {

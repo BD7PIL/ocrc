@@ -2348,39 +2348,81 @@ export interface AuthSyncRunOpts {
   /** 是否拉取定义面四端点（期望 n/a 时保持 0——零引擎请求）。 */
   providers: boolean
   expected?: { pairs: Array<[string, string]>; providerIds: string[] }
+  /** sync 模式的提交载荷（`{"providers":[…]}` JSON 文本）。内嵌 base64 进
+   *  编排脚本、远端解码后直通 node stdin——凭据明文不进任何 argv。 */
+  providersJson?: string
 }
 
-/** 绑定运行脚本（一次 ssh）：定位器（转录→临时文件）→ node 运行程序。
- *  密码/端口只在对端进程间流动；命令行与转录零秘密。 */
-export function buildAuthSyncRunScript(nodeVersion: string, o: AuthSyncRunOpts): string {
+/** 一次 ssh 的两层载体：argv 元素（启动器）+ stdin 载荷（编排脚本）。 */
+export interface AuthSyncRunTransport {
+  /** ssh 的单个 argv 元素：≤2KB 启动器（win32 CreateProcess 单 argv 元素
+   *  32,767 字符上限之内，且远小于旧形态的 ~42KB）。 */
+  command: string
+  /** base64(编排脚本)：定位器转录 → node 门 → 程序体 + 全部选项。 */
+  payload: string
+}
+
+/** 绑定运行脚本（一次 ssh）：**载荷走 stdin，argv 只剩启动器**（F1 修复，
+ *  win32 结构性——单条 ssh argv 在 Windows CreateProcess 有 32,767 字符上限，
+ *  旧形态把内嵌 base64 程序体（~4 万字符）整个塞进 argv → ENAMETOOLONG，
+ *  spawn 直接失败，win32 控制端 verify-auth / sync-auth 恒落 unknown 保守路）。
+ *  启动器只做：stdin base64 解码到临时文件 → sh 执行 → 透传退出码。
+ *  秘密纪律加成：程序体与 sync 凭据载荷经 stdin 进载荷，不再出现在对端
+ *  argv/ps（旧形态 `node -e "$(…)"` 的 shell 展开会把整个程序体摊进对端进程
+ *  列表；引擎密码始终只从已绑定引擎进程的 environ 读，从未进过命令行）。
+ *  转录协议（LOC/GEN/BIND/CREDS/REPLY/ENGINE/RUN_DONE）与判定语义完全不变。 */
+export function buildAuthSyncRunScript(nodeVersion: string, o: AuthSyncRunOpts): AuthSyncRunTransport {
   const p = instancePaths(o.appVersion)
   const managed = resolveManagedPaths({ appVersion: o.appVersion, home: '$HOME', enginePath: o.enginePath })
   if (!managed) {
     // 没有 pin 就没有可证实的归属——脚本层面直接如实报，不发起任何请求。
-    return ['# ' + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", 'exit 0'].join('\n')
+    return {
+      command: ['# ' + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", 'exit 0'].join('\n'),
+      payload: '',
+    }
   }
+  const head = '# ' + AUTHSYNC_RUN_MARKER + ' mode=' + o.mode + ' rt=' + nodeVersion
   const progB64 = Buffer.from(authSyncRunProgram(), 'utf8').toString('base64')
   const managedB64 = Buffer.from(JSON.stringify({ ...managed, home: '$HOME' }), 'utf8').toString('base64')
   const expectedB64 = Buffer.from(JSON.stringify(o.expected ?? { pairs: [], providerIds: [] }), 'utf8').toString('base64')
-  return [
-    '# ' + AUTHSYNC_RUN_MARKER + ' mode=' + o.mode + ' rt=' + nodeVersion,
+  const script = [
+    head,
     'set -u',
     'LOC=$(mktemp /tmp/.ocrc-loc.XXXXXX 2>/dev/null) || { echo \'ENGINE=probe-fail\'; echo \'RUN_DONE\'; exit 0; }',
+    'PROG=$(mktemp /tmp/.ocrc-prog.XXXXXX 2>/dev/null) || { echo \'ENGINE=probe-fail\'; echo \'RUN_DONE\'; rm -f "$LOC"; exit 0; }',
     locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + ' > "$LOC"',
     `N="${p.node}"`,
-    'if [ ! -x "$N" ]; then echo \'ENGINE=runtime-missing\'; rm -f "$LOC"; exit 0; fi',
-    // stdin 直通 node：sync 模式的载荷（providers）从这里进；其余模式排空。
+    'if [ ! -x "$N" ]; then echo \'ENGINE=runtime-missing\'; rm -f "$LOC" "$PROG"; exit 0; fi',
+    // 程序体落临时文件后由 node 按文件执行：node 的 argv 里只有路径，无程序体。
+    `printf %s '${progB64}' | base64 -d > "$PROG"`,
+    // sync 的提交载荷解码后直通 node stdin（与程序体同一份 stdin 载荷）；
+    // 其余模式 node stdin 恒 EOF（启动器已排空，ssh 管道不悬）。
+    ...(o.providersJson !== undefined
+      ? [`printf %s '${Buffer.from(o.providersJson, 'utf8').toString('base64')}' | base64 -d |`]
+      : []),
     `LOC_B64="$(base64 < "$LOC" | tr -d '\\n')" \\`,
     `OCRC_RUN_MODE='${o.mode}' \\`,
     `OCRC_PORT='${o.instancePort}' \\`,
     `OCRC_MANAGED_B64='${managedB64}' \\`,
     `OCRC_PROVIDERS='${o.providers ? 1 : 0}' \\`,
     `OCRC_EXPECTED_B64='${expectedB64}' \\`,
-    `"\\$N" -e "$(echo '${progB64}' | base64 -d)"`,
+    `"$N" "$PROG"`,
     'rc=$?',
-    'rm -f "$LOC"',
+    'rm -f "$LOC" "$PROG"',
     'exit $rc',
   ].join('\n')
+  return {
+    command: [
+      head,
+      'T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || { echo \'ENGINE=probe-fail\'; echo \'RUN_DONE\'; exit 0; }',
+      'base64 -d > "$T" || { echo \'ENGINE=probe-fail\'; echo \'RUN_DONE\'; rm -f "$T"; exit 0; }',
+      'sh "$T"',
+      'rc=$?',
+      'rm -f "$T"',
+      'exit $rc',
+    ].join('\n'),
+    payload: Buffer.from(script, 'utf8').toString('base64'),
+  }
 }
 
 export interface AuthSyncRunView {

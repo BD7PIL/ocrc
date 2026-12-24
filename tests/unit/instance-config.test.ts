@@ -1004,14 +1004,26 @@ describe('auth 漂移探测 v2（引擎 DB 凭据为准，明文不出对端）'
   const FP = 'a'.repeat(12)
   const FP2 = 'b'.repeat(12)
 
-  it('绑定运行脚本：定位器先于 node 门；引擎门早退路径如实（runtime-missing / 绑定码）；密码不在命令行', () => {
-    const s = buildAuthSyncRunScript('24.22.0', { mode: 'creds', appVersion: '2.11.0', instancePort: 2610, enginePath: '/home/u/ocrc/remote/engine/opencode', providers: false })
+  it('绑定运行脚本：启动器极小（argv 只剩解码+执行）、编排（定位器→node 门→程序体）只经 stdin；引擎门早退路径如实', () => {
+    const run = buildAuthSyncRunScript('24.22.0', { mode: 'creds', appVersion: '2.11.0', instancePort: 2610, enginePath: '/home/u/ocrc/remote/engine/opencode', providers: false })
+    // F1（win32 结构性）：单条 ssh argv 在 Windows CreateProcess 有 32,767 上限——
+    // 启动器必须极小；编排脚本（含内嵌 base64 程序体）整体走 stdin。
+    expect(run.command.length).toBeLessThan(2048)
+    expect(run.command).toContain('OCRC-AUTHSYNC-RUN mode=creds')
+    expect(run.command).toContain('base64 -d > "$T"')
+    expect(run.command).not.toContain('socket:')
+    expect(run.command).not.toContain('OCRC_PROVIDERS')
+    const s = Buffer.from(run.payload, 'base64').toString('utf8')
     expect(s).toContain('OCRC-AUTHSYNC-RUN mode=creds')
     expect(s).toContain('socket:')
     // 引擎没跑/没密码/缺 runtime 都要如实报，不许伪装成 drift
     expect(s).toContain("echo 'ENGINE=runtime-missing'")
-    // node 程序本体 base64 内嵌；密码只在对端进程间流动
-    expect(s).toContain('base64 -d')
+    // 程序体 base64 内嵌进 stdin 载荷；node 按文件执行（argv 无程序体）
+    expect(s).toContain('base64 -d > "$PROG"')
+    expect(s).toContain('"$N" "$PROG"')
+    expect(s).not.toContain('-e "$(echo')
+    // 密码只在对端进程间流动；命令行与载荷均零秘密词
+    expect(run.command).not.toMatch(/OPENCODE_SERVER_PASSWORD/)
     expect(s).not.toMatch(/OPENCODE_SERVER_PASSWORD/)
     expect(s).not.toMatch(/curl/)
   })

@@ -10,6 +10,7 @@ import { bootstrapRemoteInstance, type BootstrapRecordInput, type BootstrapStep 
 import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
+import { openUrlExternally } from '../utils/open-url.js'
 
 const log = createLogger('remote-cli')
 
@@ -153,11 +154,14 @@ USAGE:
                   [--instance-port ${DEFAULT_INSTANCE_PORT}] [--local-port ${DEFAULT_LOCAL_PORT}]
                   [--app-version V] [--engine-path P]
                   [--component <dir|tgz|npm-spec>]... [--with-components]
-                  [--no-sync-auth] [--no-sync-config] [--no-pairlink]
+                  [--no-sync-auth] [--no-sync-config] [--no-pairlink] [--no-open-pairlink]
                   [--dry-run] [--yes] [--force] [--open]
                                    一条命令接管：记录 → plan → apply → sync-auth → sync-config → up → pairlink
                                    只覆盖你显式给出的字段（uiPassword/端口/引擎锁定版本/既有密码都保留）；
                                    告警步骤（sync-auth/sync-config/pairlink）不中断；不动远程机器已 adopt 的引擎
+                                   --no-pairlink：跳过配对链接整步；--no-open-pairlink：不自动调起系统打开器
+                                   （链接默认一生成就交给 OS 深链，OpenChamber 桌面自动弹出配对确认页；
+                                   无头环境用 --no-open-pairlink 关掉——调起失败只提示一行，不中断接管）
                                    --dry-run：只做本地登记 + 检查，不写远程机器
                                    --yes：非交互执行（没有 TTY 又没给 --yes 会拒绝执行）
   ocrc remote offline-proof       结构性断言：所有远程脚本零联网命令
@@ -174,7 +178,7 @@ USAGE:
 const BOOL_FLAGS: ReadonlySet<string> = new Set([
   'help', 'yes', 'dry-run', 'force', 'json', 'open',
   'no-proxy', 'no-provision', 'offline-guard', 'keep-old', 'allow-local',
-  'no-sync-auth', 'no-sync-config', 'no-pairlink', 'with-components',
+  'no-sync-auth', 'no-sync-config', 'no-pairlink', 'no-open-pairlink', 'with-components',
   'prefer-commented-target',
 ])
 
@@ -540,11 +544,22 @@ async function runBootstrap(args: string[], flags: Map<string, string | true>, a
       console.log(result.link)
       if (result.expiresAt) console.log(`有效期至 ${result.expiresAt}`)
       console.log('（在 OpenChamber 桌面版里打开它；这台机器会出现在「其他 OpenChamber 服务器」）')
+      if (flags.has('no-open-pairlink')) {
+        console.log('（已按 --no-open-pairlink 跳过自动调起——无头环境照此，链接请手动打开）')
+      } else {
+        // 默认自动调起：链接一生成就交给 OS 协议处理器，OpenChamber 桌面应自动
+        // 弹出配对确认页（win32 = cmd /c start "" 走 openchamber:// 注册表处理器，
+        // macOS = open，其余 = xdg-open）。调起失败只提示一行——链接已在上面打印，
+        // 手动路径照旧可用，接管不因此中断。
+        openUrlExternally(result.link)
+      }
     }
     const localUrl = result.record ? `http://127.0.0.1:${result.record.localPort}` : result.url
     if (localUrl) console.log(`打开：${localUrl}`)
     if (flags.has('open')) {
-      const toOpen = result.link ?? localUrl
+      // 显式 --open 与默认自动调起只走一个——一次性链接不拉起两遍。
+      const autoOpened = result.link !== undefined && !flags.has('no-open-pairlink')
+      const toOpen = autoOpened ? localUrl : (result.link ?? localUrl)
       if (toOpen) await openUrl(toOpen)
     }
   } finally {
@@ -1005,13 +1020,8 @@ export async function main(argv: string[]): Promise<void> {
     console.log('（在 OpenChamber 桌面版里打开这个链接并确认；这台机器会出现在「其他 OpenChamber 服务器」，不在「远程实例」）')
     if (flags.has('open') && r.link) {
       // Windows 上 start 会走注册表里的 openchamber:// 处理器；Linux/macOS 用 xdg-open/open。
-      const cmd = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open'
-      const cmdArgs = process.platform === 'win32' ? ['/c', 'start', '', r.link] : [r.link]
-      try {
-        spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' }).unref()
-      } catch (err) {
-        console.log(`（打开失败：${(err as Error).message}——手动复制上面那行）`)
-      }
+      // 与 bootstrap 的默认自动调起共用同一把（utils/open-url.ts），失败只提示一行。
+      openUrlExternally(r.link)
     }
     return
   }
@@ -1363,10 +1373,7 @@ export async function main(argv: string[]): Promise<void> {
 }
 
 async function openUrl(url: string): Promise<void> {
-  const { spawn } = await import('node:child_process')
-  const cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]]
-  const child = spawn(cmd[0] as string, cmd[1] as string[], { stdio: 'ignore', detached: true })
-  child.unref()
+  openUrlExternally(url)
   log.info(`opened ${url}`)
 }
 

@@ -245,6 +245,32 @@ describe('remote-instance ops', () => {
     expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0' })
   })
 
+  it('upgrade keepOld reaches the manager only when the panel switch is on (0ec0540c)', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { to: '2.5.0', keepOld: true } })
+    expect(started.status).toBe(202)
+    await waitJob(ops, (started.body as { jobId: string }).jobId)
+    // 开关关着时 payload 不带 keepOld（上一用例已证 {}）——manager 自己走「升级
+    // 成功后自动清理旧版本槽位」；开着时透传，回退路（rollback）归用户管。
+    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0', keepOld: true })
+  })
+
+  it('up passes the panel write-consent as yes (0ec0540c handshake)', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    // 不带 confirm 的 up 照旧 {}——缺备件时桥端回 needsConsent，面板摆同意卡。
+    const bare = await ops.handle({ op: 'up', id: 'user@h' })
+    expect(bare.status).toBe(202)
+    await waitJob(ops, (bare.body as { jobId: string }).jobId)
+    expect(manager.up).toHaveBeenCalledWith('user@h', {})
+    // 同意卡确认后的重发：confirm:true → yes:true，桥端直接备货不再问。
+    const ok = await ops.handle({ op: 'up', id: 'user@h', payload: { confirm: true } })
+    expect(ok.status).toBe(202)
+    await waitJob(ops, (ok.body as { jobId: string }).jobId)
+    expect(manager.up).toHaveBeenCalledWith('user@h', { yes: true })
+  })
+
   it('op:job streams the instance log tail (the operation console feed)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })

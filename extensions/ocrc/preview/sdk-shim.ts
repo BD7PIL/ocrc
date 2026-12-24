@@ -361,6 +361,41 @@ if (scenario === 'reuseok') {
   }
 }
 
+/** `?scenario=upconsent`（audit 56，0ec0540c 面板补齐）：up 缺备件回 needsConsent——
+ *  job 协议一轮就 done（result 带 needsConsent + actions 清单，桥端零写入），拍
+ *  操作台结果 +「将推送的组件」清单 +「先备货再启动」同意卡。actions 与 detail
+ *  和 core `provisionActions` / needsConsent 出口同形（缺 OpenChamber + 引擎）。 */
+if (scenario === 'upconsent') {
+  const original = client.serviceRequest as (r: { body?: string }) => Promise<unknown>
+  client.serviceRequest = (request: { body?: string }) => {
+    const body = typeof request.body === 'string' ? request.body : ''
+    if (body.includes('"op":"up"')) {
+      return Promise.resolve({ status: 202, body: JSON.stringify({ jobId: 'job-upconsent' }) })
+    }
+    if (body.includes('"op":"job"')) {
+      return Promise.resolve({
+        status: 200,
+        body: JSON.stringify({
+          job: {
+            state: 'done',
+            result: {
+              ok: false,
+              needsConsent: true,
+              actions: [
+                '推送 OpenChamber 2.3.3 到 ~/.ocrc/remote/openchamber/2.3.3（按版本分目录；升级成功后自动清理旧版本槽位，--keep-old 可保留）',
+                '安装锁定版本的 OpenCode 2.0.27 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）',
+              ],
+              detail: '启动前置条件不满足（缺 OpenChamber 2.3.3 + OpenCode 引擎）——将推送缺失组件到远端，加 --yes 执行（或 --dry-run 预演）',
+            },
+          },
+          logTail: ['启动：核对备件——缺 OpenChamber 2.3.3 + OpenCode 引擎（未写远程机器）'],
+        }),
+      })
+    }
+    return original(request)
+  }
+}
+
 /** `?scenario=logpeerfail`（audit 44，H5§6.2#4）：远程机器日志读失败 + 控制端日志空
  *  → 失败横幅与「（空）」占位（17 号只有三段全满的日志卡）。 */
 if (scenario === 'logpeerfail') {

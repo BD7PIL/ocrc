@@ -83,7 +83,7 @@ const PLAN = [
   { id: '19-panel-narrow', page: 'panel', scenario: 'mixed', width: 354, note: '窄宽 354px（H7 U3b 验收宽）：动作行（主动作/配对/日志/···/详情）不溢出' },
   // 0.10.0 新增：升级链路与操作台（0.10.1：徽章与确认文案含引擎渠道跟随）
   { id: '20-upgrade-offer', page: 'panel', scenario: 'upgrade', note: '升级发现：徽章两粒；主动作仍是「启动」（H7 U3b⑤/H6-20：不占主按钮位），升级入口进「···」菜单' },
-  { id: '21-upgrade-confirm', page: 'panel', scenario: 'upgrade', note: '升级确认块（写盘 + 自动重启 + 引擎跟随渠道到 2.1.4 的告知）', steps: [click('更多'), click('升级到 2.5.0')] },
+  { id: '21-upgrade-confirm', page: 'panel', scenario: 'upgrade', note: '升级确认块（写盘 + 自动重启 + 引擎跟随渠道到 2.1.4 的告知；「保留旧版本槽位」开关默认关 = 自动清理旧版本槽位）', steps: [click('更多'), click('升级到 2.5.0')] },
   // 操作台三态（H5§6.2#17：phase/chip waitFor 替代盲等——23/25 竞态的修法）
   { id: '22-console-running', page: 'panel', scenario: 'job', note: '操作台运行中：阶段轨道 + 折叠的连接日志（N 行）', steps: [click('启动', 0, 0, STAGE_TRACK)] },
   { id: '23-console-failed', page: 'panel', scenario: 'jobfail', note: '操作台失败：错误横幅 + 日志自动展开（等 data-phase=error 落地再拍；失败日志不含就绪文案）', steps: [click('启动', 0, 0, CONSOLE_PHASE('error'))], settleAfterWait: 800 },
@@ -159,6 +159,11 @@ const PLAN = [
   // 终审R7#6：复用档干净 plan → 确认行是「确认检查」（不写远程机器）
   { id: '55-plan-reuse-confirm', page: 'panel', scenario: 'reuseok', note: '复用档干净检查结果 + 确认检查（终审R7#6）：不写远程机器，确认行/按钮不再说写盘或「确认安装」',
     steps: [click('检查并安装', 0, 0, HAS_TEXT('检查结果（只读')), click('检查（复用已安装', 0, 0, HAS_TEXT('确认检查'))] },
+  // ── 0ec0540c 面板补齐（2026-12-24）：up 缺备件同意卡 + 升级保留旧版开关 ────────
+  { id: '56-up-consent', page: 'panel', scenario: 'upconsent', note: '启动缺备件 · 同意卡（needsConsent 零写入）：操作台结果（面板口径摘要）+「将推送的组件」清单 +「先备货再启动」/取消',
+    steps: [click('启动', 0, 0, HAS_TEXT('先备货再启动'))] },
+  { id: '57-upgrade-keepold', page: 'panel', scenario: 'upgrade', note: '升级确认 ·「保留旧版本槽位」开关（CLI --keep-old 等价物）打开态：横幅换「保留旧版本槽位——出问题可回退到旧版」',
+    steps: [click('更多'), click('升级到 2.5.0'), click('保留旧版本槽位', 0, 0, HAS_TEXT('保留旧版本槽位——出问题可回退到旧版'))] },
 ]
 
 const chrome = [

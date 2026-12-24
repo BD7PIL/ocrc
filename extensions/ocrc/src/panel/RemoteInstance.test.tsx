@@ -2528,3 +2528,149 @@ describe('终审R7 回归（同步回显/并发 busy/复用确认/重复前缀�
   })
 
 })
+
+describe('启动缺备件同意卡与升级保留旧版（0ec0540c 面板补齐）', () => {
+  /** up 的 needsConsent 走 job 协议（service 的 start 包装）：202 + jobId，
+   *  轮询收尾时 result 带 needsConsent + actions 清单（桥端零写入）。 */
+  const CONSENT_ACTIONS = [
+    '推送 OpenChamber 2.3.3 到 ~/.ocrc/remote/openchamber/2.3.3（按版本分目录；升级成功后自动清理旧版本槽位，--keep-old 可保留）',
+    '安装锁定版本的 OpenCode 2.0.27 到 ~/.ocrc/remote/engine/opencode（远程机器现有 v1 一律不动）',
+  ]
+  const upScenario = (override?: { secondResult?: Record<string, unknown> }) => {
+    let upCount = 0
+    const upPayloads: unknown[] = []
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; jobId?: string; payload?: { confirm?: boolean } } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') {
+        upCount += 1
+        upPayloads.push(body.payload)
+        return { status: 202, body: { jobId: `job-up-${upCount}` } }
+      }
+      if (body?.op === 'job') {
+        if (body.jobId === 'job-up-1') {
+          return {
+            status: 200,
+            body: {
+              job: {
+                state: 'done',
+                result: {
+                  ok: false, needsConsent: true, actions: CONSENT_ACTIONS,
+                  detail: '启动前置条件不满足（缺 OpenChamber 2.3.3 + OpenCode 引擎）——将推送缺失组件到远端，加 --yes 执行（或 --dry-run 预演）',
+                },
+              },
+            },
+          }
+        }
+        return { status: 200, body: { job: { state: 'done', result: override?.secondResult ?? { ok: true, detail: '在线 http://127.0.0.1:4612（OpenChamber 2.3.3）' } } } }
+      }
+      return { status: 200, body: {} }
+    })
+    return { request, calls, upPayloads, upCount: () => upCount }
+  }
+
+  it('up 缺备件回 needsConsent：卡片摆清单 + 确认控件；不写「上次启动失败」、启动键不被锁；取消不重发', async () => {
+    const { request, upCount } = upScenario()
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('启动')).toBeTruthy())
+    await act(async () => { screen.getByText('启动').click() })
+
+    // needsConsent ≠ 失败：同意卡出现（清单 + 两枚控件），不落「上次启动失败」。
+    await waitFor(() => expect(screen.getByText('启动缺备件——先备货再启动？')).toBeTruthy(), { timeout: 4000 })
+    expect(screen.getByText('将推送的组件')).toBeTruthy()
+    expect(screen.getByText(/推送 OpenChamber 2\.3\.3/)).toBeTruthy()
+    expect(screen.getByText(/安装锁定版本的 OpenCode 2\.0\.27/)).toBeTruthy()
+    expect(screen.getByText('先备货再启动')).toBeTruthy()
+    expect(screen.queryByText(/上次启动失败/)).toBeNull()
+    const startBtn = screen.getByRole('button', { name: '启动' }) as HTMLButtonElement
+    expect(startBtn.disabled).toBe(false)
+
+    // 取消：卡清掉，不发第二次 up。
+    await act(async () => { screen.getByText('取消').click() })
+    await waitFor(() => expect(screen.queryByText('启动缺备件——先备货再启动？')).toBeNull())
+    expect(upCount()).toBe(1)
+  })
+
+  it('确认「先备货再启动」：带 confirm:true 重发 up，成功后同意卡清掉', async () => {
+    const { request, calls, upPayloads } = upScenario()
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('启动')).toBeTruthy())
+    await act(async () => { screen.getByText('启动').click() })
+    await waitFor(() => expect(screen.getByText('先备货再启动')).toBeTruthy(), { timeout: 4000 })
+
+    await act(async () => { screen.getByText('先备货再启动').click() })
+    await waitFor(() => expect(upPayloads).toHaveLength(2))
+    expect(upPayloads[1]).toMatchObject({ confirm: true })
+    // 第二次启动成功 → 同意卡随事实消失。
+    await waitFor(() => expect(screen.queryByText('启动缺备件——先备货再启动？')).toBeNull(), { timeout: 4000 })
+    const ups = calls.filter((c) => (c.body as { op?: string })?.op === 'up')
+    expect(ups).toHaveLength(2)
+    // 无自动重试：成功后不再有第三次 up。
+    await act(async () => { await new Promise((r) => setTimeout(r, 1200)) })
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'up')).toHaveLength(2)
+  })
+
+  it('确认后备货失败：落「上次启动失败」与卡级错误，同意卡清掉（不滞留旧清单）', async () => {
+    const { request, upPayloads } = upScenario({ secondResult: { ok: false, detail: '自动备货失败：推送中断' } })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('启动')).toBeTruthy())
+    await act(async () => { screen.getByText('启动').click() })
+    await waitFor(() => expect(screen.getByText('先备货再启动')).toBeTruthy(), { timeout: 4000 })
+    await act(async () => { screen.getByText('先备货再启动').click() })
+    await waitFor(() => expect(upPayloads).toHaveLength(2))
+    await waitFor(() => expect(screen.getByText(/上次启动失败/)).toBeTruthy(), { timeout: 4000 })
+    expect(screen.queryByText('启动缺备件——先备货再启动？')).toBeNull()
+  })
+
+  it('升级确认块：默认「自动清理旧版本槽位」；「保留旧版本槽位」开关打开后横幅换口径、payload 带 keepOld:true', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: true, changed: true, from: '2.3.3', to: '2.5.0', detail: '升级完成；重启装载：online' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
+    await act(async () => { screen.getByText('升级到 2.5.0').click() })
+    await waitFor(() => expect(screen.getByText('确认升级到 2.5.0')).toBeTruthy())
+
+    // 默认关 = 自动清理旧版本槽位（CLI/面板既有口径）。
+    expect(screen.getByText(/升级成功后自动清理旧版本槽位/)).toBeTruthy()
+    expect(screen.queryByText(/保留旧版本槽位——出问题可回退到旧版/)).toBeNull()
+    const keepSwitch = screen.getByRole('switch', { name: '保留旧版本槽位' }) as HTMLInputElement
+    expect(keepSwitch.getAttribute('aria-checked')).toBe('false')
+
+    // 打开开关：横幅换「保留」口径；确认后 payload 带 keepOld:true。
+    await act(async () => { fireEvent.click(keepSwitch) })
+    await waitFor(() => expect(screen.getByText(/升级成功后保留旧版本槽位——出问题可回退到旧版/)).toBeTruthy())
+    await act(async () => { screen.getByText('确认升级到 2.5.0').click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0', keepOld: true } })
+  })
+
+  it('升级确认默认路径（开关不动）：payload 不带 keepOld，manager 走自动清尾', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: true, changed: true, from: '2.3.3', to: '2.5.0', detail: '升级完成；重启装载：online' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
+    await act(async () => { screen.getByText('升级到 2.5.0').click() })
+    await waitFor(() => expect(screen.getByText('确认升级到 2.5.0')).toBeTruthy())
+    await act(async () => { screen.getByText('确认升级到 2.5.0').click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0' } })
+    const payload = (upgrade?.body as { payload?: { keepOld?: boolean } } | undefined)?.payload
+    expect(payload?.keepOld).toBeUndefined()
+  })
+})

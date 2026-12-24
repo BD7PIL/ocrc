@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — 面板补齐 up 同意卡与升级保留旧版开关（fix/panel-up-consent）
+
+- **面板「启动」接住 needsConsent（0ec0540c 的面板半边）**：up 缺备件时不再只把
+  CLI 明细当错误抛出——卡片摆出「将推送的组件」清单（与 core `provisionActions`
+  同形）+ 一枚「先备货再启动」确认钮；确认带 `confirm:true` 重发 up（service 换成
+  `yes:true` 直接备货），取消即清卡、一个字节都不写。needsConsent 不记「上次启动
+  失败」（启动键不被锁），也**没有自动重试**：写远程机器只发生在人手确认之后。
+  操作台摘要换面板口径（「缺启动备件——先备货再启动（等确认）」），CLI 的
+  「加 --yes 执行」话术不上屏。
+- **面板「升级」给 `--keep-old` 等价开关**：升级确认块加「保留旧版本槽位」开关，
+  默认关 = 升级成功后自动清理旧版本槽位（CLI/面板既有口径）；打开则保留旧版本
+  槽位（出问题可回退到旧版），横幅文案随开关联动，payload 仅在打开时透传
+  `keepOld:true`（不推翻 service 既有握手）。检查（可达）/安装/升级/启动成功后
+  过期的同意卡随手清掉。
+- 审计清单补 56/57 两项并单拍复核 pass（21 随文案/开关重拍）；面板测试 +5、
+  service op 层补 `up confirm → yes` / `upgrade keepOld` 透传测试。
+
 ## Unreleased — up 自动备货 + 升级自动清尾 + 日志尾取 Error 行（fix/remote-up-provision）
 
 - **up 自动备货（全新设备 `add` 之后 `up` 直接可用）**：实例没在跑时先核对备件

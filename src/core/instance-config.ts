@@ -30,6 +30,7 @@ import { gunzipSync } from 'node:zlib'
 import { dirname, join, relative, sep } from 'node:path'
 import { parseConfig, stripJsonc } from '../utils/jsonc.js'
 import { hasChanges, mergeSticky, stripLiteralSecrets } from './config-merge.js'
+import { instancePaths } from './remote-instance.js'
 // 与 components.ts 存在模块环（它静态引用本模块的 readLocalEffectiveConfig）：
 // 两边互相引用都只发生在函数调用期、模块求值期互不调用，ESM 循环安全。
 import {
@@ -1246,7 +1247,14 @@ export interface AuthFingerprint { sha?: string; mtime?: number }
 // 先建新行 activate，再删同 integration 旧行）。读走 GET /api/credential，
 // **明文不出对端**：在对端 node 里就地指纹化，只回传 fp/len/尾4。
 
-export interface EngineCredView { id: string; fp?: string; len?: number; tail4?: string }
+export interface EngineCredView {
+  id: string
+  /** 引擎行的活动位：'1' 活动 / '0' 非活动 / '?' 不可读。唯一性只数 '1'。 */
+  active?: '0' | '1' | '?'
+  fp?: string
+  len?: number
+  tail4?: string
+}
 
 export type EnginePresence = 'running' | 'not-running' | 'no-password' | 'runtime-missing' | 'probe-fail'
 
@@ -1259,110 +1267,448 @@ export interface AuthSyncProbeView {
   credsParseFail?: boolean
 }
 
-/** 对端 node 指纹化器（base64 内嵌）：stdin 吃 /api/credential 的 JSON（含明文
- *  key），只吐 `CRED <id> <fp> <len> <尾4>` 行。秘密不出对端进程。 */
-const PEER_CRED_FINGERPRINTER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', () => {
-  const crypto = require('node:crypto')
-  try {
-    const j = JSON.parse(raw)
-    const rows = Array.isArray(j) ? j : (j.data ?? [])
-    for (const c of rows) {
-      const key = c.value && typeof c.value === 'object' ? (c.value.key ?? c.value.access) : undefined
-      const id = c.integrationID ?? c.integration_id ?? '?'
-      if (typeof key === 'string' && key) {
-        console.log('CRED ' + id + ' ' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 12) + ' ' + key.length + ' ' + key.slice(-4))
-      } else {
-        console.log('CRED ' + id + ' no-key(' + (c.value && c.value.type ? c.value.type : '?') + ')')
-      }
-    }
-  } catch { console.log('CREDS parse-fail') }
-})
-`
+// ── 目标绑定定位器（2026-12-25 运行时核验修正规格 §1）────────────────────────
+// 只读核验与显式同步必须用**同一个远端程序**确认目标实例：依据 store 的
+// appVersion/instancePort、instancePaths(appVersion) 导出的受管路径与启动合同，
+// 核对 /proc 中应用端口的真实监听者（TCP LISTEN inode ↔ /proc/<pid>/fd）、
+// PID + stat 第 22 域启动时刻、规范化绝对路径、分列启动参数和属主。
+// 拆分（定位器与测试拆分条款）：
+//   · shell 发射器（locatorScriptBody）吐候选行（纯证据，零判定）；
+//   · 纯 TS 判定器 judgeInstanceBinding 在合成 /proc 转录上跨平台测试
+//     （win32 可跑），并以**函数源内嵌**进远端 node 程序——两端同一份判定；
+//   · node 探测/推杆程序对进程级假引擎全平台实跑；
+//   · 完整 shell 定位器在 POSIX 环境标注执行。
 
-/** 一次 ssh 同时取：auth.json 指纹 + 引擎 credential 指纹（引擎没跑也如实说，
- *  不把「没跑」伪装成 drift）。定位引擎沿用验收脚本的 /proc 手法；密码只进
- *  对端 shell/env，绝不回传。 */
-export function buildAuthSyncProbeScript(nodeVersion: string): string {
-  const b64 = Buffer.from(PEER_CRED_FINGERPRINTER, 'utf8').toString('base64')
+/** 受管布局（判定器的期望面）：全部是远端**真实**绝对路径（$HOME 已展开）。 */
+export interface ManagedLayout {
+  runtimeNode: string
+  cliJs: string
+  appPrefix: string
+  /** 启动合同里 OPENCODE_BINARY 应等于的引擎 pin（绝对路径）。 */
+  enginePath: string
+}
+
+/** instancePaths 的 `$HOME/...` 形状 → 远端真实绝对路径（判定器输入面）。
+ *  `home='$HOME'` 允许（脚本内嵌形状：远端程序用转录 HOME 二次展开）。 */
+export function resolveManagedPaths(o: { appVersion: string; home: string; enginePath?: string }): ManagedLayout | undefined {
+  if (!o.home || !(o.home.startsWith('/') || o.home === '$HOME')) return undefined
+  const p = instancePaths(o.appVersion)
+  const expand = (s: string): string => (s.startsWith('$HOME') ? o.home + s.slice('$HOME'.length) : s)
+  const enginePath = o.enginePath?.trim()
+  if (!enginePath || !(enginePath.startsWith('/') || enginePath.startsWith('$HOME'))) return undefined
+  return {
+    runtimeNode: expand(p.node),
+    cliJs: expand(p.cli),
+    appPrefix: expand(p.appPrefix),
+    enginePath: expand(enginePath),
+  }
+}
+
+export interface LocatorSock { inode: string; port: number; addr: string }
+export interface LocatorCandidate {
+  kind: 'app' | 'serve' | 'engine'
+  pid: number
+  /** /proc/<pid>/stat 第 22 域启动时刻。 */
+  start: number
+  uid: number
+  ppid: number
+  /** 该进程持有的 socket:[inode] 列表。 */
+  listen: string[]
+  /** 分列启动参数（cmdline 按 \0 分列）。 */
+  args: string[]
+  exe?: string
+  /** 进程环境里的 OPENCODE_BINARY。 */
+  bin?: string
+}
+export interface LocatorChainRow { of: number; pid: number; ppid: number; start: number }
+export interface LocatorTranscript {
+  home: string
+  selfUid: number
+  appPort: number
+  socks: LocatorSock[]
+  candidates: LocatorCandidate[]
+  chains: LocatorChainRow[]
+}
+
+/** 转录解析（发射器输出 → 结构化转录）。自包含函数——同时被控制端与远端
+ *  node 程序以函数源内嵌使用，两端同语义。转录超界/畸形一律 undefined
+ *  （不可用），绝不宽松回退。 */
+export function parseLocatorTranscript(text: string): LocatorTranscript | undefined {
+  const lines = String(text ?? '').split('\n')
+  if (lines.length > 4096) return undefined
+  const begin = lines.indexOf('LOCBEGIN')
+  const end = lines.indexOf('LOCEND')
+  if (begin === -1 || end === -1 || end < begin) return undefined
+  const t: LocatorTranscript = { home: '', selfUid: -1, appPort: -1, socks: [], candidates: [], chains: [] }
+  for (const raw of lines.slice(begin + 1, end)) {
+    const line = raw.replace(/\r$/, '')
+    if (!line) continue
+    const sp = line.indexOf(' ')
+    const head = sp === -1 ? line : line.slice(0, sp)
+    const rest = sp === -1 ? '' : line.slice(sp + 1)
+    if (head === 'HOME') { if (!rest || t.home) return undefined; t.home = rest; continue }
+    if (head === 'SELFUID') { if (!/^\d+$/.test(rest)) return undefined; t.selfUid = Number(rest); continue }
+    if (head === 'APPPORT') {
+      const m = /^(\d+) ([0-9A-F]+)$/.exec(rest)
+      if (!m) return undefined
+      t.appPort = Number(m[1])
+      continue
+    }
+    if (head === 'SOCK') {
+      if (t.socks.length > 256) return undefined
+      const m = /^(\d+) ([0-9A-F]+):([0-9A-F]+)$/.exec(rest)
+      if (!m) return undefined
+      t.socks.push({ inode: m[1]!, addr: m[2]!, port: parseInt(m[3]!, 16) })
+      continue
+    }
+    if (head === 'CAND') {
+      if (t.candidates.length > 32) return undefined
+      const m = /^(app|serve|engine) pid=(\d+) start=(\d+) uid=(\d+) ppid=(\d+) listen=(\S+) args=(\S+) exe=(\S+) bin=(\S+)$/.exec(rest)
+      if (!m) return undefined
+      let args: string[]
+      try { args = Buffer.from(m[7]!, 'base64').toString('utf8').split('\n') } catch { return undefined }
+      if (args.length === 0 || args.length > 256) return undefined
+      const cand: LocatorCandidate = {
+        kind: m[1] as LocatorCandidate['kind'],
+        pid: Number(m[2]), start: Number(m[3]), uid: Number(m[4]), ppid: Number(m[5]),
+        listen: m[6] === '-' ? [] : m[6]!.split(',').filter(Boolean),
+        args,
+        exe: m[8] === '-' ? undefined : Buffer.from(m[8]!, 'base64').toString('utf8'),
+        bin: m[9] === '-' ? undefined : Buffer.from(m[9]!, 'base64').toString('utf8'),
+      }
+      if (args.some((a) => a === undefined)) return undefined
+      t.candidates.push(cand)
+      continue
+    }
+    if (head === 'CHAIN') {
+      if (t.chains.length > 1024) return undefined
+      const m = /^of=(\d+) pid=(\d+) ppid=(\d+) start=(\d+)$/.exec(rest)
+      if (!m) return undefined
+      t.chains.push({ of: Number(m[1]), pid: Number(m[2]), ppid: Number(m[3]), start: Number(m[4]) })
+      continue
+    }
+    return undefined
+  }
+  if (!t.home || t.selfUid < 0 || t.appPort <= 0) return undefined
+  return t
+}
+
+/**
+ * 目标绑定判定器（纯函数，规格 §1）。自包含——控制端直用，远端 node 程序以
+ * `judgeInstanceBinding.toString()` 内嵌同一份源（不许出现第二份判定逻辑）。
+ *
+ * 只接受：应用端口监听者唯一且在受管路径、serve 启动进程唯一且
+ * OPENCODE_BINARY 与 pin 一致、引擎是应用进程的可证实后代或与该 serve 共享
+ * 启动进程且归属唯一、实际持有目标环回监听、属主与 SSH 会话一致。
+ * 候选为零/多个、链路或权限查不到一律 `ok:false`（带原因码），不做首进程
+ * 回退、不选别的进程。
+ */
+export function judgeInstanceBinding(t: LocatorTranscript, managed: ManagedLayout): { ok: true; app: { pid: number; start: number }; serve: { pid: number; start: number }; engine: { pid: number; start: number; port: number }; uid: number } | { ok: false; reason: string } {
+  const normPosix = (p: string): string => {
+    if (typeof p !== 'string' || !p.startsWith('/')) return ''
+    const o: string[] = []
+    for (const seg of p.split('/')) {
+      if (seg === '' || seg === '.') continue
+      if (seg === '..') { if (o.length > 0) o.pop(); continue }
+      o.push(seg)
+    }
+    return '/' + o.join('/')
+  }
+  const loopbackOk = (addrHex: string): boolean => {
+    const a = String(addrHex || '').toUpperCase()
+    if (a === '0100007F' || a === '00000000') return true
+    if (a.length === 32) return /^0{28}0001$/.test(a) || /^0+$/.test(a)
+    return false
+  }
+  const socksOf = (inodes: string[]): LocatorSock[] => t.socks.filter((s) => inodes.indexOf(s.inode) !== -1)
+  const portArg = (args: string[]): number | undefined => {
+    const i = args.indexOf('--port')
+    if (i === -1 || i + 1 >= args.length) return undefined
+    const v = Number(args[i + 1])
+    return Number.isInteger(v) && v > 0 ? v : undefined
+  }
+  const ancestorsOf = (pid: number): LocatorChainRow[] => t.chains.filter((r) => r.of === pid)
+  // 0. 受管布局齐备（缺引擎 pin / 路径未知 = 无法证实归属）
+  for (const v of [managed.runtimeNode, managed.cliJs, managed.appPrefix, managed.enginePath]) {
+    if (!v || !v.startsWith('/')) return { ok: false, reason: 'no-managed-paths' }
+  }
+  // 1. 应用端口真实监听者：必须唯一
+  const appListenerCands = t.candidates.filter((c) => socksOf(c.listen).some((s) => s.port === t.appPort))
+  const appPids = [...new Set(appListenerCands.map((c) => c.pid))]
+  if (appPids.length === 0) return { ok: false, reason: 'no-app-listener' }
+  if (appPids.length > 1) return { ok: false, reason: 'multi-app-listener' }
+  const app = t.candidates.find((c) => c.pid === appPids[0])!
+  if (app.uid !== t.selfUid) return { ok: false, reason: 'uid-mismatch' }
+  // 2. 监听者必须在受管路径（exe 可读时以 exe 为准；exe 不可读才退 argv0）
+  const exeOk = app.exe !== undefined
+    ? normPosix(app.exe) === normPosix(managed.runtimeNode)
+    : normPosix(app.args[0] || '') === normPosix(managed.runtimeNode)
+  const appPathOk = app.args.some((a) => {
+    const n = normPosix(a)
+    return n === normPosix(managed.cliJs) || n === normPosix(managed.appPrefix) || n.startsWith(normPosix(managed.appPrefix) + '/')
+  })
+  if (!exeOk || !appPathOk) return { ok: false, reason: 'app-not-managed' }
+  // 3. serve 启动进程：结构形状（受管 serve 命令行）唯一；其 OPENCODE_BINARY
+  //    必须与 pin 一致（不一致 = 启动器已换引擎 → bin-mismatch）。serve 行完全
+  //    缺席（nohup 壳退出后的采样窗口）才退回应用进程自带的 OPENCODE_BINARY。
+  const structuralServe = t.candidates.filter((c) =>
+    c.kind === 'serve'
+    && normPosix(c.args[0] || '') === normPosix(managed.runtimeNode)
+    && normPosix(c.args[1] || '') === normPosix(managed.cliJs)
+    && c.args.indexOf('serve') !== -1
+    && portArg(c.args) === t.appPort
+    && c.uid === t.selfUid)
+  let serve: LocatorCandidate | undefined
+  if (structuralServe.length > 1) return { ok: false, reason: 'multi-serve' }
+  if (structuralServe.length === 1) {
+    serve = structuralServe[0]
+    if (normPosix(serve.bin || '') !== normPosix(managed.enginePath)) {
+      return { ok: false, reason: serve.bin ? 'bin-mismatch' : 'no-opencode-binary' }
+    }
+  } else {
+    const binNorm = normPosix(app.bin || '')
+    if (binNorm !== normPosix(managed.enginePath)) return { ok: false, reason: binNorm ? 'bin-mismatch' : 'no-opencode-binary' }
+  }
+  // 4. 链路：serve（或无 serve 时的应用自身）必须是应用进程的可证实祖先
+  const appChains = ancestorsOf(app.pid)
+  let chainAnchorOk = false
+  if (serve) {
+    const row = appChains.find((r) => r.pid === serve!.pid && r.start === serve!.start)
+    if (!row) return { ok: false, reason: 'chain-broken' }
+    // 链内部连续性：逐行 ppid === 下一行 pid
+    for (let i = 0; i + 1 < appChains.length; i++) {
+      if (appChains[i]!.ppid !== appChains[i + 1]!.pid) return { ok: false, reason: 'chain-broken' }
+    }
+    chainAnchorOk = true
+  } else if (appChains.length > 0) {
+    chainAnchorOk = true
+  } else {
+    return { ok: false, reason: 'chain-broken' }
+  }
+  void chainAnchorOk
+  // 5. 引擎候选：argv0 = pin、含 serve、属主一致；接受 = 应用进程的可证实后代，
+  //    或与已核实的 serve 共享启动进程；归属必须唯一。
+  const engineCands = t.candidates.filter((c) =>
+    c.kind === 'engine'
+    && normPosix(c.args[0] || '') === normPosix(managed.enginePath)
+    && c.args.indexOf('serve') !== -1
+    && c.uid === t.selfUid)
+  const engineChainsList = engineCands.map((c) => ({ c, rows: ancestorsOf(c.pid) }))
+  // 引擎链自身必须连续（祖先链被篡改/缺失 → 证据不可用）——先于归属判定。
+  for (const { rows } of engineChainsList) {
+    for (let i = 0; i + 1 < rows.length; i++) {
+      if (rows[i]!.ppid !== rows[i + 1]!.pid) return { ok: false, reason: 'chain-broken' }
+    }
+  }
+  const accepted = engineChainsList.filter(({ rows }) => {
+    const anchored = serve
+      ? rows.some((r) => r.pid === serve!.pid && r.start === serve!.start)
+      : rows.some((r) => r.pid === app.pid && r.start === app.start)
+    if (anchored) return true
+    // 应用进程本体出现在引擎祖先链上（应用是 serve 的子进程时，链锚点= serve，
+    // 应用后代证据等价于 serve 锚点；两者都要求链可证实）。
+    return rows.some((r) => r.pid === app.pid && r.start === app.start)
+  })
+  if (engineCands.length === 0) return { ok: false, reason: 'no-engine' }
+  if (accepted.length !== 1) return { ok: false, reason: accepted.length === 0 ? 'no-engine' : 'multi-engine' }
+  const engine = accepted[0]!.c
+  // 6. 引擎实际持有目标环回监听 + 端口定位
+  const engineSocks = socksOf(engine.listen).filter((s) => loopbackOk(s.addr))
+  if (engineSocks.length === 0) return { ok: false, reason: 'engine-no-listen' }
+  let enginePort = portArg(engine.args)
+  if (enginePort === undefined) {
+    const ports = [...new Set(engineSocks.map((s) => s.port))]
+    if (ports.length !== 1) return { ok: false, reason: 'engine-port-unknown' }
+    enginePort = ports[0]!
+  } else if (!engineSocks.some((s) => s.port === enginePort)) {
+    return { ok: false, reason: 'engine-no-listen' }
+  }
+  if (serve && serve.uid !== t.selfUid) return { ok: false, reason: 'uid-mismatch' }
+  return {
+    ok: true,
+    app: { pid: app.pid, start: app.start },
+    serve: serve ? { pid: serve.pid, start: serve.start } : { pid: app.pid, start: app.start },
+    engine: { pid: engine.pid, start: engine.start, port: enginePort },
+    uid: t.selfUid,
+  }
+}
+
+/** 绑定失败原因码 → 人读文案（控制端映射；远端只回白名单码）。 */
+export const BINDING_REASON_TEXT: Record<string, string> = {
+  'no-managed-paths': '受管路径或引擎 pin 缺失——无法证实归属（先 apply/plan 固定引擎）',
+  'no-app-listener': '应用端口无监听者——目标实例未运行（启动后再试）',
+  'multi-app-listener': '应用端口监听者不唯一——不能确认目标实例',
+  'app-not-managed': '端口监听者不在受管路径——不是本工具管理的实例',
+  'uid-mismatch': '进程属主与 SSH 会话不一致——不做归属猜测',
+  'no-opencode-binary': 'serve 启动进程没有 OPENCODE_BINARY 证据——归属不可证实',
+  'bin-mismatch': 'OPENCODE_BINARY 与档案 pin 不一致——引擎已被换出',
+  'no-serve': '没有找到受管 serve 启动进程',
+  'multi-serve': '受管 serve 启动进程不唯一——不能确认目标',
+  'chain-broken': '进程链路无法证实（祖先链缺失或不连续）',
+  'no-engine': '受管链上没有引擎进程——引擎未运行或已换出',
+  'multi-engine': '引擎候选不唯一——不做首进程回退',
+  'engine-no-listen': '引擎未持有目标环回监听套接字',
+  'engine-port-unknown': '引擎端口无法定位',
+}
+
+/** 对端 POSIX sh 发射器：吐候选行（LOC 协议）。零判定——判定只发生在
+ *  judgeInstanceBinding（控制端直跑 + 远端内嵌同源）。写进临时文件由同一
+ *  ssh 程序里的 node 门消费；独立运行（buildInstanceLocatorScript）直接吐
+ *  stdout。 */
+export function locatorScriptBody(o: { appVersion: string; instancePort: number; enginePath?: string }): string {
+  const p = instancePaths(o.appVersion)
+  // 受管路径进 shell：`$HOME` 前缀要在赋值时展开成真实路径再与 /proc 对比。
+  const afterHome = (s: string): string => s.startsWith('$HOME') ? s.slice('$HOME'.length) : s
+  const qm = (s: string): string => {
+    // `$HOME` 前缀保持可展开（与 quoteRemotePath 同法）：`"$HOME"'/rest'`。
+    if (s.startsWith('$HOME')) return `"$HOME"'${s.slice('$HOME'.length).replaceAll("'", `'\\''`)}'`
+    return `'${s.replaceAll("'", `'\\''`)}'`
+  }
+  const engineRaw = o.enginePath?.trim() ?? ''
+  const hex = o.instancePort.toString(16).toUpperCase()
   return [
-    `A="${PEER_AUTH_PATH}"`,
-    `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
-    // v2 的真实凭据存储是引擎 DB；auth.json 对已迁移的库是死信。DB 在不在
-    // 决定「引擎没跑」时一次 sync-auth 到底能不能生效（sync-auth 的护栏位，
-    // 2026-12-24 面板症状 2）。放在引擎早退之前——没跑也要如实报。
-    `if [ -f "$HOME/.local/share/opencode/opencode.db" ]; then echo 'DB=present'; else echo 'DB=missing'; fi`,
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `curl -s -m 20 -u "opencode:$PW" "http://127.0.0.1:$PORT/api/credential" | "$N" -e "$(echo '${b64}' | base64 -d)" || echo 'CREDS parse-fail'`,
+    `PORT=${o.instancePort}`,
+    `PHEX='${hex}'`,
+    `NODE_BIN="$HOME${afterHome(p.node).replaceAll("'", `'\\''`)}"`,
+    `CLI_JS="$HOME${afterHome(p.cli).replaceAll("'", `'\\''`)}"`,
+    engineRaw ? `ENGINE_BIN=${qm(engineRaw)}` : 'ENGINE_BIN=""',
+    'echo LOCBEGIN',
+    'echo "HOME $HOME"',
+    'echo "SELFUID $(id -u 2>/dev/null || echo ?)"',
+    'echo "APPPORT $PORT $PHEX"',
+    // 监听套接字（仅 LISTEN）：先全量吐（封顶 200），应用端口 inode 另集。
+    'APPINODES=" "',
+    'SOCKN=0',
+    'for _f in /proc/net/tcp /proc/net/tcp6; do',
+    '  [ -r "$_f" ] || continue',
+    '  while IFS= read -r _l; do',
+    '    set -- $_l',
+    '    [ "$#" -ge 10 ] || continue',
+    '    [ "$4" = "0A" ] || continue',
+    '    SOCKN=$((SOCKN + 1))',
+    '    [ "$SOCKN" -le 200 ] && echo "SOCK $10 $2"',
+    '    [ "${2#*:}" = "$PHEX" ] && APPINODES="$APPINODES$10 "',
+    '  done < "$_f"',
+    'done',
+    // 应用端口监听者：inode ↔ /proc/<pid>/fd
+    'APPPIDS=" "',
+    'for _d in /proc/[0-9]*; do',
+    '  [ -d "$_d/fd" ] || continue',
+    '  _ls=$(ls -l "$_d/fd" 2>/dev/null) || continue',
+    '  for _i in $APPINODES; do',
+    '    [ -n "$_i" ] || continue',
+    '    case "$_ls" in *"socket:[$_i]"*)',
+    '      _p=${_d#/proc/}',
+    '      case "$APPPIDS" in *" $_p "*) ;; *) APPPIDS="$APPPIDS$_p " ;; esac',
+    '      break',
+    '    ;; esac',
+    '  done',
+    'done',
+    // 候选行发射器（app/serve/engine 三类共用）：分列 cmdline、启动时刻、uid、
+    // 监听 inode、OPENCODE_BINARY、祖先链标记。
+    'emit_cand() {',
+    '  _kind=$1; _pid=$2',
+    '  _args=$(tr \'\\0\' \'\\n\' < "/proc/$_pid/cmdline" 2>/dev/null | base64 2>/dev/null | tr -d \'\\n\')',
+    '  [ -n "$_args" ] || return 0',
+    '  _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null | base64 2>/dev/null | tr -d \'\\n\'); [ -n "$_exe" ] || _exe=-',
+    '  _bin=$(tr \'\\0\' \'\\n\' < "/proc/$_pid/environ" 2>/dev/null | sed -n \'s/^OPENCODE_BINARY=//p\' | sed -n 1p | base64 2>/dev/null | tr -d \'\\n\'); [ -n "$_bin" ] || _bin=-',
+    '  _uid=$(stat -c %u "/proc/$_pid" 2>/dev/null); [ -n "$_uid" ] || _uid=?',
+    '  _listen=$(ls -l "/proc/$_pid/fd" 2>/dev/null | sed -n \'s/.*socket:\\[\\([0-9]\\{1,\\}\\)\\].*/\\1/p\' | tr \'\\n\' \',\' | sed \'s/,$//\'); [ -n "$_listen" ] || _listen=-',
+    '  _sline=$(sed \'s/.*) //\' "/proc/$_pid/stat" 2>/dev/null) || return 0',
+    '  set -f; _OIFS=$IFS; IFS=\' \'; set -- $_sline; IFS=$_OIFS; set +f',
+    '  [ "$#" -ge 20 ] || return 0',
+    '  _ppid=$2; _start=$20',
+    '  echo "CAND $_kind pid=$_pid start=$_start uid=$_uid ppid=$_ppid listen=$_listen args=$_args exe=$_exe bin=$_bin"',
+    '  _c=$_pid; _depth=0',
+    '  while [ "$_depth" -lt 48 ]; do',
+    '    echo "CHAIN of=$_pid pid=$_c ppid=$_ppid start=$_start"',
+    '    [ "$_ppid" = "0" ] && break',
+    '    _c=$_ppid',
+    '    _sline=$(sed \'s/.*) //\' "/proc/$_c/stat" 2>/dev/null) || break',
+    '    set -f; IFS=\' \'; set -- $_sline; IFS=$_OIFS; set +f',
+    '    [ "$#" -ge 20 ] || break',
+    '    _ppid=$2; _start=$20',
+    '    _depth=$((_depth + 1))',
+    '  done',
+    '}',
+    '_n=0',
+    'for _pid in $APPPIDS; do',
+    '  [ -n "$_pid" ] || continue',
+    '  _n=$((_n + 1)); [ "$_n" -gt 4 ] && break',
+    '  emit_cand app "$_pid"',
+    'done',
+    'SERVEN=0; ENGINEN=0',
+    'for _d in /proc/[0-9]*; do',
+    '  _pid=${_d#/proc/}',
+    '  [ -r "$_d/cmdline" ] || continue',
+    '  _raw=$(tr \'\\0\' \'\\n\' < "$_d/cmdline" 2>/dev/null) || continue',
+    '  [ -n "$_raw" ] || continue',
+    '  set -f; _OIFS=$IFS; IFS=\'',
+    '\'',
+    '  set -- $_raw; IFS=$_OIFS; set +f',
+    '  [ "$#" -ge 2 ] || continue',
+    '  _isserve=0; _isengine=0',
+    '  if [ "$1" = "$NODE_BIN" ] && [ "$2" = "$CLI_JS" ]; then',
+    '    for _a in "$@"; do [ "$_a" = "serve" ] && _isserve=1; done',
+    '  fi',
+    '  if [ -n "$ENGINE_BIN" ] && [ "$1" = "$ENGINE_BIN" ]; then',
+    '    for _a in "$@"; do [ "$_a" = "serve" ] && _isengine=1; done',
+    '  fi',
+    '  if [ "$_isserve" = 1 ]; then SERVEN=$((SERVEN + 1)); [ "$SERVEN" -le 8 ] && emit_cand serve "$_pid"; fi',
+    '  if [ "$_isengine" = 1 ]; then ENGINEN=$((ENGINEN + 1)); [ "$ENGINEN" -le 8 ] && emit_cand engine "$_pid"; fi',
+    'done',
+    'echo LOCEND',
   ].join('\n')
 }
 
-export function parseAuthSyncProbe(out: string): AuthSyncProbeView {
-  const view: AuthSyncProbeView = { authFile: undefined, engine: 'probe-fail', creds: [] }
-  for (const lineRaw of out.split('\n')) {
-    const line = lineRaw.trim()
-    if (!line) continue
-    if (line === 'AUTHFILE=MISSING') { view.authFile = 'missing'; continue }
-    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line)
-    if (af) { view.authFile = { sha: af[1]! }; continue }
-    if (/^\d{10}$/.test(line) && view.authFile && view.authFile !== 'missing') {
-      ;(view.authFile as { mtime?: number }).mtime = Number(line)
-      continue
-    }
-    if (line === 'DB=present') { view.db = 'present'; continue }
-    if (line === 'DB=missing') { view.db = 'missing'; continue }
-    if (line.startsWith('ENGINE=')) {
-      const v = line.slice('ENGINE='.length)
-      view.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)
-        ? (v as EnginePresence)
-        : 'probe-fail'
-      continue
-    }
-    if (line === 'CREDS parse-fail') { view.credsParseFail = true; continue }
-    const m = /^CRED (\S+)(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line)
-    if (m) {
-      if (m[2]) view.creds.push({ id: m[1]!, fp: m[2], len: Number(m[3]), tail4: m[4] })
-      else view.creds.push({ id: m[1]! })
-    }
-  }
-  return view
+/** 独立完整 shell 定位器（POSIX 环境标注执行；win32 不可跑）。 */
+export function buildInstanceLocatorScript(o: { appVersion: string; instancePort: number; enginePath?: string }): string {
+  return ['#!/bin/sh', locatorScriptBody(o), ''].join('\n')
 }
 
-// ── Provider/默认模型定义核验（2026-12-25 规格 v2，§2–§3）────────────────────
+// ── Provider/默认模型定义核验（2026-12-25 核验修正规格 §3–§4）─────────────────
 // 只读自省端点：/api/config、/api/provider、/api/model、/api/model/default，
-// 与 /api/credential 同一 Basic 认证（-u opencode:$OPENCODE_SERVER_PASSWORD）。
-// **只在 verifyAuth 内运行**（独立 syncAuth 不跑、plan/status 零新请求）。
-// 白名单挑字段（§2 风险）：settings/headers/body 绝不回传；非 200 只回
-// ENDPROBE <端点> <状态码>，绝不回应答体。
+// 与 /api/credential 同一 Basic 认证。四个端点都带明确的
+// location[directory]=远端规范化 HOME；返回 {location,data} 信封的端点必须带
+// 匹配的规范化 location.directory。白名单挑字段：settings/headers/body 绝不
+// 回传；非 200 只回 ENDPROBE <端点> <状态码>，绝不回应答体。
+// 预算：单请求 ≤5s、整个程序 ≤30s（OC_DEADLINE_MS，含身份检查与解析），
+// 到期终止后续请求并标记未完成（DEADLINE 行）。CFGDOC 本地按规范化路径分类：
+// TARGET_SYNC（仅两个同步文档）/ MANAGED_LAYER / OTHER_LOADED / ORIGIN_UNKNOWN。
+
+export type ProviderDocClass = 'TARGET_SYNC' | 'MANAGED_LAYER' | 'OTHER_LOADED' | 'ORIGIN_UNKNOWN' | 'DIR'
 
 export interface ProviderProbeDoc {
+  /** 应答中的序号（1 起）——优先级证据（同键按最后文档裁决）。 */
+  seq: number
+  cls: ProviderDocClass
   sha8: string
-  dir: boolean
   hasModel: boolean
+  /** 声明不可解析（形状不符）：不等于「无声明」。 */
+  modelUnusable?: boolean
+  /** 投影 providerID/modelID（`pid/mid`）。 */
   model?: string
+  variant?: string
   providerKeys: string[]
+  /** 键投影超过 4096 字节。 */
+  providerKeysUnusable?: boolean
 }
 
 export interface ProviderProbeRow {
   id: string
+  /** 原样 token：'auto'|'enabled'|'disabled' 可判，'active' 等未知值与 '?' 不可用。 */
   activation?: string
   package?: string
   integrationID?: string
+  /** 路由 available()：true/false/'?'（不可读）；undefined = 字段真缺失。 */
+  available?: boolean | '?'
 }
 
 export interface ProviderProbeModel {
   providerID: string
   modelID: string
-  enabled?: boolean
+  /** true/false；undefined = 缺失；'?' = 不可读。 */
+  enabled?: boolean | '?'
   status?: string
 }
 
@@ -1372,7 +1718,6 @@ export interface ProviderProbeDef {
 }
 
 export interface ProviderProbeView {
-  engine: EnginePresence
   docs: ProviderProbeDoc[]
   /** CFGDOC_DONE n：/api/config 200 且解析为数组的 document 总数；缺失 = 段落不可用 */
   docsDone?: number
@@ -1387,188 +1732,290 @@ export interface ProviderProbeView {
   /** DEF 行：- → {missing:true}；? ? → {unusable:true}；缺失（无 DEF 行）→ undefined */
   def?: ProviderProbeDef | { missing: true } | { unusable: true }
   endpoints: Array<{ endpoint: string; code: string }>
+  /** location 信封缺失/不符（按端点）。 */
+  envFail: string[]
+  /** 预算到期（DEADLINE 行）：后续请求未发，证据未完成。 */
+  deadline?: boolean
+  /** 延迟只读重读已执行（模型快照竞态缝）。 */
+  delayedReread?: boolean
 }
 
-/** 对端 node 内嵌程序：四个只读端点 → 白名单状态行。字段值非 token（含空白等）
- *  写 `?`；CFGDOC 每 document 一行不去重、封顶 16 条（超出 CFGDOC_TRUNC n），
- *  directory 条目只作应答证据；MODEL 只回期望对（EXPECTED_B64 有界）；
- *  ENDPROBE 只含端点与状态码。 */
-export function providerProbeProgram(): string {
+/** 探测核心（JS 源片段）：http 助手 + location 信封 + 四端点白名单投影。
+ *  providerProbeProgram（独立进程级假引擎测试）与 authSyncRunProgram（绑定
+ *  运行程序）共用同一份片段——单一来源，不许第二份探测逻辑。 */
+function probeCoreJs(): string[] {
   return [
     "const http = require('node:http');",
     "const crypto = require('node:crypto');",
-    'let expected = { pairs: [], providerIds: [] };',
-    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
-    'const out = (s) => process.stdout.write(s + "\\n");',
+    'const OC_T0 = Date.now();',
+    'const OC_DEADLINE = Math.max(1000, Number(process.env.OC_DEADLINE_MS || 30000));',
+    'const OC_REQ_MS = Math.max(200, Number(process.env.OC_REQ_TIMEOUT_MS || 5000));',
+    'const OC_DELAYRE_MS = Math.max(0, Number(process.env.OC_DELAYRE_MS || 2000));',
+    'const OC_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));',
     'const token = (v) => (typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined);',
-    'const field = (v) => (v === undefined || v === null ? "-" : (token(v) ?? "?"));',
+    'const field = (v) => (v === undefined || v === null ? "-" : (token(String(v)) ?? "?"));',
     'const sha8 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 8);',
-    'const get = (path) => new Promise((resolve) => {',
-    '  const req = http.get({ host: "127.0.0.1", port: Number(process.env.OC_PORT), path, headers: { authorization: "Basic " + Buffer.from("opencode:" + process.env.OC_PW).toString("base64") } }, (res) => {',
+    'const ocNorm = (p) => {',
+    '  if (typeof p !== "string" || !p.startsWith("/")) return "";',
+    '  const o = [];',
+    '  for (const seg of p.split("/")) {',
+    '    if (seg === "" || seg === ".") continue;',
+    '    if (seg === "..") { if (o.length > 0) o.pop(); continue; }',
+    '    o.push(seg);',
+    '  }',
+    '  return "/" + o.join("/");',
+    '};',
+    'const ocGet = (port, pw, path, locationDir) => new Promise((resolve) => {',
+    '  if (Date.now() - OC_T0 > OC_DEADLINE) { resolve({ code: "DEADLINE", body: "" }); return; }',
+    '  const p = path + "?location%5Bdirectory%5D=" + encodeURIComponent(locationDir);',
+    '  const req = http.get({ host: "127.0.0.1", port: Number(port), path: p, headers: { authorization: "Basic " + Buffer.from("opencode:" + pw).toString("base64") } }, (res) => {',
     '    let body = "";',
     '    res.on("data", (d) => { body += d });',
     '    res.on("end", () => resolve({ code: res.statusCode, body }));',
     '  });',
     '  req.on("error", () => resolve({ code: 0, body: "" }));',
-    '  req.setTimeout(15000, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
+    '  req.setTimeout(OC_REQ_MS, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
     '});',
-    '(async () => {',
+    '// location 信封：返回 {location,data} 的端点必须带匹配的规范化 directory。',
+    '// 基准 = 远端规范化 HOME；两侧同用 lexical posix 规则（引擎自报 directory',
+    '// 经同一规范化后必须与 HOME 一致）；缺失或不符都 ENVFAIL。',
+    'const ocEnvelope = (j, state) => {',
+    '  if (!j || typeof j !== "object" || Array.isArray(j)) return { fail: "no-envelope" };',
+    '  const dir = j.location && typeof j.location === "object" ? j.location.directory : undefined;',
+    '  if (typeof dir !== "string" || !dir) return { fail: "no-envelope" };',
+    '  const nd = ocNorm(dir);',
+    '  if (!nd) return { fail: "bad-envelope" };',
+    '  if (nd !== state.dir) return { fail: "env-mismatch" };',
+    '  return { fail: null, data: j.data };',
+    '};',
+    '// 默认模型声明投影：`p/m[#v]`（首个 / 拆 Provider，模型 ID 其余 / 保留，',
+    '// # 单独提取变体）或 {providerID, model, variant?}；形状不符 → null。',
+    'const ocModelPair = (v) => {',
+    '  if (typeof v === "string") {',
+    '    let s = v;',
+    '    let variant = "";',
+    '    const hi = s.indexOf("#");',
+    '    if (hi !== -1) { variant = s.slice(hi + 1); s = s.slice(0, hi); }',
+    '    const si = s.indexOf("/");',
+    '    if (si <= 0 || si === s.length - 1) return null;',
+    '    const pid = s.slice(0, si);',
+    '    const mid = s.slice(si + 1);',
+    '    if (!pid || !mid || mid.indexOf("#") !== -1) return null;',
+    '    return { pid, mid, variant };',
+    '  }',
+    '  if (v && typeof v === "object" && !Array.isArray(v)) {',
+    '    const pid = v.providerID;',
+    '    let mv = v.model;',
+    '    let variant = typeof v.variant === "string" ? v.variant : "";',
+    '    if (typeof pid !== "string" || !pid || typeof mv !== "string" || !mv) return null;',
+    '    const hi = mv.indexOf("#");',
+    '    if (hi !== -1) { if (!variant) variant = mv.slice(hi + 1); mv = mv.slice(0, hi); }',
+    '    if (!mv) return null;',
+    '    return { pid, mid: mv, variant };',
+    '  }',
+    '  return null;',
+    '};',
+    'async function ocProbeEndpoints(port, pw, expected, homeDir, out) {',
+    '  const state = { dir: ocNorm(homeDir) };',
+    '  const locDir = ocNorm(homeDir) || "/";',
     '  {',
-    '    const r = await get("/api/config");',
-    '    if (r.code !== 200) out("ENDPROBE /api/config " + r.code);',
+    '    const r = await ocGet(port, pw, "/api/config", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/config"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/config " + r.code); }',
     '    else {',
     '      let arr;',
-    '      try { arr = JSON.parse(r.body); } catch { out("CFGDOC_BAD"); arr = undefined; }',
-    '      if (arr !== undefined) {',
-    '        if (!Array.isArray(arr)) out("CFGDOC_BAD");',
-    '        else {',
-    '          let docs = 0;',
-    '          let lines = 0;',
-    '          for (const e of arr) {',
-    '            const p = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
-    '            const h = sha8(p);',
-    '            if (e && e.type === "directory") { if (lines < 16) { out("CFGDOC " + h + " DIR - -"); lines++; } continue; }',
-    '            docs++;',
-    '            if (docs <= 16) {',
-    '              const info = e && typeof e.info === "object" && e.info ? e.info : {};',
-    '              const hasModel = info.model !== undefined && info.model !== null;',
-    '              const mv = hasModel ? (token(String(info.model)) ?? "?") : "-";',
-    '              const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
-    '              let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
-    '              if (pk.length > 4096) pk = "?";',
-    '              out("CFGDOC " + h + " " + (hasModel ? 1 : 0) + " " + mv + " " + pk);',
-    '              lines++;',
+    '      try { arr = JSON.parse(r.body); } catch { arr = undefined; }',
+    '      if (arr === undefined || !Array.isArray(arr)) { out("CFGDOC_BAD"); }',
+    '      else {',
+    '        const targets = [',
+    '          ocNorm(homeDir + "/.config/opencode/opencode.json"),',
+    '          ocNorm(homeDir + "/.config/opencode/opencode.jsonc"),',
+    '        ];',
+    '        const managedDoc = ocNorm(homeDir + "/.config/openchamber/opencode.managed.json");',
+    '        let docs = 0;',
+    '        let lines = 0;',
+    '        let seq = 0;',
+    '        for (const e of arr) {',
+    '          seq++;',
+    '          const rawPath = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
+    '          const h = sha8(rawPath || "?");',
+    '          let cls = "ORIGIN_UNKNOWN";',
+    '          if (e && e.type === "directory") cls = "DIR";',
+    '          else if (rawPath) {',
+    '            const np = ocNorm(rawPath);',
+    '            if (np && targets.indexOf(np) !== -1) cls = "TARGET_SYNC";',
+    '            else if (np && np === managedDoc) cls = "MANAGED_LAYER";',
+    '            else if (np) cls = "OTHER_LOADED";',
+    '          }',
+    '          if (cls === "DIR") { if (lines < 16) { out("CFGDOC " + seq + " DIR " + h + " - - - -"); lines++; } continue; }',
+    '          docs++;',
+    '          if (docs <= 16) {',
+    '            const info = e && typeof e.info === "object" && e.info && !Array.isArray(e.info) ? e.info : {};',
+    '            const declared = info.model !== undefined && info.model !== null;',
+    '            let mv = "-";',
+    '            let vv = "-";',
+    '            let mflag = "0";',
+    '            if (declared) {',
+    '              mflag = "1";',
+    '              const mp = ocModelPair(info.model);',
+    '              if (!mp) { mv = "?"; vv = "?"; }',
+    '              else {',
+    '                mv = token(mp.pid) && token(mp.mid) ? mp.pid + "/" + mp.mid : "?";',
+    '                vv = mp.variant ? (token(mp.variant) ?? "?") : "-";',
+    '              }',
     '            }',
+    '            const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
+    '            let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
+    '            if (pk.length > 4096) pk = "?";',
+    '            out("CFGDOC " + seq + " " + cls + " " + h + " " + mflag + " " + mv + " " + vv + " " + pk);',
+    '            lines++;',
     '          }',
-    '          out("CFGDOC_DONE " + docs);',
-    '          if (docs > 16) out("CFGDOC_TRUNC " + docs);',
     '        }',
+    '        out("CFGDOC_DONE " + docs);',
+    '        if (docs > 16) out("CFGDOC_TRUNC " + docs);',
     '      }',
     '    }',
     '  }',
     '  {',
-    '    const r = await get("/api/provider");',
-    '    if (r.code !== 200) out("ENDPROBE /api/provider " + r.code);',
+    '    const r = await ocGet(port, pw, "/api/provider", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); }',
     '    else {',
     '      let j;',
-    '      try { j = JSON.parse(r.body); } catch { out("PROV_BAD"); j = undefined; }',
-    '      if (j !== undefined) {',
-    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
-    '        if (rows === null) out("PROV_BAD");',
+    '      try { j = JSON.parse(r.body); } catch { j = undefined; }',
+    '      if (j === undefined) { out("PROV_BAD"); }',
+    '      else {',
+    '        const env = ocEnvelope(j, state);',
+    '        if (env.fail) { out("ENVFAIL /api/provider " + env.fail); }',
     '        else {',
-    '          const wanted = new Set(expected.providerIds);',
-    '          let bad = false;',
-    '          let n = 0;',
-    '          for (const row of rows) {',
-    '            if (!row || typeof row.id !== "string") { bad = true; continue; }',
-    '            if (!wanted.has(row.id)) continue;',
-    '            out("PROV " + row.id + " " + (token(row.activation) ?? "?") + " " + field(row.package) + " " + field(row.integrationID));',
-    '            n++;',
+    '          const rows = Array.isArray(env.data) ? env.data : null;',
+    '          if (rows === null) out("PROV_BAD");',
+    '          else {',
+    '            const wanted = new Set(expected.providerIds);',
+    '            let bad = false;',
+    '            let n = 0;',
+    '            for (const row of rows) {',
+    '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
+    '              if (!wanted.has(row.id)) continue;',
+    '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
+    '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
+    '              n++;',
+    '            }',
+    '            if (bad) out("PROV_BAD");',
+    '            else out("PROVDONE " + n);',
     '          }',
-    '          if (bad) out("PROV_BAD");',
-    '          else out("PROVDONE " + n);',
     '        }',
     '      }',
     '    }',
     '  }',
     '  {',
-    '    const r = await get("/api/model");',
-    '    if (r.code !== 200) out("ENDPROBE /api/model " + r.code);',
+    '    const want = expected.pairs.map((p) => p[0] + "/" + p[1]);',
+    '    const wantSet = new Set(want);',
+    '    let matched = 0;',
+    '    for (let pass = 0; pass < 2; pass++) {',
+    '      const r = await ocGet(port, pw, "/api/model", locDir);',
+    '      if (r.code === "DEADLINE") { out("DEADLINE /api/model"); return; }',
+    '      if (r.code !== 200) { out("ENDPROBE /api/model " + r.code); break; }',
+    '      let j;',
+    '      try { j = JSON.parse(r.body); } catch { j = undefined; }',
+    '      if (j === undefined) { out("MODEL_BAD"); break; }',
+    '      const env = ocEnvelope(j, state);',
+    '      if (env.fail) { out("ENVFAIL /api/model " + env.fail); break; }',
+    '      const rows = Array.isArray(env.data) ? env.data : null;',
+    '      if (rows === null) { out("MODEL_BAD"); break; }',
+    '      if (pass === 1) out("DELAYRE 1");',
+    '      for (const row of rows) {',
+    '        const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
+    '        const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
+    '        if (!pid || !mid || !token(pid) || !token(mid)) continue;',
+    '        if (!wantSet.has(pid + "/" + mid)) continue;',
+    '        const en = row.enabled === true ? "1" : row.enabled === false ? "0" : row.enabled === undefined ? "-" : "?";',
+    '        out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
+    '        matched++;',
+    '      }',
+    '      // 模型快照竞态缝：期望对首查无行且预算允许 → 一次 ≤2s 延迟只读重读。',
+    '      if (!(pass === 0 && want.length > 0 && matched === 0)) break;',
+    '      if (Date.now() - OC_T0 + OC_DELAYRE_MS + 1000 > OC_DEADLINE) break;',
+    '      await OC_SLEEP(OC_DELAYRE_MS);',
+    '    }',
+    '  }',
+    '  {',
+    '    const r = await ocGet(port, pw, "/api/model/default", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/model/default"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/model/default " + r.code); }',
     '    else {',
     '      let j;',
-    '      try { j = JSON.parse(r.body); } catch { out("MODEL_BAD"); j = undefined; }',
-    '      if (j !== undefined) {',
-    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
-    '        if (rows === null) out("MODEL_BAD");',
+    '      try { j = JSON.parse(r.body); } catch { j = undefined; }',
+    '      if (j === undefined) { out("DEF ? ?"); }',
+    '      else {',
+    '        const env = ocEnvelope(j, state);',
+    '        if (env.fail) out("ENVFAIL /api/model/default " + env.fail);',
     '        else {',
-    '          const pairs = new Set(expected.pairs.map((p) => p[0] + "/" + p[1]));',
-    '          for (const row of rows) {',
-    '            const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
-    '            const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
-    '            if (!pid || !mid) continue;',
-    '            if (!pairs.has(pid + "/" + mid)) continue;',
-    '            const en = typeof row.enabled === "boolean" ? (row.enabled ? 1 : 0) : "?";',
-    '            out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
-    '          }',
+    '          const d = env.data;',
+    '          if (!d || typeof d !== "object" || Array.isArray(d)) out("DEF -");',
+    '          else if (typeof d.providerID === "string" && typeof d.modelID === "string" && token(d.providerID) && token(d.modelID)) out("DEF " + d.providerID + " " + d.modelID);',
+    '          else out("DEF ? ?");',
     '        }',
     '      }',
     '    }',
     '  }',
-    '  {',
-    '    const r = await get("/api/model/default");',
-    '    if (r.code !== 200) out("ENDPROBE /api/model/default " + r.code);',
-    '    else {',
-    '      let j;',
-    '      try { j = JSON.parse(r.body); } catch { out("DEF ? ?"); j = undefined; }',
-    '      if (j !== undefined) {',
-    '        const d = j && typeof j === "object" ? j.data : undefined;',
-    '        if (!d || typeof d !== "object") out("DEF -");',
-    '        else if (typeof d.providerID === "string" && typeof d.modelID === "string") out("DEF " + (token(d.providerID) ?? "?") + " " + (token(d.modelID) ?? "?"));',
-    '        else out("DEF ? ?");',
-    '      }',
-    '    }',
-    '  }',
-    '})();',
+    '}',
+  ]
+}
+
+/** 独立探测程序（进程级假引擎全平台实跑；绑定面由 authSyncRunProgram 承担）。
+ *  环境面：OC_PORT/OC_PW/EXPECTED_B64/OCRC_HOME_DIR（远端实际由
+ *  buildAuthSyncRunScript 在绑定成功后注入）。 */
+export function providerProbeProgram(): string {
+  return [
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    'let expected = { pairs: [], providerIds: [] };',
+    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
+    ...probeCoreJs(),
+    '(async () => {',
+    '  await ocProbeEndpoints(process.env.OC_PORT, process.env.OC_PW, expected, process.env.OCRC_HOME_DIR || "", out);',
+    '  out("RUN_DONE");',
+    '})().catch(() => { process.stdout.write("RUN_BROKEN\\n"); });',
   ].join('\n')
 }
 
 export const PROVIDER_PROBE_MARKER = 'OCRC-PROVIDER-PROBE'
 
-/** 对端探测脚本：同一 ssh 会话 / 同一 Basic 凭据；引擎门（PID/runtime/密码）
- *  沿用凭据探测同款 ENGINE= 语义。`expected` 有界化 MODEL 与 PROV 的回传面。 */
-export function buildProviderProbeScript(
-  nodeVersion: string,
-  expected: { pairs: Array<[string, string]>; providerIds: string[] },
-): string {
-  const b64 = Buffer.from(providerProbeProgram(), 'utf8').toString('base64')
-  const expectedB64 = Buffer.from(JSON.stringify(expected), 'utf8').toString('base64')
-  return [
-    '# ' + PROVIDER_PROBE_MARKER,
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `OC_PORT="$PORT" OC_PW="$PW" EXPECTED_B64='${expectedB64}' "$N" -e "$(echo '${b64}' | base64 -d)"`,
-  ].join('\n')
-}
-
 export function parseProviderProbe(out: string): ProviderProbeView {
   const view: ProviderProbeView = {
-    engine: 'probe-fail',
     docs: [],
     providers: [],
     models: [],
     endpoints: [],
+    envFail: [],
   }
+  const docLines: number[] = []
+  const provLines: number[] = []
   for (const lineRaw of out.split('\n')) {
     const line = lineRaw.trim()
     if (!line) continue
-    if (line.startsWith('ENGINE=')) {
-      const v = line.slice('ENGINE='.length)
-      view.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)
-        ? (v as EnginePresence)
-        : 'probe-fail'
-      continue
-    }
     if (line === 'CFGDOC_BAD') { view.docsBad = true; continue }
     let m = /^CFGDOC_DONE (\d+)$/.exec(line)
     if (m) { view.docsDone = Number(m[1]); continue }
     m = /^CFGDOC_TRUNC (\d+)$/.exec(line)
     if (m) { view.truncated = Number(m[1]); continue }
-    m = /^CFGDOC (\S+) (DIR|0|1) (\S+) (\S+)$/.exec(line)
+    m = /^CFGDOC (\d+) (TARGET_SYNC|MANAGED_LAYER|OTHER_LOADED|ORIGIN_UNKNOWN|DIR) (\S+) (\S+) (\S+) (\S+) (\S+)$/.exec(line)
     if (m) {
-      if (m[2] === 'DIR') view.docs.push({ sha8: m[1], dir: true, hasModel: false, providerKeys: [] })
-      else {
+      if (m[2] !== 'DIR') docLines.push(1)
+      if (m[2] === 'DIR') {
+        view.docs.push({ seq: Number(m[1]), cls: 'DIR', sha8: m[3]!, hasModel: false, providerKeys: [] })
+      } else {
         view.docs.push({
-          sha8: m[1],
-          dir: false,
-          hasModel: m[2] === '1',
-          model: m[3] === '-' ? undefined : m[3],
-          providerKeys: m[4] === '-' ? [] : m[4].split(','),
+          seq: Number(m[1]),
+          cls: m[2] as ProviderDocClass,
+          sha8: m[3]!,
+          hasModel: m[4] === '1',
+          modelUnusable: m[4] === '1' && m[5] === '?',
+          model: m[5] === '-' || m[5] === '?' ? undefined : m[5],
+          variant: m[6] === '-' || m[6] === '?' ? undefined : m[6],
+          providerKeys: m[7] === '-' ? [] : m[7]!.split(','),
+          providerKeysUnusable: m[7] === '?',
         })
       }
       continue
@@ -1576,25 +2023,33 @@ export function parseProviderProbe(out: string): ProviderProbeView {
     if (line === 'PROV_BAD') { view.provBad = true; continue }
     m = /^PROVDONE (\d+)$/.exec(line)
     if (m) { view.provDone = Number(m[1]); continue }
-    m = /^PROV (\S+) (\S+) (\S+) (\S+)$/.exec(line)
+    m = /^PROV (\S+) (\S+) (\S+) (\S+) (\S+)$/.exec(line)
     if (m) {
+      provLines.push(1)
       view.providers.push({
-        id: m[1],
-        activation: m[2] === '-' || m[2] === '?' ? undefined : m[2],
+        id: m[1]!,
+        // '-' = 真缺失 → undefined；'?' = 不可用 → 原样保留（判定 unknown）；
+        // 其余 token 原样（'active' 等未知值由判定器定界）。
+        activation: m[2] === '-' ? undefined : m[2],
         package: m[3] === '-' ? undefined : m[3],
         integrationID: m[4] === '-' ? undefined : m[4],
+        available: m[5] === '1' ? true : m[5] === '0' ? false : m[5] === '-' ? undefined : '?',
       })
       continue
     }
     if (line === 'MODEL_BAD') { view.modelBad = true; continue }
     m = /^MODEL (\S+) (\S+) (\S+) (\S+)$/.exec(line)
     if (m) {
-      view.models.push({
-        providerID: m[1],
-        modelID: m[2],
-        enabled: m[3] === '1' ? true : m[3] === '0' ? false : undefined,
-        status: m[4] === '?' ? undefined : m[4],
-      })
+      const modelRow: ProviderProbeModel = {
+        providerID: m[1]!,
+        modelID: m[2]!,
+        enabled: m[3] === '1' ? true : m[3] === '0' ? false : m[3] === '-' ? undefined : '?',
+        status: m[4] === '?' || m[4] === '-' ? undefined : m[4],
+      }
+      // 同一模型对多行：矛盾（enabled/status 不一致）即证据不可用。
+      const prev = view.models.find((x) => x.providerID === modelRow.providerID && x.modelID === modelRow.modelID)
+      if (prev && (prev.enabled !== modelRow.enabled || prev.status !== modelRow.status)) view.modelBad = true
+      if (!prev) view.models.push(modelRow)
       continue
     }
     m = /^DEF -$/.exec(line)
@@ -1603,18 +2058,35 @@ export function parseProviderProbe(out: string): ProviderProbeView {
     if (m) { view.def = { unusable: true }; continue }
     m = /^DEF (\S+) (\S+)$/.exec(line)
     if (m) {
-      view.def = { providerID: m[1], modelID: m[2] }
+      view.def = { providerID: m[1]!, modelID: m[2]! }
       continue
     }
     m = /^ENDPROBE (\S+) (\S+)$/.exec(line)
-    if (m) { view.endpoints.push({ endpoint: m[1], code: m[2] }); continue }
+    if (m) { view.endpoints.push({ endpoint: m[1]!, code: m[2]! }); continue }
+    m = /^ENVFAIL (\S+) (\S+)$/.exec(line)
+    if (m) { view.envFail.push(`${m[1]}:${m[2]}`); continue }
+    if (line.startsWith('DEADLINE ')) { view.deadline = true; continue }
+    if (line === 'DELAYRE 1') { view.delayedReread = true; continue }
+  }
+  // 段落计数核对：CFGDOC_DONE/PROVDONE 与行数不符 = 证据不可用（协议完整性）。
+  if (view.docsDone !== undefined && docLines.length !== Math.min(view.docsDone, 16)) view.docsBad = true
+  if (view.provDone !== undefined && provLines.length !== view.provDone) view.provBad = true
+  // 同 id PROV 矛盾：同 id 两行值不同 → 证据不可用。
+  const seen = new Map<string, ProviderProbeRow>()
+  for (const p of view.providers) {
+    const prev = seen.get(p.id)
+    if (prev && (prev.activation !== p.activation || prev.package !== p.package || prev.integrationID !== p.integrationID || prev.available !== p.available)) view.provBad = true
+    if (!prev) seen.set(p.id, p)
   }
   return view
 }
 
 /** v2 漂移判定（引擎真实凭据为准——引擎用哪把算哪把）：
  *  · 引擎没跑/取不到 → unknown（不是对端的错，也不是 match）；
- *  · 控制端任一 provider 在引擎里缺行或指纹不等 → drift（点名）；
+ *  · integrationID 不可用（'?'）或活动位不可读 → unknown（不回退 entry.id）；
+ *  · 唯一性只数 active='1' 的行：同 id 多活动行 → unknown；良性 inactive
+ *    历史行不计冲突；
+ *  · 控制端任一 provider 在引擎里缺活动行或指纹不等 → drift（点名）；
  *  · 引擎里多出来的（对端自建）不动也不算 drift，match 时 reason 报备数量。 */
 export function decideAuthSyncV2(o: {
   local: Array<{ id: string; fp: string }>
@@ -1633,120 +2105,382 @@ export function decideAuthSyncV2(o: {
     return { sync: 'unknown', reason: why[o.probe.engine] }
   }
   if (o.probe.credsParseFail) return { sync: 'unknown', reason: '引擎 /api/credential 输出解析失败' }
-  // 同 id 多行不同指纹：生效值不能确认（Map 的后写覆盖前写会把假 match 写回
-  // 来）——点名行数，按 drift 处理（不是 match）。
-  const fpsById = new Map<string, string[]>()
+  if (o.probe.creds.some((c) => c.id === '?')) return { sync: 'unknown', reason: '引擎凭据行 integrationID 不可用（?）——生效值不能确认，不回退 entry.id' }
+  if (o.probe.creds.some((c) => c.active === '?')) return { sync: 'unknown', reason: '引擎凭据行的活动位不可读——生效值不能确认' }
+  // 唯一性只数 active='1'；同 id 多活动行（指纹是否相同都不行）→ unknown。
+  const activeById = new Map<string, EngineCredView[]>()
   for (const c of o.probe.creds) {
-    if (!c.fp) continue
-    const list = fpsById.get(c.id) ?? []
-    list.push(c.fp)
-    fpsById.set(c.id, list)
+    if (c.active !== '1') continue
+    const list = activeById.get(c.id) ?? []
+    list.push(c)
+    activeById.set(c.id, list)
   }
-  for (const [id, fps] of fpsById) {
-    if (fps.length > 1 && new Set(fps).size > 1) {
-      return { sync: 'drift', reason: `引擎里 ${id} 有 ${fps.length} 行不同指纹的凭据，生效值不能确认` }
-    }
+  for (const [id, rows] of activeById) {
+    if (rows.length > 1) return { sync: 'unknown', reason: `引擎里 ${id} 有 ${rows.length} 行活动凭据——生效值不能确认` }
   }
-  const byId = new Map(o.probe.creds.map((c) => [c.id, c]))
   const problems: string[] = []
   for (const want of o.local) {
-    const got = byId.get(want.id)
-    if (!got) problems.push(`${want.id}（引擎里没有）`)
-    else if (!got.fp) problems.push(`${want.id}（引擎存的不是 api key）`)
-    else if (got.fp !== want.fp) problems.push(`${want.id}（旧 key，尾号 ${got.tail4 ?? '?'}）`)
+    const rows = activeById.get(want.id)
+    if (!rows || rows.length === 0) problems.push(`${want.id}（引擎里没有活动凭据）`)
+    else if (!rows[0]!.fp) problems.push(`${want.id}（引擎存的不是 api key）`)
+    else if (rows[0]!.fp !== want.fp) problems.push(`${want.id}（旧 key，尾号 ${rows[0]!.tail4 ?? '?'}）`)
   }
   if (problems.length) return { sync: 'drift', reason: `引擎凭据与控制端不一致：${problems.join('、')}` }
-  const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length
+  const extra = o.probe.creds.filter((c) => c.active === '1' && !o.local.some((l) => l.id === c.id)).length
   return { sync: 'match', reason: extra ? `引擎另有 ${extra} 个远程机器自建凭据（不动）` : undefined }
 }
 
-/** 对端 node 推送器（base64 内嵌；凭据 JSON 走 stdin）：renewStoredLogin 同款
- *  顺序——先 POST 新行（activate），再删同 integration 的旧行；唯一 active
- *  索引冲突时退「先删后建」。只输出 OK/ERR/WARN 状态行，key 明文不出现在
- *  任何输出里。 */
-const PEER_CRED_PUSHER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', async () => {
-  let providers
-  try { providers = JSON.parse(raw).providers } catch { console.log('PUSH parse-fail'); return }
-  const auth = 'Basic ' + Buffer.from('opencode:' + process.env.OC_PW).toString('base64')
-  const base = 'http://127.0.0.1:' + process.env.OC_PORT
-  const listRes = await fetch(base + '/api/credential', { headers: { authorization: auth } })
-  if (!listRes.ok) { console.log('PUSH list-HTTP-' + listRes.status); return }
-  const list = await listRes.json()
-  const old = new Map()
-  for (const c of (Array.isArray(list) ? list : (list.data ?? []))) {
-    const k = c.integrationID ?? c.integration_id
-    if (!k) continue
-    if (!old.has(k)) old.set(k, [])
-    old.get(k).push(c.id)
-  }
-  for (const p of providers) {
-    try {
-      const body = JSON.stringify({ integrationID: p.id, label: 'ocrc sync', value: { type: 'key', key: p.key }, activate: true })
-      let made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      if (made.status === 409) {
-        for (const oid of (old.get(p.id) ?? [])) await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => {})
-        made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      }
-      if (!made.ok) { console.log('ERR ' + p.id + ' HTTP ' + made.status); continue }
-      const created = await made.json().catch(() => ({}))
-      const newId = (created && created.data && created.data.id) || (created && created.id)
-      for (const oid of (old.get(p.id) ?? [])) {
-        if (oid === newId) continue
-        const del = await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => null)
-        if (!del || !del.ok) console.log('WARN ' + p.id + ' 旧行清理失败')
-      }
-      console.log('OK ' + p.id)
-    } catch (e) { console.log('ERR ' + p.id + ' ' + String((e && e.message) || e).slice(0, 80)) }
-  }
-})
-`
-
-/** 推送脚本：stdin 承载 `{providers:[{id,key}]}`（key 不进命令行/ps）。 */
-export function buildEngineCredentialPushScript(nodeVersion: string): string {
-  const b64 = Buffer.from(PEER_CRED_PUSHER, 'utf8').toString('base64')
+/** 对端 node 推杆核心（JS 源片段，内嵌进 authSyncRunProgram；独立可测）：
+ *  renewStoredLogin 同款顺序——先 POST 新行（activate），再删同 integration 的
+ *  旧行；唯一 active 索引冲突时退「先删后建」。只输出 REPLY ok/err 与 WARN
+ *  状态行，key 明文不出现在任何输出里。旧行归属：integrationID 可用字符串
+ *  才归组；真缺失才回退行 id；不可用（'?'/空/非串）不归组不删除。 */
+function pusherCoreJs(): string[] {
   return [
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `OC_PW="$PW" OC_PORT="$PORT" "$N" -e "$(echo '${b64}' | base64 -d)"`,
+    'async function ocPush(providers, port, pw, out) {',
+    '  const auth = "Basic " + Buffer.from("opencode:" + pw).toString("base64");',
+    '  const base = "http://127.0.0.1:" + port;',
+    '  let listRes;',
+    '  try { listRes = await fetch(base + "/api/credential", { headers: { authorization: auth } }); } catch { out("PUSH list-net"); return; }',
+    '  if (!listRes.ok) { out("PUSH list-HTTP-" + listRes.status); return; }',
+    '  let list = null;',
+    '  try { list = await listRes.json(); } catch { out("PUSH list-parse"); return; }',
+    '  const old = new Map();',
+    '  for (const c of (Array.isArray(list) ? list : (list && list.data) ?? [])) {',
+    '    const k = (typeof c.integrationID === "string" && c.integrationID) ? c.integrationID',
+    '      : ((c.integrationID === undefined || c.integrationID === null) && typeof c.id === "string" && c.id) ? c.id : null;',
+    '    if (!k) continue;',
+    '    if (!old.has(k)) old.set(k, []);',
+    '    old.get(k).push(c.id);',
+    '  }',
+    '  for (const p of providers) {',
+    '    try {',
+    '      const body = JSON.stringify({ integrationID: p.id, label: "ocrc sync", value: { type: "key", key: p.key }, activate: true });',
+    '      let made = await fetch(base + "/api/credential", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body });',
+    '      if (made.status === 409) {',
+    '        for (const oid of (old.get(p.id) ?? [])) await fetch(base + "/api/credential/" + oid, { method: "DELETE", headers: { authorization: auth } }).catch(() => {});',
+    '        made = await fetch(base + "/api/credential", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body });',
+    '      }',
+    '      if (!made.ok) { out("REPLY err " + p.id + " HTTP-" + made.status); continue; }',
+    '      const created = await made.json().catch(() => ({}));',
+    '      const newId = (created && created.data && created.data.id) || (created && created.id);',
+    '      for (const oid of (old.get(p.id) ?? [])) {',
+    '        if (oid === newId) continue;',
+    '        const del = await fetch(base + "/api/credential/" + oid, { method: "DELETE", headers: { authorization: auth } }).catch(() => null);',
+    '        if (!del || !del.ok) out("WARN " + p.id + " old-row-cleanup-failed");',
+    '      }',
+    '      out("REPLY ok " + p.id);',
+    '    } catch (e) { out("REPLY err " + p.id + " " + String((e && e.message) || e).slice(0, 80).replace(/[^A-Za-z0-9_.\\-]+/g, "-")); }',
+    '  }',
+    '}',
+  ]
+}
+
+// ── 同一远端程序：绑定 + 读回 + （显式 sync 才有）提交（规格 §1–§2）──────────
+// 只读核验（mode=verify）与显式同步（mode=sync）用同一个远端程序确认目标：
+// shell 发射器吐转录 → node 程序以同一份判定器（judgeInstanceBinding.toString()
+// 内嵌）绑定；绑定成功才从**该引擎进程**读端口/密码并读凭据；mode=sync 在
+// 同一连接内复验代际后提交，提交前后代际再核——回执丢失或代际变化 →
+// cannot-confirm，绝不宣称零写/已回滚。AUTHFILE 指纹读侧保留供漂移显示。
+
+export const AUTHSYNC_RUN_MARKER = 'OCRC-AUTHSYNC-RUN'
+
+/** 凭据指纹化核心（JS 片段）：GET /api/credential → CRED 行（含 active 位）。
+ *  id：integrationID 可用字符串才用之；真缺失才回退行 id；不可用 → '?'。 */
+function credReaderJs(): string[] {
+  return [
+    'function ocToken(v) { return typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined; }',
+    'async function ocFetchCreds(port, pw, phase, out) {',
+    '  const auth = "Basic " + Buffer.from("opencode:" + pw).toString("base64");',
+    '  let res;',
+    '  try { res = await fetch("http://127.0.0.1:" + port + "/api/credential", { headers: { authorization: auth } }); } catch { out("CREDS parse-fail"); return; }',
+    '  if (!res.ok) { out("CREDS parse-fail"); return; }',
+    '  let j = null;',
+    '  try { j = await res.json(); } catch { out("CREDS parse-fail"); return; }',
+    '  const rows = Array.isArray(j) ? j : (j && j.data) ?? [];',
+    '  for (const c of rows) {',
+    '    const iid = c.integrationID;',
+    '    let id;',
+    '    if (typeof iid === "string" && iid) id = ocToken(iid) ?? "?";',
+    '    else if ((iid === undefined || iid === null) && typeof c.id === "string" && c.id) id = ocToken(c.id) ?? "?";',
+    '    else id = "?";',
+    '    const act = c.active === true ? "1" : c.active === false ? "0" : "?";',
+    '    const key = c.value && typeof c.value === "object" ? (c.value.key ?? c.value.access) : undefined;',
+    '    if (typeof key === "string" && key) {',
+    '      out("CRED " + id + " " + act + " " + crypto.createHash("sha256").update(key).digest("hex").slice(0, 12) + " " + key.length + " " + key.slice(-4));',
+    '    } else {',
+    '      out("CRED " + id + " " + act + " no-key(" + (c.value && c.value.type ? c.value.type : "?") + ")");',
+    '    }',
+    '  }',
+    '}',
+  ]
+}
+
+/** 绑定运行程序（node，base64 内嵌）：转录解析 + 同源判定器 + 凭据/定义读 +
+ *  （sync）代际复验与提交。测试缝：LOC_B64（转录注入，win32 假引擎可跑）、
+ *  GEN_B64（固定代际采样序列）、OC_PORT/OC_PW（假引擎端口/密码）。生产脚本
+ *  一概不设这些缝。 */
+export function authSyncRunProgram(): string {
+  return [
+    "const fs = require('node:fs');",
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    judgeInstanceBinding.toString(),
+    parseLocatorTranscript.toString(),
+    ...probeCoreJs(),
+    ...credReaderJs(),
+    ...pusherCoreJs(),
+    // 代际采样：/proc 重读应用/引擎 PID 启动时刻 + 引擎仍持有目标端口监听。
+    'function ocGenSample(verdict, t) {',
+    '  try {',
+    '    const st = (pid) => {',
+    '      const s = fs.readFileSync("/proc/" + pid + "/stat", "utf8");',
+    '      const rest = s.slice(s.lastIndexOf(")") + 2).trim().split(/\\s+/);',
+    '      return Number(rest[19]);',
+    '    };',
+    '    if (st(verdict.app.pid) !== verdict.app.start) return false;',
+    '    if (st(verdict.engine.pid) !== verdict.engine.start) return false;',
+    '    const inodes = fs.readdirSync("/proc/" + verdict.engine.pid + "/fd").map((f) => {',
+    '      try { const l = fs.readlinkSync("/proc/" + verdict.engine.pid + "/fd/" + f); const m = /^socket:\\[(\\d+)\\]$/.exec(l); return m ? m[1] : ""; } catch { return ""; }',
+    '    });',
+    '    return t.socks.some((s) => s.port === verdict.engine.port && inodes.indexOf(s.inode) !== -1);',
+    '  } catch { return false; }',
+    '}',
+    'let ocGenQueue = null;',
+    'try { ocGenQueue = JSON.parse(Buffer.from(process.env.GEN_B64 || "", "base64").toString("utf8")); } catch {}',
+    'let ocGenIdx = 0;',
+    'function ocGenCheck(phase, verdict, t) {',
+    '  let ok = false;',
+    '  if (Array.isArray(ocGenQueue)) { const v = ocGenQueue[ocGenIdx++]; ok = v === 1; }',
+    '  else ok = ocGenSample(verdict, t);',
+    '  out("GEN phase=" + phase + " ok=" + (ok ? 1 : 0));',
+    '  return ok;',
+    '}',
+    '// AUTHFILE 指纹 + DB 在位（漂移显示读侧；早退路径也如实报）。',
+    'function ocAuthfile() {',
+    '  const home = process.env.HOME || "";',
+    '  const A = home + "/.local/share/opencode/auth.json";',
+    '  try { const b = fs.readFileSync(A); out("AUTHFILE " + crypto.createHash("sha256").update(b).digest("hex")); out(String(Math.floor(fs.statSync(A).mtime.getTime() / 1000))); }',
+    '  catch { out("AUTHFILE=MISSING"); }',
+    '  try { if (fs.existsSync(home + "/.local/share/opencode/opencode.db")) out("DB=present"); else out("DB=missing"); } catch { out("DB=missing"); }',
+    '}',
+    '// 引擎端口/密码：只从**已绑定**的引擎进程环境与启动参数读（不出对端）。',
+    'function ocEngineAccess(pid) {',
+    '  let args = [];',
+    '  try { args = fs.readFileSync("/proc/" + pid + "/cmdline").toString().split("\\0").filter(Boolean); } catch {}',
+    '  let env = [];',
+    '  try { env = fs.readFileSync("/proc/" + pid + "/environ").toString().split("\\0"); } catch {}',
+    '  const envGet = (k) => { const line = env.find((e) => e.startsWith(k + "=")); return line ? line.slice(k.length + 1) : ""; };',
+    '  let port = "";',
+    '  const pi = args.indexOf("--port");',
+    '  if (pi !== -1 && args[pi + 1]) port = String(args[pi + 1]);',
+    '  else if (/^\\d+$/.test(envGet("OPENCODE_PORT"))) port = envGet("OPENCODE_PORT");',
+    '  return { port, pw: envGet("OPENCODE_SERVER_PASSWORD") };',
+    '}',
+    '(async () => {',
+    '  const mode = process.env.OCRC_RUN_MODE || "verify";',
+    '  // stdin 只在 sync 承载载荷；其余模式也必须排空（ssh 管道不悬）。',
+    '  let payload = "";',
+    '  const stdinDone = new Promise((res) => { process.stdin.on("data", (d) => { payload += d }); process.stdin.on("end", res); process.stdin.on("error", res); });',
+    '  ocAuthfile();',
+    '  const t = parseLocatorTranscript(Buffer.from(process.env.LOC_B64 || "", "base64").toString("utf8"));',
+    '  if (!t) { out("LOCBAD"); out("ENGINE=probe-fail"); out("RUN_DONE"); return; }',
+    '  // 转录原样回吐（白名单行；控制端判定器用它做同源交叉核验）。',
+    '  out("LOCBEGIN");',
+    '  out("HOME " + t.home);',
+    '  out("SELFUID " + t.selfUid);',
+    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase());',
+    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase());',
+    '  for (const c of t.candidates) {',
+    '    const b64 = (v) => (v === undefined ? "-" : Buffer.from(String(v), "utf8").toString("base64"));',
+    '    out("CAND " + c.kind + " pid=" + c.pid + " start=" + c.start + " uid=" + c.uid + " ppid=" + c.ppid + " listen=" + (c.listen.length ? c.listen.join(",") : "-") + " args=" + b64(c.args.join("\\n")) + " exe=" + b64(c.exe) + " bin=" + b64(c.bin));',
+    '  }',
+    '  for (const r of t.chains) out("CHAIN of=" + r.of + " pid=" + r.pid + " ppid=" + r.ppid + " start=" + r.start);',
+    '  out("LOCEND");',
+    '  let managed = null;',
+    '  try { managed = JSON.parse(Buffer.from(process.env.OCRC_MANAGED_B64 || "", "base64").toString("utf8")); } catch {}',
+    '  if (managed) {',
+    '    const ex = (s) => (typeof s === "string" && s.startsWith("$HOME")) ? t.home + s.slice(5) : s;',
+    '    managed = { runtimeNode: ex(managed.runtimeNode), cliJs: ex(managed.cliJs), appPrefix: ex(managed.appPrefix), enginePath: ex(managed.enginePath) };',
+    '  }',
+    '  const verdict = managed ? judgeInstanceBinding(t, managed) : { ok: false, reason: "no-managed-paths" };',
+    '  if (!verdict.ok) {',
+    '    out("BIND=unknown reason=" + verdict.reason);',
+    '    out(verdict.reason === "no-app-listener" ? "ENGINE=not-running" : "ENGINE=probe-fail");',
+    '    out("RUN_DONE");',
+    '    return;',
+    '  }',
+    '  out("BIND ok=1 app=" + verdict.app.pid + ":" + verdict.app.start + " serve=" + verdict.serve.pid + ":" + verdict.serve.start + " engine=" + verdict.engine.pid + ":" + verdict.engine.start + ":" + verdict.engine.port);',
+    '  ocGenCheck("bind", verdict, t);',
+    '  const access = ocEngineAccess(verdict.engine.pid);',
+    '  const port = process.env.OC_PORT || access.port;',
+    '  const pw = process.env.OC_PW || access.pw;',
+    '  if (!port || !pw || !/[^\\s:]+/.test(pw)) { out("ENGINE=no-password"); out("RUN_DONE"); return; }',
+    '  out("ENGINE=running");',
+    '  out("CREDS phase=pre");',
+    '  await ocFetchCreds(port, pw, "pre", out);',
+    '  let expected = { pairs: [], providerIds: [] };',
+    '  try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || "", "base64").toString("utf8")); } catch {}',
+    '  if (process.env.OCRC_PROVIDERS === "1") await ocProbeEndpoints(port, pw, expected, t.home, out);',
+    '  // 取证结束代际复验（verify/sync 通用）：连接前后与结束各采样一次。',
+    '  if (mode !== "sync") ocGenCheck("post", verdict, t);',
+    '  if (mode === "sync") {',
+    '    await stdinDone;',
+    '    let providers = null;',
+    '    try { providers = JSON.parse(payload).providers; } catch { providers = null; }',
+    '    if (!Array.isArray(providers) || providers.length === 0) { out("PUSH parse-fail"); out("RUN_DONE"); return; }',
+    '    const pre = ocGenCheck("pre", verdict, t);',
+    '    if (!pre) { out("GENFAIL pre"); out("RUN_DONE"); return; }',
+    '    await ocPush(providers, port, pw, out);',
+    '    out("CREDS phase=post");',
+    '    await ocFetchCreds(port, pw, "post", out);',
+    '    ocGenCheck("post", verdict, t);',
+    '  }',
+    '  out("RUN_DONE");',
+    '})().catch(() => { process.stdout.write("RUN_BROKEN\\n"); });',
   ].join('\n')
 }
 
-export interface EngineCredPushResult {
-  engine: EnginePresence
-  updated: string[]
-  failed: Array<{ id: string; reason: string }>
+export interface AuthSyncRunOpts {
+  mode: 'verify' | 'sync' | 'creds'
+  appVersion: string
+  instancePort: number
+  enginePath?: string
+  /** 是否拉取定义面四端点（期望 n/a 时保持 0——零引擎请求）。 */
+  providers: boolean
+  expected?: { pairs: Array<[string, string]>; providerIds: string[] }
 }
 
-export function parseEngineCredentialPush(out: string): EngineCredPushResult {
-  const r: EngineCredPushResult = { engine: 'running', updated: [], failed: [] }
+/** 绑定运行脚本（一次 ssh）：定位器（转录→临时文件）→ node 运行程序。
+ *  密码/端口只在对端进程间流动；命令行与转录零秘密。 */
+export function buildAuthSyncRunScript(nodeVersion: string, o: AuthSyncRunOpts): string {
+  const p = instancePaths(o.appVersion)
+  const managed = resolveManagedPaths({ appVersion: o.appVersion, home: '$HOME', enginePath: o.enginePath })
+  if (!managed) {
+    // 没有 pin 就没有可证实的归属——脚本层面直接如实报，不发起任何请求。
+    return ['# ' + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", 'exit 0'].join('\n')
+  }
+  const progB64 = Buffer.from(authSyncRunProgram(), 'utf8').toString('base64')
+  const managedB64 = Buffer.from(JSON.stringify({ ...managed, home: '$HOME' }), 'utf8').toString('base64')
+  const expectedB64 = Buffer.from(JSON.stringify(o.expected ?? { pairs: [], providerIds: [] }), 'utf8').toString('base64')
+  return [
+    '# ' + AUTHSYNC_RUN_MARKER + ' mode=' + o.mode + ' rt=' + nodeVersion,
+    'set -u',
+    'LOC=$(mktemp /tmp/.ocrc-loc.XXXXXX 2>/dev/null) || { echo \'ENGINE=probe-fail\'; echo \'RUN_DONE\'; exit 0; }',
+    locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + ' > "$LOC"',
+    `N="${p.node}"`,
+    'if [ ! -x "$N" ]; then echo \'ENGINE=runtime-missing\'; rm -f "$LOC"; exit 0; fi',
+    // stdin 直通 node：sync 模式的载荷（providers）从这里进；其余模式排空。
+    `LOC_B64="$(base64 < "$LOC" | tr -d '\\n')" \\`,
+    `OCRC_RUN_MODE='${o.mode}' \\`,
+    `OCRC_PORT='${o.instancePort}' \\`,
+    `OCRC_MANAGED_B64='${managedB64}' \\`,
+    `OCRC_PROVIDERS='${o.providers ? 1 : 0}' \\`,
+    `OCRC_EXPECTED_B64='${expectedB64}' \\`,
+    `"\\$N" -e "$(echo '${progB64}' | base64 -d)"`,
+    'rc=$?',
+    'rm -f "$LOC"',
+    'exit $rc',
+  ].join('\n')
+}
+
+export interface AuthSyncRunView {
+  /** 粗粒度引擎状态（ENGINE= 行；绑定失败按原因映射）。 */
+  engine: EnginePresence
+  /** 绑定裁决（BIND 行）。undefined = 无 BIND 行（程序早退）。 */
+  bind?: { ok: boolean; reason?: string; app?: string; serve?: string; engine?: string }
+  /** 代际复验：phase → ok。undefined = 该相位无行（未完成）。 */
+  gen?: { bind?: boolean; pre?: boolean; post?: boolean }
+  /** 控制端交叉核验用的合成 /proc 转录（同源判定器输入）。 */
+  transcript?: LocatorTranscript
+  locBad?: boolean
+  authFile: AuthFingerprint | 'missing' | undefined
+  db?: 'present' | 'missing'
+  creds: EngineCredView[]
+  credsParseFail?: boolean
+  /** CREDS phase=pre|post 的读回分组。 */
+  credsPre: EngineCredView[]
+  credsPost: EngineCredView[]
+  probe: ProviderProbeView
+  /** 推杆应答（REPLY ok/err）。 */
+  replies: Array<{ id: string; ok: boolean; reason?: string }>
+  runDone: boolean
+}
+
+/** 解析绑定运行输出：LOC/GEN/BIND/CREDS/CRED/REPLY/ENGINE/AUTHFILE/DB + 定义
+ *  面行（复用 parseProviderProbe）。 */
+export function parseAuthSyncRun(out: string): AuthSyncRunView {
+  const view: AuthSyncRunView = {
+    engine: 'probe-fail',
+    authFile: undefined,
+    creds: [],
+    credsPre: [],
+    credsPost: [],
+    probe: parseProviderProbe(''),
+    replies: [],
+    runDone: false,
+  }
+  const probeLines: string[] = []
+  const locLines: string[] = []
+  let inLoc = false
+  let credsPhase = ''
   for (const lineRaw of out.split('\n')) {
     const line = lineRaw.trim()
+    if (!line) continue
+    if (line === 'LOCBEGIN') { inLoc = true; locLines.push(line); continue }
+    if (line === 'LOCEND') { inLoc = false; locLines.push(line); continue }
+    if (inLoc) { locLines.push(line); continue }
+    if (line === 'LOCBAD') { view.locBad = true; continue }
+    if (line === 'RUN_DONE') { view.runDone = true; continue }
+    if (line === 'RUN_BROKEN') { continue }
     if (line.startsWith('ENGINE=')) {
       const v = line.slice('ENGINE='.length)
-      r.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)
+      view.engine = (['running', 'not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const).includes(v as never)
         ? (v as EnginePresence)
         : 'probe-fail'
       continue
     }
-    if (line === 'PUSH parse-fail') { r.failed.push({ id: '(payload)', reason: '推送载荷解析失败' }); continue }
-    if (line.startsWith('PUSH list-HTTP-')) { r.failed.push({ id: '(list)', reason: `引擎凭据列表 HTTP ${line.slice('PUSH list-HTTP-'.length)}` }); continue }
-    if (line.startsWith('OK ')) r.updated.push(line.slice(3).trim())
-    else if (line.startsWith('ERR ')) {
-      const rest = line.slice(4).trim()
-      const sp = rest.indexOf(' ')
-      r.failed.push(sp === -1 ? { id: rest, reason: '未知' } : { id: rest.slice(0, sp), reason: rest.slice(sp + 1) })
+    if (line === 'AUTHFILE=MISSING') { view.authFile = 'missing'; continue }
+    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line)
+    if (af) { view.authFile = { sha: af[1]! }; continue }
+    if (/^\d{9,11}$/.test(line) && view.authFile && view.authFile !== 'missing') {
+      ;(view.authFile as { mtime?: number }).mtime = Number(line)
+      continue
     }
+    if (line === 'DB=present') { view.db = 'present'; continue }
+    if (line === 'DB=missing') { view.db = 'missing'; continue }
+    let m = /^BIND=unknown reason=(\S+)$/.exec(line)
+    if (m) { view.bind = { ok: false, reason: m[1] }; continue }
+    m = /^BIND ok=1 app=(\S+) serve=(\S+) engine=(\S+)$/.exec(line)
+    if (m) { view.bind = { ok: true, app: m[1], serve: m[2], engine: m[3] }; continue }
+    m = /^GEN phase=(bind|pre|post) ok=([01])$/.exec(line)
+    if (m) {
+      view.gen = view.gen ?? {}
+      view.gen[m[1] as 'bind' | 'pre' | 'post'] = m[2] === '1'
+      continue
+    }
+    if (line === 'CREDS parse-fail') { view.credsParseFail = true; continue }
+    m = /^CREDS phase=(pre|post)$/.exec(line)
+    if (m) { credsPhase = m[1]!; continue }
+    m = /^CRED (\S+) ([01?])(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line)
+    if (m) {
+      const cred: EngineCredView = m[3]
+        ? { id: m[1]!, active: m[2] as EngineCredView['active'], fp: m[3], len: Number(m[4]), tail4: m[5] }
+        : { id: m[1]!, active: m[2] as EngineCredView['active'] }
+      view.creds.push(cred)
+      if (credsPhase === 'pre') view.credsPre.push(cred)
+      else if (credsPhase === 'post') view.credsPost.push(cred)
+      continue
+    }
+    m = /^REPLY (ok|err) (\S+)(?: (\S+))?$/.exec(line)
+    if (m) { view.replies.push({ ok: m[1] === 'ok', id: m[2]!, reason: m[3] }); continue }
+    // 定义面/预算/信封行 → 探测视图（LOC/GEN/BIND 等已在上游分流）。
+    probeLines.push(line)
   }
-  return r
+  view.probe = parseProviderProbe(probeLines.join('\n'))
+  if (locLines.length > 0 && !view.locBad) {
+    view.transcript = parseLocatorTranscript(locLines.join('\n'))
+  }
+  return view
 }
 
 /** 控制端 auth.json → 引擎推送条目（type=api 才推；oauth 机器相关，跳过并点名）。 */

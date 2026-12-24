@@ -21,9 +21,10 @@ import type { RemoteInstancesStore } from './remote-instances.js'
 export type BootstrapStepName = 'record' | 'plan' | 'apply' | 'sync-auth' | 'sync-config' | 'up' | 'verify-auth' | 'pairlink'
 export type BootstrapStepStatus = 'ok' | 'warn' | 'failed' | 'skipped'
 
-/** 就绪的唯一生产者是 verify-auth/bootstrap（规格 §6）：verified = 运行中引擎
- *  逐项读回一致；unverified = 预置/部分/不能确认；refused = 同步被拒绝；
- *  n/a = --no-sync-auth 跳过。`up`/pairlink/plan 不得自行计算 readiness。 */
+/** 就绪的唯一生产者是 verify-auth/bootstrap（核验修正规格 §4）：verified =
+ *  凭据 verified ∧ 定义面 verified；unverified = 定义面 n/a（控制端未配置——
+ *  「未比对」不粉饰）/ 部分 / 不能确认；refused = 被拒绝；n/a = 显式
+ *  --no-sync-auth 与 dry-run 专属。`up`/pairlink/plan 不得自行计算 readiness。 */
 export type BootstrapReady = 'verified' | 'unverified' | 'refused' | 'n/a'
 
 export interface BootstrapStep {
@@ -75,8 +76,9 @@ export interface BootstrapResult {
   /** True when `confirm` said no — a cancellation, not a failure. */
   cancelled?: boolean
   /** 凭据就绪（四值枚举，verify-auth 唯一生产）。`credentialNote` 是完成行的
-   *  人读 clause：按定义面状态生成——verified = `凭据已验证 N/N；Provider/
-   *  默认模型定义已核验` 或 n/a 固定文案，其余 = 原因。 */
+   *  人读 clause：verified = `凭据已验证 N/N；Provider/默认模型定义已核验`；
+   *  n/a（控制端未配置）= unverified + 「Provider/默认模型未比对——控制端未配
+   *  置」；其余 = 原因。 */
   ready: BootstrapReady
   credentialNote: string
 }
@@ -162,7 +164,9 @@ export async function bootstrapRemoteInstance(args: {
   const id = merged.id
 
   const skipRest = (from: BootstrapStepName, detail: string): void => {
-    const order: BootstrapStepName[] = ['apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink']
+    // 顺序（核验修正规格 §2）：apply → sync-config → up → sync-auth → verify-auth → pairlink——
+    // sync-auth 只在 up 健康后的同一运行实例上执行（不预置、不复活 staged 写入口）。
+    const order: BootstrapStepName[] = ['apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink']
     for (const name of order.slice(order.indexOf(from))) skipped(name, name === 'apply' || name === 'up', detail)
   }
 
@@ -231,32 +235,11 @@ export async function bootstrapRemoteInstance(args: {
   }
   record({ name: 'apply', status: applied.ok ? 'ok' : 'failed', fatal: true, detail: applied.detail })
   if (!applied.ok) {
-    skipRest('sync-auth', 'apply 失败，未执行')
+    skipRest('sync-config', 'apply 失败，未执行')
     return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
   }
 
-  // ── warnings: credentials and config ───────────────────────────────────────
-  /** 首连冻结的推送载荷指纹（内存传递给 verify-auth；规格 §4.3，不落盘）。 */
-  let frozenFps: Record<string, string> | undefined
-  if (opts.syncAuth === false) {
-    skipped('sync-auth', false, '按 --no-sync-auth 跳过')
-  } else {
-    try {
-      const auth: SyncAuthOutcome = await manager.syncAuth(id)
-      // 规格 §5.5：步骤 mark 按 credentialState 分支——staged 不是 ok（既往
-      // auth.ok 会把 staged 记成 ok 步，已完成单一出口改造）。
-      record({
-        name: 'sync-auth',
-        status: auth.credentialState === 'verified' ? 'ok' : 'warn',
-        fatal: false,
-        detail: auth.detail,
-      })
-      frozenFps = auth.pushedFp
-    } catch (err) {
-      record({ name: 'sync-auth', status: 'warn', fatal: false, detail: (err as Error).message })
-    }
-  }
-
+  // ── sync-config（先落配置，再启动——引擎首启即装载同步后的配置）──────────
   if (opts.syncConfig === false) {
     skipped('sync-config', false, '按 --no-sync-config 跳过')
   } else {
@@ -280,12 +263,36 @@ export async function bootstrapRemoteInstance(args: {
   }
   record({ name: 'up', status: up.ok ? 'ok' : 'failed', fatal: true, detail: up.detail })
   if (!up.ok) {
+    // 停机/新库不预置账号共享的 auth.json：sync-auth 直接 refused（非致命告警），
+    // 保留 HTTP 健康状态与明确告警，pairlink 也不做。
+    skipped('sync-auth', false, '实例没起来——同步凭据被拒绝（不预置共享 auth.json）')
     skipped('verify-auth', false, '实例没起来，无法承接凭据')
     skipped('pairlink', false, '实例没起来，配对链接未生成')
     return { ok: false, id, record: merged, plan, steps, dryRun, ready, credentialNote }
   }
 
-  // ── verify-auth（首连承接，规格 §5）：非致命，ready 的唯一生产者 ──────────
+  // ── sync-auth（up 健康后的显式同步；绑定成功才写，非致命）─────────────────
+  /** 首连冻结的提交载荷指纹（内存传递给 verify-auth；不落盘）。 */
+  let frozenFps: Record<string, string> | undefined
+  if (opts.syncAuth === false) {
+    skipped('sync-auth', false, '按 --no-sync-auth 跳过')
+  } else {
+    try {
+      const auth: SyncAuthOutcome = await manager.syncAuth(id)
+      // 步骤 mark 按 credentialState 分支——refused/unknown/partial/failed 都不是 ok。
+      record({
+        name: 'sync-auth',
+        status: auth.credentialState === 'verified' ? 'ok' : 'warn',
+        fatal: false,
+        detail: auth.detail,
+      })
+      frozenFps = auth.pushedFp
+    } catch (err) {
+      record({ name: 'sync-auth', status: 'warn', fatal: false, detail: (err as Error).message })
+    }
+  }
+
+  // ── verify-auth（只读复核）：非致命，ready 的唯一生产者 ──────────────────
   if (opts.syncAuth === false) {
     skipped('verify-auth', false, '按 --no-sync-auth 跳过')
     ready = 'n/a'
@@ -293,25 +300,29 @@ export async function bootstrapRemoteInstance(args: {
   } else {
     try {
       const v = await manager.verifyAuth(id, { pushed: frozenFps })
-      // 就绪口径（规格 v2 §5）：verified ⇔ 凭据 verified ∧ 定义面 ∈ {verified, n/a}；
-      // refused 传染；其余 unverified。步骤 mark 与 ready **同源**（I4）。
+      // 就绪口径（核验修正规格 §4）：verified ⇔ 凭据 verified ∧ 定义面
+      // verified——providerState n/a **必映射 unverified**（控制端什么都没配
+      // 也是「未比对」，不粉饰）；refused 传染；其余 unverified。
+      // 步骤 mark 与 ready **同源**（I4）。
       const providerState = v.provider?.state ?? 'unknown'
       if (v.credentialState === 'refused' || providerState === 'refused') {
         ready = 'refused'
         credentialNote = providerState === 'refused' && v.provider ? v.provider.detail : v.detail
-      } else if (v.credentialState === 'verified' && (providerState === 'verified' || providerState === 'n/a')) {
+      } else if (v.credentialState === 'verified' && providerState === 'verified') {
         ready = 'verified'
-        credentialNote = providerState === 'n/a'
-          ? `凭据已验证；控制端未配置 Provider/默认模型——运行面按引擎默认，未做定义级核验`
-          : `凭据已验证 ${v.effective.length}/${totalPushed(v, frozenFps)}；Provider/默认模型定义已核验`
+        credentialNote = `凭据已验证 ${v.effective.length}/${totalPushed(v, frozenFps)}；Provider/默认模型定义已核验`
       } else {
         ready = 'unverified'
-        const failedNamed = (v.provider?.checks ?? []).filter((c2) => !c2.ok).map((c2) => `${c2.id}（${c2.reason ?? ''}）`).slice(0, 3).join('、')
-        credentialNote = v.credentialState === 'staged'
-          ? '预置待验证——启动实例后复核'
-          : v.credentialState === 'verified'
-            ? `凭据已验证；Provider/默认模型：${providerState}——${failedNamed || '定义面未通过'}`
+        if (providerState === 'n/a') {
+          credentialNote = `凭据已验证；Provider/默认模型未比对——控制端未配置`
+        } else if (v.credentialState === 'verified' && providerState === 'partial') {
+          const failedNamed = (v.provider?.checks ?? []).filter((c2) => !c2.ok).map((c2) => `${c2.id}（${c2.reason ?? ''}）`).slice(0, 3).join('、')
+          credentialNote = `凭据已验证；Provider/默认模型：partial——${failedNamed || '定义面未通过'}`
+        } else {
+          credentialNote = v.credentialState === 'verified'
+            ? `凭据已验证；Provider/默认模型：${providerState}——定义面证据不可得`
             : v.detail
+        }
       }
       record({
         name: 'verify-auth',

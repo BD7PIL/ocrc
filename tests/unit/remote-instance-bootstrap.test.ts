@@ -105,8 +105,8 @@ describe('bootstrap sequence', () => {
       expect(result.ok).toBe(true)
       expect(result.dryRun).toBe(true)
       expect(calls).toEqual(['plan'])
-      expect(result.steps.map((s) => s.name)).toEqual(['record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
-      expect(result.steps.filter((s) => s.status === 'skipped').map((s) => s.name)).toEqual(['apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(result.steps.map((s) => s.name)).toEqual(['record', 'plan', 'apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink'])
+      expect(result.steps.filter((s) => s.status === 'skipped').map((s) => s.name)).toEqual(['apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink'])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -177,7 +177,7 @@ describe('bootstrap sequence', () => {
       const { manager, calls } = fakeManager({ auth: { ok: false, detail: '本地没有 auth.json' } })
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ok).toBe(true)
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink'])
       expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('warn')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -208,7 +208,9 @@ describe('bootstrap sequence', () => {
       const { manager, calls } = fakeManager({ up: { ok: false, detail: '实例没起来' } })
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ok).toBe(false)
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-config', 'up'])
+      expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('skipped')
+      expect(result.steps.find((s) => s.name === 'sync-auth')?.detail).toContain('不预置')
       expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('skipped')
       expect(result.steps.find((s) => s.name === 'pairlink')?.status).toBe('skipped')
     } finally {
@@ -243,6 +245,9 @@ describe('bootstrap sequence', () => {
       // A11：--no-sync-auth → verify-auth 一并跳过，ready = n/a
       expect(result.ready).toBe('n/a')
       expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('skipped')
+      // 新顺序：sync-auth 步骤在 up 之后（跳过也按序记录）
+      const stepNames = result.steps.map((s) => s.name)
+      expect(stepNames.indexOf('up')).toBeLessThan(stepNames.indexOf('sync-auth'))
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -254,7 +259,7 @@ describe('bootstrap sequence', () => {
       const { manager, calls, seen } = fakeManager()
       const result = await bootstrapRemoteInstance({ store, manager, input })
       expect(result.ready).toBe('verified')
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink'])
       expect(result.steps.find((s) => s.name === 'sync-auth')?.status).toBe('ok')
       expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('ok')
       // 冻结的推送载荷指纹（进程内存传递）进了 verify-auth
@@ -354,16 +359,17 @@ describe('bootstrap sequence', () => {
     }
   })
 
-  it('P20 凭据 verified + 定义面 n/a → ready=verified + 固定 credentialNote', async () => {
+  it('P20 定义面 n/a → ready=unverified + 「未比对——控制端未配置」固定文案（不粉饰就绪）', async () => {
     const { store, dir } = tempStore()
     try {
       const { manager } = fakeManager({
         verify: { ok: true, credentialState: 'verified', effective: ['synth-a'], detail: '凭据已验证 1/2', provider: { state: 'n/a', checks: [], detail: '' } },
       })
       const result = await bootstrapRemoteInstance({ store, manager, input })
-      expect(result.ready).toBe('verified')
-      expect(result.credentialNote).toBe('凭据已验证；控制端未配置 Provider/默认模型——运行面按引擎默认，未做定义级核验')
-      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('ok')
+      expect(result.ready).toBe('unverified')
+      expect(result.credentialNote).toBe('凭据已验证；Provider/默认模型未比对——控制端未配置')
+      // n/a 必映射 unverified：verify-auth 步骤 WARN（与 ready 同源）
+      expect(result.steps.find((s) => s.name === 'verify-auth')?.status).toBe('warn')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -499,9 +505,9 @@ describe('bootstrap sequence', () => {
     try {
       const { manager, calls } = fakeManager()
       const result = await bootstrapRemoteInstance({ store, manager, input })
-      expect(calls).toEqual(['plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink'])
+      expect(calls).toEqual(['plan', 'apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink'])
       expect(result.steps.map((s) => s.name as BootstrapStepName)).toEqual([
-        'record', 'plan', 'apply', 'sync-auth', 'sync-config', 'up', 'verify-auth', 'pairlink',
+        'record', 'plan', 'apply', 'sync-config', 'up', 'sync-auth', 'verify-auth', 'pairlink',
       ])
     } finally {
       rmSync(dir, { recursive: true, force: true })

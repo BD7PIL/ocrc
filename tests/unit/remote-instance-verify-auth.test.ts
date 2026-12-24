@@ -3,14 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { makeTranscript, ENGINE_PIN, APP_VERSION, INSTANCE_PORT } from './helpers/binding.js'
 
 /**
- * verify-auth（首连承接，规格 §5）：up 健康后、pairlink 前的非致命步骤。
- *
- *   · 以首连冻结的推送载荷指纹为基准读回；缺失/失败子集 → **一次**有界引擎
- *     推送（不循环）→ 再读回 → 终态；
- *   · 引擎中途重启/退出 → 如实 partial/unknown；
- *   · 读回证据缺失（传输中断）→ unknown，绝不 verified（A10 钉死）。
+ * verify-auth（只读复核，核验修正规格 §2）——全路径零写：
+ *   · 缺项 / 歧义 / 读回解析失败 / 换进程 / 无冻结基准 / 期望 refused——
+ *     **零 POST、零文件写、零自动重试**（sshRunWithStdin 全路径恒 0 次）；
+ *   · 读回完整才 verified；绝不把「读回缺失」粉饰成 verified。
  */
 
 const KEY_A = 'sk-synth-aaaaaaaaaaaaaaaaaaaaaaaa-0001'
@@ -19,27 +18,28 @@ const KEY_B = 'sk-synth-bbbbbbbbbbbbbbbbbbbbbbbb-0002'
 const fp = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 12)
 
 const peer = vi.hoisted(() => ({
-  probeOut: '',
-  engineOut: '',
-  engineThrow: undefined as Error | undefined,
-  engineCalls: 0,
-  engineInputs: [] as string[],
-  onEnginePush: undefined as (() => void) | undefined,
+  runOut: '',
+  runCalls: 0,
+  stdinCalls: 0,
+  stdinInputs: [] as string[],
 }))
 
 vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/core/remote-instance-push.js')>()
+  const isRun = (command: string) => command.includes('OCRC-AUTHSYNC-RUN')
   return {
     ...actual,
-    sshRun: async () => ({ code: 0, stdout: peer.probeOut, stderr: '' }),
-    sshRunWithStdin: async (_t: unknown, command: string, input: string | Buffer) => {
-      if (command.includes('OC_PW') || command.includes('OC_PORT')) {
-        peer.engineCalls += 1
-        peer.engineInputs.push(String(input))
-        peer.onEnginePush?.()
-        if (peer.engineThrow) throw peer.engineThrow
-        return { code: 0, stdout: peer.engineOut, stderr: '' }
+    sshRun: async (_t: unknown, command: string) => {
+      if (isRun(command)) {
+        peer.runCalls += 1
+        return { code: 0, stdout: peer.runOut, stderr: '' }
       }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+    sshRunWithStdin: async (_t: unknown, command: string, input: string | Buffer) => {
+      void command
+      peer.stdinCalls += 1
+      peer.stdinInputs.push(String(input))
       return { code: 0, stdout: '', stderr: '' }
     },
   }
@@ -48,26 +48,53 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
 const { createRemoteInstanceManager } = await import('../../src/core/remote-instance-bridge.js')
 const { createRemoteInstancesStore } = await import('../../src/core/remote-instances.js')
 
-function probe(creds: Array<{ id: string; key?: string }>, o: { db?: 'present' | 'missing'; engine?: 'running' | 'not-running' } = {}): string {
-  const db = o.db ?? 'present'
-  const engine = o.engine ?? (db === 'present' ? 'running' : 'not-running')
-  const lines = [`AUTHFILE ${'1'.repeat(64)}`, '1770000000', `DB=${db}`, `ENGINE=${engine}`]
-  for (const c of creds) if (c.key) lines.push(`CRED ${c.id} ${fp(c.key)} ${c.key.length} ${c.key.slice(-4)}`)
+function runOut(o: {
+  creds?: Array<{ id: string; key?: string; active?: boolean }>
+  bindOk?: boolean
+  genBind?: 0 | 1
+  genPost?: 0 | 1
+  credsParseFail?: boolean
+  cfg?: boolean
+  runDone?: boolean
+} = {}): string {
+  const lines: string[] = [`AUTHFILE ${'1'.repeat(64)}`, '1770000000', 'DB=present']
+  lines.push(...makeTranscript().split('\n'))
+  if (o.bindOk === false) {
+    lines.push('BIND=unknown reason=multi-engine', 'ENGINE=probe-fail', 'RUN_DONE')
+    return lines.join('\n') + '\n'
+  }
+  lines.push('BIND ok=1 app=2000:1000 serve=1500:900 engine=3000:1100:40960')
+  lines.push(`GEN phase=bind ok=${o.genBind ?? 1}`)
+  lines.push('ENGINE=running')
+  lines.push('CREDS phase=pre')
+  if (o.credsParseFail) lines.push('CREDS parse-fail')
+  for (const c of o.creds ?? [
+    { id: 'synth-a', key: KEY_A, active: true },
+    { id: 'synth-b', key: KEY_B, active: true },
+  ]) {
+    if (c.key) lines.push(`CRED ${c.id} ${c.active === false ? 0 : 1} ${fp(c.key)} ${c.key.length} ${c.key.slice(-4)}`)
+    else lines.push(`CRED ${c.id} ${c.active ?? '?'} no-key(oauth)`)
+  }
+  if (o.cfg !== false) {
+    lines.push('CFGDOC 1 TARGET_SYNC a1b2c3d4 1 synth-a/mx - synth-a', 'CFGDOC_DONE 1')
+    lines.push('PROV synth-a enabled @synth/pa synth-a 1', 'PROVDONE 1')
+    lines.push('MODEL synth-a mx 1 ready', 'DEF synth-a mx')
+  }
+  lines.push(`GEN phase=post ok=${o.genPost ?? 1}`)
+  if (o.runDone !== false) lines.push('RUN_DONE')
   return lines.join('\n') + '\n'
 }
 
-describe('verify-auth：首连读回 → 缺失子集一次有界推送 → 终态', () => {
+describe('verify-auth：全路径零写（缺项/歧义/解析失败/换进程/无基准/期望 refused）', () => {
   let dir: string
   let authPath: string
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'ocrc-verifyauth-'))
     authPath = join(dir, 'auth.json')
-    peer.probeOut = ''
-    peer.engineOut = ''
-    peer.engineThrow = undefined
-    peer.engineCalls = 0
-    peer.engineInputs = []
-    peer.onEnginePush = undefined
+    peer.runOut = runOut()
+    peer.runCalls = 0
+    peer.stdinCalls = 0
+    peer.stdinInputs = []
     writeFileSync(authPath, JSON.stringify({ 'synth-a': { type: 'api', key: KEY_A }, 'synth-b': { type: 'api', key: KEY_B } }))
   })
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
@@ -75,68 +102,99 @@ describe('verify-auth：首连读回 → 缺失子集一次有界推送 → 终�
   function manager() {
     const store = createRemoteInstancesStore(join(dir, 'store.json'), { flushOnExit: false })
     const m = createRemoteInstanceManager({ store, localConfigDir: join(dir, 'cfg'), localAuthPath: authPath })
-    store.upsert({ host: 'peer', user: 'demo', egress: 'direct', provision: 'reuse' })
-    return { m, store }
+    store.upsert({ host: 'peer', user: 'demo', egress: 'direct', provision: 'reuse', appVersion: APP_VERSION, instancePort: INSTANCE_PORT, enginePath: ENGINE_PIN })
+    return m
   }
 
-  it('A9 迁移丢项：读回缺 synth-b → 子集推送恰好一次 → 再读回 → verified', async () => {
-    peer.probeOut = probe([{ id: 'synth-a', key: KEY_A }]) // 引擎迁移丢了 synth-b
-    peer.engineOut = 'OK synth-b'
-    peer.onEnginePush = () => { peer.probeOut = probe([{ id: 'synth-a', key: KEY_A }, { id: 'synth-b', key: KEY_B }]) }
-    const { m } = manager()
+  it('读回完整 → verified；零提交、恰一次只读 ssh', async () => {
+    const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A), 'synth-b': fp(KEY_B) } })
-    expect(peer.engineCalls).toBe(1)
-    // 子集载荷只含缺失项
-    const payload = JSON.parse(peer.engineInputs[0]!) as { providers: Array<{ id: string }> }
-    expect(payload.providers.map((p) => p.id)).toEqual(['synth-b'])
     expect(r.credentialState).toBe('verified')
-    expect(r.effective.sort()).toEqual(['synth-a', 'synth-b'])
+    expect(peer.stdinCalls).toBe(0)
+    expect(peer.runCalls).toBe(1)
+    m.dispose()
   })
 
-  it('A9 子集推送失败 → partial/unknown，无循环（enginePushCalls 恒 1）', async () => {
-    peer.probeOut = probe([{ id: 'synth-a', key: KEY_A }])
-    peer.engineOut = 'ERR synth-b HTTP 500'
-    const { m } = manager()
+  it('缺项（引擎读回少一行）→ partial 点名补齐路径；零 POST 零自动重试', async () => {
+    peer.runOut = runOut({ creds: [{ id: 'synth-a', key: KEY_A, active: true }] })
+    const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A), 'synth-b': fp(KEY_B) } })
-    expect(peer.engineCalls).toBe(1)
     expect(r.credentialState).toBe('partial')
-    expect(r.ok).toBe(false)
-    expect(r.failed).toContainEqual(expect.objectContaining({ id: 'synth-b' }))
+    expect(r.pending).toContain('synth-b')
+    expect(JSON.stringify(r)).toContain('sync-auth')
+    expect(peer.stdinCalls).toBe(0)
+    expect(peer.runCalls).toBe(1)
+    m.dispose()
   })
 
-  it('A9 推送中引擎重启/退出 → 如实 unknown（不宣称 verified）', async () => {
-    peer.probeOut = probe([{ id: 'synth-a', key: KEY_A }])
-    peer.engineOut = 'ENGINE=not-running'
-    const { m } = manager()
-    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A), 'synth-b': fp(KEY_B) } })
-    expect(peer.engineCalls).toBe(1)
-    expect(r.credentialState).toBe('unknown')
-    expect(r.ok).toBe(false)
-  })
-
-  it('读回已完整 → 不推送（enginePushCalls=0）→ verified', async () => {
-    peer.probeOut = probe([{ id: 'synth-a', key: KEY_A }, { id: 'synth-b', key: KEY_B }])
-    const { m } = manager()
-    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A), 'synth-b': fp(KEY_B) } })
-    expect(peer.engineCalls).toBe(0)
-    expect(r.credentialState).toBe('verified')
-  })
-
-  it('A10 读回证据缺失（传输中断）→ unknown，绝不 verified', async () => {
-    peer.probeOut = ''
-    const { m } = manager()
+  it('歧义（同 id 两行活动凭据）→ unknown 点名行数；零 POST', async () => {
+    peer.runOut = runOut({ creds: [{ id: 'synth-a', key: KEY_A, active: true }, { id: 'synth-a', key: 'sk-other-key-9999', active: true }] })
+    const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
-    expect(peer.engineCalls).toBe(0)
     expect(r.credentialState).toBe('unknown')
-    expect(r.ok).toBe(false)
+    expect(r.detail).toContain('行活动凭据')
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
   })
 
-  it('引擎未运行但库已初始化（up 后崩了）→ unknown（不能确认）', async () => {
-    peer.probeOut = probe([], { db: 'present', engine: 'not-running' })
-    const { m } = manager()
+  it('读回解析失败 → unknown；零 POST', async () => {
+    peer.runOut = runOut({ credsParseFail: true })
+    const m = manager()
     const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
-    expect(peer.engineCalls).toBe(0)
     expect(r.credentialState).toBe('unknown')
-    expect(r.detail).toContain('引擎未运行')
+    expect(r.detail).toContain('解析失败')
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
+  })
+
+  it('换进程（取证结束代际失败）→ unknown；零 POST', async () => {
+    peer.runOut = runOut({ genPost: 0 })
+    const m = manager()
+    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
+    expect(r.credentialState).toBe('unknown')
+    expect(r.detail).toContain('进程更换')
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
+  })
+
+  it('无冻结基准且控制端无 api 凭据 → refused 零 SSH 零写', async () => {
+    writeFileSync(authPath, JSON.stringify({ 'x-oauth': { type: 'oauth', key: 't' } }))
+    const m = manager()
+    const r = await m.verifyAuth('demo@peer')
+    expect(r.credentialState).toBe('refused')
+    expect(peer.runCalls).toBe(0)
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
+  })
+
+  it('期望 refused（源端配置无效）→ 零 SSH 零引擎请求零写', async () => {
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(join(dir, 'cfg'), { recursive: true })
+    writeFileSync(join(dir, 'cfg', 'opencode.json'), '{ broken')
+    const m = manager()
+    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
+    expect(r.credentialState).toBe('refused')
+    expect(r.provider.state).toBe('refused')
+    expect(peer.runCalls).toBe(0)
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
+  })
+
+  it('绑定失败 → unknown；零 POST', async () => {
+    peer.runOut = runOut({ bindOk: false })
+    const m = manager()
+    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
+    expect(r.credentialState).toBe('unknown')
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
+  })
+
+  it('输出中断（无 RUN_DONE）→ unknown；零 POST', async () => {
+    peer.runOut = runOut({ runDone: false })
+    const m = manager()
+    const r = await m.verifyAuth('demo@peer', { pushed: { 'synth-a': fp(KEY_A) } })
+    expect(r.credentialState).toBe('unknown')
+    expect(peer.stdinCalls).toBe(0)
+    m.dispose()
   })
 })

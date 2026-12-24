@@ -26,7 +26,7 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
     if (command.includes('.ocrc/remote/openchamber/')) return { code: 0, stdout: '2.3.3\n', stderr: '' }
     if (command.includes('.ocrc/remote/runtime/')) return { code: 0, stdout: 'v24.22.0\n', stderr: '' }
     if (command.includes('ss -ltn')) return { code: 0, stdout: 'closed\n', stderr: '' }
-    if (command.includes('api/credential')) return { code: 0, stdout: 'ENGINE=not-running\n', stderr: '' }
+    if (command.includes('OCRC-AUTHSYNC-RUN')) return { code: 0, stdout: 'AUTHFILE=MISSING\nENGINE=not-running\nRUN_DONE\n', stderr: '' }
     return { code: 0, stdout: '', stderr: '' }
   }
   return {
@@ -90,14 +90,14 @@ describe('manager.plan 的凭据探测是现测（bust 5 分钟缓存）', () =>
     // noteLiveApp 刚写的 observed.app 覆盖掉。
     expect(store.get('demo@peer')?.observed?.app).toBe('2.5.1')
     expect(store.get('demo@peer')?.observed?.auth).toBeTruthy()
-    const afterFirst = sshScript.calls.filter((c) => c.includes('api/credential')).length
+    const afterFirst = sshScript.calls.filter((c) => c.includes('OCRC-AUTHSYNC-RUN')).length
     expect(afterFirst).toBe(1)
 
     const second = await manager.plan('demo@peer')
     expect(second.reachable).toBe(true)
     expect(store.get('demo@peer')?.observed?.app).toBe('2.5.1')
     expect(store.get('demo@peer')?.observed?.auth).toBeTruthy()
-    const afterSecond = sshScript.calls.filter((c) => c.includes('api/credential')).length
+    const afterSecond = sshScript.calls.filter((c) => c.includes('OCRC-AUTHSYNC-RUN')).length
     // 现测 = 第二次 plan 也真的 ssh 了一次，而不是吃 5 分钟 TTL 缓存
     expect(afterSecond).toBe(2)
 

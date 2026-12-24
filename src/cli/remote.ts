@@ -123,7 +123,8 @@ USAGE:
   ocrc remote config-pull <id> <路径>... [--dry-run]
                                    把远程机器路径拉回控制端（peerOnly 零冲突；「两边不同」覆盖前先快照到
                                    ~/.ocrc/pull-backup-<时间戳>/；512MB 上限；路径相对 ~/.config/opencode）
-  ocrc remote sync-auth <id>       把本机 auth.json（provider 凭据）写到远程机器（0600，不回显）
+  ocrc remote sync-auth <id>       把本机 auth.json 的 api 凭据写进运行中的引擎
+                                    （绑定目标实例成功才提交；停机实例拒绝——不预置共享 auth.json）
   ocrc remote upgrade <id> [--to V] [--keep-old]
                                     升到控制端的 app 锁定版本（已在锁定版本上就什么都不做）；
                                     升级成功后自动清理旧版本槽位（--keep-old 显式保留）
@@ -156,9 +157,9 @@ USAGE:
                   [--component <dir|tgz|npm-spec>]... [--with-components]
                   [--no-sync-auth] [--no-sync-config] [--no-pairlink] [--no-open-pairlink]
                   [--dry-run] [--yes] [--force] [--open]
-                                   一条命令接管：记录 → plan → apply → sync-auth → sync-config → up → verify-auth → pairlink
+                                   一条命令接管：记录 → plan → apply → sync-config → up → sync-auth → verify-auth → pairlink
                                    只覆盖你显式给出的字段（uiPassword/端口/引擎锁定版本/既有密码都保留）；
-                                   告警步骤（sync-auth/sync-config/pairlink）不中断；不动远程机器已 adopt 的引擎
+                                   告警步骤（sync-auth/sync-config/pairlink）不中断；不动远程机器已 adopt 的引擎；sync-auth 在实例起来并绑定之后才执行（停机不预置凭据）
                                    --no-pairlink：跳过配对链接整步；--no-open-pairlink：不自动调起系统打开器
                                    （链接默认一生成就交给 OS 深链，OpenChamber 桌面自动弹出配对确认页；
                                    无头环境用 --no-open-pairlink 关掉——调起失败只提示一行，不中断接管）
@@ -362,7 +363,7 @@ function printStatus(s: InstanceStatus): void {
     const pState = s.cred.providerState
     const pWord = pState === undefined ? '未核'
       : pState === 'verified' ? '定义已核验'
-        : pState === 'n/a' ? '控制端未配置（运行面按引擎默认）'
+        : pState === 'n/a' ? '未比对——控制端未配置'
           : pState === 'partial' ? '定义未全过——重跑 verify-auth'
             : pState === 'refused' ? '期望不可公式化——修配置后重跑'
               : '证据不可得——稍后重跑 verify-auth'

@@ -147,7 +147,8 @@ describe('sync-auth CLI 前缀按 credentialState（A4 / 单一出口）', () =>
       expect(await run(['bootstrap', '--target', 'demo@peer', '--yes', '--no-open-pairlink'])).toBe(0)
       const out = logs.join('\n')
       // 两个 warn 步骤会追加「；N 条告警见上方 WARN」——这里锁 clause 本体
-      expect(out).toContain('完成：demo@peer（凭据未核验——不可当作已就绪：预置待验证——启动实例后复核')
+      // （staged 不再有预置文案：bootstrap 直接给 detail 原文——staged 无生产者）
+      expect(out).toContain('完成：demo@peer（凭据未核验——不可当作已就绪：引擎仍未初始化')
     } finally { restore() }
   })
 
@@ -160,7 +161,7 @@ describe('sync-auth CLI 前缀按 credentialState（A4 / 单一出口）', () =>
     } finally { restore() }
   })
 
-  it('P20/P8 定义面 n/a → ready=verified + 固定 credentialNote（完成行）', async () => {
+  it('P20/P8 定义面 n/a → ready=unverified + 「未比对」完成行（不粉饰）', async () => {
     world.verify = {
       ok: true, credentialState: 'verified', effective: ['synth-a', 'synth-b'], detail: '凭据已验证 2/2',
       provider: { state: 'n/a', checks: [], detail: '' },
@@ -169,7 +170,8 @@ describe('sync-auth CLI 前缀按 credentialState（A4 / 单一出口）', () =>
     try {
       expect(await run(['bootstrap', '--target', 'demo@peer', '--yes', '--no-open-pairlink'])).toBe(0)
       const out = logs.join('\n')
-      expect(out).toContain('完成：demo@peer（凭据已验证；控制端未配置 Provider/默认模型——运行面按引擎默认，未做定义级核验）')
+      expect(out).toContain('完成：demo@peer（凭据未核验——不可当作已就绪：凭据已验证；Provider/默认模型未比对——控制端未配置')
+      expect(out).toContain('WARN verify-auth')
     } finally { restore() }
   })
 

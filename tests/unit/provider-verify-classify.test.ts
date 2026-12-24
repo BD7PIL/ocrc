@@ -1,30 +1,44 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  extractProviderExpectation, classifyProviderVerify,
+  extractProviderExpectation, projectModelDeclaration, classifyProviderVerify,
 } from '../../src/core/remote-instance-bridge.js'
 import {
-  parseProviderProbe, type ProviderProbeView, type EnginePresence,
+  parseProviderProbe, type ProviderProbeView,
 } from '../../src/core/instance-config.js'
 
 /**
- * Provider/默认模型定义核验的**判定器**（规格 §4）——纯函数逐检查锁定：
- * P2 配置文档、P3 回退歧义、P4 package、P5/P13 挂接、P6 默认模型、
- * P7 端点 404/503/引擎未跑、P12 多文档/截断、P14 activation、P15 关键字段矩阵。
+ * Provider/默认模型定义核验的**判定器**（核验修正规格 §3–§4）——纯函数逐检查锁定：
+ *   · 配置位置：只有 TARGET_SYNC 分类行可满足声明证据；两份 TARGET 文档同键按
+ *     应答中最后（最高优先级 seq）文档裁决；信封不符 → unknown；
+ *   · activation 只认 auto/enabled/disabled（auto/enabled 需可信可用列表通过），
+ *     'active' 等未知值与 '?' 一律 unknown，真缺失注记；
+ *   · package 用 v2 原生 providers.<id>.package 精确比对；旧 npm 键 =
+ *     「旧格式包来源未核验」维持 unknown；
+ *   · 默认模型：enabled 明确 true 且 DEF 同对才证明；enabled 缺失 unknown；
+ *     providers-only partial 点名「控制端未指定默认模型」。
  */
 
-function expectation(o: { providers?: string[]; npm?: Record<string, string>; model?: string; state?: 'ok' | 'n/a' | 'refused'; refusedReason?: string }) {
+function expectation(o: {
+  providers?: string[]
+  packages?: Record<string, string>
+  legacyNpm?: Record<string, string>
+  model?: string
+  state?: 'ok' | 'n/a' | 'refused'
+  refusedReason?: string
+}) {
+  const projected = o.model ? projectModelDeclaration(o.model) : undefined
   return {
     state: o.state ?? 'ok' as const,
     providerKeys: o.providers ?? [],
-    npmById: o.npm ?? {},
-    model: o.model ? { raw: o.model, providerID: o.model.split('/')[0]!, modelID: o.model.slice(o.model.indexOf('/') + 1) } : undefined,
+    packageById: o.packages ?? {},
+    legacyNpmById: o.legacyNpm ?? {},
+    model: projected ? { raw: o.model!, ...projected } : undefined,
     refusedReason: o.refusedReason,
   }
 }
 
 function probe(o: {
-  engine?: EnginePresence
   docs?: ProviderProbeView['docs']
   docsDone?: number
   docsBad?: boolean
@@ -36,10 +50,11 @@ function probe(o: {
   modelBad?: boolean
   def?: ProviderProbeView['def']
   endpoints?: ProviderProbeView['endpoints']
+  envFail?: string[]
+  deadline?: boolean
+  delayedReread?: boolean
 }): ProviderProbeView {
-  // 缺省语义用 `in` 判断：显式传 undefined（段落缺失）≠ 未传（按行数补）
   return {
-    engine: o.engine ?? 'running',
     docs: o.docs ?? [],
     docsDone: 'docsDone' in o ? o.docsDone : (o.docsBad ? undefined : (o.docs ?? []).length),
     docsBad: o.docsBad,
@@ -51,217 +66,376 @@ function probe(o: {
     modelBad: o.modelBad,
     def: 'def' in o ? o.def : { providerID: 'synth-a', modelID: 'mx' },
     endpoints: o.endpoints ?? [],
+    envFail: o.envFail ?? [],
+    deadline: o.deadline,
+    delayedReread: o.delayedReread,
   }
 }
 
-const DOC = (sha8: string, o: { model?: string; keys?: string[]; dir?: boolean }) => (
-  o.dir
-    ? { sha8, dir: true as const, hasModel: false, providerKeys: [] }
-    : { sha8, dir: false as const, hasModel: o.model !== undefined, model: o.model, providerKeys: o.keys ?? [] }
-)
+/** TARGET 文档行（默认提供目标路径哈希与递增 seq）。 */
+let seqCounter = 0
+const DOC = (o: {
+  cls?: ProviderProbeView['docs'][number]['cls']
+  model?: string
+  modelUnusable?: boolean
+  variant?: string
+  keys?: string[]
+  keysUnusable?: boolean
+  seq?: number
+  sha8?: string
+}): ProviderProbeView['docs'][number] => ({
+  seq: o.seq ?? ++seqCounter,
+  cls: o.cls ?? 'TARGET_SYNC',
+  sha8: o.sha8 ?? Math.random().toString(16).slice(2, 10).padEnd(8, '0'),
+  hasModel: o.model !== undefined || !!o.modelUnusable,
+  modelUnusable: o.modelUnusable,
+  model: o.model,
+  variant: o.variant,
+  providerKeys: o.keys ?? [],
+  providerKeysUnusable: o.keysUnusable,
+})
+const OTHER = (o: { cls: ProviderProbeView['docs'][number]['cls']; model?: string; keys?: string[]; sha8?: string }) => DOC({ cls: o.cls, model: o.model, keys: o.keys, sha8: o.sha8 })
+
+const PROV_ROW = (id: string, o: { activation?: string; package?: string; integrationID?: string; available?: boolean | '?' } = {}): ProviderProbeView['providers'][number] => ({
+  id,
+  activation: o.activation,
+  package: o.package,
+  integrationID: o.integrationID,
+  available: o.available,
+})
 
 describe('extractProviderExpectation', () => {
-  it('model 形状：<p/m> 字符串接受；对象/无斜杠/空段 → refused 点名形状', () => {
+  it('model 形状：`p/m` 与 `p/m#v` 字符串接受；对象 {providerID, model, variant?} 投影', () => {
     expect(extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { model: 'synth-a/mx' } }).model).toMatchObject({ raw: 'synth-a/mx', providerID: 'synth-a', modelID: 'mx' })
-    for (const bad of [{}, 'noslash', 'a/', '/b', '/', 5]) {
+    expect(extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { model: 'synth-a/org/deep/mx' } }).model).toMatchObject({ providerID: 'synth-a', modelID: 'org/deep/mx' })
+    expect(extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { model: 'synth-a/mx#fast' } }).model).toMatchObject({ providerID: 'synth-a', modelID: 'mx', variant: 'fast', raw: 'synth-a/mx#fast' })
+    expect(extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { model: { providerID: 'synth-a', model: 'mx', variant: 'fast' } } }).model).toMatchObject({ providerID: 'synth-a', modelID: 'mx', variant: 'fast' })
+    // 形状不符 → refused 点名
+    for (const bad of [{}, 'noslash', 'a/', '/b', '/', 5, { providerID: 'a' }, { providerID: 5, model: 'mx' }]) {
       const e = extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { model: bad as unknown as string } })
       expect(e.state).toBe('refused')
       expect(e.refusedReason).toContain('model 形状不支持')
     }
   })
-  it('provider/providers 键并集 + npm 收集；两形状同 id 不重复', () => {
+  it('provider/providers 键并集；package 收 v2 原生 providers.<id>.package；旧 provider.<id>.npm 只进 legacyNpm', () => {
     const e = extractProviderExpectation({
       layers: [{}], layerErrors: [],
-      effective: { provider: { a: { npm: '@x/a' } }, providers: { a: {}, b: {} } },
+      effective: {
+        provider: { a: { npm: '@x/a' } },
+        providers: { a: {}, b: { package: '@synth/b' }, c: { npm: '@legacy/c' } },
+      },
     })
     expect(e.state).toBe('ok')
-    expect(e.providerKeys.sort()).toEqual(['a', 'b'])
-    expect(e.npmById).toEqual({ a: '@x/a' })
+    expect(e.providerKeys.sort()).toEqual(['a', 'b', 'c'])
+    expect(e.packageById).toEqual({ b: '@synth/b' })
+    expect(e.legacyNpmById).toEqual({ a: '@x/a', c: '@legacy/c' })
   })
-  it('配置层解析失败 → refused；无任何配置 → n/a', () => {
+  it('配置层解析失败 → refused；providers-only → ok（缺模型由判定器 partial）；无任何配置 → n/a', () => {
     expect(extractProviderExpectation({ layers: [{}], layerErrors: ['opencode.jsonc 解析失败'], effective: {} }).state).toBe('refused')
+    const onlyProviders = extractProviderExpectation({ layers: [{}], layerErrors: [], effective: { providers: { a: {} } } })
+    expect(onlyProviders.state).toBe('ok')
+    expect(onlyProviders.model).toBeUndefined()
     expect(extractProviderExpectation({ layers: [], layerErrors: [], effective: {} }).state).toBe('n/a')
   })
 })
 
-describe('classifyProviderVerify（P2–P7/P12–P15）', () => {
-  const GOOD_PROBE = probe({
-    docs: [DOC('a1b2c3d4', { keys: ['synth-a', 'synth-b'] })],
-    providers: [
-      { id: 'synth-a', activation: 'active', package: '@synth/pa', integrationID: 'synth-a' },
-      { id: 'synth-b', activation: 'active', package: undefined, integrationID: 'synth-b' },
-    ],
-    models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true, status: 'ready' }],
-    def: { providerID: 'synth-a', modelID: 'mx' },
-  })
+describe('classifyProviderVerify（配置位置 / activation / package / 默认模型）', () => {
+  /** 全绿基线：TARGET 文档 + activation=enabled 可用 + 原生 package + 模型 enabled + DEF 同对。 */
+  function green(o: { model?: string; keys?: string[]; pkg?: string | undefined } = {}): ProviderProbeView {
+    const keys = o.keys ?? ['synth-a']
+    return probe({
+      docs: [DOC({ model: o.model ?? 'synth-a/mx', keys })],
+      providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true, package: o.pkg === undefined ? '@synth/pa' : o.pkg, integrationID: 'synth-a' })],
+      models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true, status: 'ready' }],
+      def: { providerID: 'synth-a', modelID: 'mx' },
+    })
+  }
+  const GREEN_EXP = () => expectation({ providers: ['synth-a'], packages: { 'synth-a': '@synth/pa' }, model: 'synth-a/mx' })
 
-  it('P2/P9 基线：全部一致 → verified，checks 全 ok', () => {
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a', 'synth-b'], npm: { 'synth-a': '@synth/pa' }, model: 'synth-a/mx' }), probe: GOOD_PROBE, effectiveIds: ['synth-a', 'synth-b'], credentialIds: ['synth-a', 'synth-b'] })
+  it('基线：TARGET 声明 + activation/enabled 可用 + package 一致 + 模型 enabled + DEF 同对 → verified', () => {
+    const r = classifyProviderVerify({
+      expectation: GREEN_EXP(),
+      probe: green(),
+      effectiveIds: ['synth-a'],
+      credentialIds: ['synth-a'],
+    })
     expect(r.state).toBe('verified')
     expect(r.checks.every((c) => c.ok)).toBe(true)
   })
 
-  it('P2 配置文档 model 冲突 → partial 点名 sha8；providers 缺键 → partial', () => {
-    const p = probe({ ...{}, docs: [DOC('a1b2c3d4', { model: 'other/other', keys: ['synth-a'] })], docsDone: 1, providers: GOOD_PROBE.providers, provDone: 2, models: GOOD_PROBE.models, def: GOOD_PROBE.def })
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a', 'synth-b'], model: 'synth-a/mx' }), probe: p, effectiveIds: [], credentialIds: [] })
-    expect(r.state).toBe('partial')
-    expect(JSON.stringify(r.checks)).toContain('a1b2c3d4')
-    expect(JSON.stringify(r.checks)).toContain('缺少期望键 synth-b')
+  it('json 声明 A + jsonc 声明 B：期望 B → verified（点名以最后文档为准）；期望 A → partial 点名两文档', () => {
+    const docs = [
+      DOC({ model: 'synth-a/json-a', keys: ['synth-a'], sha8: 'json1111', seq: 1 }),
+      DOC({ model: 'synth-a/json-b', keys: ['synth-a'], sha8: 'jsonc2222', seq: 2 }),
+    ]
+    const models = [{ providerID: 'synth-a', modelID: 'json-b', enabled: true, status: 'ready' }]
+    const def = { providerID: 'synth-a', modelID: 'json-b' }
+    const expB = expectation({ providers: ['synth-a'], model: 'synth-a/json-b' })
+    const rB = classifyProviderVerify({ expectation: expB, probe: probe({ docs, providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })], models, def }), effectiveIds: [], credentialIds: [] })
+    expect(rB.state).toBe('verified')
+    expect(JSON.stringify(rB.checks)).toContain('jsonc2222')
+    expect(JSON.stringify(rB.checks)).toContain('最后文档')
+    const expA = expectation({ providers: ['synth-a'], model: 'synth-a/json-a' })
+    const rA = classifyProviderVerify({ expectation: expA, probe: probe({ docs, providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })], models, def }), effectiveIds: [], credentialIds: [] })
+    expect(rA.state).toBe('partial')
+    expect(JSON.stringify(rA.checks)).toContain('jsonc2222')
+    expect(JSON.stringify(rA.checks)).toContain('json1111')
   })
 
-  it('P12 两文档声明不同 model → partial 点名两条 sha8；同值多文档 → 通过；DIR 条目不影响', () => {
-    const p = probe({
-      docs: [DOC('11111111', { model: 'x/1', keys: ['synth-a'] }), DOC('22222222', { model: 'y/2', keys: ['synth-a'] }), DOC('dddddddd', { dir: true })],
-      docsDone: 3,
-      providers: [{ id: 'synth-a', activation: 'active', integrationID: 'synth-a' }],
-      provDone: 1,
-      models: [],
-      def: { missing: true },
-    })
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: p, effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
+  it('CFGDOC 无 TARGET 分类行 → 不作声明证据（partial 点名证据缺失）', () => {
+    const docs = [OTHER({ cls: 'OTHER_LOADED', model: 'synth-a/mx', keys: ['synth-a'] }), OTHER({ cls: 'MANAGED_LAYER' })]
+    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: probe({ docs, providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })], models: [], def: { missing: true } }), effectiveIds: [], credentialIds: [] })
     expect(r.state).toBe('partial')
-    const reasons = r.checks.filter((c) => !c.ok).map((c) => c.reason ?? '')
-    expect(reasons.join('；')).toContain('11111111')
-    expect(reasons.join('；')).toContain('22222222')
-
-    const same = probe({ docs: [DOC('11111111', { model: 'm/1', keys: ['synth-a'] }), DOC('22222222', { model: 'm/1', keys: ['synth-a'] }), DOC('dddddddd', { dir: true })], docsDone: 3, providers: [{ id: 'synth-a', activation: 'active', integrationID: 'synth-a' }], provDone: 1, models: [{ providerID: 'm', modelID: '1', enabled: true }], def: { providerID: 'm', modelID: '1' } })
-    const r2 = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'm/1' }), probe: same, effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
-    expect(r2.state).toBe('verified')
+    expect(JSON.stringify(r.checks)).toContain('TARGET_SYNC')
+    // managed 层同键声明不能替代 TARGET 证据
   })
 
-  it('P12 截断 → unknown（不判 verified/partial）', () => {
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: { ...GOOD_PROBE, truncated: 20 }, effectiveIds: [], credentialIds: [] })
+  it('managed/来源不明层声明与 TARGET 裁决冲突且优先级不可建立 → unknown', () => {
+    const docs = [DOC({ model: 'synth-a/mx', keys: ['synth-a'], seq: 1, sha8: 'target11' }), OTHER({ cls: 'MANAGED_LAYER', model: 'other/other', sha8: 'managed9' })]
+    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: probe({ docs, providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })], models: [], def: { missing: true } }), effectiveIds: [], credentialIds: [] })
+    expect(r.state).toBe('unknown')
+    expect(JSON.stringify(r.checks)).toContain('优先级不可建立')
+  })
+
+  it('location 信封不符 → unknown；预算 DEADLINE → unknown', () => {
+    const r1 = classifyProviderVerify({ expectation: GREEN_EXP(), probe: green(), effectiveIds: [], credentialIds: [] })
+    expect(r1.state).toBe('verified')
+    const r2 = classifyProviderVerify({ expectation: GREEN_EXP(), probe: probe({ ...green(), envFail: ['/api/provider:no-envelope'] }), effectiveIds: [], credentialIds: [] })
+    expect(r2.state).toBe('unknown')
+    expect(r2.detail).toContain('location 信封')
+    const r3 = classifyProviderVerify({ expectation: GREEN_EXP(), probe: probe({ ...green(), deadline: true }), effectiveIds: [], credentialIds: [] })
+    expect(r3.state).toBe('unknown')
+    expect(r3.detail).toContain('预算到期')
+  })
+
+  it('截断（>16 文档）→ unknown', () => {
+    const r = classifyProviderVerify({ expectation: GREEN_EXP(), probe: { ...green(), truncated: 20 }, effectiveIds: [], credentialIds: [] })
     expect(r.state).toBe('unknown')
     expect(JSON.stringify(r.checks)).toContain('CFGDOC_TRUNC')
   })
 
-  it('P4 package：不一致 partial；一致 ok；未配 npm 且缺失 → 注记', () => {
-    const npm = { 'synth-a': '@synth/other' }
-    const bad = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], npm }), probe: GOOD_PROBE, effectiveIds: [], credentialIds: [] })
+  /** 单变量夹具：TARGET 声明 + 模型 enabled + DEF 同对的绿文档，仅 provider 行变化。 */
+  const expWithModel = () => expectation({ providers: ['synth-a'], model: 'synth-a/mx' })
+  const withRow = (row: ProviderProbeView['providers'][number]): ProviderProbeView => probe({
+    docs: [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })],
+    providers: [row],
+    models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true }],
+    def: { providerID: 'synth-a', modelID: 'mx' },
+  })
+
+  it('activation 值域：auto/enabled 需可用列表通过；disabled 不通过；active/?/值域外 unknown；缺失注记', () => {
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto', available: true })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: false })), effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+    expect(JSON.stringify(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'disabled' })), effectiveIds: [], credentialIds: [] }).checks)).toContain('disabled')
+    const rActive = classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'active' })), effectiveIds: [], credentialIds: [] })
+    expect(rActive.state).toBe('unknown')
+    expect(JSON.stringify(rActive.checks)).toContain('值域外')
+    const rQ = classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: '?' })), effectiveIds: [], credentialIds: [] })
+    expect(rQ.state).toBe('unknown')
+    const rMiss = classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { available: true })), effectiveIds: [], credentialIds: [] })
+    expect(rMiss.state).toBe('verified')
+    expect(rMiss.checks.find((c) => c.id === 'provider:synth-a')?.reason).toContain('注记')
+    // auto/enabled 但可用性缺失/不可读 → unknown
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto' })), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: '?' })), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+  })
+
+  it('package：v2 原生精确比对（配了缺失/不可用 unknown）；旧 npm 键 → 「旧格式包来源未核验」维持 unknown', () => {
+    const exp = (o: { packages?: Record<string, string>; legacyNpm?: Record<string, string> }) => expectation({ providers: ['synth-a'], model: 'synth-a/mx', ...o })
+    const ok = classifyProviderVerify({ expectation: exp({ packages: { 'synth-a': '@synth/pa' } }), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, package: '@synth/pa' })), effectiveIds: [], credentialIds: [] })
+    expect(ok.state).toBe('verified')
+    const bad = classifyProviderVerify({ expectation: exp({ packages: { 'synth-a': '@synth/other' } }), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, package: '@synth/pa' })), effectiveIds: [], credentialIds: [] })
     expect(bad.state).toBe('partial')
     expect(JSON.stringify(bad.checks)).toContain('@synth/other')
-    const ok = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], npm: { 'synth-a': '@synth/pa' } }), probe: GOOD_PROBE, effectiveIds: [], credentialIds: [] })
-    expect(ok.state).toBe('verified')
-    const noNpm = classifyProviderVerify({ expectation: expectation({ providers: ['synth-b'] }), probe: GOOD_PROBE, effectiveIds: [], credentialIds: [] })
-    expect(noNpm.checks.find((c) => c.id === 'provider:synth-b')?.ok).toBe(true)
+    const missing = classifyProviderVerify({ expectation: exp({ packages: { 'synth-a': '@synth/pa' } }), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true })), effectiveIds: [], credentialIds: [] })
+    expect(missing.state).toBe('unknown')
+    const unusable = classifyProviderVerify({ expectation: exp({ packages: { 'synth-a': '@synth/pa' } }), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, package: '?' })), effectiveIds: [], credentialIds: [] })
+    expect(unusable.state).toBe('unknown')
+    const legacy = classifyProviderVerify({ expectation: exp({ legacyNpm: { 'synth-a': '@legacy/x' } }), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true })), effectiveIds: [], credentialIds: [] })
+    expect(legacy.state).toBe('unknown')
+    expect(JSON.stringify(legacy.checks)).toContain('旧格式包来源未核验')
   })
 
-  it('P14 activation：非 active → partial；缺失 → 注记；配 npm 而 package 缺失 → unknown', () => {
-    const stale = probe({ ...GOOD_PROBE, providers: [{ id: 'synth-a', activation: 'stale', package: '@synth/pa' }] })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], npm: { 'synth-a': '@synth/pa' } }), probe: stale, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
-    const noAct = probe({ ...GOOD_PROBE, providers: [{ id: 'synth-a', package: '@synth/pa' }] })
-    const noActR = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], npm: { 'synth-a': '@synth/pa' } }), probe: noAct, effectiveIds: [], credentialIds: [] })
-    expect(noActR.state).toBe('verified')
-    expect(noActR.checks.find((c) => c.id === 'provider:synth-a')?.reason).toContain('不阻断')
-    const noPkg = probe({ ...GOOD_PROBE, providers: [{ id: 'synth-a', activation: 'active' }] })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], npm: { 'synth-a': '@synth/pa' } }), probe: noPkg, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
-  })
-
-  it('P5/P13 挂接：integrationID ∈ effective → ok；不在 → partial；无凭据型 provider → 注记；P19 缺 integrationID 回退 entry.id', () => {
-    const ok = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: GOOD_PROBE, effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
+  it('挂接：integrationID 在生效列表 → ok；不在 → partial；不可用问号 → unknown 不回退 entry.id；真缺失回退 entry.id', () => {
+    const exp = () => expectation({ providers: ['synth-a'], model: 'synth-a/mx' })
+    const ok = classifyProviderVerify({ expectation: exp(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, integrationID: 'synth-a' })), effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
     expect(ok.state).toBe('verified')
-    const miss = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: GOOD_PROBE, effectiveIds: [], credentialIds: ['synth-a'] })
+    const miss = classifyProviderVerify({ expectation: exp(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, integrationID: 'synth-a' })), effectiveIds: [], credentialIds: ['synth-a'] })
     expect(miss.state).toBe('partial')
     expect(JSON.stringify(miss.checks)).toContain('不在本次生效列表')
-    // P13：synth-c 不在控制端凭据 id 集合 → 注记通过
-    const p13 = classifyProviderVerify({
-      expectation: expectation({ providers: ['synth-c'] }),
+    const unusable = classifyProviderVerify({ expectation: exp(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true, integrationID: '?' })), effectiveIds: [], credentialIds: ['synth-a'] })
+    expect(unusable.state).toBe('unknown')
+    expect(JSON.stringify(unusable.checks)).toContain('不回退')
+    // integrationID 真缺失 → 挂接键回退 entry.id
+    const fallback = classifyProviderVerify({ expectation: exp(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: true })), effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
+    expect(fallback.state).toBe('verified')
+    // 无凭据型 provider → 注记
+    const nocred = classifyProviderVerify({
+      expectation: expectation({ providers: ['synth-c'], model: 'synth-a/mx' }),
       probe: probe({
-        docs: [DOC('cccccccc', { keys: ['synth-c'] })],
-        docsDone: 1,
-        providers: [{ id: 'synth-c', activation: 'active' }],
-        provDone: 1,
+        docs: [DOC({ keys: ['synth-c'] })],
+        providers: [PROV_ROW('synth-c', { activation: 'enabled', available: true })],
+        models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true }],
+        def: { providerID: 'synth-a', modelID: 'mx' },
       }),
-      effectiveIds: [],
-      credentialIds: ['synth-a'],
+      effectiveIds: [], credentialIds: ['synth-a'],
     })
-    expect(p13.state).toBe('verified')
-    expect(p13.checks.find((c) => c.id === 'hook:synth-c')?.reason).toContain('不适用')
-    // P19：PROV 行缺 integrationID → 挂接键回退 id
-    const noIid = probe({ ...GOOD_PROBE, providers: [{ id: 'synth-a', activation: 'active', package: '@synth/pa' }] })
-    const r19 = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: noIid, effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
-    expect(r19.state).toBe('verified')
+    expect(nocred.checks.find((c) => c.id === 'hook:synth-c')?.reason).toContain('不适用')
   })
 
-  it('P6 默认模型：enabled=0 / DEF≠期望 / 200 无该行 → partial 点名', () => {
-    const base = { docs: GOOD_PROBE.docs, docsDone: 1, providers: GOOD_PROBE.providers, provDone: 2, def: GOOD_PROBE.def }
+  it('默认模型：enabled 缺失 unknown（DEF 命中不算）；禁用/DEF - /不符 partial；DEF ? ? unknown', () => {
+    const exp = () => expectation({ providers: ['synth-a'], model: 'synth-a/mx' })
+    const base = green()
+    const noEnabled = probe({ ...base, models: [{ providerID: 'synth-a', modelID: 'mx', enabled: undefined }] })
+    const r1 = classifyProviderVerify({ expectation: exp(), probe: noEnabled, effectiveIds: [], credentialIds: [] })
+    expect(r1.state).toBe('unknown')
+    expect(JSON.stringify(r1.checks)).toContain('DEF 命中不构成证明')
     const disabled = probe({ ...base, models: [{ providerID: 'synth-a', modelID: 'mx', enabled: false }] })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: disabled, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
-    const defDiff = probe({ ...base, models: GOOD_PROBE.models, def: { providerID: 'synth-b', modelID: 'zz' } })
-    const defDiffR = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: defDiff, effectiveIds: [], credentialIds: [] })
-    expect(defDiffR.state).toBe('partial')
-    expect(JSON.stringify(defDiffR.checks)).toContain('≠ 期望 synth-a/mx')
-    const noRow = probe({ ...base, models: [], def: GOOD_PROBE.def })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: noRow, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+    expect(classifyProviderVerify({ expectation: exp(), probe: disabled, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+    const enabledQ = probe({ ...base, models: [{ providerID: 'synth-a', modelID: 'mx', enabled: '?' }] })
+    expect(classifyProviderVerify({ expectation: exp(), probe: enabledQ, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    const defMissing = probe({ ...base, def: { missing: true } })
+    expect(classifyProviderVerify({ expectation: exp(), probe: defMissing, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+    const defUnusable = probe({ ...base, def: { unusable: true } })
+    expect(classifyProviderVerify({ expectation: exp(), probe: defUnusable, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    const defDiff = probe({ ...base, def: { providerID: 'other', modelID: 'zz' } })
+    expect(classifyProviderVerify({ expectation: exp(), probe: defDiff, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
   })
 
-  it('P15 关键字段矩阵：行缺 enabled → 降级 DEF+CFGDOC 联判通过（注记）；DEF - 合法但与期望不一致 → partial；DEF ? ? → unknown', () => {
-    const noEnabled = probe({ docs: GOOD_PROBE.docs, docsDone: 1, providers: GOOD_PROBE.providers, provDone: 2, models: [{ providerID: 'synth-a', modelID: 'mx', enabled: undefined }], def: GOOD_PROBE.def })
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: noEnabled, effectiveIds: [], credentialIds: [] })
-    expect(r.state).toBe('verified')
-    expect(r.checks.find((c) => c.id === 'default-model')?.reason).toContain('降级 DEF+CFGDOC 联判')
-    const defMissing = probe({ ...GOOD_PROBE, def: { missing: true } })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: defMissing, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
-    const defUnusable = probe({ ...GOOD_PROBE, def: { unusable: true } })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'], model: 'synth-a/mx' }), probe: defUnusable, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+  it('模型列表缺行但 TARGET 声明与 DEF 均匹配 → partial 点名「引擎模型快照可能未定型」', () => {
+    const exp = () => expectation({ providers: ['synth-a'], model: 'synth-a/mx' })
+    const docs = [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })]
+    const p = probe({ docs, providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })], models: [], def: { providerID: 'synth-a', modelID: 'mx' }, delayedReread: true })
+    const r = classifyProviderVerify({ expectation: exp(), probe: p, effectiveIds: [], credentialIds: [] })
+    expect(r.state).toBe('partial')
+    expect(JSON.stringify(r.checks)).toContain('引擎模型快照可能未定型')
   })
 
-  it('P3 控制端未配 model：CFGDOC 无声明 + DEF 有值 → 不构成冲突（verified）', () => {
-    const r = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: GOOD_PROBE, effectiveIds: [], credentialIds: [] })
-    expect(r.state).toBe('verified')
-    expect(r.checks.find((c) => c.id === 'default-model')?.reason).toContain('不构成')
+  it('providers-only（未指定模型）→ partial 点名「默认模型未比对——控制端未指定默认模型」', () => {
+    const exp = expectation({ providers: ['synth-a'] })
+    const r = classifyProviderVerify({
+      expectation: exp,
+      probe: green({ model: undefined }),
+      effectiveIds: [],
+      credentialIds: [],
+    })
+    expect(r.state).toBe('partial')
+    expect(r.detail).toContain('控制端未指定默认模型')
   })
 
-  it('P7 端点 404/503 文案区分；引擎未跑 → unknown', () => {
-    const e404 = probe({ ...GOOD_PROBE, endpoints: [{ endpoint: '/api/config', code: '404' }] })
+  it('模型形状：带 / 的 ID、对象形、变体声明各形状经投影比对；变体不符 partial；DEF 只比模型对', () => {
+    const exp = expectation({ providers: ['synth-a'], model: 'synth-a/org/deep/mx#fast' })
+    // 协议面：mv 列是投影 pid/mid，变体单列 var
+    const docs = [DOC({ model: 'synth-a/org/deep/mx', variant: 'slow', keys: ['synth-a'] })]
+    const r = classifyProviderVerify({
+      expectation: exp,
+      probe: probe({
+        docs,
+        providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })],
+        models: [{ providerID: 'synth-a', modelID: 'org/deep/mx', enabled: true }],
+        def: { providerID: 'synth-a', modelID: 'org/deep/mx' },
+      }),
+      effectiveIds: [], credentialIds: [],
+    })
+    // DEF 只比较模型对 → DEF 不产生变体失败；变体只在文档声明面比较
+    expect(r.state).toBe('partial')
+    expect(JSON.stringify(r.checks)).toContain('变体不符')
+    // 对象形期望：投影后与 mv 列同语义
+    const projected = projectModelDeclaration({ providerID: 'synth-a', model: 'org/deep/mx', variant: 'fast' })
+    const expObj = { ...expectation({ providers: ['synth-a'] }), model: projected ? { raw: 'synth-a/org/deep/mx#fast', ...projected } : undefined }
+    const rObj = classifyProviderVerify({
+      expectation: expObj,
+      probe: probe({
+        docs: [DOC({ model: 'synth-a/org/deep/mx', variant: 'fast', keys: ['synth-a'] })],
+        providers: [PROV_ROW('synth-a', { activation: 'enabled', available: true })],
+        models: [{ providerID: 'synth-a', modelID: 'org/deep/mx', enabled: true }],
+        def: { providerID: 'synth-a', modelID: 'org/deep/mx' },
+      }),
+      effectiveIds: [], credentialIds: [],
+    })
+    expect(rObj.state).toBe('verified')
+  })
+
+  it('端点 404/503 文案区分；n/a 空集；providers 键并集缺键 partial', () => {
+    const e404 = probe({ ...green(), endpoints: [{ endpoint: '/api/config', code: '404' }] })
     const r404 = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: e404, effectiveIds: [], credentialIds: [] })
     expect(r404.state).toBe('unknown')
     expect(r404.detail).toContain('引擎版本无此自省端点')
-    const e503 = probe({ ...GOOD_PROBE, endpoints: [{ endpoint: '/api/model', code: '503' }] })
+    const e503 = probe({ ...green(), endpoints: [{ endpoint: '/api/model', code: '503' }] })
     const r503 = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: e503, effectiveIds: [], credentialIds: [] })
     expect(r503.state).toBe('unknown')
     expect(r503.detail).toContain('引擎未就绪（HTTP 503），稍后重跑 verify-auth')
-    const down = probe({ engine: 'not-running' })
-    const rDown = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: down, effectiveIds: [], credentialIds: [] })
-    expect(rDown.state).toBe('unknown')
-    expect(rDown.detail).toContain('引擎未运行')
+    const na = classifyProviderVerify({ expectation: expectation({ state: 'n/a' }), probe: probe({ docsBad: true }), effectiveIds: [], credentialIds: [] })
+    expect(na.state).toBe('n/a')
+    expect(na.checks).toEqual([])
+    const missKey = classifyProviderVerify({ expectation: expectation({ providers: ['synth-a', 'synth-b'] }), probe: green(), effectiveIds: [], credentialIds: [] })
+    expect(missKey.state).toBe('partial')
+    expect(JSON.stringify(missKey.checks)).toContain('缺少期望键 synth-b')
   })
 
-  it('P15 各端点关键字段缺失（BAD 标记 / 段落缺失）→ unknown', () => {
-    const badDocs = probe({ ...GOOD_PROBE, docsBad: true })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: badDocs, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
-    const badProv = probe({ ...GOOD_PROBE, provBad: true })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: badProv, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
-    const badModel = probe({ ...GOOD_PROBE, modelBad: true })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: badModel, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
-    const noSection = probe({ ...GOOD_PROBE, provDone: undefined })
-    expect(classifyProviderVerify({ expectation: expectation({ providers: ['synth-a'] }), probe: noSection, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+  it('BAD 标记 / 段落缺失 → unknown', () => {
+    const exp = expectation({ providers: ['synth-a'] })
+    expect(classifyProviderVerify({ expectation: exp, probe: probe({ ...green(), docsBad: true }), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    expect(classifyProviderVerify({ expectation: exp, probe: probe({ ...green(), provBad: true }), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    expect(classifyProviderVerify({ expectation: exp, probe: probe({ ...green(), modelBad: true }), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    expect(classifyProviderVerify({ expectation: exp, probe: probe({ ...green(), provDone: undefined }), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
   })
+})
 
-  it('P8 定义面空集：控制端无 provider/model → n/a（checks 空）', () => {
-    const r = classifyProviderVerify({ expectation: expectation({ state: 'n/a' }), probe: probe({ engine: 'not-running' }), effectiveIds: [], credentialIds: [] })
-    expect(r.state).toBe('n/a')
-    expect(r.checks).toEqual([])
-  })
-
-  it('parseProviderProbe 端到端：文本行 → 结构化视图', () => {
+describe('parseProviderProbe（协议完整性：计数核对 / 同 id 矛盾 / 同对矛盾）', () => {
+  it('文本行 → 结构化视图（新列形：seq/分类/available/active）', () => {
     const view = parseProviderProbe([
-      'ENGINE=running',
-      'CFGDOC a1b2c3d4 1 synth-a/mx synth-a,synth-b',
-      'CFGDOC eefeff01 DIR - -',
+      'CFGDOC 1 TARGET_SYNC a1b2c3d4 1 synth-a/mx - synth-a,synth-b',
+      'CFGDOC 2 DIR eefeff01 - - - -',
       'CFGDOC_DONE 2',
-      'PROV synth-a active @synth/pa synth-a',
+      'PROV synth-a enabled @synth/pa synth-a 1',
       'PROVDONE 1',
       'MODEL synth-a mx 1 ready',
       'DEF synth-a mx',
     ].join('\n'))
-    expect(view.engine).toBe('running')
     expect(view.docs).toHaveLength(2)
-    expect(view.docs[0]).toMatchObject({ sha8: 'a1b2c3d4', hasModel: true, model: 'synth-a/mx', providerKeys: ['synth-a', 'synth-b'] })
-    expect(view.docs[1]).toMatchObject({ dir: true })
+    expect(view.docs[0]).toMatchObject({ seq: 1, cls: 'TARGET_SYNC', hasModel: true, model: 'synth-a/mx', providerKeys: ['synth-a', 'synth-b'] })
+    expect(view.docs[1]).toMatchObject({ cls: 'DIR' })
     expect(view.docsDone).toBe(2)
-    expect(view.providers[0]).toEqual({ id: 'synth-a', activation: 'active', package: '@synth/pa', integrationID: 'synth-a' })
+    expect(view.providers[0]).toMatchObject({ id: 'synth-a', activation: 'enabled', package: '@synth/pa', integrationID: 'synth-a', available: true })
     expect(view.models[0]).toMatchObject({ enabled: true })
     expect(view.def).toEqual({ providerID: 'synth-a', modelID: 'mx' })
+    expect(view.envFail).toEqual([])
+  })
+
+  it('CFGDOC_DONE/PROVDONE 计数与行数不符 → docsBad/provBad（unknown 面）', () => {
+    const v1 = parseProviderProbe(['CFGDOC 1 TARGET_SYNC aa 0 - - -', 'CFGDOC_DONE 2'].join('\n'))
+    expect(v1.docsBad).toBe(true)
+    const v2 = parseProviderProbe(['PROV a enabled - - 1', 'PROVDONE 2'].join('\n'))
+    expect(v2.provBad).toBe(true)
+  })
+
+  it('同 id PROV 矛盾 / 同模型对 MODEL 矛盾 → provBad/modelBad；- 真缺失与 ? 不可用分列', () => {
+    const v1 = parseProviderProbe(['PROV a enabled - - 1', 'PROV a auto - - 1', 'PROVDONE 2'].join('\n'))
+    expect(v1.provBad).toBe(true)
+    const v2 = parseProviderProbe(['MODEL a m 1 ready', 'MODEL a m - ready', 'MODEL a m - ?'].join('\n'))
+    expect(v2.modelBad).toBe(true)
+    const v3 = parseProviderProbe(['PROV a ? ? ? ?'].join('\n'))
+    expect(v3.providers[0]).toMatchObject({ activation: '?', package: '?', integrationID: '?', available: '?' })
+    const v4 = parseProviderProbe(['PROV a - - - -'].join('\n'))
+    expect(v4.providers[0]).toMatchObject({ activation: undefined, package: undefined, integrationID: undefined, available: undefined })
+    const v5 = parseProviderProbe(['MODEL a m - ?'].join('\n'))
+    expect(v5.models[0]?.enabled).toBeUndefined()
+    const v6 = parseProviderProbe(['MODEL a m ? ?'].join('\n'))
+    expect(v6.models[0]?.enabled).toBe('?')
+  })
+
+  it('ENVFAIL/DEADLINE/DELAYRE 行解析；pk=? → providerKeysUnusable；mv=? → modelUnusable', () => {
+    const v = parseProviderProbe([
+      'CFGDOC 1 TARGET_SYNC aa 1 ? ? ?',
+      'CFGDOC_DONE 1',
+      'ENVFAIL /api/provider no-envelope',
+      'DEADLINE /api/model',
+      'DELAYRE 1',
+    ].join('\n'))
+    expect(v.docs[0]).toMatchObject({ modelUnusable: true, providerKeysUnusable: true, hasModel: true, model: undefined })
+    expect(v.envFail).toEqual(['/api/provider:no-envelope'])
+    expect(v.deadline).toBe(true)
+    expect(v.delayedReread).toBe(true)
   })
 })

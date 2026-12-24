@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import {
-  authMergeProgram, buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
+  authMergeProgram, BINDING_REASON_TEXT, buildAuthPushScript, buildAuthSyncRunScript, buildConfigApplyScript, buildPeerConfigReadScript,
   buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, INSTANCE_SYNC_ENTRIES, isSafeConfigRel,
-  parseAuthMergeResult, parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
+  parseAuthMergeResult, parseAuthSyncRun, parsePeerConfigRead, parsePullFailures, parsePullSize,
   diffConfig,
   findShadowedKeys, planConfigSync, readLocalConfig, stageConfigFiles, syncEntrySources,
 } from '../../src/core/instance-config.js'
@@ -1004,64 +1004,70 @@ describe('auth 漂移探测 v2（引擎 DB 凭据为准，明文不出对端）'
   const FP = 'a'.repeat(12)
   const FP2 = 'b'.repeat(12)
 
-  it('探测脚本：定位引擎走 /proc；密码只进对端 env；指纹化 node 脚本 base64 内嵌', () => {
-    const s = buildAuthSyncProbeScript('24.22.0')
-    expect(s).toContain('engine/opencode serve')
-    expect(s).toContain('/proc/$PID/environ')
-    expect(s).toContain('OPENCODE_SERVER_PASSWORD')
-    expect(s).toContain('api/credential')
+  it('绑定运行脚本：定位器先于 node 门；引擎门早退路径如实（runtime-missing / 绑定码）；密码不在命令行', () => {
+    const s = buildAuthSyncRunScript('24.22.0', { mode: 'creds', appVersion: '2.11.0', instancePort: 2610, enginePath: '/home/u/ocrc/remote/engine/opencode', providers: false })
+    expect(s).toContain('OCRC-AUTHSYNC-RUN mode=creds')
+    expect(s).toContain('socket:')
     // 引擎没跑/没密码/缺 runtime 都要如实报，不许伪装成 drift
-    expect(s).toContain("echo 'ENGINE=not-running'")
-    expect(s).toContain("echo 'ENGINE=no-password'")
     expect(s).toContain("echo 'ENGINE=runtime-missing'")
-    // 明文 key 绝不回传：curl 输出直管道给对端 node，脚本里没有 cat auth.json
-    expect(s).toContain('| "$N" -e')
-    expect(s).not.toContain(`cat "$A"`)
-  })
-
-  it('推送脚本：凭据走 stdin（不进命令行/ps）；推送器 base64 内嵌', () => {
-    const s = buildEngineCredentialPushScript('24.22.0')
-    expect(s).not.toMatch(/apiKey|sk-/) // 命令行里不该出现 key 形态
-    // node 推送器经 env 拿端口与密码，本体 base64 内嵌（含 api/credential 调用）
-    expect(s).toContain('OC_PW=')
-    expect(s).toContain('OC_PORT=')
+    // node 程序本体 base64 内嵌；密码只在对端进程间流动
     expect(s).toContain('base64 -d')
+    expect(s).not.toMatch(/OPENCODE_SERVER_PASSWORD/)
+    expect(s).not.toMatch(/curl/)
   })
 
-  it('探测输出解析：AUTHFILE/ENGINE/CRED 三类行 + 容错', () => {
-    const view = parseAuthSyncProbe([
+  it('运行输出解析：AUTHFILE/ENGINE/BIND/GEN/CRED（含 active 位）+ 容错', () => {
+    const view = parseAuthSyncRun([
       'AUTHFILE 5a3f43f632ab' + '0'.repeat(52),
       '1770000000',
+      'DB=present',
+      'LOCBEGIN',
+      'HOME /home/u',
+      'SELFUID 1000',
+      'APPPORT 2610 A32',
+      'LOCEND',
+      'BIND ok=1 app=2000:1000 serve=1500:900 engine=3000:1100:40960',
+      'GEN phase=bind ok=1',
       'ENGINE=running',
-      `CRED deepseek ${FP} 35 5499`,
-      `CRED lmuai-glm ${FP2} 67 0a9c`,
-      'CRED wechat no-key(oauth)',
+      'CREDS phase=pre',
+      `CRED deepseek 1 ${FP} 35 5499`,
+      `CRED lmuai-glm 0 ${FP2} 67 0a9c`,
+      'CRED wechat 1 no-key(oauth)',
+      'GEN phase=post ok=1',
+      'RUN_DONE',
     ].join('\n'))
     expect(view.authFile && view.authFile !== 'missing' ? view.authFile.sha : undefined).toHaveLength(64)
+    expect(view.db).toBe('present')
     expect(view.engine).toBe('running')
+    expect(view.bind).toMatchObject({ ok: true, engine: '3000:1100:40960' })
+    expect(view.gen).toEqual({ bind: true, post: true })
+    expect(view.transcript?.home).toBe('/home/u')
     expect(view.creds).toEqual([
-      { id: 'deepseek', fp: FP, len: 35, tail4: '5499' },
-      { id: 'lmuai-glm', fp: FP2, len: 67, tail4: '0a9c' },
-      { id: 'wechat' },
+      { id: 'deepseek', active: '1', fp: FP, len: 35, tail4: '5499' },
+      { id: 'lmuai-glm', active: '0', fp: FP2, len: 67, tail4: '0a9c' },
+      { id: 'wechat', active: '1' },
     ])
-    const downView = parseAuthSyncProbe('AUTHFILE=MISSING\nENGINE=not-running')
+    expect(view.credsPre).toHaveLength(3)
+    expect(view.runDone).toBe(true)
+    const downView = parseAuthSyncRun('AUTHFILE=MISSING\nDB=missing\nBIND=unknown reason=no-app-listener\nENGINE=not-running\nRUN_DONE')
     expect(downView.authFile).toBe('missing')
     expect(downView.engine).toBe('not-running')
-    expect(parseAuthSyncProbe('ENGINE=running\nCREDS parse-fail').credsParseFail).toBe(true)
-    expect(parseAuthSyncProbe('').engine).toBe('probe-fail')
+    expect(downView.bind).toEqual({ ok: false, reason: 'no-app-listener' })
+    expect(parseAuthSyncRun('ENGINE=running\nCREDS parse-fail').credsParseFail).toBe(true)
+    expect(parseAuthSyncRun('').engine).toBe('probe-fail')
+    // 无 RUN_DONE → runDone false（回执丢失面）
+    expect(parseAuthSyncRun('ENGINE=running').runDone).toBe(false)
   })
 
-  it('推送输出解析：OK/ERR/WARN/ENGINE 状态', () => {
-    const r = parseEngineCredentialPush('ENGINE=running\nOK deepseek\nOK lmuai-glm\nERR wawapi HTTP 500\nPUSH parse-fail')
-    expect(r.engine).toBe('running')
-    expect(r.updated).toEqual(['deepseek', 'lmuai-glm'])
-    expect(r.failed).toContainEqual({ id: 'wawapi', reason: 'HTTP 500' })
-    expect(r.failed).toContainEqual({ id: '(payload)', reason: '推送载荷解析失败' })
-    expect(parseEngineCredentialPush('ENGINE=not-running').engine).toBe('not-running')
+  it('绑定失败原因码 → 人读文案映射齐全（白名单）', () => {
+    for (const code of ['no-managed-paths', 'no-app-listener', 'multi-app-listener', 'app-not-managed', 'uid-mismatch', 'no-opencode-binary', 'bin-mismatch', 'no-serve', 'multi-serve', 'chain-broken', 'no-engine', 'multi-engine', 'engine-no-listen', 'engine-port-unknown']) {
+      expect(BINDING_REASON_TEXT[code]).toBeTruthy()
+    }
   })
 
-  it('v2 决策表：引擎没跑=unknown；旧 key/缺行=drift 点名；全等=match；对端多出不动', () => {
-    const running = (creds: Array<{ id: string; fp?: string; len?: number; tail4?: string }>) => ({ authFile: undefined, engine: 'running' as const, creds })
+  it('v2 决策表：引擎没跑=unknown；旧 key/缺行=drift 点名；全等=match；对端多出不动；活动位规则', () => {
+    const running = (creds: Array<{ id: string; active?: '0' | '1' | '?'; fp?: string; len?: number; tail4?: string }>) => ({ authFile: undefined, engine: 'running' as const, creds })
+    const act = (c: { id: string; fp?: string; len?: number; tail4?: string }) => ({ ...c, active: '1' as const })
     // 引擎没跑：不是 drift 也不是 match
     for (const engine of ['not-running', 'no-password', 'runtime-missing', 'probe-fail'] as const) {
       const v = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: { authFile: undefined, engine, creds: [] } })
@@ -1073,16 +1079,26 @@ describe('auth 漂移探测 v2（引擎 DB 凭据为准，明文不出对端）'
     expect(rm.reason).not.toContain('runtime node')
     expect(decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: { authFile: undefined, engine: 'running', creds: [], credsParseFail: true } }).sync).toBe('unknown')
     // 旧 key（EL7 实证形态）：fp 不等 → drift 且点名带尾号
-    const stale = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', fp: FP2, len: 35, tail4: '5499' }]) })
+    const stale = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([act({ id: 'deepseek', fp: FP2, len: 35, tail4: '5499' })]) })
     expect(stale.sync).toBe('drift')
     expect(stale.reason).toContain('deepseek')
     expect(stale.reason).toContain('5499')
-    // 引擎里没有该 provider → drift
-    const missing = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'other', fp: FP }]) })
+    // 引擎里没有该 provider（无活动行）→ drift
+    const missing = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([act({ id: 'other', fp: FP })]) })
     expect(missing.sync).toBe('drift')
     expect(missing.reason).toContain('引擎里没有')
+    // 唯一性只数活动行：良性 inactive 历史（active='0'）不计
+    const benign = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', active: '0', fp: FP2, len: 35, tail4: '5499' }, act({ id: 'deepseek', fp: FP })]) })
+    expect(benign.sync).toBe('match')
+    // 多活动行 → unknown（同 id 两行活动凭据）
+    const multi = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([act({ id: 'deepseek', fp: FP }), act({ id: 'deepseek', fp: FP2 })]) })
+    expect(multi.sync).toBe('unknown')
+    expect(multi.reason).toContain('活动凭据')
+    // 活动位不可读 → unknown；integrationID 不可用（?）→ unknown 不回退
+    expect(decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', active: '?', fp: FP }]) }).sync).toBe('unknown')
+    expect(decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([act({ id: '?', fp: FP })]) }).sync).toBe('unknown')
     // 全等 → match；引擎里多出的（对端自建）不算 drift，reason 报备
-    const ok = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([{ id: 'deepseek', fp: FP }, { id: 'wawapi-glm', fp: FP2 }]) })
+    const ok = decideAuthSyncV2({ local: [{ id: 'deepseek', fp: FP }], probe: running([act({ id: 'deepseek', fp: FP }), act({ id: 'wawapi-glm', fp: FP2 })]) })
     expect(ok.sync).toBe('match')
     expect(ok.reason).toContain('1 个远程机器自建')
   })

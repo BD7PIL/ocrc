@@ -4,92 +4,131 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createRequire } from 'node:module'
 
-import { buildProviderProbeScript, parseProviderProbe, providerProbeProgram } from '../../src/core/instance-config.js'
+import {
+  buildAuthSyncRunScript, buildInstanceLocatorScript, judgeInstanceBinding, locatorScriptBody,
+  parseLocatorTranscript, parseProviderProbe, providerProbeProgram, resolveManagedPaths,
+  authSyncRunProgram, type LocatorTranscript,
+} from '../../src/core/instance-config.js'
 
 /**
- * P1/P19 —— provider 探测的**白名单防泄漏**与**协议健壮性**。
+ * P1/P19 —— provider 探测的**白名单防泄漏**与**协议健壮性** + 目标绑定判定器
+ * （核验修正规格 §1/§4）。
  *
- * 对端程序（providerProbeProgram）在测试宿主的 node 上对**本地假引擎**真实
- * 执行：/api/provider 带 settings.apiKey、headers.Authorization，/api/config
- * info 里藏秘密字段，一个端点回 503 且应答体里带秘密——输出行只允许出现
- * 白名单字段与 ENDPROBE <端点> <状态码>，绝不出现任何秘密子串（P1/P11）。
- * P19：modelID 含 `/` 可解析、字段含空白 → `?`、缺 integrationID → `-`
- * （控制端挂接回退 entry.id）、截断标记、空键列表。
+ * 拆分：
+ *   · providerProbeProgram 对**本地假引擎**真实执行（全平台，win32 可跑）；
+ *   · judgeInstanceBinding 在**合成 /proc 转录**上跨平台测试；
+ *   · authSyncRunProgram（绑定 + 凭据读 + 推杆）对进程级假引擎全平台实跑
+ *     （LOC_B64/GEN_B64/OC_PORT/OC_PW 是测试缝，生产脚本一概不设）；
+ *   · 完整 shell 定位器在 POSIX 环境标注执行（win32 skip）。
  */
 
 const SECRET_KEY = 'sk-synth-SECRET-aaaaaaaaaaaaaaaa'
 const SECRET_HEADER = 'Basic c2VjcmV0LWhlYWRlcg=='
 const SECRET_BODY = 'sk-synth-SECRET-BODY-ffffffffffffffff'
 const SECRET_INFO = 'sk-synth-SECRET-INFO-eeeeeeeeeeeeeeee'
+const SECRET_OLDROW = 'sk-synth-SECRET-OLDROW-ddddddddddddddd'
 
 let server: Server
 let port = 0
-const routes = new Map<string, { code: number; body: string }>()
+let secondServer: Server | null = null
+const routes = new Map<string, { code: number; body: string; delayMs?: number }>()
+/** 每个假引擎的请求日志（端点级；断言「只有目标端口收到请求」）。 */
+const requestLog = new Map<number, string[]>()
+/** 依次弹出的模型应答（模型快照竞态缝：首查空、重读有行）。 */
+let modelQueue: string[] = []
 
 beforeEach(async () => {
   routes.clear()
+  requestLog.clear()
+  modelQueue = []
+  secondServer = null
   server = createServer((req, res) => {
-    const hit = routes.get(req.url ?? '')
+    const log = requestLog.get(port) ?? []
+    log.push(`${req.method} ${req.url?.split('?')[0]}`)
+    requestLog.set(port, log)
+    const base = req.url?.split('?')[0] ?? ''
+    const hit = routes.get(base) ?? routes.get(req.url ?? '')
     const r = hit ?? { code: 500, body: SECRET_BODY }
-    res.writeHead(r.code, { 'content-type': 'application/json' })
-    res.end(r.body)
+    const finish = () => {
+      res.writeHead(r.code, { 'content-type': 'application/json' })
+      res.end(r.body)
+    }
+    if (base === '/api/model' && modelQueue.length > 0) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(modelQueue.shift())
+      return
+    }
+    if (r.delayMs) setTimeout(finish, r.delayMs)
+    else finish()
   })
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       port = (server.address() as { port: number }).port
+      requestLog.set(port, [])
       resolve()
     })
   })
 })
-afterEach(() => { server.close() })
+afterEach(async () => {
+  server.close()
+  if (secondServer) await new Promise<void>((r) => secondServer?.close(() => r()))
+})
 
 /** 异步 spawn（**绝不 spawnSync**）：子进程要打本测试进程里的假引擎 HTTP 服，
  *  同步等待会堵死事件循环，让子进程的每个请求都挂到超时。 */
-function runProgram(expected: { pairs: Array<[string, string]>; providerIds: string[] }): Promise<{ stdout: string; stderr: string }> {
+function runProgram(env: Record<string, string>, input?: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const dir = mkdtempSync(join(tmpdir(), 'ocrc-provprobe-'))
   const prog = join(dir, 'provider-probe.cjs')
   writeFileSync(prog, providerProbeProgram())
+  return runNode(prog, env, input).then((r) => { rmSync(dir, { recursive: true, force: true }); return r })
+}
+
+function runNode(prog: string, env: Record<string, string>, input?: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
-    const r = spawn(process.execPath, [prog], {
-      env: {
-        ...process.env,
-        OC_PORT: String(port),
-        OC_PW: 'synth-engine-pw',
-        EXPECTED_B64: Buffer.from(JSON.stringify(expected), 'utf8').toString('base64'),
-      },
-    })
+    const r = spawn(process.execPath, [prog], { env: { ...process.env, ...env } })
     let stdout = ''
     let stderr = ''
     r.stdout.on('data', (d: Buffer) => { stdout += d.toString() })
     r.stderr.on('data', (d: Buffer) => { stderr += d.toString() })
-    r.on('close', () => {
-      rmSync(dir, { recursive: true, force: true })
-      resolve({ stdout, stderr })
-    })
+    if (input !== undefined) r.stdin.end(input)
+    else r.stdin.end()
+    r.on('close', (code) => resolve({ stdout, stderr, code }))
   })
 }
 
 describe('P1/P19 provider 探测程序（本地假引擎真实执行）', () => {
-  it('P1 白名单：settings/headers/秘密 info 字段/非 200 应答体 绝不出现；PROV 只四列', async () => {
+  it('P1 白名单：settings/headers/秘密 info 字段/非 200 应答体 绝不出现；CFGDOC 分类 TARGET_SYNC；信封 directory 词典规范化', async () => {
     routes.set('/api/config', { code: 200, body: JSON.stringify([
       { type: 'document', path: '/home/u/.config/opencode/opencode.json', info: { model: 'synth-a/mx', providers: { 'synth-a': { npm: '@synth/pa' } }, apiKey: SECRET_INFO } },
+      { type: 'document', path: '/home/u/.config/openchamber/opencode.managed.json', info: {} },
+      { type: 'document', path: '/home/u/elsewhere/other.json', info: {} },
       { type: 'directory', path: '/home/u/.config/opencode' },
     ]) })
-    routes.set('/api/provider', { code: 200, body: JSON.stringify({ data: [
-      { id: 'synth-a', activation: 'active', package: '@synth/pa', integrationID: 'synth-a', settings: { apiKey: SECRET_KEY }, headers: { Authorization: SECRET_HEADER }, body: { z: SECRET_KEY } },
+    // location 信封：directory 带词典噪音（/x/../），规范化后必须等于 HOME
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u/./noise/../' }, data: [
+      { id: 'synth-a', activation: 'enabled', package: '@synth/pa', integrationID: 'synth-a', available: true, settings: { apiKey: SECRET_KEY }, headers: { Authorization: SECRET_HEADER }, body: { z: SECRET_KEY } },
     ] }) })
-    routes.set('/api/model', { code: 200, body: JSON.stringify({ data: [
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
       { id: 'm1', providerID: 'synth-a', modelID: 'mx', name: 'MX', status: 'ready', enabled: true },
       { id: 'm2', providerID: 'other', modelID: 'secret-model', name: 'X', status: 'ready', enabled: true },
     ] }) })
-    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ data: { providerID: 'synth-a', modelID: 'mx' } }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'mx' } }) })
 
-    const { stdout } = await runProgram({ pairs: [['synth-a', 'mx']], providerIds: ['synth-a'] })
-    // 白名单行齐全
-    expect(stdout).toContain('CFGDOC ')
-    expect(stdout).toContain('CFGDOC_DONE 1')
-    expect(stdout).toMatch(/^PROV synth-a active @synth\/pa synth-a$/m)
+    const { stdout } = await runProgram({
+      OC_PORT: String(port),
+      OC_PW: 'synth-engine-pw',
+      OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [['synth-a', 'mx']], providerIds: ['synth-a'] }), 'utf8').toString('base64'),
+    })
+    // 白名单行齐全 + 分类正确
+    expect(stdout).toMatch(/^CFGDOC 1 TARGET_SYNC [0-9a-f]{8} 1 synth-a\/mx - synth-a$/m)
+    expect(stdout).toMatch(/^CFGDOC 2 MANAGED_LAYER /m)
+    expect(stdout).toMatch(/^CFGDOC 3 OTHER_LOADED /m)
+    expect(stdout).toMatch(/^CFGDOC 4 DIR /m)
+    expect(stdout).toContain('CFGDOC_DONE 3')
+    expect(stdout).toMatch(/^PROV synth-a enabled @synth\/pa synth-a 1$/m)
     expect(stdout).toMatch(/^MODEL synth-a mx 1 ready$/m)
     expect(stdout).toMatch(/^DEF synth-a mx$/m)
     // P1/P11：任何秘密子串不得出现（含非 200 应答体——这里全 200）
@@ -99,40 +138,60 @@ describe('P1/P19 provider 探测程序（本地假引擎真实执行）', () => 
     expect(stdout).not.toContain('secret-model')
     // MODEL 只回期望对：other/secret-model 不回
     expect(stdout).not.toContain('other')
+    expect(stdout).toContain('RUN_DONE')
+  })
+
+  it('信封缺失/不符 → ENVFAIL 行；解析端 envFail 非空', async () => {
+    routes.set('/api/config', { code: 200, body: '[]' })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ data: [] }) }) // 无 location
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/elsewhere' }, data: null }) })
+    const { stdout } = await runProgram({
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [], providerIds: [] }), 'utf8').toString('base64'),
+    })
+    expect(stdout).toMatch(/^ENVFAIL \/api\/provider no-envelope$/m)
+    expect(stdout).toMatch(/^ENVFAIL \/api\/model\/default env-mismatch$/m)
+    const view = parseProviderProbe(stdout)
+    expect(view.envFail).toContain('/api/provider:no-envelope')
+    expect(view.envFail).toContain('/api/model/default:env-mismatch')
   })
 
   it('P1 非 200：ENDPROBE 只有端点+状态码，应答体（含秘密）零回传', async () => {
     routes.set('/api/config', { code: 200, body: '[]' })
-    routes.set('/api/provider', { code: 200, body: JSON.stringify({ data: [] }) })
-    routes.set('/api/model', { code: 200, body: JSON.stringify({ data: [] }) })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
     routes.set('/api/model/default', { code: 503, body: JSON.stringify({ error: SECRET_BODY }) })
 
-    const { stdout } = await runProgram({ pairs: [], providerIds: [] })
+    const { stdout } = await runProgram({
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [], providerIds: [] }), 'utf8').toString('base64'),
+    })
     expect(stdout).toContain('ENDPROBE /api/model/default 503')
     expect(stdout).not.toContain(SECRET_BODY)
     expect(stdout).not.toContain('DEF ')
   })
 
-  it('P19 协议健壮：modelID 含 / 单列可解析；含空白字段 → ?；缺 integrationID → -', async () => {
+  it('P19 协议健壮：modelID 含 / 单列可解析；含空白字段 → ?；缺 integrationID → -；activation 值域原样', async () => {
     routes.set('/api/config', { code: 200, body: JSON.stringify([]) })
-    routes.set('/api/provider', { code: 200, body: JSON.stringify({ data: [
-      { id: 'synth-a', activation: 'active', package: '@synth/pa' }, // 缺 integrationID
-      { id: 'synth-b', activation: 'in flight', package: 'p k', integrationID: 'synth-b' }, // 含空白字段
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'synth-a', activation: 'enabled', package: '@synth/pa', available: true }, // 缺 integrationID
+      { id: 'synth-b', activation: 'in flight', package: 'p k', integrationID: 'synth-b', available: false }, // 含空白字段
     ] }) })
-    routes.set('/api/model', { code: 200, body: JSON.stringify({ data: [
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
       { providerID: 'synth-a', modelID: 'org/deep/mx', enabled: true }, // modelID 含 /；缺 status
     ] }) })
-    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ data: { providerID: 'synth-a', modelID: 'org/deep/mx' } }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'org/deep/mx' } }) })
 
     const { stdout } = await runProgram({
-      pairs: [['synth-a', 'org/deep/mx']],
-      providerIds: ['synth-a', 'synth-b'],
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [['synth-a', 'org/deep/mx']], providerIds: ['synth-a', 'synth-b'] }), 'utf8').toString('base64'),
     })
     // modelID 含 /：单列原样
     expect(stdout).toMatch(/^MODEL synth-a org\/deep\/mx 1 \?$/m)
-    // 含空白字段 → ?（activation 与 package 各自独立）
-    expect(stdout).toMatch(/^PROV synth-b \? \? synth-b$/m)
-    expect(stdout).toMatch(/^PROV synth-a active @synth\/pa -$/m)
+    // 含空白字段 → ?（activation 与 package 各自独立）；available=false → 0
+    expect(stdout).toMatch(/^PROV synth-b \? \? synth-b 0$/m)
+    expect(stdout).toMatch(/^PROV synth-a enabled @synth\/pa - 1$/m)
     // 解析端：integrationID 缺失 → undefined（挂接回退 entry.id 由分类器测）
     const view = parseProviderProbe(stdout)
     expect(view.providers.find((p) => p.id === 'synth-a')?.integrationID).toBeUndefined()
@@ -140,33 +199,406 @@ describe('P1/P19 provider 探测程序（本地假引擎真实执行）', () => 
     expect(view.models[0]).toMatchObject({ providerID: 'synth-a', modelID: 'org/deep/mx', enabled: true, status: undefined })
   })
 
-  it('P12/P19 截断与空键列表：>16 文档 → CFGDOC_TRUNC n；providers 空 → -', async () => {
+  it('P12/P19 截断与空键列表：>16 文档 → CFGDOC_TRUNC n；providers 空 → -；DEF - 合法缺省', async () => {
     const docs = Array.from({ length: 20 }, (_, i) => (
       { type: 'document', path: `/doc/${i}.json`, info: { providers: {} } }
     ))
     routes.set('/api/config', { code: 200, body: JSON.stringify(docs) })
-    routes.set('/api/provider', { code: 200, body: JSON.stringify({ data: [] }) })
-    routes.set('/api/model', { code: 200, body: JSON.stringify({ data: [] }) })
-    routes.set('/api/model/default', { code: 200, body: 'null' })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: null }) })
 
-    const { stdout } = await runProgram({ pairs: [], providerIds: ['synth-a'] })
+    const { stdout } = await runProgram({
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [], providerIds: ['synth-a'] }), 'utf8').toString('base64'),
+    })
     expect(stdout).toContain('CFGDOC_TRUNC 20')
     expect(stdout).toContain('CFGDOC_DONE 20')
     const view = parseProviderProbe(stdout)
     expect(view.truncated).toBe(20)
-    expect(view.docs.filter((d) => !d.dir)).toHaveLength(16)
-    // 空键列表 → '-'
-    expect(stdout).toContain(' - -')
+    expect(view.docs.filter((d) => d.cls !== 'DIR')).toHaveLength(16)
+    // 空键列表 → '-'（mv/var/pk 三列全 '-'）
+    expect(stdout).toMatch(/^CFGDOC \d+ OTHER_LOADED [0-9a-f]{8} 0 - - -$/m)
     // DEF -：data null → 合法缺省
     expect(view.def).toEqual({ missing: true })
   })
 
-  it('脚本形态：只在 verifyAuth 用（标记存在；引擎门先于程序调用）', () => {
-    const script = buildProviderProbeScript('24.22.0', { pairs: [['a', 'b']], providerIds: ['a'] })
-    expect(script).toContain('OCRC-PROVIDER-PROBE')
-    const gateIdx = script.indexOf('ENGINE=not-running')
+  it('模型快照竞态缝：首查空、延迟重读有行 → DELAYRE 1 且 /api/model 恰 2 次请求', async () => {
+    routes.set('/api/config', { code: 200, body: '[]' })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }) })
+    let modelHits = 0
+    // 依次应答：首查空、重读有行（modelQueue 由主 handler 弹出）
+    modelQueue = [
+      JSON.stringify({ location: { directory: '/home/u' }, data: [] }),
+      JSON.stringify({ location: { directory: '/home/u' }, data: [{ providerID: 'synth-a', modelID: 'mx', enabled: true }] }),
+    ]
+    const countSrv = requestLog.get(port)!
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'mx' } }) })
+
+    const { stdout } = await runProgram({
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u', OC_DELAYRE_MS: '50',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [['synth-a', 'mx']], providerIds: [] }), 'utf8').toString('base64'),
+    })
+    modelHits = countSrv.filter((l) => l === 'GET /api/model').length
+    expect(stdout).toContain('DELAYRE 1')
+    expect(stdout).toMatch(/^MODEL synth-a mx 1 \?$/m)
+    expect(modelHits).toBe(2)
+    const view = parseProviderProbe(stdout)
+    expect(view.delayedReread).toBe(true)
+  })
+
+  it('预算：单请求超时与总 DEADLINE——到期终止后续并标记未完成', async () => {
+    routes.set('/api/config', { code: 200, body: '[]' })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [] }), delayMs: 400 })
+    const { stdout } = await runProgram({
+      OC_PORT: String(port), OC_PW: 'pw', OCRC_HOME_DIR: '/home/u',
+      OC_DEADLINE_MS: '700', OC_REQ_TIMEOUT_MS: '250', OC_DELAYRE_MS: '0',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [], providerIds: [] }), 'utf8').toString('base64'),
+    })
+    // 单请求 250ms 超时（code 0）→ ENDPROBE /api/provider 0；总预算 700ms 不再发后续
+    expect(stdout).toMatch(/^ENDPROBE \/api\/provider 0$/m)
+    expect(stdout).not.toContain('MODEL ')
+    expect(stdout).toContain('RUN_DONE')
+  })
+})
+
+// ── 目标绑定判定器（合成 /proc 转录；win32 可跑）──────────────────────────────
+
+const HOME = '/home/u'
+const ENGINE_PIN = `${HOME}/.ocrc/remote/engine/opencode`
+const MANAGED = resolveManagedPaths({ appVersion: '2.11.0', home: HOME, enginePath: ENGINE_PIN })!
+
+/** 合成转录构造器（与发射器同协议行；路径用受管真实形状——/proc 里的 cmdline
+ *  本来就是真实绝对路径）。 */
+function makeTranscript(o: {
+  app?: { pid?: number; start?: number; uid?: number; ppid?: number; args?: string[]; exe?: string | null; bin?: string | null; listen?: string[] } | null
+  serve?: { pid?: number; start?: number; uid?: number; args?: string[]; bin?: string | null; omit?: boolean } | null
+  /** 第二个 serve 候选（多候选负例）。 */
+  serve2?: { pid: number; start?: number } | null
+  engines?: Array<{ pid?: number; start?: number; uid?: number; ppid?: number; args?: string[]; listen?: string[] }>
+  socks?: Array<{ inode: string; addr?: string; port: number }>
+  chains?: Array<{ of: number; rows: Array<[number, number, number]> }>
+  home?: string
+  selfUid?: number
+  appPort?: number
+}): string {
+  const p = MANAGED
+  const b64 = (v: unknown) => Buffer.from(String(v), 'utf8').toString('base64')
+  const appPort = o.appPort ?? 2610
+  const lines: string[] = ['LOCBEGIN', `HOME ${o.home ?? HOME}`, `SELFUID ${o.selfUid ?? 1000}`, `APPPORT ${appPort} ${appPort.toString(16).toUpperCase()}`]
+  for (const s of o.socks ?? []) lines.push(`SOCK ${s.inode} ${s.addr ?? '0100007F'}:${s.port.toString(16).toUpperCase()}`)
+  const node = p.runtimeNode
+  const cli = p.cliJs
+  const appArgs = o.app === null ? [] : (o.app?.args ?? [node, `${p.appPrefix}/lib/node_modules/@openchamber/web/server/index.js`, '--port', String(appPort), '-'])
+  const serveArgs = [node, cli, 'serve', '--hostname', '127.0.0.1', '--port', String(appPort)]
+  if (o.app !== null) {
+    const a = o.app ?? {}
+    lines.push(`CAND app pid=${a.pid ?? 2000} start=${a.start ?? 1000} uid=${a.uid ?? 1000} ppid=${a.ppid ?? 1500} listen=${(a.listen ?? ['900001']).join(',')} args=${b64(appArgs.join('\n'))} exe=${a.exe === null ? '-' : b64(a.exe ?? node)} bin=${a.bin === null ? '-' : b64(a.bin ?? ENGINE_PIN)}`)
+  }
+  if (o.serve !== null && !o.serve?.omit) {
+    const s = o.serve ?? {}
+    lines.push(`CAND serve pid=${s.pid ?? 1500} start=${s.start ?? 900} uid=${s.uid ?? 1000} ppid=1400 listen=- args=${b64((s.args ?? serveArgs).join('\n'))} exe=${b64(node)} bin=${s.bin === null ? '-' : b64(s.bin ?? ENGINE_PIN)}`)
+  }
+  if (o.serve2) {
+    lines.push(`CAND serve pid=${o.serve2.pid} start=${o.serve2.start ?? 901} uid=1000 ppid=1400 listen=- args=${b64(serveArgs.join('\n'))} exe=${b64(node)} bin=${b64(ENGINE_PIN)}`)
+  }
+  for (const e of o.engines ?? [{ pid: 3000 }]) {
+    const listenTok = e.listen === undefined ? '900002' : e.listen.length ? e.listen.join(',') : '-'
+    lines.push(`CAND engine pid=${e.pid ?? 3000} start=${e.start ?? 1100} uid=${e.uid ?? 1000} ppid=${e.ppid ?? 2000} listen=${listenTok} args=${b64((e.args ?? [ENGINE_PIN, 'serve', '--port', '40960']).join('\n'))} exe=${b64(ENGINE_PIN)} bin=${b64(ENGINE_PIN)}`)
+  }
+  const chains = o.chains ?? (o.app === null ? [] : [
+    { of: o.app?.pid ?? 2000, rows: [[o.app?.pid ?? 2000, o.app?.ppid ?? 1500, o.app?.start ?? 1000], [o.app?.ppid ?? 1500, 1400, o.serve?.start ?? 900], [1400, 1, 5]] },
+    ...(o.engines ?? [{ pid: 3000 }]).map((e) => ({ of: e.pid ?? 3000, rows: [[e.pid ?? 3000, e.ppid ?? 2000, e.start ?? 1100], [e.ppid ?? 2000, o.app?.ppid ?? 1500, o.app?.start ?? 1000], [o.app?.ppid ?? 1500, 1400, o.serve?.start ?? 900]] as Array<[number, number, number]> })),
+  ])
+  for (const c of chains) for (const [pid, ppid, start] of c.rows) lines.push(`CHAIN of=${c.of} pid=${pid} ppid=${ppid} start=${start}`)
+  lines.push('LOCEND')
+  return lines.join('\n')
+}
+
+const GOOD_SOCKS = [{ inode: '900001', port: 2610 }, { inode: '900002', port: 40960 }]
+
+function judge(text: string, managed = MANAGED) {
+  const t = parseLocatorTranscript(text)
+  expect(t, text.slice(0, 400)).toBeDefined()
+  return judgeInstanceBinding(t as LocatorTranscript, managed)
+}
+
+describe('judgeInstanceBinding（合成 /proc 转录）', () => {
+  it('唯一受管链选中：serve 唯一 + OPENCODE_BINARY 匹配 + 引擎为应用后代且持有环回监听 → ok', () => {
+    const v = judge(makeTranscript({ socks: GOOD_SOCKS }))
+    expect(v).toMatchObject({ ok: true, app: { pid: 2000, start: 1000 }, serve: { pid: 1500, start: 900 }, engine: { pid: 3000, start: 1100, port: 40960 }, uid: 1000 })
+  })
+
+  it('删受管项（exe 不在受管路径）→ unknown 不回退', () => {
+    const v = judge(makeTranscript({ socks: GOOD_SOCKS, app: { exe: '/usr/bin/node' } }))
+    expect(v).toMatchObject({ ok: false, reason: 'app-not-managed' })
+  })
+
+  it('应用端口多候选 → multi-app-listener；零候选 → no-app-listener；uid 不一致 → uid-mismatch', () => {
+    // serve 行缺席（nohup 壳退出）：应用进程携带正确 bin、链可证 → 走应用后代证据；这里引擎也没有 → no-engine
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, engines: [], app: { args: [MANAGED.runtimeNode, `${MANAGED.appPrefix}/server/index.js`, '--port', '2610', '-'], listen: ['900001'] }, chains: [{ of: 2000, rows: [[2000, 1500, 1000], [1500, 1400, 900], [1400, 1, 5]] }] }))).toMatchObject({ ok: false, reason: 'no-engine' })
+    const multi = judge(makeTranscript({ socks: [...GOOD_SOCKS, { inode: '900003', port: 2610 }], app: { listen: ['900001'] }, engines: [{ pid: 3001, listen: ['900003'], args: ['/other/engine', 'serve'] }] }))
+    expect(multi).toMatchObject({ ok: false, reason: 'multi-app-listener' })
+    expect(judge(makeTranscript({ socks: [] }))).toMatchObject({ ok: false, reason: 'no-app-listener' })
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, selfUid: 1001 }))).toMatchObject({ ok: false, reason: 'uid-mismatch' })
+  })
+
+  it('OPENCODE_BINARY 与 pin 不一致 → bin-mismatch；无 serve 行但应用进程携带正确 bin 且链可证 → 允许', () => {
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, serve: { bin: '/other/engine' } }))).toMatchObject({ ok: false, reason: 'bin-mismatch' })
+    const noServe = judge(makeTranscript({ socks: GOOD_SOCKS, serve: { omit: true }, app: { bin: ENGINE_PIN } }))
+    expect(noServe).toMatchObject({ ok: true, serve: { pid: 2000 } })
+    const noServeNoBin = judge(makeTranscript({ socks: GOOD_SOCKS, serve: { omit: true }, app: { bin: null } }))
+    expect(noServeNoBin).toMatchObject({ ok: false, reason: 'no-opencode-binary' })
+  })
+
+  it('serve 多候选 → multi-serve；引擎多候选 → multi-engine（不做首进程回退）；无引擎 → no-engine', () => {
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, serve2: { pid: 1501 } }))).toMatchObject({ ok: false, reason: 'multi-serve' })
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, engines: [{ pid: 3000 }, { pid: 3001, start: 1101 }] }))).toMatchObject({ ok: false, reason: 'multi-engine' })
+    expect(judge(makeTranscript({ socks: GOOD_SOCKS, engines: [] }))).toMatchObject({ ok: false, reason: 'no-engine' })
+  })
+
+  it('引擎未持有环回监听 → engine-no-listen；监听在非环回地址 → engine-no-listen；端口无法定位 → engine-port-unknown', () => {
+    expect(judge(makeTranscript({ socks: [{ inode: '900001', port: 2610 }], engines: [{ listen: [] }] }))).toMatchObject({ ok: false, reason: 'engine-no-listen' })
+    expect(judge(makeTranscript({ socks: [{ inode: '900001', port: 2610 }, { inode: '900002', addr: 'AABBCCDD', port: 40960 }] }))).toMatchObject({ ok: false, reason: 'engine-no-listen' })
+    expect(judge(makeTranscript({ socks: [...GOOD_SOCKS, { inode: '900004', port: 3000 }], engines: [{ listen: ['900002', '900004'], args: [ENGINE_PIN, 'serve'] }] }))).toMatchObject({ ok: false, reason: 'engine-port-unknown' })
+  })
+
+  it('链路断（祖先缺行/不连续）→ chain-broken；转录畸形 → parseLocatorTranscript undefined', () => {
+    expect(judge(makeTranscript({
+      socks: GOOD_SOCKS,
+      chains: [
+        { of: 2000, rows: [[2000, 1500, 1000], [1500, 1400, 900], [1400, 1, 5]] },
+        { of: 3000, rows: [[3000, 9999, 1100], [9999, 1, 5]] },
+      ],
+    }))).toMatchObject({ ok: false, reason: 'no-engine' })
+    expect(judge(makeTranscript({
+      socks: GOOD_SOCKS,
+      chains: [
+        { of: 2000, rows: [[2000, 1500, 1000], [1500, 1400, 900], [1400, 1, 5]] },
+        { of: 3000, rows: [[3000, 2000, 1100], [2500, 1500, 1000]] },
+      ],
+    }))).toMatchObject({ ok: false, reason: 'chain-broken' })
+    expect(parseLocatorTranscript('LOCBEGIN\nJUNK\nLOCEND')).toBeUndefined()
+    expect(parseLocatorTranscript('no markers')).toBeUndefined()
+  })
+})
+
+// ── 绑定运行程序（authSyncRunProgram）：假引擎全平台实跑（win32 可跑）────────
+
+/** 双假引擎布局：目标（transcript 指向）+ 第二引擎（同机另一端口）。全程断言
+ *  只有目标端口收到请求——第二引擎请求与写日志为空。 */
+function fakeEngine(opts: { creds?: Array<Record<string, unknown>>, onPost?: (body: Record<string, unknown>) => number | object, postCode?: number } = {}): Promise<{ srv: Server; port: number; log: string[]; posts: Array<Record<string, unknown>> }> {
+  const state = { log: [] as string[], posts: [] as Array<Record<string, unknown>> }
+  const srv = createServer((req, res) => {
+    state.log.push(`${req.method} ${req.url?.split('?')[0]}`)
+    const base = req.url?.split('?')[0] ?? ''
+    const auth = req.headers.authorization
+    if (auth !== 'Basic ' + Buffer.from('opencode:synth-engine-pw').toString('base64')) {
+      res.writeHead(401); res.end('{"error":"no"}'); return
+    }
+    if (req.method === 'GET' && base === '/api/credential') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: opts.creds ?? [] }))
+      return
+    }
+    if (req.method === 'POST' && base === '/api/credential') {
+      let body = ''
+      req.on('data', (d) => { body += d })
+      req.on('end', () => {
+        const parsed = JSON.parse(body) as Record<string, unknown>
+        state.posts.push(parsed)
+        const code = opts.postCode ?? 200
+        res.writeHead(code, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: { id: `row-${state.posts.length}` } }))
+      })
+      return
+    }
+    res.writeHead(404); res.end('{}')
+  })
+  return new Promise((resolve) => {
+    srv.listen(0, '127.0.0.1', () => {
+      resolve({ srv, port: (srv.address() as { port: number }).port, log: state.log, posts: state.posts })
+    })
+  })
+}
+
+function runSyncProgram(o: { transcript: string; gen?: number[]; targetPort: number; payload?: string; mode?: string; managedHome?: string }): Promise<{ stdout: string; code: number | null }> {
+  const dir = mkdtempSync(join(tmpdir(), 'ocrc-runprog-'))
+  const prog = join(dir, 'authsync-run.cjs')
+  writeFileSync(prog, authSyncRunProgram())
+  const env: Record<string, string> = {
+    OCRC_RUN_MODE: o.mode ?? 'sync',
+    LOC_B64: Buffer.from(o.transcript, 'utf8').toString('base64'),
+    OCRC_MANAGED_B64: Buffer.from(JSON.stringify(resolveManagedPaths({ appVersion: '2.11.0', home: '$HOME', enginePath: ENGINE_PIN })), 'utf8').toString('base64'),
+    OC_PORT: String(o.targetPort),
+    OC_PW: 'synth-engine-pw',
+    OCRC_PROVIDERS: '0',
+  }
+  if (o.gen) env.GEN_B64 = Buffer.from(JSON.stringify(o.gen), 'utf8').toString('base64')
+  return runNode(prog, env, o.payload ?? '').then((r) => { rmSync(dir, { recursive: true, force: true }); return { stdout: r.stdout, code: r.code } })
+}
+
+describe('authSyncRunProgram（双假引擎端到端）', () => {
+  it('合法绑定同代际 → POST 提交；第二引擎零请求零写', async () => {
+    const target = await fakeEngine({ creds: [{ id: 'synth-a', active: false, integrationID: 'synth-a', value: { type: 'key', key: SECRET_OLDROW } }] })
+    const other = await fakeEngine({})
+    secondServer = other.srv
+    const { stdout } = await runSyncProgram({
+      transcript: makeTranscript({ socks: GOOD_SOCKS }),
+      gen: [1, 1, 1],
+      targetPort: target.port,
+      payload: JSON.stringify({ providers: [{ id: 'synth-a', key: 'sk-new-key-0001' }] }),
+    })
+    expect(stdout).toMatch(/^BIND ok=1 app=2000:1000 serve=1500:900 engine=3000:1100:40960$/m)
+    expect(stdout).toMatch(/^GEN phase=bind ok=1$/m)
+    expect(stdout).toMatch(/^GEN phase=pre ok=1$/m)
+    expect(stdout).toMatch(/^REPLY ok synth-a$/m)
+    expect(stdout).toMatch(/^CREDS phase=post$/m)
+    expect(stdout).toContain('RUN_DONE')
+    // 只有目标端口收到请求；提交恰好一次 POST；载荷含新 key 与 activate
+    expect(target.log).toContain('POST /api/credential')
+    expect(target.posts).toHaveLength(1)
+    expect(JSON.stringify(target.posts[0])).toContain('sk-new-key-0001')
+    expect(JSON.stringify(target.posts[0])).toContain('"activate":true')
+    // 第二引擎：零请求零写
+    expect(other.log).toEqual([])
+    expect(other.posts).toEqual([])
+    // 明文 key 不出现在任何输出
+    expect(stdout).not.toContain('sk-new-key-0001')
+    await new Promise<void>((r) => target.srv.close(() => r()))
+  })
+
+  it('绑定失败（转录无监听者）→ BIND=unknown + ENGINE=not-running，零引擎请求', async () => {
+    const target = await fakeEngine({})
+    const other = await fakeEngine({})
+    secondServer = other.srv
+    const { stdout } = await runSyncProgram({
+      transcript: makeTranscript({ socks: [] }),
+      targetPort: target.port,
+      payload: JSON.stringify({ providers: [{ id: 'synth-a', key: 'sk-new-key-0001' }] }),
+    })
+    expect(stdout).toMatch(/^BIND=unknown reason=no-app-listener$/m)
+    expect(stdout).toMatch(/^ENGINE=not-running$/m)
+    expect(stdout).not.toContain('REPLY')
+    expect(target.log).toEqual([])
+    expect(other.log).toEqual([])
+    await new Promise<void>((r) => target.srv.close(() => r()))
+  })
+
+  it('代际复验失败（pre=0）→ 零 POST；GEN post=0 → REPLY 已发生但报 GEN phase=post ok=0', async () => {
+    const target = await fakeEngine({})
+    const { stdout } = await runSyncProgram({
+      transcript: makeTranscript({ socks: GOOD_SOCKS }),
+      gen: [1, 0, 0],
+      targetPort: target.port,
+      payload: JSON.stringify({ providers: [{ id: 'synth-a', key: 'sk-new-key-0001' }] }),
+    })
+    expect(stdout).toMatch(/^GEN phase=pre ok=0$/m)
+    expect(stdout).toContain('GENFAIL pre')
+    expect(stdout).not.toContain('REPLY')
+    expect(target.posts).toEqual([])
+    await new Promise<void>((r) => target.srv.close(() => r()))
+
+    const target2 = await fakeEngine({})
+    const { stdout: out2 } = await runSyncProgram({
+      transcript: makeTranscript({ socks: GOOD_SOCKS }),
+      gen: [1, 1, 0],
+      targetPort: target2.port,
+      payload: JSON.stringify({ providers: [{ id: 'synth-a', key: 'sk-new-key-0001' }] }),
+    })
+    // 提交已发生（引擎日志有 POST），但代际 post 失败 → ok=0（控制端据此 cannot-confirm）
+    expect(out2).toMatch(/^GEN phase=post ok=0$/m)
+    expect(out2).toMatch(/^REPLY ok synth-a$/m)
+    expect(target2.posts).toHaveLength(1)
+    await new Promise<void>((r) => target2.srv.close(() => r()))
+  })
+
+  it('凭据读回：CRED 行带 active 位；integrationID 真缺失回退行 id；不可用 → ?', async () => {
+    const target = await fakeEngine({ creds: [
+      { id: 'row1', active: true, integrationID: 'synth-a', value: { type: 'key', key: SECRET_KEY } },
+      { id: 'row2', active: false, integrationID: 'synth-b', value: { type: 'key', key: SECRET_OLDROW } },
+      { id: 'row3', active: true, value: { type: 'key', key: SECRET_INFO } }, // 真缺失 integrationID → 回退 row3
+      { id: 'row4', active: true, integrationID: '', value: { type: 'key', key: 'x' } }, // 不可用 → ?
+    ] })
+    const { stdout } = await runSyncProgram({
+      transcript: makeTranscript({ socks: GOOD_SOCKS }),
+      gen: [1],
+      mode: 'verify',
+      targetPort: target.port,
+    })
+    expect(stdout).toMatch(/^CRED synth-a 1 [0-9a-f]{12} \d+ \S{1,8}$/m)
+    expect(stdout).toMatch(/^CRED synth-b 0 /m)
+    expect(stdout).toMatch(/^CRED row3 1 /m)
+    expect(stdout).toMatch(/^CRED \? 1 /m)
+    expect(stdout).not.toContain(SECRET_KEY)
+    await new Promise<void>((r) => target.srv.close(() => r()))
+  })
+
+  it('远端内嵌判定器与控制端 TS 判定器同源（同转录同裁决）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ocrc-judge-'))
+    const prog = join(dir, 'judge.cjs')
+    // 追加导出：同一进程里拿内嵌判定器与转录解析器
+    writeFileSync(prog, authSyncRunProgram() + '\nmodule.exports = { judge: judgeInstanceBinding, parse: parseLocatorTranscript };\n')
+    const requireCjs = createRequire(join(dir, 'index.js'))
+    const m = requireCjs(prog) as { judge: typeof judgeInstanceBinding, parse: typeof parseLocatorTranscript }
+    const fixtures = [
+      makeTranscript({ socks: GOOD_SOCKS }),
+      makeTranscript({ socks: GOOD_SOCKS, serve: { bin: '/other/engine' } }),
+      makeTranscript({ socks: [] }),
+      makeTranscript({ socks: GOOD_SOCKS, engines: [{ pid: 3000 }, { pid: 3001 }] }),
+    ]
+    for (const f of fixtures) {
+      const t = m.parse(f) as LocatorTranscript
+      expect(t).toBeDefined()
+      expect(m.judge(t, MANAGED)).toEqual(judgeInstanceBinding(t, MANAGED))
+    }
+    rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+// ── 脚本形态与完整 shell 定位器（POSIX 环境标注执行）──────────────────────────
+
+describe('脚本形态', () => {
+  it('运行脚本：发射器在 node 门之前；mode/providers 进环境；无 pin 直接 refused 零请求', () => {
+    const script = buildAuthSyncRunScript('24.22.0', { mode: 'sync', appVersion: '2.11.0', instancePort: 2610, enginePath: ENGINE_PIN, providers: true })
+    expect(script).toContain('OCRC-AUTHSYNC-RUN mode=sync')
+    const gateIdx = script.indexOf('ENGINE=runtime-missing')
     const callIdx = script.indexOf('-e "$(echo')
     expect(gateIdx).toBeGreaterThan(-1)
     expect(callIdx).toBeGreaterThan(gateIdx)
+    expect(script).toContain("OCRC_PROVIDERS='1'")
+    // 定位器先写转录，node 才消费
+    expect(script.indexOf('APPPORT')).toBeGreaterThan(-1)
+    // 无 pin：脚本层面直接 BIND=unknown，零 node 调用
+    const noPin = buildAuthSyncRunScript('24.22.0', { mode: 'sync', appVersion: '2.11.0', instancePort: 2610, enginePath: undefined, providers: true })
+    expect(noPin).toContain('reason=no-managed-paths')
+    expect(noPin).not.toContain('-e "$(echo')
+  })
+
+  it('完整 shell 定位器在 POSIX 环境执行（win32 skip）：转录可解析、引擎门早退如实', { skip: process.platform === 'win32' }, async () => {
+    const { execFile } = await import('node:child_process')
+    const dir = mkdtempSync(join(tmpdir(), 'ocrc-loc-'))
+    const prog = join(dir, 'locator.sh')
+    writeFileSync(prog, buildInstanceLocatorScript({ appVersion: '2.11.0', instancePort: 59999, enginePath: ENGINE_PIN }))
+    const out = await new Promise<string>((resolve) => {
+      execFile('sh', [prog], {}, (_e, stdout) => resolve(String(stdout)))
+    })
+    expect(out).toContain('LOCBEGIN')
+    expect(out).toContain(`APPPORT 59999 ${Number(59999).toString(16).toUpperCase()}`)
+    expect(out).toContain('SELFUID')
+    expect(out).toContain('LOCEND')
+    // 转录在本机（无受管实例）可解析；判定如实报 no-app-listener
+    const t = parseLocatorTranscript(out)
+    expect(t).toBeDefined()
+    expect(judgeInstanceBinding(t as LocatorTranscript, MANAGED)).toMatchObject({ ok: false, reason: 'no-app-listener' })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('发射器片段：零秘密词、零 curl/ps 首进程回退', () => {
+    const body = locatorScriptBody({ appVersion: '2.11.0', instancePort: 2610, enginePath: ENGINE_PIN })
+    expect(body).not.toMatch(/OPENCODE_SERVER_PASSWORD/)
+    expect(body).not.toMatch(/\bps -eo\b/)
+    expect(body).not.toMatch(/curl/)
+    expect(body).toContain('socket:')
   })
 })

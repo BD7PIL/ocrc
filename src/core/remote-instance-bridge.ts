@@ -44,14 +44,14 @@ import {
 import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, pipeTarOverSsh, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, type AppPackTier, type SshResult } from './remote-instance-push.js'
 import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
 import {
-  buildAuthSyncProbeScript, buildAuthPushScript, buildConfigApplyScript, buildEngineCredentialPushScript, buildPeerConfigReadScript,
+  BINDING_REASON_TEXT, buildAuthSyncRunScript, buildConfigApplyScript, buildPeerConfigReadScript,
   buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, isSafeConfigRel,
-  parseAuthSyncProbe, parseEngineCredentialPush, parsePeerConfigRead, parsePullFailures, parsePullSize,
+  judgeInstanceBinding, parseAuthSyncRun, parsePeerConfigRead, parsePullFailures, parsePullSize,
+  resolveManagedPaths,
   diffConfig, discardStaging, planConfigSync, readLocalConfig, stageConfigFiles, MAX_PULL_BYTES,
   syncEntryCovering, syncEntrySources,
   type AuthSyncState, type LocalConfigState, type PeerConfigState, type ConfigFileState,
-  type EngineCredPushResult, type AuthSyncProbeView, type EngineCredView, parseAuthMergeResult,
-  buildProviderProbeScript, parseProviderProbe, type ProviderProbeView,
+  type AuthSyncRunView, type EngineCredView, type ProviderProbeView,
 } from './instance-config.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
 import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, pluginEntryFor, registerPeerPlugins, resolveComponentSources } from './components.js'
@@ -358,59 +358,113 @@ export interface ProviderVerifyOutcome {
 }
 
 /** 控制端期望（extractProviderExpectation 产物）。`refused` = 期望不可公式化
- *  （model 形状不支持 / 配置层解析失败）——零副作用，不发起任何引擎请求。 */
+ *  （model 形状不支持 / 配置层解析失败）——零副作用，不发起任何引擎请求。
+ *  包名以 v2 原生 `providers.<id>.package` 为准（packageById）；旧
+ *  `provider.<id>.npm` 只是「来源未核验」的注记面（legacyNpmById），不参与
+ *  精确比对。 */
 export interface ProviderExpectation {
   state: 'ok' | 'n/a' | 'refused'
   /** 期望 provider 键并集（控制端 `provider` + `providers` 两个形状） */
   providerKeys: string[]
-  /** 配置了 npm 的 provider（§4 Provider 定义检查用） */
-  npmById: Record<string, string>
-  /** 控制端 model（仅接受 `<非空>/<非空>` 字符串） */
-  model?: { raw: string; providerID: string; modelID: string }
+  /** v2 原生 providers.<id>.package（配置了才进表）。 */
+  packageById: Record<string, string>
+  /** 旧 provider.<id>.npm（仅注记「旧格式包来源未核验」用）。 */
+  legacyNpmById: Record<string, string>
+  /** 控制端 model：字符串 `p/m[#v]` 或对象 {providerID, model, variant?}，
+   *  投影为规范化 (providerID, modelID, variant?)。 */
+  model?: { raw: string; providerID: string; modelID: string; variant?: string }
   refusedReason?: string
 }
 
 const PROVIDER_PROBE_ENDPOINTS = ['/api/config', '/api/provider', '/api/model', '/api/model/default'] as const
 
+/** 默认模型声明投影：字符串 `p/m[#v]`（首个 `/` 拆 Provider，模型 ID 其余
+ *  `/` 保留，`#` 单独提取变体）或对象 {providerID, model, variant?}。形状
+ *  不符/空段 → undefined（调用方 refused）。 */
+export function projectModelDeclaration(raw: unknown): { providerID: string; modelID: string; variant?: string } | undefined {
+  if (typeof raw === 'string') {
+    let s = raw
+    let variant: string | undefined
+    const hi = s.indexOf('#')
+    if (hi !== -1) { variant = s.slice(hi + 1); s = s.slice(0, hi) }
+    const si = s.indexOf('/')
+    if (si <= 0 || si === s.length - 1) return undefined
+    const providerID = s.slice(0, si)
+    const modelID = s.slice(si + 1)
+    if (!providerID || !modelID || modelID.includes('#')) return undefined
+    return variant ? { providerID, modelID, variant } : { providerID, modelID }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const o = raw as Record<string, unknown>
+    const providerID = typeof o.providerID === 'string' ? o.providerID : ''
+    const modelRaw = typeof o.model === 'string' ? o.model : ''
+    let variant: string | undefined
+    if (typeof o.variant === 'string' && o.variant) variant = o.variant
+    if (!providerID || !modelRaw) return undefined
+    let modelID = modelRaw
+    const hi = modelID.indexOf('#')
+    if (hi !== -1) {
+      if (!variant) variant = modelID.slice(hi + 1) || undefined
+      modelID = modelID.slice(0, hi)
+    }
+    if (!modelID) return undefined
+    return { providerID, modelID, variant }
+  }
+  return undefined
+}
+
 /** 期望提取（§4）：来源 = 控制端 opencode.json(c) 的生效值（与 sync-config 同
- *  源）。model 仅接受 `<非空>/<非空>` 字符串——对象/无斜杠/空段 → refused。 */
+ *  源）。model 接受 `<p/m>` 字符串与对象形状——两者都投影为规范化三元组。 */
 export function extractProviderExpectation(local: {
   layers: unknown[]
   layerErrors: string[]
   effective: Record<string, unknown>
 }): ProviderExpectation {
   if (local.layerErrors.length > 0) {
-    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端配置解析失败（${local.layerErrors.join('；')}）——期望不可公式化，定义面零请求拒绝` }
+    return { state: 'refused', providerKeys: [], packageById: {}, legacyNpmById: {}, refusedReason: `控制端配置解析失败（${local.layerErrors.join('；')}）——期望不可公式化，定义面零请求拒绝` }
   }
   const providerKeys = new Set<string>()
-  const npmById: Record<string, string> = {}
+  const packageById: Record<string, string> = {}
+  const legacyNpmById: Record<string, string> = {}
   for (const coll of ['provider', 'providers'] as const) {
     const node = local.effective[coll]
     if (!node || typeof node !== 'object' || Array.isArray(node)) continue
     for (const [id, entry] of Object.entries(node as Record<string, unknown>)) {
       providerKeys.add(id)
-      if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof (entry as Record<string, unknown>).npm === 'string') {
-        npmById[id] = (entry as Record<string, unknown>).npm as string
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const e = entry as Record<string, unknown>
+        if (coll === 'providers' && typeof e.package === 'string' && e.package) packageById[id] = e.package
+        if (typeof e.npm === 'string' && e.npm) legacyNpmById[id] = e.npm
       }
     }
   }
   const rawModel = local.effective.model
   if (rawModel === undefined || rawModel === null) {
-    if (providerKeys.size === 0) return { state: 'n/a', providerKeys: [], npmById: {} }
-    return { state: 'ok', providerKeys: [...providerKeys], npmById }
+    if (providerKeys.size === 0) return { state: 'n/a', providerKeys: [], packageById: {}, legacyNpmById: {} }
+    // providers-only：定义面有核验对象，但「控制端未指定默认模型」是确定的
+    // 缺项——由 classifyProviderVerify 记 partial 并点名。
+    return { state: 'ok', providerKeys: [...providerKeys], packageById, legacyNpmById }
   }
-  if (typeof rawModel !== 'string') {
-    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端 model 形状不支持（${Array.isArray(rawModel) ? '数组' : typeof rawModel}）——期望不可公式化，定义面零请求拒绝` }
+  const projected = projectModelDeclaration(rawModel)
+  if (!projected) {
+    return { state: 'refused', providerKeys: [], packageById: {}, legacyNpmById: {}, refusedReason: `控制端 model 形状不支持（${Array.isArray(rawModel) ? '数组' : typeof rawModel === 'object' ? '对象字段残缺' : JSON.stringify(rawModel)}：须为 <provider>/<model> 或 {providerID, model}，段非空）——期望不可公式化，定义面零请求拒绝` }
   }
-  const m = /^([^/]+)\/([^/]+)$/.exec(rawModel)
-  if (!m || !m[1] || !m[2]) {
-    return { state: 'refused', providerKeys: [], npmById: {}, refusedReason: `控制端 model 形状不支持（${JSON.stringify(rawModel)}：须为 <provider>/<model> 非空两段）——期望不可公式化，定义面零请求拒绝` }
-  }
-  return { state: 'ok', providerKeys: [...providerKeys], npmById, model: { raw: rawModel, providerID: m[1], modelID: m[2] } }
+  const rawStr = `${projected.providerID}/${projected.modelID}${projected.variant ? `#${projected.variant}` : ''}`
+  return { state: 'ok', providerKeys: [...providerKeys], packageById, legacyNpmById, model: { raw: rawStr, ...projected } }
 }
 
-/** 六面判定（纯函数，规格 §4 检查表 + 归并）。`effectiveIds` = 本次 verifyAuth
- *  凭据读回生效列表；`credentialIds` = 控制端 api 凭据 id（挂接适用范围）。 */
+/** 六面判定（纯函数，核验修正规格 §3–§4 检查表 + 归并）。`effectiveIds` =
+ *  本次读回**生效**凭据 id（唯一活动行指纹一致才算）。
+ *
+ *  判定值域（§3）：activation 只认 auto/enabled/disabled（auto/enabled 需在
+ *  可信可用列表 available=true 通过，disabled 不通过，'active' 等未知值与
+ *  '?' 一律 unknown，真缺失注记）；package 用 v2 原生 providers.<id>.package
+ *  精确比对（配了而缺失/不可用 unknown；旧 npm 键 → 「旧格式包来源未核验」
+ *  维持 unknown 不误报 partial）；`-` 真缺失、`?` 不可用，? 不回退。
+ *
+ *  配置位置（§3）：只有 TARGET_SYNC 分类行可满足声明证据；两份 TARGET 文档
+ *  同键按应答中最后（最高优先级 seq）文档裁决；managed/其它已加载层只参与
+ *  覆盖/冲突检查，不可替代；模型声明冲突且优先级不可建立 → unknown。 */
 export function classifyProviderVerify(o: {
   expectation: ProviderExpectation
   probe: ProviderProbeView
@@ -449,9 +503,13 @@ export function classifyProviderVerify(o: {
   }
   if (exp.state === 'n/a') { state = 'n/a'; return finish() }
 
-  // 证据可得性（§4 I3 + 端点 404/5xx/解析失败）
-  if (probe.engine !== 'running') {
-    unknownBecause('engine', probe.engine === 'not-running' ? '引擎未运行，定义核验不可用' : `引擎状态不可用（${probe.engine}）`)
+  // 证据可得性（端点 404/5xx/解析失败 / location 信封 / 预算 / 协议完整性）
+  if (probe.envFail.length > 0) {
+    unknownBecause('location', `location 信封缺失或不匹配（${probe.envFail.join('、')}）——工作位置不能确认`)
+    return finish()
+  }
+  if (probe.deadline) {
+    unknownBecause('budget', '远端探测预算到期（DEADLINE）——后续请求未完成')
     return finish()
   }
   const badEndpoint = probe.endpoints.find((e) => (PROVIDER_PROBE_ENDPOINTS as readonly string[]).includes(e.endpoint))
@@ -462,47 +520,104 @@ export function classifyProviderVerify(o: {
     unknownBecause(`endpoint:${badEndpoint.endpoint}`, `${wording}（${badEndpoint.endpoint}）`)
     return finish()
   }
-  if (probe.docsBad || probe.docsDone === undefined) { unknownBecause('cfgdoc', '/api/config 证据缺失或不可解析'); return finish() }
-  if (probe.provBad || probe.provDone === undefined) { unknownBecause('providers', '/api/provider 证据缺失或不可解析'); return finish() }
-  if (probe.modelBad) { unknownBecause('model', '/api/model 证据缺失或不可解析'); return finish() }
+  if (probe.docsBad || probe.docsDone === undefined) { unknownBecause('cfgdoc', '/api/config 证据缺失或不可解析（含段落计数不符）'); return finish() }
+  if (probe.provBad || probe.provDone === undefined) { unknownBecause('providers', '/api/provider 证据缺失或不可解析（含段落计数不符/同 id 矛盾）'); return finish() }
+  if (probe.modelBad) { unknownBecause('model', '/api/model 证据缺失、不可解析或同模型对矛盾'); return finish() }
   if (probe.def === undefined) { unknownBecause('model', '/api/model/default 读回缺失'); return finish() }
 
-  // ── 配置文档检查 ──
+  // ── 配置文档检查（只有 TARGET_SYNC 可满足声明证据）──
   if (probe.truncated !== undefined) {
     unknownBecause('cfgdoc', `配置文档 ${probe.truncated} 条超出 16 条上限，证据被截断（CFGDOC_TRUNC）——不能判定`)
   } else {
-    const docs = probe.docs.filter((d) => !d.dir)
-    const declaring = docs.filter((d) => d.hasModel)
+    const targetDocs = probe.docs.filter((d) => d.cls === 'TARGET_SYNC')
+    // TARGET 声明模型：同键按应答中最后（最高优先级 seq）文档裁决。
+    const modelDecls = targetDocs.filter((d) => d.hasModel)
+    const adjudicated = modelDecls.length > 0 ? [...modelDecls].sort((a, b) => a.seq - b.seq).at(-1) : undefined
     if (exp.model) {
-      for (const d of declaring) {
-        if (d.model !== exp.model.raw) failPartial('cfgdoc', `配置文档 model 冲突：doc ${d.sha8} 声明 ${d.model ?? '?'} ≠ 期望 ${exp.model.raw}`)
+      if (!targetDocs.length) {
+        failPartial('cfgdoc', '配置文档没有 TARGET_SYNC（opencode.json/jsonc）分类行——声明证据缺失，不作证据')
+      } else if (!adjudicated) {
+        failPartial('cfgdoc', `TARGET 文档未声明 model——期望 ${exp.model.raw} 无声明证据`)
+      } else {
+        // 协议面：mv 列已是投影 `providerID/modelID`（变体单列 var），直接比对。
+        const adjudicatedPair = adjudicated.model
+        if (adjudicated.modelUnusable || !adjudicatedPair) {
+          unknownBecause('cfgdoc', `TARGET 文档 ${adjudicated.sha8} 的 model 声明不可解析——应答不可解析为 unknown`)
+        } else if (adjudicatedPair !== `${exp.model.providerID}/${exp.model.modelID}`) {
+          // 不一致：点名两份文档（最后裁决 + 期望），覆盖冲突同样点名。
+          const others = modelDecls.filter((d) => d !== adjudicated).map((d) => `doc ${d.sha8} 声明 ${d.model ?? '?'}`)
+          failPartial('cfgdoc', `TARGET 声明按最后文档裁决为 ${adjudicatedPair}（doc ${adjudicated.sha8}）≠ 期望 ${exp.model.raw}${others.length ? `；其余声明：${others.join('、')}` : ''}`)
+        } else {
+          const variantNote = adjudicated.variant !== undefined && adjudicated.variant !== exp.model.variant
+            ? `；声明变体 #${adjudicated.variant} ≠ 期望${exp.model.variant ? ` #${exp.model.variant}` : '（无）'}`
+            : ''
+          if (variantNote) failPartial('cfgdoc', `TARGET 声明 ${adjudicatedPair} 匹配，但变体不符${variantNote}`)
+          else note('cfgdoc', `TARGET 声明按最后文档（最高优先级）裁决为 ${adjudicatedPair}（doc ${adjudicated.sha8}），与期望一致（${targetDocs.length} 份 TARGET 文档）`)
+        }
+        // 覆盖/冲突检查：managed/其它已加载/来源不明层的同键声明只参与冲突
+        // 检查——与裁决值不同且优先级不可建立 → unknown。
+        const adjPair = adjudicated ? adjudicated.model : undefined
+        for (const d of probe.docs) {
+          if (d.cls === 'TARGET_SYNC' || d.cls === 'DIR' || !d.hasModel || d.modelUnusable || !d.model) continue
+          if (d.model !== adjPair) {
+            unknownBecause('cfgdoc', `${d.cls === 'MANAGED_LAYER' ? '受管层' : d.cls === 'ORIGIN_UNKNOWN' ? '来源不明文档' : '其它已加载文档'} ${d.sha8} 声明 ${d.model}，与 TARGET 裁决 ${adjPair ?? '?'} 冲突且优先级不可建立——不能判定`)
+          }
+        }
       }
     } else {
-      for (const d of declaring) failPartial('cfgdoc', `控制端未配置 model，但配置文档 ${d.sha8} 声明了 model——对端配置漂移`)
+      // 控制端未指定默认模型：TARGET 若声明了 model 不构成冲突（回退链默认
+      // 不构成冲突），但点名叫名；providers-only 本身是确定的缺项。
+      if (adjudicated) note('cfgdoc', `控制端未指定默认模型；TARGET 文档 ${adjudicated.sha8} 声明了 ${adjudicated.model ?? '?'}（不构成冲突）`)
     }
-    const union = new Set(docs.flatMap((d) => d.providerKeys))
+    // provider 键：TARGET 文档键并集必须覆盖期望键（Config 合并语义：跨层并集）。
+    const union = new Set(targetDocs.flatMap((d) => d.providerKeys))
+    if (targetDocs.some((d) => d.providerKeysUnusable)) {
+      unknownBecause('cfgdoc', 'TARGET 文档 provider 键投影超过 4096 字节（?）——键清单不可用')
+    }
     for (const key of exp.providerKeys) {
       if (!union.has(key)) failPartial('cfgdoc', `配置文档 providers 并集缺少期望键 ${key}`)
     }
-    if (!checks.some((c) => c.id === 'cfgdoc')) note('cfgdoc', `配置文档 model/providers 与期望一致（${docs.length} 个文档）`)
+    if (!checks.some((c) => c.id === 'cfgdoc')) note('cfgdoc', `配置文档 providers 并集与期望一致（${targetDocs.length} 份 TARGET 文档）`)
   }
 
-  // ── Provider 定义检查 ──
+  // ── Provider 定义检查（activation / package）──
   for (const key of exp.providerKeys) {
     const row = probe.providers.find((p) => p.id === key)
     if (!row) { failPartial(`provider:${key}`, `provider ${key} 不在引擎 /api/provider`); continue }
-    if (row.activation !== undefined && row.activation !== 'active') {
-      failPartial(`provider:${key}`, `provider ${key} activation=${row.activation} 非 active`)
-    } else if (row.activation === undefined) {
+    // activation 值域：auto/enabled/disabled；'active' 等未知值与 '?' → unknown；
+    // 真缺失（undefined）→ 注记不阻断。
+    const act = row.activation
+    if (act === undefined) {
       note(`provider:${key}`, `provider ${key} 缺 activation（注记，不阻断）`)
-    }
-    const npm = exp.npmById[key]
-    if (npm !== undefined) {
-      if (row.package === undefined) unknownBecause(`provider:${key}`, `provider ${key} 配置了 npm=${npm} 但引擎 package 缺失`)
-      else if (row.package !== npm) failPartial(`provider:${key}`, `provider ${key} package=${row.package} ≠ 配置 npm=${npm}`)
-      else note(`provider:${key}`, `provider ${key} package 与配置 npm 一致`)
+    } else if (act === '?') {
+      unknownBecause(`provider:${key}`, `provider ${key} activation 不可读（?）——不能判定`)
+    } else if (act === 'disabled') {
+      failPartial(`provider:${key}`, `provider ${key} activation=disabled——明确不通过`)
+    } else if (act === 'auto' || act === 'enabled') {
+      if (row.available === undefined) {
+        unknownBecause(`provider:${key}`, `provider ${key} activation=${act} 但可用性缺失——可信可用列表不可读`)
+      } else if (row.available === '?') {
+        unknownBecause(`provider:${key}`, `provider ${key} 可用性不可读（?）——不能判定`)
+      } else if (row.available === true) {
+        note(`provider:${key}`, `provider ${key} activation=${act}，在可信可用列表通过`)
+      } else {
+        failPartial(`provider:${key}`, `provider ${key} activation=${act} 但不在可用列表（available=false）`)
+      }
     } else {
-      note(`provider:${key}`, `provider ${key} 未配置 npm——package=${row.package ?? '-'}（注记，不判失败）`)
+      unknownBecause(`provider:${key}`, `provider ${key} activation=${act} 不是 auto/enabled/disabled——值域外，不能判定`)
+    }
+    // package：v2 原生 providers.<id>.package 精确比对。
+    const wantPkg = exp.packageById[key]
+    const legacyNpm = exp.legacyNpmById[key]
+    if (wantPkg !== undefined) {
+      if (row.package === '?') unknownBecause(`provider:${key}`, `provider ${key} package 不可读（?）——不能判定`)
+      else if (row.package === undefined) unknownBecause(`provider:${key}`, `provider ${key} 配置了 package=${wantPkg} 但引擎 package 缺失`)
+      else if (row.package !== wantPkg) failPartial(`provider:${key}`, `provider ${key} package=${row.package} ≠ 配置 ${wantPkg}`)
+      else note(`provider:${key}`, `provider ${key} package 与配置一致`)
+    } else if (legacyNpm !== undefined) {
+      unknownBecause(`provider:${key}`, `provider ${key} 配置的是旧格式 npm=${legacyNpm}——旧格式包来源未核验，维持 unknown`)
+    } else {
+      note(`provider:${key}`, `provider ${key} 未配置包来源——package=${row.package ?? '-'}（注记，不判失败）`)
     }
   }
 
@@ -513,6 +628,10 @@ export function classifyProviderVerify(o: {
       continue
     }
     const row = probe.providers.find((p) => p.id === key)
+    if (row?.integrationID === '?') {
+      unknownBecause(`hook:${key}`, `provider ${key} 的 integrationID 不可用（?）——不回退 entry.id`)
+      continue
+    }
     const hookKey = row?.integrationID ?? key
     if (o.effectiveIds.includes(hookKey)) {
       note(`hook:${key}`, `provider ${key} 挂接凭据 ${hookKey} 在本次生效列表`)
@@ -521,21 +640,30 @@ export function classifyProviderVerify(o: {
     }
   }
 
-  // ── 默认模型检查（仅控制端配置了 model 时）──
-  if (exp.model) {
+  // ── 默认模型检查 ──
+  if (!exp.model) {
+    // providers-only：模型列表/DEF 都不构成证明——确定的缺项，partial 点名。
+    failPartial('default-model', '默认模型未比对——控制端未指定默认模型')
+  } else {
     const pair = exp.model
     const row = probe.models.find((mo) => mo.providerID === pair.providerID && mo.modelID === pair.modelID)
+    const defPairOk = probe.def !== undefined && !('missing' in probe.def) && !('unusable' in probe.def)
+      && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID
     if (!row) {
-      failPartial('default-model', `期望对 ${pair.raw} 在 /api/model 200 应答中无行`)
+      // 模型列表缺失该行：TARGET 声明与 DEF 均匹配时远端已做一次延迟只读重读
+      // （DELAYRE）；仍缺维持 partial 并点名快照竞态。
+      if (defPairOk && !checks.some((c) => c.id === 'cfgdoc' && !c.ok)) {
+        failPartial('default-model', `引擎模型快照可能未定型——稍后重跑 verify-auth（期望对 ${pair.raw} 在 /api/model 仍无行${probe.delayedReread ? '，延迟重读后仍缺' : ''}；TARGET 声明与 DEF 均一致）`)
+      } else {
+        failPartial('default-model', `期望对 ${pair.raw} 在 /api/model 200 应答中无行`)
+      }
     } else if (row.enabled === false) {
-      failPartial('default-model', `期望对 ${pair.raw} enabled=0`)
+      failPartial('default-model', `期望对 ${pair.raw} enabled=false（明确禁用）`)
+    } else if (row.enabled === '?') {
+      unknownBecause('default-model', `期望对 ${pair.raw} 的 enabled 不可读（?）——不能判定`)
     } else if (row.enabled === undefined) {
-      // 降级：DEF + CFGDOC 联判 + 注记（DEF 等于期望已是有效态证明）
-      const defOk = probe.def !== undefined && !('missing' in probe.def) && !('unusable' in probe.def)
-        && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID
-      const cfgOk = !checks.some((c2) => c2.id === 'cfgdoc' && !c2.ok)
-      if (defOk && cfgOk) note('default-model', `MODEL 行缺 enabled——降级 DEF+CFGDOC 联判通过`)
-      else failPartial('default-model', `MODEL 行缺 enabled 且 DEF/CFGDOC 联判不通过`)
+      // enabled 缺失一律 unknown（DEF 碰巧命中不算证明）。
+      unknownBecause('default-model', `期望对 ${pair.raw} 在模型列表缺 enabled 字段——不能判定（DEF 命中不构成证明）`)
     }
     if (probe.def === undefined) {
       unknownBecause('default-model', '/api/model/default 读回缺失')
@@ -546,42 +674,58 @@ export function classifyProviderVerify(o: {
     } else if (probe.def.providerID !== pair.providerID || probe.def.modelID !== pair.modelID) {
       failPartial('default-model', `实际默认模型 DEF ${probe.def.providerID}/${probe.def.modelID} ≠ 期望 ${pair.raw}`)
     }
-  } else {
-    note('default-model', '控制端未配置 model——默认模型不做定义级核验（P3：回退链默认不构成冲突）')
+    // 文案边界：DEF 只比较模型对，变体只在文档声明面比较——运行时变体未被验证。
   }
 
   return finish()
 }
 
-/** 指纹化：与对端指纹化器（PEER_CRED_FINGERPRINTER）同一形状——sha256 前 12 位。 */
+/** 指纹化：与对端指纹化器同一形状——sha256 前 12 位。 */
 const fp12 = (key: string): string => createHash('sha256').update(key).digest('hex').slice(0, 12)
 
-/** 读回行按 id 归组（保留重复行——同 id 多行不同指纹是「生效值不能确认」）。 */
-function indexReadback(creds: EngineCredView[]): Map<string, string[]> {
+/** 读回行按 id 归组——**只数活动行**（active='1'）：唯一性只在活动行上成立，
+ *  良性 inactive 历史不计。活动位不可读（'?'）与 integrationID 不可用（'?'）
+ *  由调用方先判 unknown。 */
+function indexActiveReadback(creds: EngineCredView[]): { byId: Map<string, string[]>; unusable: boolean } {
   const m = new Map<string, string[]>()
+  let unusable = false
   for (const c of creds) {
+    if (c.id === '?') { unusable = true; continue }
+    if (c.active === '?') { unusable = true; continue }
+    if (c.active !== '1') continue
     if (!c.fp) continue
     const list = m.get(c.id) ?? []
     list.push(c.fp)
     m.set(c.id, list)
   }
-  return m
+  return { byId: m, unusable }
 }
 
-/** 六态判定（纯函数）：只认**写后证据**——引擎推送应答 + 写后 bust 读回。
- *  `phase:'sync'`（sync-auth 主流程）里「应答非 running 且库已 present」是
- *  死信 → refused；`phase:'verify'`（verify-auth 只推不写文件）同形状是
- *  「引擎中途退出，不能确认」→ unknown。判定细则见规格 §3.2 表。 */
+/** 绑定证据交叉核验：远端内嵌判定器（同一份 TS 源）给出的 BIND 行与控制端
+ *  用同一判定器对转录直跑的结论必须一致；不一致 = 证据链被污染 → unknown。 */
+function judgeBindConsistent(view: AuthSyncRunView, instance: RemoteInstance): { ok: boolean; reason?: string } {
+  if (!view.bind) return { ok: false, reason: '远端没有 BIND 裁决行（程序未完成）' }
+  if (!view.bind.ok) return { ok: false, reason: BINDING_REASON_TEXT[view.bind.reason ?? ''] ?? `绑定失败（${view.bind.reason ?? '原因未知'}）` }
+  if (view.locBad || !view.transcript) return { ok: false, reason: '进程转录缺失或越界——证据链不可用' }
+  const managed = resolveManagedPaths({ appVersion: instance.appVersion, home: view.transcript.home, enginePath: instance.enginePath })
+  if (!managed) return { ok: false, reason: BINDING_REASON_TEXT['no-managed-paths']! }
+  const local = judgeInstanceBinding(view.transcript, managed)
+  if (!local.ok) return { ok: false, reason: BINDING_REASON_TEXT[local.reason] ?? `绑定判定未过（${local.reason}）` }
+  return { ok: true }
+}
+
+/** 六态判定（纯函数）：只认**写后证据**——引擎提交应答 + 写后代际复验 +
+ *  写后读回（唯一活动行）。绑定失败在任何变更之前就拒绝（不走本函数）。
+ *  回执丢失/代际变化是「结果不能确认」（unknown），绝不声称零写或已回滚。 */
 export function classifyAuthSync(o: {
-  push: EngineCredPushResult
-  post: AuthSyncProbeView
+  replies: Array<{ id: string; ok: boolean; reason?: string }>
+  post: AuthSyncRunView
   pushedFp: Record<string, string>
   controlFp: Record<string, string>
-  phase: 'sync' | 'verify'
 }): { credentialState: CredentialState; effective: string[]; failed: Array<{ id: string; reason: string }>; pending: string[]; notes: string[] } {
   const ids = Object.keys(o.pushedFp)
-  const readback = indexReadback(o.post.creds)
-  const failedById = new Map(o.push.failed.map((f) => [f.id, f.reason]))
+  const { byId, unusable } = indexActiveReadback(o.post.credsPost.length > 0 ? o.post.credsPost : o.post.creds)
+  const failedById = new Map(o.replies.filter((r) => !r.ok).map((r) => [r.id, r.reason ?? '引擎应答错误']))
   const effective: string[] = []
   const failed: Array<{ id: string; reason: string }> = []
   const pending: string[] = []
@@ -591,45 +735,53 @@ export function classifyAuthSync(o: {
   const finishUnknown = (): { credentialState: CredentialState; effective: string[]; failed: Array<{ id: string; reason: string }>; pending: string[]; notes: string[] } =>
     ({ credentialState: 'unknown', effective, failed, pending, notes })
 
-  // 引擎不可写之后的读回：只有带 db 证据的读回才能定 staged/refused
-  if (o.push.engine !== 'running') {
-    if (o.post.engine === 'not-running' && o.post.db === 'missing') {
-      return { credentialState: 'staged', effective: [], failed, pending: ids, notes }
-    }
-    if (o.post.engine === 'not-running' && o.post.db === 'present') {
-      return {
-        credentialState: o.phase === 'sync' ? 'refused' : 'unknown',
-        effective: [], failed, pending: o.phase === 'sync' ? [] : ids,
-        notes: o.phase === 'sync' ? ['引擎在写入后未运行且库已初始化——auth.json 对它是死信'] : ['引擎未运行，无法读回'],
-      }
-    }
-    notes.push('推送后引擎状态/读回不可用，不能确认')
+  // 提交后代际复验缺失/失败 → 结果不能确认（不宣称零写/已回滚）。
+  if (o.post.gen?.post !== true) {
+    notes.push('提交后代际复验缺失或失败——结果不能确认')
     return finishUnknown()
   }
-  // 应答 running 但写后读回不可用 → 不能确认（A10：绝不 verified/staged）
-  if (o.post.engine !== 'running' || o.post.credsParseFail) {
-    notes.push(o.post.credsParseFail ? '引擎 /api/credential 读回解析失败' : '推送后读回不可用，不能确认')
+  // 提交前代际复验缺失/失败 → 提交未发生（程序已拒），同样不能确认结果。
+  if (o.post.gen?.pre !== true) {
+    notes.push('提交前代际复验缺失或失败——结果不能确认')
+    return finishUnknown()
+  }
+  if (o.post.engine !== 'running') {
+    notes.push('提交后引擎状态不可用，不能确认')
+    return finishUnknown()
+  }
+  if (o.post.credsParseFail) {
+    notes.push('引擎 /api/credential 写后读回解析失败')
+    return finishUnknown()
+  }
+  if (unusable) {
+    notes.push('读回行 integrationID 或活动位不可用（?）——生效值不能确认，不回退')
+    return finishUnknown()
+  }
+
+  // 写后读回整体不可用（应答 OK 但一个活动行都没有）→ 结果不能确认（A10）。
+  const anyRows = ids.some((id) => (byId.get(id)?.length ?? 0) > 0)
+  if (!anyRows && ids.length > 0 && o.replies.some((r) => r.ok)) {
+    notes.push('写后读回不可用（无活动行）——结果不能确认')
     return finishUnknown()
   }
 
   for (const id of ids) {
     const reason = failedById.get(id)
     if (reason !== undefined) { failed.push({ id, reason }); continue }
-    if (!o.push.updated.includes(id)) { failed.push({ id, reason: '未出现在引擎应答的 updated 列表' }); continue }
-    const fps = readback.get(id)
+    if (!o.replies.some((r) => r.ok && r.id === id)) { failed.push({ id, reason: '未出现在引擎应答的提交成功列表' }); continue }
+    const fps = byId.get(id)
     if (!fps || fps.length === 0) {
       pending.push(id)
-      notes.push(`${id}：推送应答 OK 但读回缺失——引擎侧状态待确认`)
+      notes.push(`${id}：提交应答 OK 但写后读回无活动行——引擎侧状态待确认`)
       continue
     }
-    const uniq = [...new Set(fps)]
-    if (uniq.length > 1) {
+    if (fps.length > 1) {
       ambiguous = true
-      notes.push(`${id}：引擎里有 ${fps.length} 行不同指纹的凭据，生效值不能确认`)
+      notes.push(`${id}：引擎里有 ${fps.length} 行活动凭据，生效值不能确认`)
       continue
     }
-    const a = uniq[0] === o.pushedFp[id]
-    const b = uniq[0] === o.controlFp[id]
+    const a = fps[0] === o.pushedFp[id]
+    const b = fps[0] === o.controlFp[id]
     if (a && b) effective.push(id)
     else if (!a && b) {
       // (a)败(b)成：对端已是当前 key（另一写入方生效）——项级 (b) 门计入生效
@@ -642,11 +794,78 @@ export function classifyAuthSync(o: {
       notes.push(`${id}：对端已生效首连时的 key，控制端期间已更换（${id}）——重跑 sync-auth`)
     } else {
       ambiguous = true
-      notes.push(`${id}：读回指纹与推送载荷、控制端都不一致`)
+      notes.push(`${id}：读回指纹与提交载荷、控制端都不一致`)
     }
   }
   if (ambiguous) return finishUnknown()
   if (failed.length > 0 || pending.length > 0) {
+    return { credentialState: 'partial', effective, failed, pending, notes }
+  }
+  return { credentialState: 'verified', effective, failed, pending, notes }
+}
+
+/** 只读读回判定（verifyAuth 专用——零写）：以冻结/控制端基准比对活动读回，
+ *  并核代际稳定（绑定相位 vs 读后相位）。缺项 = partial（点名重跑 sync-auth），
+ *  歧义/不可读/换进程 = unknown，绝不自动补推。 */
+export function classifyAuthReadback(o: {
+  view: AuthSyncRunView
+  bindOk: boolean
+  bindReason?: string
+  baselineFp: Record<string, string>
+  controlFp: Record<string, string>
+}): { credentialState: CredentialState; effective: string[]; failed: Array<{ id: string; reason: string }>; pending: string[]; notes: string[] } {
+  const ids = Object.keys(o.baselineFp)
+  const notes: string[] = []
+  const failed: Array<{ id: string; reason: string }> = []
+  const pending: string[] = []
+  const effective: string[] = []
+  const unknown = (): { credentialState: CredentialState; effective: string[]; failed: Array<{ id: string; reason: string }>; pending: string[]; notes: string[] } =>
+    ({ credentialState: 'unknown', effective, failed, pending, notes })
+  if (!o.bindOk) {
+    return { credentialState: 'unknown', effective: [], failed, pending, notes: [o.bindReason ?? '目标绑定失败——不能确认'] }
+  }
+  if (o.view.gen?.bind !== true) {
+    notes.push('绑定时点代际复验缺失——证据链不完整')
+    return unknown()
+  }
+  if (o.view.gen?.post !== true) {
+    notes.push('取证结束代际复验缺失或失败——进程更换不能排除')
+    return unknown()
+  }
+  if (o.view.engine !== 'running') {
+    notes.push(o.view.engine === 'not-running' ? '引擎未运行，读回不可用' : o.view.engine === 'no-password' ? '引擎在跑但取不到它的 API 密码（外部实例）' : '引擎状态不可用，读回不能确认')
+    return unknown()
+  }
+  if (o.view.credsParseFail) {
+    notes.push('引擎 /api/credential 读回解析失败')
+    return unknown()
+  }
+  const { byId, unusable } = indexActiveReadback(o.view.creds)
+  if (unusable) {
+    notes.push('读回行 integrationID 或活动位不可用（?）——不回退，不能确认')
+    return unknown()
+  }
+  let ambiguous = false
+  for (const id of ids) {
+    const fps = byId.get(id)
+    if (!fps || fps.length === 0) {
+      pending.push(id)
+      notes.push(`${id}：引擎里没有活动凭据行——重跑 sync-auth 补齐`)
+      continue
+    }
+    if (fps.length > 1) {
+      ambiguous = true
+      notes.push(`${id}：引擎里有 ${fps.length} 行活动凭据，生效值不能确认`)
+      continue
+    }
+    if (fps[0] === o.baselineFp[id]) effective.push(id)
+    else {
+      pending.push(id)
+      notes.push(`${id}：读回指纹与基准不一致——重跑 sync-auth 对齐`)
+    }
+  }
+  if (ambiguous) return unknown()
+  if (pending.length > 0 || failed.length > 0) {
     return { credentialState: 'partial', effective, failed, pending, notes }
   }
   return { credentialState: 'verified', effective, failed, pending, notes }
@@ -1295,10 +1514,10 @@ export function createRemoteInstanceManager(opts: {
 
   /** auth 漂移探测 v2（2026-10-24 深夜取证后）：**引擎真实凭据为准**——opencode
    *  v2 的 key 存在引擎 DB（credential 表），auth.json 只在全新 DB 首次迁移时被
-   *  读一次。探测一次 ssh 同时取 auth.json 指纹与引擎 credential 指纹（明文在
-   *  对端就地指纹化，不出对端）；判定用 decideAuthSyncV2。结论双写：rt 缓存
-   *  （本进程 5 分钟 TTL）+ store.observed（service 重启后徽章仍在）。失败不
-   *  抛错：引擎没跑/ssh 不通 = unknown，plan 不因它失败。 */
+   *  读一次。探测走**同一个绑定运行程序**（mode=creds：绑定 + 凭据读回，零写
+   *  零定义面请求）——绝不退回全局首进程。结论双写：rt 缓存（本进程 5 分钟
+   *  TTL）+ store.observed（service 重启后徽章仍在）。失败不抛错：引擎没跑/
+   *  ssh 不通 = unknown，plan 不因它失败。 */
   async function authSyncFor(instance: RemoteInstance, probeOpts: { bust?: boolean } = {}): Promise<{ sync: AuthSyncState; reason?: string; at: number }> {
     const r = rt(instance.id)
     if (!probeOpts.bust && r.authSync && Date.now() - r.authSync.at < EGRESS_TTL_MS) return r.authSync
@@ -1315,8 +1534,18 @@ export function createRemoteInstanceManager(opts: {
       verdict = { sync: 'unknown', reason: `本机没有可用的 auth.json（${local.authPath}）——先在本机登录 provider` }
     } else {
       try {
-        const out = await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)
-        verdict = decideAuthSyncV2({ local: localLines, probe: parseAuthSyncProbe(out.stdout) })
+        const out = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: 'creds',
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: false,
+        }), 45_000)
+        const view = parseAuthSyncRun(out.stdout)
+        verdict = decideAuthSyncV2({
+          local: localLines,
+          probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail },
+        })
       } catch (err) {
         verdict = { sync: 'unknown', reason: `探测失败（连接远程机器：${(err as Error).message}）` }
       }
@@ -2999,14 +3228,20 @@ async probe(id) {
       return { ok: true, detail, bytes: preamble.bytes, pulled, backedUp, backupRoot: backedUp.length > 0 ? backupRoot : undefined, skipped: extracted.skipped }
     },
 
+    /** sync-auth（显式同步，核验修正规格 §2）：**一个 ssh 程序内**完成
+     *  绑定 → 读凭据 → 代际复验 → 提交 → 写后读回 → 代际再核。绑定失败在
+     *  任何变更之前拒绝（远端程序不消费载荷，零 POST）；不重连重发；提交后
+     *  回执丢失或提交时发生代际变化 → 「结果不能确认」（unknown），绝不声称
+     *  零写或已回滚。auth.json 白名单合并写已退役出本流程（共享文件不作写
+     *  目标）；停机实例一律 refused +「启动目标实例后再同步」。 */
     async syncAuth(id: string): Promise<SyncAuthOutcome> {
       const instance = need(id)
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath })
       if (!local.authPresent) {
         return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: [], detail: `本机没有 ${local.authPath}——先在本机登录 provider（opencode auth login）` }
       }
-      // ── 写入前校验（契约 §4.1，零写入早拒绝）──────────────────────────
-      // 坏 JSON 不外推原始字节；纯 OAuth/空集合不触发文件写、不触发引擎推送。
+      // ── 写入前校验（零 SSH 早拒绝）────────────────────────────────────
+      // 坏 JSON 不外推原始字节；纯 OAuth/空集合不触发任何 ssh/引擎请求。
       const raw = readFileSync(local.authPath)
       let doc: unknown
       try {
@@ -3028,121 +3263,101 @@ async probe(id) {
         pushLog(id, `sync-auth: ${detail}`)
         return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
       }
-      // ── 写入前探测（只用于早拒绝与 CAS 基准，不参与终态定级）────────────
-      const pre = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
-      if (pre.engine === 'not-running' && pre.db === 'present') {
-        const detail = `本机凭据未同步：引擎库已初始化，引擎不再读 auth.json——这次写了也不会生效。启动实例后再同步一次，凭据将直接写进引擎`
-        pushLog(id, `sync-auth: ${detail}`)
-        return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
-      }
-      if (pre.engine === 'no-password') {
-        const detail = '本机凭据未同步：引擎在跑但取不到它的 API 密码（外部实例）——引擎凭据无法写入，只写 auth.json 不会生效'
-        pushLog(id, `sync-auth: ${detail}`)
-        return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
-      }
-      // 冻结元数据：本次推送载荷每 id 的 key 指纹（内存传递；A6 断言 == 推送字节哈希）
+      // 冻结元数据：本次提交载荷每 id 的 key 指纹（内存传递；不落盘不进日志）
       const pushedFp: Record<string, string> = {}
       for (const p of entries.providers) pushedFp[p.id] = fp12(p.key)
       const total = entries.providers.length
       const skippedNote = entries.skippedOauth.length ? `；跳过 oauth 类：${entries.skippedOauth.join('、')}` : ''
-      // ── auth.json 白名单合并写（对端脚本内 sha256 CAS）──────────────────
-      const casExpect = pre.authFile === 'missing' ? 'missing' : pre.authFile?.sha ?? 'missing'
-      const merge = await sshRunWithStdin(
-        instance,
-        buildAuthPushScript(NODE_RUNTIME.version, casExpect),
-        JSON.stringify({ entries: Object.fromEntries(entries.providers.map((p) => [p.id, p.key])) }),
-        { timeoutMs: 45_000 },
-      )
-      if (merge.code !== 0) {
-        const detail = `凭据同步失败：auth.json 合并写入失败（exit ${merge.code}）：${cleanSshNoise(merge.stderr || merge.stdout).trim().split('\n').pop() ?? ''}`
-        pushLog(id, detail)
-        return { ok: false, credentialState: 'failed', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
+      // ── 绑定 + 提交 + 读回：同一远端程序、同一连接（零重连重发）──────
+      let reply: SshResult
+      try {
+        reply = await sshRunWithStdin(
+          instance,
+          buildAuthSyncRunScript(NODE_RUNTIME.version, {
+            mode: 'sync',
+            appVersion: instance.appVersion,
+            instancePort: instance.instancePort,
+            enginePath: instance.enginePath,
+            providers: false,
+          }),
+          JSON.stringify({ providers: entries.providers }),
+          { timeoutMs: 45_000 },
+        )
+      } catch (err) {
+        const detail = `凭据结果不能确认：连接异常（${(err as Error).message}）——提交结果未知，重跑 sync-auth 收口`
+        pushLog(id, `sync-auth: ${detail}`)
+        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail }
       }
-      const merged = parseAuthMergeResult(merge.stdout)
-      if (merged.kind === 'conflict') {
-        const detail = '凭据未同步：对端文件在合并期间被改动（sha256 CAS 不符）——零写入；重跑 sync-auth 会重读对端并重试'
+      const view = parseAuthSyncRun(reply.stdout)
+      // 回执丢失（ssh 失败 / 程序未走完 / 输出无 RUN_DONE）→ 结果不能确认。
+      if (reply.code !== 0 || !view.runDone) {
+        const why = reply.code === 0 ? '远端程序未完成（无 RUN_DONE）' : `连接中断（exit ${reply.code ?? '?'}）`
+        const detail = `凭据结果不能确认：${why}——提交结果未知，重跑 sync-auth 收口`
+        pushLog(id, `sync-auth: ${detail}`)
+        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail }
+      }
+      // 绑定裁决：远端内嵌判定器 + 控制端同源判定器交叉核验。
+      const bind = judgeBindConsistent(view, instance)
+      if (!bind.ok) {
+        const detail = `凭据未同步：目标绑定失败（${bind.reason}）——启动目标实例后再同步；本次未提交任何凭据`
         pushLog(id, `sync-auth: ${detail}`)
         return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
       }
-      if (merged.kind === 'node-missing') {
-        const detail = '凭据未同步：远程机器缺运行时 node，无法安全合并 auth.json（零写入）——先安装（apply/upgrade）'
+      if (view.engine === 'no-password') {
+        const detail = '凭据未同步：引擎在跑但取不到它的 API 密码（外部实例）——引擎凭据无法写入，绑定不可证实'
         pushLog(id, `sync-auth: ${detail}`)
-        return { ok: false, credentialState: 'failed', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
+        return { ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
       }
-      if (merged.kind !== 'merged') {
-        const detail = `凭据状态不能确认：合并脚本应答异常（${merged.kind}）——零写入`
+      // 代际变化发生在提交时（远端 pre 复验拒绝）→ 结果不能确认。
+      if (view.gen?.pre === false || view.gen?.pre === undefined) {
+        const detail = '凭据结果不能确认：提交前代际复验未通过——提交未发生或结果未知，重跑 sync-auth 收口'
         pushLog(id, `sync-auth: ${detail}`)
-        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail }
+        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail }
       }
-      // Never log the content, and never echo it: the log says what happened,
-      // not what was copied.
-      pushLog(id, `sync-auth: auth.json 白名单合并写入（0600，旧文件已备份；更新 ${merged.updated}、保留远端独有 ${merged.kept}）`)
-
-      // ── 引擎推送（throw 不得吞成成功）──────────────────────────────────
-      let push: EngineCredPushResult
-      try {
-        const reply = await sshRunWithStdin(
-          instance,
-          buildEngineCredentialPushScript(NODE_RUNTIME.version),
-          JSON.stringify({ providers: entries.providers }),
-          { timeoutMs: 90_000 },
-        )
-        push = parseEngineCredentialPush(reply.stdout)
-      } catch (err) {
-        const detail = `凭据状态不能确认：引擎凭据推送异常（${(err as Error).message}）——auth.json 已合并写入，引擎侧未确认；重跑 sync-auth 收口`
-        pushLog(id, `sync-auth: ${detail}`)
-        return { ok: false, credentialState: 'failed', effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail }
-      }
-
-      // ── 写后 bust 读回 → 六态判定（只认写后证据）──────────────────────
-      const post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
+      // ── 写后证据 → 六态判定 ──────────────────────────────────────────
+      // (b) 的基准 = **提交之后**的控制端 auth.json（期间轮换 → (a)∧¬(b) → partial）
       const controlFp: Record<string, string> = {}
-      // (b) 的基准 = **推送之后**的控制端 auth.json（期间轮换 → (a)∧¬(b) → partial）
       try {
         for (const p of enginePushEntries(readFileSync(local.authPath, 'utf8')).providers) controlFp[p.id] = fp12(p.key)
       } catch { /* 控制端文件此刻读不出：(b) 按不等处理 → partial/unknown，不假 verified */ }
-      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: 'sync' })
+      const c = classifyAuthSync({ replies: view.replies, post: view, pushedFp, controlFp })
       rt(id).lastCred = { state: c.credentialState, at: Date.now() }
-      // 持久化漂移词汇（三值，规格 §2：六态不进 store）；基准 = **当前**控制端指纹
+      // 持久化漂移词汇（三值，规格 §2：六态与 providerState 不进 store）
       const live = opts.store.get(instance.id) ?? instance
       opts.store.update(instance.id, {
-        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: Object.entries(controlFp).map(([pid, fp]) => ({ id: pid, fp })), probe: post }).sync, at: Date.now() } },
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: Object.entries(controlFp).map(([pid, fp]) => ({ id: pid, fp })), probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail } }).sync, at: Date.now() } },
       })
 
-      const engineNote = push.engine === 'running'
-        ? `引擎凭据：${push.updated.length}/${total} 个 provider 已更新${push.failed.length ? `；失败 ${push.failed.map((f) => `${f.id}(${f.reason})`).join('、')}` : ''}`
-        : '引擎未在运行——引擎侧未更新'
       let detail: string
       switch (c.credentialState) {
         case 'verified':
-          detail = `凭据已验证 ${c.effective.length}/${total}（auth.json 白名单合并写入 0600）；${engineNote}${skippedNote}；指纹复核一致${c.notes.length ? `；${c.notes.join('；')}` : ''}`
-          break
-        case 'staged':
-          detail = `凭据已预置（${raw.length} 字节 → 远程机器 auth.json 0600，白名单合并）；引擎尚未初始化——实例首次启动时这批凭据会迁入引擎；启动后跑一次同步凭据或 verify-auth 收口${skippedNote}`
+          detail = `凭据已验证 ${c.effective.length}/${total}（绑定同一实例同代际提交）；${c.notes.length ? `${c.notes.join('；')}；` : ''}指纹复核一致${skippedNote}`
           break
         case 'partial':
-          detail = `凭据部分生效 ${c.effective.length}/${total}；${[...c.notes, engineNote].filter(Boolean).join('；')}${skippedNote}`
+          detail = `凭据部分生效 ${c.effective.length}/${total}；${[...c.notes].join('；')}${skippedNote}`
           break
         case 'unknown':
-          detail = `凭据状态不能确认：${[...c.notes].join('；') || '读回证据不可用'}——auth.json 已合并写入；重跑 sync-auth 复核${skippedNote}`
+          detail = `凭据状态不能确认：${[...c.notes].join('；') || '读回证据不可用'}——重跑 sync-auth 复核${skippedNote}`
           break
         default:
           detail = `凭据未同步：${c.notes.join('；') || '引擎侧未确认'}${skippedNote}`
       }
       pushLog(id, `sync-auth: ${detail}`)
-      const ok = c.credentialState === 'verified' || c.credentialState === 'staged'
+      const ok = c.credentialState === 'verified'
       return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: entries.skippedOauth, detail, pushedFp }
     },
 
-    /** verify-auth（首连承接，规格 §5）：bootstrap 在 up 健康后、pairlink 前调用。
-     *  以首连冻结的推送载荷指纹为基准读回；缺失/失败子集做**一次**有界引擎推送
-     *  （不循环、不写 auth.json）→ 再读回 → 终态。只推引擎面，任何情况都不把
-     *  「读回缺失」粉饰成 verified。 */
+    /** verify-auth（只读复核，核验修正规格 §2）：**永远只读**——无推送、无
+     *  文件写、无自动重试、无补推路径。入口先解析控制端期望：无效源端配置
+     *  → refused，零 SSH、零引擎请求、零写。通过后走**同一个绑定运行程序**
+     *  （mode=verify：绑定 + 凭据读回 + 定义面只读端点），绑定裁决由远端内嵌
+     *  判定器与控制端同源判定器交叉核验；缺项/歧义/解析失败/换进程一律不
+     *  触发任何写。 */
     async verifyAuth(id: string, vopts: { pushed?: Record<string, string> } = {}): Promise<SyncAuthOutcome & { provider: ProviderVerifyOutcome }> {
       const instance = need(id)
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath })
-      // 定义面在凭据面拒绝时一并搁置（ready 由 refused 传染，不需要 provider 证据）
-      const providerSkipped = (reason: string): ProviderVerifyOutcome => ({ state: 'unknown', checks: [], detail: reason })
+      // ── 控制端期望与基准全部先行解析（refused → 零 SSH / 零请求 / 零写）──
+      const expectation = extractProviderExpectation(local)
       const controlFp: Record<string, string> = {}
       let controlProviders: Array<{ id: string; key: string }> = []
       if (local.authPresent) {
@@ -3153,87 +3368,81 @@ async probe(id) {
       }
       const pushedFp = vopts.pushed && Object.keys(vopts.pushed).length > 0 ? { ...vopts.pushed } : controlFp
       const total = Object.keys(pushedFp).length
-      const refused = (detail: string): SyncAuthOutcome & { provider: ProviderVerifyOutcome } => ({ ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: [], detail, provider: providerSkipped('凭据面拒绝——定义面未核验') })
-      if (total === 0) {
-        return refused('verify-auth：没有可核对的凭据基准（首连没有推送、控制端也没有 api 凭据）')
-      }
-      const read1 = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
-      const readback = indexReadback(read1.creds)
-      const missing = Object.keys(pushedFp).filter((pid) => {
-        const fps = readback.get(pid) ?? []
-        return fps.length !== 1 || fps[0] !== pushedFp[pid]
+      const providerSkipped = (reason: string): ProviderVerifyOutcome => ({ state: 'unknown', checks: [], detail: reason })
+      const refused = (detail: string, provider: ProviderVerifyOutcome): SyncAuthOutcome & { provider: ProviderVerifyOutcome } => ({
+        ok: false, credentialState: 'refused', effective: [], failed: [], pending: [], skippedOauth: [], detail, provider,
       })
-      let post = read1
-      let push: EngineCredPushResult = { engine: read1.engine === 'running' ? 'running' : read1.engine, updated: Object.keys(pushedFp), failed: [] }
-      if (missing.length > 0 && read1.engine === 'running') {
-        // 一次有界子集推送（只推当前控制端仍持有的缺失项），不循环
-        const subset = controlProviders.filter((p) => missing.includes(p.id))
-        if (subset.length > 0) {
-          try {
-            const reply = await sshRunWithStdin(
-              instance,
-              buildEngineCredentialPushScript(NODE_RUNTIME.version),
-              JSON.stringify({ providers: subset }),
-              { timeoutMs: 90_000 },
-            )
-            push = parseEngineCredentialPush(reply.stdout)
-            // 子集推送：**不在子集里**的 id 已在首读回证明生效——并入 updated，
-            // 免得被「未出现在应答 updated 列表」误判为失败（A9）。
-            const subsetIds = new Set(subset.map((p) => p.id))
-            push = {
-              ...push,
-              updated: [...push.updated, ...Object.keys(pushedFp).filter((pid) => !subsetIds.has(pid))],
-            }
-          } catch (err) {
-            const detail = `verify-auth：引擎推送异常（${(err as Error).message}）——一次有界推送未完成，重跑收口`
-            pushLog(id, `verify-auth: ${detail}`)
-            rt(id).lastCred = { state: 'unknown', at: Date.now() }
-            return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail, provider: providerSkipped('引擎推送异常——定义面未核验') }
-          }
-          post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 30_000)).stdout)
-        }
+      if (expectation.state === 'refused') {
+        return refused(`verify-auth：${expectation.refusedReason ?? '控制端期望不可公式化'}——零 SSH、零引擎请求、零写`, { state: 'refused', checks: [], detail: expectation.refusedReason ?? '定义面期望不可公式化' })
       }
-      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: 'verify' })
-      // ── 定义面（规格 §4–§5）：仅在 verifyAuth 内探测；refused/n/a 零引擎请求 ──
-      const expectation = extractProviderExpectation(local)
-      const credentialIds = controlProviders.map((p) => p.id)
+      if (total === 0) {
+        return refused('verify-auth：没有可核对的凭据基准（首连没有推送、控制端也没有 api 凭据）——零 SSH、零引擎请求、零写', providerSkipped('凭据基准缺失——定义面未核验'))
+      }
+      const hasProviders = expectation.state === 'ok'
+      // ── 同一绑定运行程序（只读模式）：绑定 + 凭据 + 定义面 ───────────
+      let reply: SshResult
+      try {
+        reply = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: 'verify',
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: hasProviders,
+          expected: hasProviders && expectation.model
+            ? { pairs: [[expectation.model.providerID, expectation.model.modelID]], providerIds: expectation.providerKeys }
+            : { pairs: [], providerIds: hasProviders ? expectation.providerKeys : [] },
+        }), 45_000)
+      } catch (err) {
+        const detail = `verify-auth：连接远程机器失败（${(err as Error).message}）——读回不能确认`
+        pushLog(id, `verify-auth: ${detail}`)
+        rt(id).lastCred = { state: 'unknown', at: Date.now() }
+        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail, provider: providerSkipped('读回中断——定义面未核验') }
+      }
+      const view = parseAuthSyncRun(reply.stdout)
+      if (reply.code !== 0 || !view.runDone) {
+        const detail = `verify-auth：远端程序未完成（${reply.code === 0 ? '无 RUN_DONE' : `exit ${reply.code ?? '?'}`}）——读回不能确认`
+        pushLog(id, `verify-auth: ${detail}`)
+        rt(id).lastCred = { state: 'unknown', at: Date.now() }
+        return { ok: false, credentialState: 'unknown', effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail, provider: providerSkipped('读回中断——定义面未核验') }
+      }
+      const bind = judgeBindConsistent(view, instance)
+      const c = classifyAuthReadback({ view, bindOk: bind.ok, bindReason: bind.reason, baselineFp: pushedFp, controlFp })
+      // ── 定义面（只在 verifyAuth 探测；n/a 零定义面请求）───────────────
       let provider: ProviderVerifyOutcome
-      if (expectation.state === 'refused' || expectation.state === 'n/a') {
+      if (expectation.state === 'n/a') {
         provider = classifyProviderVerify({
           expectation,
-          probe: { engine: 'probe-fail', docs: [], providers: [], models: [], endpoints: [] },
+          probe: { docs: [], providers: [], models: [], endpoints: [], envFail: [] },
           effectiveIds: c.effective,
-          credentialIds,
+          credentialIds: controlProviders.map((p) => p.id),
         })
+      } else if (!bind.ok) {
+        provider = providerSkipped(`目标绑定失败（${bind.reason}）——定义面未核验`)
+      } else if (view.engine !== 'running') {
+        provider = providerSkipped(view.engine === 'no-password' ? '引擎在跑但取不到它的 API 密码（外部实例）——定义面未核验' : '引擎状态不可用——定义面未核验')
       } else {
-        const probe = parseProviderProbe((await ssh(
-          instance,
-          buildProviderProbeScript(NODE_RUNTIME.version, {
-            pairs: expectation.model ? [[expectation.model.providerID, expectation.model.modelID]] : [],
-            providerIds: expectation.providerKeys,
-          }),
-          45_000,
-        )).stdout)
-        provider = classifyProviderVerify({ expectation, probe, effectiveIds: c.effective, credentialIds })
+        provider = classifyProviderVerify({
+          expectation,
+          probe: view.probe,
+          effectiveIds: c.effective,
+          credentialIds: controlProviders.map((p) => p.id),
+        })
       }
       rt(id).lastCred = { state: c.credentialState, providerState: provider.state, at: Date.now() }
       const live = opts.store.get(instance.id) ?? instance
       opts.store.update(instance.id, {
-        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id]! })).filter((x) => x.fp), probe: post }).sync, at: Date.now() } },
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id]! })).filter((x) => x.fp), probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail } }).sync, at: Date.now() } },
       })
       let detail: string
       switch (c.credentialState) {
         case 'verified':
-          detail = `凭据已验证 ${c.effective.length}/${total}（首连载荷读回一致）${c.notes.length ? `；${c.notes.join('；')}` : ''}`
-          break
-        case 'staged':
-          detail = `凭据仍未生效：引擎未初始化（库缺失）——auth.json 在，等实例首次启动迁移后重跑 verify-auth`
+          detail = `凭据已验证 ${c.effective.length}/${total}（绑定同一实例同代际只读复核）${c.notes.length ? `；${c.notes.join('；')}` : ''}`
           break
         case 'partial':
           detail = `凭据部分生效 ${c.effective.length}/${total}；${[...c.notes].join('；')}`
           break
         case 'refused':
-          detail = `凭据未同步：${c.notes.join('；') || '引擎库已初始化但未运行'}`
+          detail = `凭据未同步：${c.notes.join('；') || '绑定失败'}`
           break
         default:
           detail = `凭据状态不能确认：${c.notes.join('；') || '读回证据不可用'}`

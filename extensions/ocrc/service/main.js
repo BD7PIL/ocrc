@@ -2644,6 +2644,8 @@ var init_components = __esm({
 // ../../src/core/instance-config.ts
 var instance_config_exports = {};
 __export(instance_config_exports, {
+  AUTHSYNC_RUN_MARKER: () => AUTHSYNC_RUN_MARKER,
+  BINDING_REASON_TEXT: () => BINDING_REASON_TEXT,
   INSTANCE_SYNC_ENTRIES: () => INSTANCE_SYNC_ENTRIES,
   MANAGED_COLLECTIONS: () => MANAGED_COLLECTIONS,
   MAX_PULL_BYTES: () => MAX_PULL_BYTES,
@@ -2652,13 +2654,13 @@ __export(instance_config_exports, {
   PROVIDER_PROBE_MARKER: () => PROVIDER_PROBE_MARKER,
   applyKeyDeletes: () => applyKeyDeletes,
   authMergeProgram: () => authMergeProgram,
+  authSyncRunProgram: () => authSyncRunProgram,
   buildAuthPushScript: () => buildAuthPushScript,
-  buildAuthSyncProbeScript: () => buildAuthSyncProbeScript,
+  buildAuthSyncRunScript: () => buildAuthSyncRunScript,
   buildConfigApplyScript: () => buildConfigApplyScript,
-  buildEngineCredentialPushScript: () => buildEngineCredentialPushScript,
+  buildInstanceLocatorScript: () => buildInstanceLocatorScript,
   buildPeerConfigReadScript: () => buildPeerConfigReadScript,
   buildPeerPullScript: () => buildPeerPullScript,
-  buildProviderProbeScript: () => buildProviderProbeScript,
   decideAuthSyncV2: () => decideAuthSyncV2,
   diffConfig: () => diffConfig,
   discardStaging: () => discardStaging,
@@ -2668,11 +2670,13 @@ __export(instance_config_exports, {
   findShadowedKeys: () => findShadowedKeys,
   gunzipCapped: () => gunzipCapped,
   isSafeConfigRel: () => isSafeConfigRel,
+  judgeInstanceBinding: () => judgeInstanceBinding,
   listStaged: () => listStaged,
+  locatorScriptBody: () => locatorScriptBody,
   mergeConfigLayers: () => mergeConfigLayers,
   parseAuthMergeResult: () => parseAuthMergeResult,
-  parseAuthSyncProbe: () => parseAuthSyncProbe,
-  parseEngineCredentialPush: () => parseEngineCredentialPush,
+  parseAuthSyncRun: () => parseAuthSyncRun,
+  parseLocatorTranscript: () => parseLocatorTranscript,
   parsePeerConfigRead: () => parsePeerConfigRead,
   parseProviderProbe: () => parseProviderProbe,
   parsePullFailures: () => parsePullFailures,
@@ -2681,6 +2685,7 @@ __export(instance_config_exports, {
   providerProbeProgram: () => providerProbeProgram,
   readLocalConfig: () => readLocalConfig,
   readLocalEffectiveConfig: () => readLocalEffectiveConfig,
+  resolveManagedPaths: () => resolveManagedPaths,
   stageConfigFiles: () => stageConfigFiles,
   syncEntryCovering: () => syncEntryCovering,
   syncEntrySources: () => syncEntrySources
@@ -3418,220 +3423,548 @@ function buildAuthPushScript(nodeVersion, casExpect) {
     `AUTH_PATH="$A" CAS_EXPECT='${expect}' "$N" -e "$(echo '${b64}' | base64 -d)"`
   ].join("\n");
 }
-function buildAuthSyncProbeScript(nodeVersion) {
-  const b64 = Buffer.from(PEER_CRED_FINGERPRINTER, "utf8").toString("base64");
-  return [
-    `A="${PEER_AUTH_PATH}"`,
-    `if [ -f "$A" ]; then printf 'AUTHFILE '; sha256sum "$A" | cut -d' ' -f1; stat -c %Y "$A"; else echo 'AUTHFILE=MISSING'; fi`,
-    // v2 的真实凭据存储是引擎 DB；auth.json 对已迁移的库是死信。DB 在不在
-    // 决定「引擎没跑」时一次 sync-auth 到底能不能生效（sync-auth 的护栏位，
-    // 2026-12-24 面板症状 2）。放在引擎早退之前——没跑也要如实报。
-    `if [ -f "$HOME/.local/share/opencode/opencode.db" ]; then echo 'DB=present'; else echo 'DB=missing'; fi`,
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `curl -s -m 20 -u "opencode:$PW" "http://127.0.0.1:$PORT/api/credential" | "$N" -e "$(echo '${b64}' | base64 -d)" || echo 'CREDS parse-fail'`
-  ].join("\n");
+function resolveManagedPaths(o) {
+  if (!o.home || !(o.home.startsWith("/") || o.home === "$HOME")) return void 0;
+  const p = instancePaths(o.appVersion);
+  const expand = (s) => s.startsWith("$HOME") ? o.home + s.slice("$HOME".length) : s;
+  const enginePath = o.enginePath?.trim();
+  if (!enginePath || !(enginePath.startsWith("/") || enginePath.startsWith("$HOME"))) return void 0;
+  return {
+    runtimeNode: expand(p.node),
+    cliJs: expand(p.cli),
+    appPrefix: expand(p.appPrefix),
+    enginePath: expand(enginePath)
+  };
 }
-function parseAuthSyncProbe(out) {
-  const view = { authFile: void 0, engine: "probe-fail", creds: [] };
-  for (const lineRaw of out.split("\n")) {
-    const line = lineRaw.trim();
+function parseLocatorTranscript(text) {
+  const lines = String(text ?? "").split("\n");
+  if (lines.length > 4096) return void 0;
+  const begin = lines.indexOf("LOCBEGIN");
+  const end = lines.indexOf("LOCEND");
+  if (begin === -1 || end === -1 || end < begin) return void 0;
+  const t = { home: "", selfUid: -1, appPort: -1, socks: [], candidates: [], chains: [] };
+  for (const raw of lines.slice(begin + 1, end)) {
+    const line = raw.replace(/\r$/, "");
     if (!line) continue;
-    if (line === "AUTHFILE=MISSING") {
-      view.authFile = "missing";
+    const sp = line.indexOf(" ");
+    const head = sp === -1 ? line : line.slice(0, sp);
+    const rest = sp === -1 ? "" : line.slice(sp + 1);
+    if (head === "HOME") {
+      if (!rest || t.home) return void 0;
+      t.home = rest;
       continue;
     }
-    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line);
-    if (af) {
-      view.authFile = { sha: af[1] };
+    if (head === "SELFUID") {
+      if (!/^\d+$/.test(rest)) return void 0;
+      t.selfUid = Number(rest);
       continue;
     }
-    if (/^\d{10}$/.test(line) && view.authFile && view.authFile !== "missing") {
-      ;
-      view.authFile.mtime = Number(line);
+    if (head === "APPPORT") {
+      const m = /^(\d+) ([0-9A-F]+)$/.exec(rest);
+      if (!m) return void 0;
+      t.appPort = Number(m[1]);
       continue;
     }
-    if (line === "DB=present") {
-      view.db = "present";
+    if (head === "SOCK") {
+      if (t.socks.length > 256) return void 0;
+      const m = /^(\d+) ([0-9A-F]+):([0-9A-F]+)$/.exec(rest);
+      if (!m) return void 0;
+      t.socks.push({ inode: m[1], addr: m[2], port: parseInt(m[3], 16) });
       continue;
     }
-    if (line === "DB=missing") {
-      view.db = "missing";
+    if (head === "CAND") {
+      if (t.candidates.length > 32) return void 0;
+      const m = /^(app|serve|engine) pid=(\d+) start=(\d+) uid=(\d+) ppid=(\d+) listen=(\S+) args=(\S+) exe=(\S+) bin=(\S+)$/.exec(rest);
+      if (!m) return void 0;
+      let args;
+      try {
+        args = Buffer.from(m[7], "base64").toString("utf8").split("\n");
+      } catch {
+        return void 0;
+      }
+      if (args.length === 0 || args.length > 256) return void 0;
+      const cand = {
+        kind: m[1],
+        pid: Number(m[2]),
+        start: Number(m[3]),
+        uid: Number(m[4]),
+        ppid: Number(m[5]),
+        listen: m[6] === "-" ? [] : m[6].split(",").filter(Boolean),
+        args,
+        exe: m[8] === "-" ? void 0 : Buffer.from(m[8], "base64").toString("utf8"),
+        bin: m[9] === "-" ? void 0 : Buffer.from(m[9], "base64").toString("utf8")
+      };
+      if (args.some((a) => a === void 0)) return void 0;
+      t.candidates.push(cand);
       continue;
     }
-    if (line.startsWith("ENGINE=")) {
-      const v = line.slice("ENGINE=".length);
-      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
+    if (head === "CHAIN") {
+      if (t.chains.length > 1024) return void 0;
+      const m = /^of=(\d+) pid=(\d+) ppid=(\d+) start=(\d+)$/.exec(rest);
+      if (!m) return void 0;
+      t.chains.push({ of: Number(m[1]), pid: Number(m[2]), ppid: Number(m[3]), start: Number(m[4]) });
       continue;
     }
-    if (line === "CREDS parse-fail") {
-      view.credsParseFail = true;
-      continue;
+    return void 0;
+  }
+  if (!t.home || t.selfUid < 0 || t.appPort <= 0) return void 0;
+  return t;
+}
+function judgeInstanceBinding(t, managed) {
+  const normPosix = (p) => {
+    if (typeof p !== "string" || !p.startsWith("/")) return "";
+    const o = [];
+    for (const seg of p.split("/")) {
+      if (seg === "" || seg === ".") continue;
+      if (seg === "..") {
+        if (o.length > 0) o.pop();
+        continue;
+      }
+      o.push(seg);
     }
-    const m = /^CRED (\S+)(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line);
-    if (m) {
-      if (m[2]) view.creds.push({ id: m[1], fp: m[2], len: Number(m[3]), tail4: m[4] });
-      else view.creds.push({ id: m[1] });
+    return "/" + o.join("/");
+  };
+  const loopbackOk = (addrHex) => {
+    const a = String(addrHex || "").toUpperCase();
+    if (a === "0100007F" || a === "00000000") return true;
+    if (a.length === 32) return /^0{28}0001$/.test(a) || /^0+$/.test(a);
+    return false;
+  };
+  const socksOf = (inodes) => t.socks.filter((s) => inodes.indexOf(s.inode) !== -1);
+  const portArg = (args) => {
+    const i = args.indexOf("--port");
+    if (i === -1 || i + 1 >= args.length) return void 0;
+    const v = Number(args[i + 1]);
+    return Number.isInteger(v) && v > 0 ? v : void 0;
+  };
+  const ancestorsOf = (pid) => t.chains.filter((r) => r.of === pid);
+  for (const v of [managed.runtimeNode, managed.cliJs, managed.appPrefix, managed.enginePath]) {
+    if (!v || !v.startsWith("/")) return { ok: false, reason: "no-managed-paths" };
+  }
+  const appListenerCands = t.candidates.filter((c) => socksOf(c.listen).some((s) => s.port === t.appPort));
+  const appPids = [...new Set(appListenerCands.map((c) => c.pid))];
+  if (appPids.length === 0) return { ok: false, reason: "no-app-listener" };
+  if (appPids.length > 1) return { ok: false, reason: "multi-app-listener" };
+  const app = t.candidates.find((c) => c.pid === appPids[0]);
+  if (app.uid !== t.selfUid) return { ok: false, reason: "uid-mismatch" };
+  const exeOk = app.exe !== void 0 ? normPosix(app.exe) === normPosix(managed.runtimeNode) : normPosix(app.args[0] || "") === normPosix(managed.runtimeNode);
+  const appPathOk = app.args.some((a) => {
+    const n = normPosix(a);
+    return n === normPosix(managed.cliJs) || n === normPosix(managed.appPrefix) || n.startsWith(normPosix(managed.appPrefix) + "/");
+  });
+  if (!exeOk || !appPathOk) return { ok: false, reason: "app-not-managed" };
+  const structuralServe = t.candidates.filter((c) => c.kind === "serve" && normPosix(c.args[0] || "") === normPosix(managed.runtimeNode) && normPosix(c.args[1] || "") === normPosix(managed.cliJs) && c.args.indexOf("serve") !== -1 && portArg(c.args) === t.appPort && c.uid === t.selfUid);
+  let serve;
+  if (structuralServe.length > 1) return { ok: false, reason: "multi-serve" };
+  if (structuralServe.length === 1) {
+    serve = structuralServe[0];
+    if (normPosix(serve.bin || "") !== normPosix(managed.enginePath)) {
+      return { ok: false, reason: serve.bin ? "bin-mismatch" : "no-opencode-binary" };
+    }
+  } else {
+    const binNorm = normPosix(app.bin || "");
+    if (binNorm !== normPosix(managed.enginePath)) return { ok: false, reason: binNorm ? "bin-mismatch" : "no-opencode-binary" };
+  }
+  const appChains = ancestorsOf(app.pid);
+  let chainAnchorOk = false;
+  if (serve) {
+    const row = appChains.find((r) => r.pid === serve.pid && r.start === serve.start);
+    if (!row) return { ok: false, reason: "chain-broken" };
+    for (let i = 0; i + 1 < appChains.length; i++) {
+      if (appChains[i].ppid !== appChains[i + 1].pid) return { ok: false, reason: "chain-broken" };
+    }
+    chainAnchorOk = true;
+  } else if (appChains.length > 0) {
+    chainAnchorOk = true;
+  } else {
+    return { ok: false, reason: "chain-broken" };
+  }
+  void chainAnchorOk;
+  const engineCands = t.candidates.filter((c) => c.kind === "engine" && normPosix(c.args[0] || "") === normPosix(managed.enginePath) && c.args.indexOf("serve") !== -1 && c.uid === t.selfUid);
+  const engineChainsList = engineCands.map((c) => ({ c, rows: ancestorsOf(c.pid) }));
+  for (const { rows } of engineChainsList) {
+    for (let i = 0; i + 1 < rows.length; i++) {
+      if (rows[i].ppid !== rows[i + 1].pid) return { ok: false, reason: "chain-broken" };
     }
   }
-  return view;
+  const accepted = engineChainsList.filter(({ rows }) => {
+    const anchored = serve ? rows.some((r) => r.pid === serve.pid && r.start === serve.start) : rows.some((r) => r.pid === app.pid && r.start === app.start);
+    if (anchored) return true;
+    return rows.some((r) => r.pid === app.pid && r.start === app.start);
+  });
+  if (engineCands.length === 0) return { ok: false, reason: "no-engine" };
+  if (accepted.length !== 1) return { ok: false, reason: accepted.length === 0 ? "no-engine" : "multi-engine" };
+  const engine = accepted[0].c;
+  const engineSocks = socksOf(engine.listen).filter((s) => loopbackOk(s.addr));
+  if (engineSocks.length === 0) return { ok: false, reason: "engine-no-listen" };
+  let enginePort = portArg(engine.args);
+  if (enginePort === void 0) {
+    const ports = [...new Set(engineSocks.map((s) => s.port))];
+    if (ports.length !== 1) return { ok: false, reason: "engine-port-unknown" };
+    enginePort = ports[0];
+  } else if (!engineSocks.some((s) => s.port === enginePort)) {
+    return { ok: false, reason: "engine-no-listen" };
+  }
+  if (serve && serve.uid !== t.selfUid) return { ok: false, reason: "uid-mismatch" };
+  return {
+    ok: true,
+    app: { pid: app.pid, start: app.start },
+    serve: serve ? { pid: serve.pid, start: serve.start } : { pid: app.pid, start: app.start },
+    engine: { pid: engine.pid, start: engine.start, port: enginePort },
+    uid: t.selfUid
+  };
 }
-function providerProbeProgram() {
+function locatorScriptBody(o) {
+  const p = instancePaths(o.appVersion);
+  const afterHome = (s) => s.startsWith("$HOME") ? s.slice("$HOME".length) : s;
+  const qm = (s) => {
+    if (s.startsWith("$HOME")) return `"$HOME"'${s.slice("$HOME".length).replaceAll("'", `'\\''`)}'`;
+    return `'${s.replaceAll("'", `'\\''`)}'`;
+  };
+  const engineRaw = o.enginePath?.trim() ?? "";
+  const hex = o.instancePort.toString(16).toUpperCase();
+  return [
+    `PORT=${o.instancePort}`,
+    `PHEX='${hex}'`,
+    `NODE_BIN="$HOME${afterHome(p.node).replaceAll("'", `'\\''`)}"`,
+    `CLI_JS="$HOME${afterHome(p.cli).replaceAll("'", `'\\''`)}"`,
+    engineRaw ? `ENGINE_BIN=${qm(engineRaw)}` : 'ENGINE_BIN=""',
+    "echo LOCBEGIN",
+    'echo "HOME $HOME"',
+    'echo "SELFUID $(id -u 2>/dev/null || echo ?)"',
+    'echo "APPPORT $PORT $PHEX"',
+    // 监听套接字（仅 LISTEN）：先全量吐（封顶 200），应用端口 inode 另集。
+    'APPINODES=" "',
+    "SOCKN=0",
+    "for _f in /proc/net/tcp /proc/net/tcp6; do",
+    '  [ -r "$_f" ] || continue',
+    "  while IFS= read -r _l; do",
+    "    set -- $_l",
+    '    [ "$#" -ge 10 ] || continue',
+    '    [ "$4" = "0A" ] || continue',
+    "    SOCKN=$((SOCKN + 1))",
+    '    [ "$SOCKN" -le 200 ] && echo "SOCK $10 $2"',
+    '    [ "${2#*:}" = "$PHEX" ] && APPINODES="$APPINODES$10 "',
+    '  done < "$_f"',
+    "done",
+    // 应用端口监听者：inode ↔ /proc/<pid>/fd
+    'APPPIDS=" "',
+    "for _d in /proc/[0-9]*; do",
+    '  [ -d "$_d/fd" ] || continue',
+    '  _ls=$(ls -l "$_d/fd" 2>/dev/null) || continue',
+    "  for _i in $APPINODES; do",
+    '    [ -n "$_i" ] || continue',
+    '    case "$_ls" in *"socket:[$_i]"*)',
+    "      _p=${_d#/proc/}",
+    '      case "$APPPIDS" in *" $_p "*) ;; *) APPPIDS="$APPPIDS$_p " ;; esac',
+    "      break",
+    "    ;; esac",
+    "  done",
+    "done",
+    // 候选行发射器（app/serve/engine 三类共用）：分列 cmdline、启动时刻、uid、
+    // 监听 inode、OPENCODE_BINARY、祖先链标记。
+    "emit_cand() {",
+    "  _kind=$1; _pid=$2",
+    `  _args=$(tr '\\0' '\\n' < "/proc/$_pid/cmdline" 2>/dev/null | base64 2>/dev/null | tr -d '\\n')`,
+    '  [ -n "$_args" ] || return 0',
+    `  _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null | base64 2>/dev/null | tr -d '\\n'); [ -n "$_exe" ] || _exe=-`,
+    `  _bin=$(tr '\\0' '\\n' < "/proc/$_pid/environ" 2>/dev/null | sed -n 's/^OPENCODE_BINARY=//p' | sed -n 1p | base64 2>/dev/null | tr -d '\\n'); [ -n "$_bin" ] || _bin=-`,
+    '  _uid=$(stat -c %u "/proc/$_pid" 2>/dev/null); [ -n "$_uid" ] || _uid=?',
+    `  _listen=$(ls -l "/proc/$_pid/fd" 2>/dev/null | sed -n 's/.*socket:\\[\\([0-9]\\{1,\\}\\)\\].*/\\1/p' | tr '\\n' ',' | sed 's/,$//'); [ -n "$_listen" ] || _listen=-`,
+    `  _sline=$(sed 's/.*) //' "/proc/$_pid/stat" 2>/dev/null) || return 0`,
+    "  set -f; _OIFS=$IFS; IFS=' '; set -- $_sline; IFS=$_OIFS; set +f",
+    '  [ "$#" -ge 20 ] || return 0',
+    "  _ppid=$2; _start=$20",
+    '  echo "CAND $_kind pid=$_pid start=$_start uid=$_uid ppid=$_ppid listen=$_listen args=$_args exe=$_exe bin=$_bin"',
+    "  _c=$_pid; _depth=0",
+    '  while [ "$_depth" -lt 48 ]; do',
+    '    echo "CHAIN of=$_pid pid=$_c ppid=$_ppid start=$_start"',
+    '    [ "$_ppid" = "0" ] && break',
+    "    _c=$_ppid",
+    `    _sline=$(sed 's/.*) //' "/proc/$_c/stat" 2>/dev/null) || break`,
+    "    set -f; IFS=' '; set -- $_sline; IFS=$_OIFS; set +f",
+    '    [ "$#" -ge 20 ] || break',
+    "    _ppid=$2; _start=$20",
+    "    _depth=$((_depth + 1))",
+    "  done",
+    "}",
+    "_n=0",
+    "for _pid in $APPPIDS; do",
+    '  [ -n "$_pid" ] || continue',
+    '  _n=$((_n + 1)); [ "$_n" -gt 4 ] && break',
+    '  emit_cand app "$_pid"',
+    "done",
+    "SERVEN=0; ENGINEN=0",
+    "for _d in /proc/[0-9]*; do",
+    "  _pid=${_d#/proc/}",
+    '  [ -r "$_d/cmdline" ] || continue',
+    `  _raw=$(tr '\\0' '\\n' < "$_d/cmdline" 2>/dev/null) || continue`,
+    '  [ -n "$_raw" ] || continue',
+    "  set -f; _OIFS=$IFS; IFS='",
+    "'",
+    "  set -- $_raw; IFS=$_OIFS; set +f",
+    '  [ "$#" -ge 2 ] || continue',
+    "  _isserve=0; _isengine=0",
+    '  if [ "$1" = "$NODE_BIN" ] && [ "$2" = "$CLI_JS" ]; then',
+    '    for _a in "$@"; do [ "$_a" = "serve" ] && _isserve=1; done',
+    "  fi",
+    '  if [ -n "$ENGINE_BIN" ] && [ "$1" = "$ENGINE_BIN" ]; then',
+    '    for _a in "$@"; do [ "$_a" = "serve" ] && _isengine=1; done',
+    "  fi",
+    '  if [ "$_isserve" = 1 ]; then SERVEN=$((SERVEN + 1)); [ "$SERVEN" -le 8 ] && emit_cand serve "$_pid"; fi',
+    '  if [ "$_isengine" = 1 ]; then ENGINEN=$((ENGINEN + 1)); [ "$ENGINEN" -le 8 ] && emit_cand engine "$_pid"; fi',
+    "done",
+    "echo LOCEND"
+  ].join("\n");
+}
+function buildInstanceLocatorScript(o) {
+  return ["#!/bin/sh", locatorScriptBody(o), ""].join("\n");
+}
+function probeCoreJs() {
   return [
     "const http = require('node:http');",
     "const crypto = require('node:crypto');",
-    "let expected = { pairs: [], providerIds: [] };",
-    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
-    'const out = (s) => process.stdout.write(s + "\\n");',
+    "const OC_T0 = Date.now();",
+    "const OC_DEADLINE = Math.max(1000, Number(process.env.OC_DEADLINE_MS || 30000));",
+    "const OC_REQ_MS = Math.max(200, Number(process.env.OC_REQ_TIMEOUT_MS || 5000));",
+    "const OC_DELAYRE_MS = Math.max(0, Number(process.env.OC_DELAYRE_MS || 2000));",
+    "const OC_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));",
     'const token = (v) => (typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined);',
-    'const field = (v) => (v === undefined || v === null ? "-" : (token(v) ?? "?"));',
+    'const field = (v) => (v === undefined || v === null ? "-" : (token(String(v)) ?? "?"));',
     'const sha8 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 8);',
-    "const get = (path) => new Promise((resolve) => {",
-    '  const req = http.get({ host: "127.0.0.1", port: Number(process.env.OC_PORT), path, headers: { authorization: "Basic " + Buffer.from("opencode:" + process.env.OC_PW).toString("base64") } }, (res) => {',
+    "const ocNorm = (p) => {",
+    '  if (typeof p !== "string" || !p.startsWith("/")) return "";',
+    "  const o = [];",
+    '  for (const seg of p.split("/")) {',
+    '    if (seg === "" || seg === ".") continue;',
+    '    if (seg === "..") { if (o.length > 0) o.pop(); continue; }',
+    "    o.push(seg);",
+    "  }",
+    '  return "/" + o.join("/");',
+    "};",
+    "const ocGet = (port, pw, path, locationDir) => new Promise((resolve) => {",
+    '  if (Date.now() - OC_T0 > OC_DEADLINE) { resolve({ code: "DEADLINE", body: "" }); return; }',
+    '  const p = path + "?location%5Bdirectory%5D=" + encodeURIComponent(locationDir);',
+    '  const req = http.get({ host: "127.0.0.1", port: Number(port), path: p, headers: { authorization: "Basic " + Buffer.from("opencode:" + pw).toString("base64") } }, (res) => {',
     '    let body = "";',
     '    res.on("data", (d) => { body += d });',
     '    res.on("end", () => resolve({ code: res.statusCode, body }));',
     "  });",
     '  req.on("error", () => resolve({ code: 0, body: "" }));',
-    '  req.setTimeout(15000, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
+    '  req.setTimeout(OC_REQ_MS, () => { req.destroy(); resolve({ code: 0, body: "" }); });',
     "});",
-    "(async () => {",
+    "// location \u4FE1\u5C01\uFF1A\u8FD4\u56DE {location,data} \u7684\u7AEF\u70B9\u5FC5\u987B\u5E26\u5339\u914D\u7684\u89C4\u8303\u5316 directory\u3002",
+    "// \u57FA\u51C6 = \u8FDC\u7AEF\u89C4\u8303\u5316 HOME\uFF1B\u4E24\u4FA7\u540C\u7528 lexical posix \u89C4\u5219\uFF08\u5F15\u64CE\u81EA\u62A5 directory",
+    "// \u7ECF\u540C\u4E00\u89C4\u8303\u5316\u540E\u5FC5\u987B\u4E0E HOME \u4E00\u81F4\uFF09\uFF1B\u7F3A\u5931\u6216\u4E0D\u7B26\u90FD ENVFAIL\u3002",
+    "const ocEnvelope = (j, state) => {",
+    '  if (!j || typeof j !== "object" || Array.isArray(j)) return { fail: "no-envelope" };',
+    '  const dir = j.location && typeof j.location === "object" ? j.location.directory : undefined;',
+    '  if (typeof dir !== "string" || !dir) return { fail: "no-envelope" };',
+    "  const nd = ocNorm(dir);",
+    '  if (!nd) return { fail: "bad-envelope" };',
+    '  if (nd !== state.dir) return { fail: "env-mismatch" };',
+    "  return { fail: null, data: j.data };",
+    "};",
+    "// \u9ED8\u8BA4\u6A21\u578B\u58F0\u660E\u6295\u5F71\uFF1A`p/m[#v]`\uFF08\u9996\u4E2A / \u62C6 Provider\uFF0C\u6A21\u578B ID \u5176\u4F59 / \u4FDD\u7559\uFF0C",
+    "// # \u5355\u72EC\u63D0\u53D6\u53D8\u4F53\uFF09\u6216 {providerID, model, variant?}\uFF1B\u5F62\u72B6\u4E0D\u7B26 \u2192 null\u3002",
+    "const ocModelPair = (v) => {",
+    '  if (typeof v === "string") {',
+    "    let s = v;",
+    '    let variant = "";',
+    '    const hi = s.indexOf("#");',
+    "    if (hi !== -1) { variant = s.slice(hi + 1); s = s.slice(0, hi); }",
+    '    const si = s.indexOf("/");',
+    "    if (si <= 0 || si === s.length - 1) return null;",
+    "    const pid = s.slice(0, si);",
+    "    const mid = s.slice(si + 1);",
+    '    if (!pid || !mid || mid.indexOf("#") !== -1) return null;',
+    "    return { pid, mid, variant };",
+    "  }",
+    '  if (v && typeof v === "object" && !Array.isArray(v)) {',
+    "    const pid = v.providerID;",
+    "    let mv = v.model;",
+    '    let variant = typeof v.variant === "string" ? v.variant : "";',
+    '    if (typeof pid !== "string" || !pid || typeof mv !== "string" || !mv) return null;',
+    '    const hi = mv.indexOf("#");',
+    "    if (hi !== -1) { if (!variant) variant = mv.slice(hi + 1); mv = mv.slice(0, hi); }",
+    "    if (!mv) return null;",
+    "    return { pid, mid: mv, variant };",
+    "  }",
+    "  return null;",
+    "};",
+    "async function ocProbeEndpoints(port, pw, expected, homeDir, out) {",
+    "  const state = { dir: ocNorm(homeDir) };",
+    '  const locDir = ocNorm(homeDir) || "/";',
     "  {",
-    '    const r = await get("/api/config");',
-    '    if (r.code !== 200) out("ENDPROBE /api/config " + r.code);',
+    '    const r = await ocGet(port, pw, "/api/config", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/config"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/config " + r.code); }',
     "    else {",
     "      let arr;",
-    '      try { arr = JSON.parse(r.body); } catch { out("CFGDOC_BAD"); arr = undefined; }',
-    "      if (arr !== undefined) {",
-    '        if (!Array.isArray(arr)) out("CFGDOC_BAD");',
-    "        else {",
-    "          let docs = 0;",
-    "          let lines = 0;",
-    "          for (const e of arr) {",
-    '            const p = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
-    "            const h = sha8(p);",
-    '            if (e && e.type === "directory") { if (lines < 16) { out("CFGDOC " + h + " DIR - -"); lines++; } continue; }',
-    "            docs++;",
-    "            if (docs <= 16) {",
-    '              const info = e && typeof e.info === "object" && e.info ? e.info : {};',
-    "              const hasModel = info.model !== undefined && info.model !== null;",
-    '              const mv = hasModel ? (token(String(info.model)) ?? "?") : "-";',
-    '              const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
-    '              let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
-    '              if (pk.length > 4096) pk = "?";',
-    '              out("CFGDOC " + h + " " + (hasModel ? 1 : 0) + " " + mv + " " + pk);',
-    "              lines++;",
+    "      try { arr = JSON.parse(r.body); } catch { arr = undefined; }",
+    '      if (arr === undefined || !Array.isArray(arr)) { out("CFGDOC_BAD"); }',
+    "      else {",
+    "        const targets = [",
+    '          ocNorm(homeDir + "/.config/opencode/opencode.json"),',
+    '          ocNorm(homeDir + "/.config/opencode/opencode.jsonc"),',
+    "        ];",
+    '        const managedDoc = ocNorm(homeDir + "/.config/openchamber/opencode.managed.json");',
+    "        let docs = 0;",
+    "        let lines = 0;",
+    "        let seq = 0;",
+    "        for (const e of arr) {",
+    "          seq++;",
+    '          const rawPath = e && typeof e === "object" && typeof e.path === "string" ? e.path : "";',
+    '          const h = sha8(rawPath || "?");',
+    '          let cls = "ORIGIN_UNKNOWN";',
+    '          if (e && e.type === "directory") cls = "DIR";',
+    "          else if (rawPath) {",
+    "            const np = ocNorm(rawPath);",
+    '            if (np && targets.indexOf(np) !== -1) cls = "TARGET_SYNC";',
+    '            else if (np && np === managedDoc) cls = "MANAGED_LAYER";',
+    '            else if (np) cls = "OTHER_LOADED";',
+    "          }",
+    '          if (cls === "DIR") { if (lines < 16) { out("CFGDOC " + seq + " DIR " + h + " - - - -"); lines++; } continue; }',
+    "          docs++;",
+    "          if (docs <= 16) {",
+    '            const info = e && typeof e.info === "object" && e.info && !Array.isArray(e.info) ? e.info : {};',
+    "            const declared = info.model !== undefined && info.model !== null;",
+    '            let mv = "-";',
+    '            let vv = "-";',
+    '            let mflag = "0";',
+    "            if (declared) {",
+    '              mflag = "1";',
+    "              const mp = ocModelPair(info.model);",
+    '              if (!mp) { mv = "?"; vv = "?"; }',
+    "              else {",
+    '                mv = token(mp.pid) && token(mp.mid) ? mp.pid + "/" + mp.mid : "?";',
+    '                vv = mp.variant ? (token(mp.variant) ?? "?") : "-";',
+    "              }",
     "            }",
+    '            const keys = info.providers && typeof info.providers === "object" && !Array.isArray(info.providers) ? Object.keys(info.providers) : [];',
+    '            let pk = keys.length ? keys.map((k) => token(k) ?? "?").join(",") : "-";',
+    '            if (pk.length > 4096) pk = "?";',
+    '            out("CFGDOC " + seq + " " + cls + " " + h + " " + mflag + " " + mv + " " + vv + " " + pk);',
+    "            lines++;",
     "          }",
-    '          out("CFGDOC_DONE " + docs);',
-    '          if (docs > 16) out("CFGDOC_TRUNC " + docs);',
     "        }",
+    '        out("CFGDOC_DONE " + docs);',
+    '        if (docs > 16) out("CFGDOC_TRUNC " + docs);',
     "      }",
     "    }",
     "  }",
     "  {",
-    '    const r = await get("/api/provider");',
-    '    if (r.code !== 200) out("ENDPROBE /api/provider " + r.code);',
+    '    const r = await ocGet(port, pw, "/api/provider", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); }',
     "    else {",
     "      let j;",
-    '      try { j = JSON.parse(r.body); } catch { out("PROV_BAD"); j = undefined; }',
-    "      if (j !== undefined) {",
-    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
-    '        if (rows === null) out("PROV_BAD");',
+    "      try { j = JSON.parse(r.body); } catch { j = undefined; }",
+    '      if (j === undefined) { out("PROV_BAD"); }',
+    "      else {",
+    "        const env = ocEnvelope(j, state);",
+    '        if (env.fail) { out("ENVFAIL /api/provider " + env.fail); }',
     "        else {",
-    "          const wanted = new Set(expected.providerIds);",
-    "          let bad = false;",
-    "          let n = 0;",
-    "          for (const row of rows) {",
-    '            if (!row || typeof row.id !== "string") { bad = true; continue; }',
-    "            if (!wanted.has(row.id)) continue;",
-    '            out("PROV " + row.id + " " + (token(row.activation) ?? "?") + " " + field(row.package) + " " + field(row.integrationID));',
-    "            n++;",
+    "          const rows = Array.isArray(env.data) ? env.data : null;",
+    '          if (rows === null) out("PROV_BAD");',
+    "          else {",
+    "            const wanted = new Set(expected.providerIds);",
+    "            let bad = false;",
+    "            let n = 0;",
+    "            for (const row of rows) {",
+    '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
+    "              if (!wanted.has(row.id)) continue;",
+    '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
+    '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
+    "              n++;",
+    "            }",
+    '            if (bad) out("PROV_BAD");',
+    '            else out("PROVDONE " + n);',
     "          }",
-    '          if (bad) out("PROV_BAD");',
-    '          else out("PROVDONE " + n);',
     "        }",
     "      }",
     "    }",
     "  }",
     "  {",
-    '    const r = await get("/api/model");',
-    '    if (r.code !== 200) out("ENDPROBE /api/model " + r.code);',
+    '    const want = expected.pairs.map((p) => p[0] + "/" + p[1]);',
+    "    const wantSet = new Set(want);",
+    "    let matched = 0;",
+    "    for (let pass = 0; pass < 2; pass++) {",
+    '      const r = await ocGet(port, pw, "/api/model", locDir);',
+    '      if (r.code === "DEADLINE") { out("DEADLINE /api/model"); return; }',
+    '      if (r.code !== 200) { out("ENDPROBE /api/model " + r.code); break; }',
+    "      let j;",
+    "      try { j = JSON.parse(r.body); } catch { j = undefined; }",
+    '      if (j === undefined) { out("MODEL_BAD"); break; }',
+    "      const env = ocEnvelope(j, state);",
+    '      if (env.fail) { out("ENVFAIL /api/model " + env.fail); break; }',
+    "      const rows = Array.isArray(env.data) ? env.data : null;",
+    '      if (rows === null) { out("MODEL_BAD"); break; }',
+    '      if (pass === 1) out("DELAYRE 1");',
+    "      for (const row of rows) {",
+    '        const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
+    '        const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
+    "        if (!pid || !mid || !token(pid) || !token(mid)) continue;",
+    '        if (!wantSet.has(pid + "/" + mid)) continue;',
+    '        const en = row.enabled === true ? "1" : row.enabled === false ? "0" : row.enabled === undefined ? "-" : "?";',
+    '        out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
+    "        matched++;",
+    "      }",
+    "      // \u6A21\u578B\u5FEB\u7167\u7ADE\u6001\u7F1D\uFF1A\u671F\u671B\u5BF9\u9996\u67E5\u65E0\u884C\u4E14\u9884\u7B97\u5141\u8BB8 \u2192 \u4E00\u6B21 \u22642s \u5EF6\u8FDF\u53EA\u8BFB\u91CD\u8BFB\u3002",
+    "      if (!(pass === 0 && want.length > 0 && matched === 0)) break;",
+    "      if (Date.now() - OC_T0 + OC_DELAYRE_MS + 1000 > OC_DEADLINE) break;",
+    "      await OC_SLEEP(OC_DELAYRE_MS);",
+    "    }",
+    "  }",
+    "  {",
+    '    const r = await ocGet(port, pw, "/api/model/default", locDir);',
+    '    if (r.code === "DEADLINE") { out("DEADLINE /api/model/default"); return; }',
+    '    if (r.code !== 200) { out("ENDPROBE /api/model/default " + r.code); }',
     "    else {",
     "      let j;",
-    '      try { j = JSON.parse(r.body); } catch { out("MODEL_BAD"); j = undefined; }',
-    "      if (j !== undefined) {",
-    '        const rows = j && typeof j === "object" && Array.isArray(j.data) ? j.data : null;',
-    '        if (rows === null) out("MODEL_BAD");',
+    "      try { j = JSON.parse(r.body); } catch { j = undefined; }",
+    '      if (j === undefined) { out("DEF ? ?"); }',
+    "      else {",
+    "        const env = ocEnvelope(j, state);",
+    '        if (env.fail) out("ENVFAIL /api/model/default " + env.fail);',
     "        else {",
-    '          const pairs = new Set(expected.pairs.map((p) => p[0] + "/" + p[1]));',
-    "          for (const row of rows) {",
-    '            const pid = row && typeof row.providerID === "string" ? row.providerID : undefined;',
-    '            const mid = row && typeof row.modelID === "string" ? row.modelID : undefined;',
-    "            if (!pid || !mid) continue;",
-    '            if (!pairs.has(pid + "/" + mid)) continue;',
-    '            const en = typeof row.enabled === "boolean" ? (row.enabled ? 1 : 0) : "?";',
-    '            out("MODEL " + pid + " " + mid + " " + en + " " + (token(row.status) ?? "?"));',
-    "          }",
+    "          const d = env.data;",
+    '          if (!d || typeof d !== "object" || Array.isArray(d)) out("DEF -");',
+    '          else if (typeof d.providerID === "string" && typeof d.modelID === "string" && token(d.providerID) && token(d.modelID)) out("DEF " + d.providerID + " " + d.modelID);',
+    '          else out("DEF ? ?");',
     "        }",
     "      }",
     "    }",
     "  }",
-    "  {",
-    '    const r = await get("/api/model/default");',
-    '    if (r.code !== 200) out("ENDPROBE /api/model/default " + r.code);',
-    "    else {",
-    "      let j;",
-    '      try { j = JSON.parse(r.body); } catch { out("DEF ? ?"); j = undefined; }',
-    "      if (j !== undefined) {",
-    '        const d = j && typeof j === "object" ? j.data : undefined;',
-    '        if (!d || typeof d !== "object") out("DEF -");',
-    '        else if (typeof d.providerID === "string" && typeof d.modelID === "string") out("DEF " + (token(d.providerID) ?? "?") + " " + (token(d.modelID) ?? "?"));',
-    '        else out("DEF ? ?");',
-    "      }",
-    "    }",
-    "  }",
-    "})();"
-  ].join("\n");
+    "}"
+  ];
 }
-function buildProviderProbeScript(nodeVersion, expected) {
-  const b64 = Buffer.from(providerProbeProgram(), "utf8").toString("base64");
-  const expectedB64 = Buffer.from(JSON.stringify(expected), "utf8").toString("base64");
+function providerProbeProgram() {
   return [
-    "# " + PROVIDER_PROBE_MARKER,
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `OC_PORT="$PORT" OC_PW="$PW" EXPECTED_B64='${expectedB64}' "$N" -e "$(echo '${b64}' | base64 -d)"`
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    "let expected = { pairs: [], providerIds: [] };",
+    "try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || '', 'base64').toString('utf8')); } catch {}",
+    ...probeCoreJs(),
+    "(async () => {",
+    '  await ocProbeEndpoints(process.env.OC_PORT, process.env.OC_PW, expected, process.env.OCRC_HOME_DIR || "", out);',
+    '  out("RUN_DONE");',
+    '})().catch(() => { process.stdout.write("RUN_BROKEN\\n"); });'
   ].join("\n");
 }
 function parseProviderProbe(out) {
   const view = {
-    engine: "probe-fail",
     docs: [],
     providers: [],
     models: [],
-    endpoints: []
+    endpoints: [],
+    envFail: []
   };
+  const docLines = [];
+  const provLines = [];
   for (const lineRaw of out.split("\n")) {
     const line = lineRaw.trim();
     if (!line) continue;
-    if (line.startsWith("ENGINE=")) {
-      const v = line.slice("ENGINE=".length);
-      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
-      continue;
-    }
     if (line === "CFGDOC_BAD") {
       view.docsBad = true;
       continue;
@@ -3646,16 +3979,22 @@ function parseProviderProbe(out) {
       view.truncated = Number(m[1]);
       continue;
     }
-    m = /^CFGDOC (\S+) (DIR|0|1) (\S+) (\S+)$/.exec(line);
+    m = /^CFGDOC (\d+) (TARGET_SYNC|MANAGED_LAYER|OTHER_LOADED|ORIGIN_UNKNOWN|DIR) (\S+) (\S+) (\S+) (\S+) (\S+)$/.exec(line);
     if (m) {
-      if (m[2] === "DIR") view.docs.push({ sha8: m[1], dir: true, hasModel: false, providerKeys: [] });
-      else {
+      if (m[2] !== "DIR") docLines.push(1);
+      if (m[2] === "DIR") {
+        view.docs.push({ seq: Number(m[1]), cls: "DIR", sha8: m[3], hasModel: false, providerKeys: [] });
+      } else {
         view.docs.push({
-          sha8: m[1],
-          dir: false,
-          hasModel: m[2] === "1",
-          model: m[3] === "-" ? void 0 : m[3],
-          providerKeys: m[4] === "-" ? [] : m[4].split(",")
+          seq: Number(m[1]),
+          cls: m[2],
+          sha8: m[3],
+          hasModel: m[4] === "1",
+          modelUnusable: m[4] === "1" && m[5] === "?",
+          model: m[5] === "-" || m[5] === "?" ? void 0 : m[5],
+          variant: m[6] === "-" || m[6] === "?" ? void 0 : m[6],
+          providerKeys: m[7] === "-" ? [] : m[7].split(","),
+          providerKeysUnusable: m[7] === "?"
         });
       }
       continue;
@@ -3669,13 +4008,17 @@ function parseProviderProbe(out) {
       view.provDone = Number(m[1]);
       continue;
     }
-    m = /^PROV (\S+) (\S+) (\S+) (\S+)$/.exec(line);
+    m = /^PROV (\S+) (\S+) (\S+) (\S+) (\S+)$/.exec(line);
     if (m) {
+      provLines.push(1);
       view.providers.push({
         id: m[1],
-        activation: m[2] === "-" || m[2] === "?" ? void 0 : m[2],
+        // '-' = 真缺失 → undefined；'?' = 不可用 → 原样保留（判定 unknown）；
+        // 其余 token 原样（'active' 等未知值由判定器定界）。
+        activation: m[2] === "-" ? void 0 : m[2],
         package: m[3] === "-" ? void 0 : m[3],
-        integrationID: m[4] === "-" ? void 0 : m[4]
+        integrationID: m[4] === "-" ? void 0 : m[4],
+        available: m[5] === "1" ? true : m[5] === "0" ? false : m[5] === "-" ? void 0 : "?"
       });
       continue;
     }
@@ -3685,12 +4028,15 @@ function parseProviderProbe(out) {
     }
     m = /^MODEL (\S+) (\S+) (\S+) (\S+)$/.exec(line);
     if (m) {
-      view.models.push({
+      const modelRow = {
         providerID: m[1],
         modelID: m[2],
-        enabled: m[3] === "1" ? true : m[3] === "0" ? false : void 0,
-        status: m[4] === "?" ? void 0 : m[4]
-      });
+        enabled: m[3] === "1" ? true : m[3] === "0" ? false : m[3] === "-" ? void 0 : "?",
+        status: m[4] === "?" || m[4] === "-" ? void 0 : m[4]
+      };
+      const prev = view.models.find((x) => x.providerID === modelRow.providerID && x.modelID === modelRow.modelID);
+      if (prev && (prev.enabled !== modelRow.enabled || prev.status !== modelRow.status)) view.modelBad = true;
+      if (!prev) view.models.push(modelRow);
       continue;
     }
     m = /^DEF -$/.exec(line);
@@ -3713,6 +4059,27 @@ function parseProviderProbe(out) {
       view.endpoints.push({ endpoint: m[1], code: m[2] });
       continue;
     }
+    m = /^ENVFAIL (\S+) (\S+)$/.exec(line);
+    if (m) {
+      view.envFail.push(`${m[1]}:${m[2]}`);
+      continue;
+    }
+    if (line.startsWith("DEADLINE ")) {
+      view.deadline = true;
+      continue;
+    }
+    if (line === "DELAYRE 1") {
+      view.delayedReread = true;
+      continue;
+    }
+  }
+  if (view.docsDone !== void 0 && docLines.length !== Math.min(view.docsDone, 16)) view.docsBad = true;
+  if (view.provDone !== void 0 && provLines.length !== view.provDone) view.provBad = true;
+  const seen = /* @__PURE__ */ new Map();
+  for (const p of view.providers) {
+    const prev = seen.get(p.id);
+    if (prev && (prev.activation !== p.activation || prev.package !== p.package || prev.integrationID !== p.integrationID || prev.available !== p.available)) view.provBad = true;
+    if (!prev) seen.set(p.id, p);
   }
   return view;
 }
@@ -3728,69 +4095,360 @@ function decideAuthSyncV2(o) {
     return { sync: "unknown", reason: why[o.probe.engine] };
   }
   if (o.probe.credsParseFail) return { sync: "unknown", reason: "\u5F15\u64CE /api/credential \u8F93\u51FA\u89E3\u6790\u5931\u8D25" };
-  const fpsById = /* @__PURE__ */ new Map();
+  if (o.probe.creds.some((c) => c.id === "?")) return { sync: "unknown", reason: "\u5F15\u64CE\u51ED\u636E\u884C integrationID \u4E0D\u53EF\u7528\uFF08?\uFF09\u2014\u2014\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4\uFF0C\u4E0D\u56DE\u9000 entry.id" };
+  if (o.probe.creds.some((c) => c.active === "?")) return { sync: "unknown", reason: "\u5F15\u64CE\u51ED\u636E\u884C\u7684\u6D3B\u52A8\u4F4D\u4E0D\u53EF\u8BFB\u2014\u2014\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4" };
+  const activeById = /* @__PURE__ */ new Map();
   for (const c of o.probe.creds) {
-    if (!c.fp) continue;
-    const list = fpsById.get(c.id) ?? [];
-    list.push(c.fp);
-    fpsById.set(c.id, list);
+    if (c.active !== "1") continue;
+    const list = activeById.get(c.id) ?? [];
+    list.push(c);
+    activeById.set(c.id, list);
   }
-  for (const [id, fps] of fpsById) {
-    if (fps.length > 1 && new Set(fps).size > 1) {
-      return { sync: "drift", reason: `\u5F15\u64CE\u91CC ${id} \u6709 ${fps.length} \u884C\u4E0D\u540C\u6307\u7EB9\u7684\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4` };
-    }
+  for (const [id, rows] of activeById) {
+    if (rows.length > 1) return { sync: "unknown", reason: `\u5F15\u64CE\u91CC ${id} \u6709 ${rows.length} \u884C\u6D3B\u52A8\u51ED\u636E\u2014\u2014\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4` };
   }
-  const byId = new Map(o.probe.creds.map((c) => [c.id, c]));
   const problems = [];
   for (const want of o.local) {
-    const got = byId.get(want.id);
-    if (!got) problems.push(`${want.id}\uFF08\u5F15\u64CE\u91CC\u6CA1\u6709\uFF09`);
-    else if (!got.fp) problems.push(`${want.id}\uFF08\u5F15\u64CE\u5B58\u7684\u4E0D\u662F api key\uFF09`);
-    else if (got.fp !== want.fp) problems.push(`${want.id}\uFF08\u65E7 key\uFF0C\u5C3E\u53F7 ${got.tail4 ?? "?"}\uFF09`);
+    const rows = activeById.get(want.id);
+    if (!rows || rows.length === 0) problems.push(`${want.id}\uFF08\u5F15\u64CE\u91CC\u6CA1\u6709\u6D3B\u52A8\u51ED\u636E\uFF09`);
+    else if (!rows[0].fp) problems.push(`${want.id}\uFF08\u5F15\u64CE\u5B58\u7684\u4E0D\u662F api key\uFF09`);
+    else if (rows[0].fp !== want.fp) problems.push(`${want.id}\uFF08\u65E7 key\uFF0C\u5C3E\u53F7 ${rows[0].tail4 ?? "?"}\uFF09`);
   }
   if (problems.length) return { sync: "drift", reason: `\u5F15\u64CE\u51ED\u636E\u4E0E\u63A7\u5236\u7AEF\u4E0D\u4E00\u81F4\uFF1A${problems.join("\u3001")}` };
-  const extra = o.probe.creds.filter((c) => !o.local.some((l) => l.id === c.id)).length;
+  const extra = o.probe.creds.filter((c) => c.active === "1" && !o.local.some((l) => l.id === c.id)).length;
   return { sync: "match", reason: extra ? `\u5F15\u64CE\u53E6\u6709 ${extra} \u4E2A\u8FDC\u7A0B\u673A\u5668\u81EA\u5EFA\u51ED\u636E\uFF08\u4E0D\u52A8\uFF09` : void 0 };
 }
-function buildEngineCredentialPushScript(nodeVersion) {
-  const b64 = Buffer.from(PEER_CRED_PUSHER, "utf8").toString("base64");
+function pusherCoreJs() {
   return [
-    `N="$HOME/.ocrc/remote/runtime/node-v${nodeVersion}/bin/node"`,
-    `PID=$(ps -eo pid,args | grep 'engine/opencode serve' | grep -v grep | awk '{print $1}' | head -1)`,
-    `if [ -z "$PID" ]; then echo 'ENGINE=not-running'; exit 0; fi`,
-    `[ -x "$N" ] || { echo 'ENGINE=runtime-missing'; exit 0; }`,
-    `PORT=$(tr '\\0' ' ' < /proc/$PID/cmdline | sed -n 's/.*--port \\([0-9]*\\).*/\\1/p')`,
-    `PW=$(tr '\\0' '\\n' < /proc/$PID/environ 2>/dev/null | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -1)`,
-    `if [ -z "$PORT" ] || [ -z "$PW" ]; then echo 'ENGINE=no-password'; exit 0; fi`,
-    `echo 'ENGINE=running'`,
-    `OC_PW="$PW" OC_PORT="$PORT" "$N" -e "$(echo '${b64}' | base64 -d)"`
+    "async function ocPush(providers, port, pw, out) {",
+    '  const auth = "Basic " + Buffer.from("opencode:" + pw).toString("base64");',
+    '  const base = "http://127.0.0.1:" + port;',
+    "  let listRes;",
+    '  try { listRes = await fetch(base + "/api/credential", { headers: { authorization: auth } }); } catch { out("PUSH list-net"); return; }',
+    '  if (!listRes.ok) { out("PUSH list-HTTP-" + listRes.status); return; }',
+    "  let list = null;",
+    '  try { list = await listRes.json(); } catch { out("PUSH list-parse"); return; }',
+    "  const old = new Map();",
+    "  for (const c of (Array.isArray(list) ? list : (list && list.data) ?? [])) {",
+    '    const k = (typeof c.integrationID === "string" && c.integrationID) ? c.integrationID',
+    '      : ((c.integrationID === undefined || c.integrationID === null) && typeof c.id === "string" && c.id) ? c.id : null;',
+    "    if (!k) continue;",
+    "    if (!old.has(k)) old.set(k, []);",
+    "    old.get(k).push(c.id);",
+    "  }",
+    "  for (const p of providers) {",
+    "    try {",
+    '      const body = JSON.stringify({ integrationID: p.id, label: "ocrc sync", value: { type: "key", key: p.key }, activate: true });',
+    '      let made = await fetch(base + "/api/credential", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body });',
+    "      if (made.status === 409) {",
+    '        for (const oid of (old.get(p.id) ?? [])) await fetch(base + "/api/credential/" + oid, { method: "DELETE", headers: { authorization: auth } }).catch(() => {});',
+    '        made = await fetch(base + "/api/credential", { method: "POST", headers: { authorization: auth, "content-type": "application/json" }, body });',
+    "      }",
+    '      if (!made.ok) { out("REPLY err " + p.id + " HTTP-" + made.status); continue; }',
+    "      const created = await made.json().catch(() => ({}));",
+    "      const newId = (created && created.data && created.data.id) || (created && created.id);",
+    "      for (const oid of (old.get(p.id) ?? [])) {",
+    "        if (oid === newId) continue;",
+    '        const del = await fetch(base + "/api/credential/" + oid, { method: "DELETE", headers: { authorization: auth } }).catch(() => null);',
+    '        if (!del || !del.ok) out("WARN " + p.id + " old-row-cleanup-failed");',
+    "      }",
+    '      out("REPLY ok " + p.id);',
+    '    } catch (e) { out("REPLY err " + p.id + " " + String((e && e.message) || e).slice(0, 80).replace(/[^A-Za-z0-9_.\\-]+/g, "-")); }',
+    "  }",
+    "}"
+  ];
+}
+function credReaderJs() {
+  return [
+    'function ocToken(v) { return typeof v === "string" && /^[\\x21-\\x7e]+$/.test(v) ? v : undefined; }',
+    "async function ocFetchCreds(port, pw, phase, out) {",
+    '  const auth = "Basic " + Buffer.from("opencode:" + pw).toString("base64");',
+    "  let res;",
+    '  try { res = await fetch("http://127.0.0.1:" + port + "/api/credential", { headers: { authorization: auth } }); } catch { out("CREDS parse-fail"); return; }',
+    '  if (!res.ok) { out("CREDS parse-fail"); return; }',
+    "  let j = null;",
+    '  try { j = await res.json(); } catch { out("CREDS parse-fail"); return; }',
+    "  const rows = Array.isArray(j) ? j : (j && j.data) ?? [];",
+    "  for (const c of rows) {",
+    "    const iid = c.integrationID;",
+    "    let id;",
+    '    if (typeof iid === "string" && iid) id = ocToken(iid) ?? "?";',
+    '    else if ((iid === undefined || iid === null) && typeof c.id === "string" && c.id) id = ocToken(c.id) ?? "?";',
+    '    else id = "?";',
+    '    const act = c.active === true ? "1" : c.active === false ? "0" : "?";',
+    '    const key = c.value && typeof c.value === "object" ? (c.value.key ?? c.value.access) : undefined;',
+    '    if (typeof key === "string" && key) {',
+    '      out("CRED " + id + " " + act + " " + crypto.createHash("sha256").update(key).digest("hex").slice(0, 12) + " " + key.length + " " + key.slice(-4));',
+    "    } else {",
+    '      out("CRED " + id + " " + act + " no-key(" + (c.value && c.value.type ? c.value.type : "?") + ")");',
+    "    }",
+    "  }",
+    "}"
+  ];
+}
+function authSyncRunProgram() {
+  return [
+    "const fs = require('node:fs');",
+    'const out = (s) => process.stdout.write(s + "\\n");',
+    judgeInstanceBinding.toString(),
+    parseLocatorTranscript.toString(),
+    ...probeCoreJs(),
+    ...credReaderJs(),
+    ...pusherCoreJs(),
+    // 代际采样：/proc 重读应用/引擎 PID 启动时刻 + 引擎仍持有目标端口监听。
+    "function ocGenSample(verdict, t) {",
+    "  try {",
+    "    const st = (pid) => {",
+    '      const s = fs.readFileSync("/proc/" + pid + "/stat", "utf8");',
+    '      const rest = s.slice(s.lastIndexOf(")") + 2).trim().split(/\\s+/);',
+    "      return Number(rest[19]);",
+    "    };",
+    "    if (st(verdict.app.pid) !== verdict.app.start) return false;",
+    "    if (st(verdict.engine.pid) !== verdict.engine.start) return false;",
+    '    const inodes = fs.readdirSync("/proc/" + verdict.engine.pid + "/fd").map((f) => {',
+    '      try { const l = fs.readlinkSync("/proc/" + verdict.engine.pid + "/fd/" + f); const m = /^socket:\\[(\\d+)\\]$/.exec(l); return m ? m[1] : ""; } catch { return ""; }',
+    "    });",
+    "    return t.socks.some((s) => s.port === verdict.engine.port && inodes.indexOf(s.inode) !== -1);",
+    "  } catch { return false; }",
+    "}",
+    "let ocGenQueue = null;",
+    'try { ocGenQueue = JSON.parse(Buffer.from(process.env.GEN_B64 || "", "base64").toString("utf8")); } catch {}',
+    "let ocGenIdx = 0;",
+    "function ocGenCheck(phase, verdict, t) {",
+    "  let ok = false;",
+    "  if (Array.isArray(ocGenQueue)) { const v = ocGenQueue[ocGenIdx++]; ok = v === 1; }",
+    "  else ok = ocGenSample(verdict, t);",
+    '  out("GEN phase=" + phase + " ok=" + (ok ? 1 : 0));',
+    "  return ok;",
+    "}",
+    "// AUTHFILE \u6307\u7EB9 + DB \u5728\u4F4D\uFF08\u6F02\u79FB\u663E\u793A\u8BFB\u4FA7\uFF1B\u65E9\u9000\u8DEF\u5F84\u4E5F\u5982\u5B9E\u62A5\uFF09\u3002",
+    "function ocAuthfile() {",
+    '  const home = process.env.HOME || "";',
+    '  const A = home + "/.local/share/opencode/auth.json";',
+    '  try { const b = fs.readFileSync(A); out("AUTHFILE " + crypto.createHash("sha256").update(b).digest("hex")); out(String(Math.floor(fs.statSync(A).mtime.getTime() / 1000))); }',
+    '  catch { out("AUTHFILE=MISSING"); }',
+    '  try { if (fs.existsSync(home + "/.local/share/opencode/opencode.db")) out("DB=present"); else out("DB=missing"); } catch { out("DB=missing"); }',
+    "}",
+    "// \u5F15\u64CE\u7AEF\u53E3/\u5BC6\u7801\uFF1A\u53EA\u4ECE**\u5DF2\u7ED1\u5B9A**\u7684\u5F15\u64CE\u8FDB\u7A0B\u73AF\u5883\u4E0E\u542F\u52A8\u53C2\u6570\u8BFB\uFF08\u4E0D\u51FA\u5BF9\u7AEF\uFF09\u3002",
+    "function ocEngineAccess(pid) {",
+    "  let args = [];",
+    '  try { args = fs.readFileSync("/proc/" + pid + "/cmdline").toString().split("\\0").filter(Boolean); } catch {}',
+    "  let env = [];",
+    '  try { env = fs.readFileSync("/proc/" + pid + "/environ").toString().split("\\0"); } catch {}',
+    '  const envGet = (k) => { const line = env.find((e) => e.startsWith(k + "=")); return line ? line.slice(k.length + 1) : ""; };',
+    '  let port = "";',
+    '  const pi = args.indexOf("--port");',
+    "  if (pi !== -1 && args[pi + 1]) port = String(args[pi + 1]);",
+    '  else if (/^\\d+$/.test(envGet("OPENCODE_PORT"))) port = envGet("OPENCODE_PORT");',
+    '  return { port, pw: envGet("OPENCODE_SERVER_PASSWORD") };',
+    "}",
+    "(async () => {",
+    '  const mode = process.env.OCRC_RUN_MODE || "verify";',
+    "  // stdin \u53EA\u5728 sync \u627F\u8F7D\u8F7D\u8377\uFF1B\u5176\u4F59\u6A21\u5F0F\u4E5F\u5FC5\u987B\u6392\u7A7A\uFF08ssh \u7BA1\u9053\u4E0D\u60AC\uFF09\u3002",
+    '  let payload = "";',
+    '  const stdinDone = new Promise((res) => { process.stdin.on("data", (d) => { payload += d }); process.stdin.on("end", res); process.stdin.on("error", res); });',
+    "  ocAuthfile();",
+    '  const t = parseLocatorTranscript(Buffer.from(process.env.LOC_B64 || "", "base64").toString("utf8"));',
+    '  if (!t) { out("LOCBAD"); out("ENGINE=probe-fail"); out("RUN_DONE"); return; }',
+    "  // \u8F6C\u5F55\u539F\u6837\u56DE\u5410\uFF08\u767D\u540D\u5355\u884C\uFF1B\u63A7\u5236\u7AEF\u5224\u5B9A\u5668\u7528\u5B83\u505A\u540C\u6E90\u4EA4\u53C9\u6838\u9A8C\uFF09\u3002",
+    '  out("LOCBEGIN");',
+    '  out("HOME " + t.home);',
+    '  out("SELFUID " + t.selfUid);',
+    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase());',
+    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase());',
+    "  for (const c of t.candidates) {",
+    '    const b64 = (v) => (v === undefined ? "-" : Buffer.from(String(v), "utf8").toString("base64"));',
+    '    out("CAND " + c.kind + " pid=" + c.pid + " start=" + c.start + " uid=" + c.uid + " ppid=" + c.ppid + " listen=" + (c.listen.length ? c.listen.join(",") : "-") + " args=" + b64(c.args.join("\\n")) + " exe=" + b64(c.exe) + " bin=" + b64(c.bin));',
+    "  }",
+    '  for (const r of t.chains) out("CHAIN of=" + r.of + " pid=" + r.pid + " ppid=" + r.ppid + " start=" + r.start);',
+    '  out("LOCEND");',
+    "  let managed = null;",
+    '  try { managed = JSON.parse(Buffer.from(process.env.OCRC_MANAGED_B64 || "", "base64").toString("utf8")); } catch {}',
+    "  if (managed) {",
+    '    const ex = (s) => (typeof s === "string" && s.startsWith("$HOME")) ? t.home + s.slice(5) : s;',
+    "    managed = { runtimeNode: ex(managed.runtimeNode), cliJs: ex(managed.cliJs), appPrefix: ex(managed.appPrefix), enginePath: ex(managed.enginePath) };",
+    "  }",
+    '  const verdict = managed ? judgeInstanceBinding(t, managed) : { ok: false, reason: "no-managed-paths" };',
+    "  if (!verdict.ok) {",
+    '    out("BIND=unknown reason=" + verdict.reason);',
+    '    out(verdict.reason === "no-app-listener" ? "ENGINE=not-running" : "ENGINE=probe-fail");',
+    '    out("RUN_DONE");',
+    "    return;",
+    "  }",
+    '  out("BIND ok=1 app=" + verdict.app.pid + ":" + verdict.app.start + " serve=" + verdict.serve.pid + ":" + verdict.serve.start + " engine=" + verdict.engine.pid + ":" + verdict.engine.start + ":" + verdict.engine.port);',
+    '  ocGenCheck("bind", verdict, t);',
+    "  const access = ocEngineAccess(verdict.engine.pid);",
+    "  const port = process.env.OC_PORT || access.port;",
+    "  const pw = process.env.OC_PW || access.pw;",
+    '  if (!port || !pw || !/[^\\s:]+/.test(pw)) { out("ENGINE=no-password"); out("RUN_DONE"); return; }',
+    '  out("ENGINE=running");',
+    '  out("CREDS phase=pre");',
+    '  await ocFetchCreds(port, pw, "pre", out);',
+    "  let expected = { pairs: [], providerIds: [] };",
+    '  try { expected = JSON.parse(Buffer.from(process.env.EXPECTED_B64 || "", "base64").toString("utf8")); } catch {}',
+    '  if (process.env.OCRC_PROVIDERS === "1") await ocProbeEndpoints(port, pw, expected, t.home, out);',
+    "  // \u53D6\u8BC1\u7ED3\u675F\u4EE3\u9645\u590D\u9A8C\uFF08verify/sync \u901A\u7528\uFF09\uFF1A\u8FDE\u63A5\u524D\u540E\u4E0E\u7ED3\u675F\u5404\u91C7\u6837\u4E00\u6B21\u3002",
+    '  if (mode !== "sync") ocGenCheck("post", verdict, t);',
+    '  if (mode === "sync") {',
+    "    await stdinDone;",
+    "    let providers = null;",
+    "    try { providers = JSON.parse(payload).providers; } catch { providers = null; }",
+    '    if (!Array.isArray(providers) || providers.length === 0) { out("PUSH parse-fail"); out("RUN_DONE"); return; }',
+    '    const pre = ocGenCheck("pre", verdict, t);',
+    '    if (!pre) { out("GENFAIL pre"); out("RUN_DONE"); return; }',
+    "    await ocPush(providers, port, pw, out);",
+    '    out("CREDS phase=post");',
+    '    await ocFetchCreds(port, pw, "post", out);',
+    '    ocGenCheck("post", verdict, t);',
+    "  }",
+    '  out("RUN_DONE");',
+    '})().catch(() => { process.stdout.write("RUN_BROKEN\\n"); });'
   ].join("\n");
 }
-function parseEngineCredentialPush(out) {
-  const r = { engine: "running", updated: [], failed: [] };
+function buildAuthSyncRunScript(nodeVersion, o) {
+  const p = instancePaths(o.appVersion);
+  const managed = resolveManagedPaths({ appVersion: o.appVersion, home: "$HOME", enginePath: o.enginePath });
+  if (!managed) {
+    return ["# " + AUTHSYNC_RUN_MARKER, "echo 'ENGINE=probe-fail'", "echo 'BIND=unknown reason=no-managed-paths'", "echo 'RUN_DONE'", "exit 0"].join("\n");
+  }
+  const progB64 = Buffer.from(authSyncRunProgram(), "utf8").toString("base64");
+  const managedB64 = Buffer.from(JSON.stringify({ ...managed, home: "$HOME" }), "utf8").toString("base64");
+  const expectedB64 = Buffer.from(JSON.stringify(o.expected ?? { pairs: [], providerIds: [] }), "utf8").toString("base64");
+  return [
+    "# " + AUTHSYNC_RUN_MARKER + " mode=" + o.mode + " rt=" + nodeVersion,
+    "set -u",
+    "LOC=$(mktemp /tmp/.ocrc-loc.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; exit 0; }",
+    locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + ' > "$LOC"',
+    `N="${p.node}"`,
+    `if [ ! -x "$N" ]; then echo 'ENGINE=runtime-missing'; rm -f "$LOC"; exit 0; fi`,
+    // stdin 直通 node：sync 模式的载荷（providers）从这里进；其余模式排空。
+    `LOC_B64="$(base64 < "$LOC" | tr -d '\\n')" \\`,
+    `OCRC_RUN_MODE='${o.mode}' \\`,
+    `OCRC_PORT='${o.instancePort}' \\`,
+    `OCRC_MANAGED_B64='${managedB64}' \\`,
+    `OCRC_PROVIDERS='${o.providers ? 1 : 0}' \\`,
+    `OCRC_EXPECTED_B64='${expectedB64}' \\`,
+    `"\\$N" -e "$(echo '${progB64}' | base64 -d)"`,
+    "rc=$?",
+    'rm -f "$LOC"',
+    "exit $rc"
+  ].join("\n");
+}
+function parseAuthSyncRun(out) {
+  const view = {
+    engine: "probe-fail",
+    authFile: void 0,
+    creds: [],
+    credsPre: [],
+    credsPost: [],
+    probe: parseProviderProbe(""),
+    replies: [],
+    runDone: false
+  };
+  const probeLines = [];
+  const locLines = [];
+  let inLoc = false;
+  let credsPhase = "";
   for (const lineRaw of out.split("\n")) {
     const line = lineRaw.trim();
+    if (!line) continue;
+    if (line === "LOCBEGIN") {
+      inLoc = true;
+      locLines.push(line);
+      continue;
+    }
+    if (line === "LOCEND") {
+      inLoc = false;
+      locLines.push(line);
+      continue;
+    }
+    if (inLoc) {
+      locLines.push(line);
+      continue;
+    }
+    if (line === "LOCBAD") {
+      view.locBad = true;
+      continue;
+    }
+    if (line === "RUN_DONE") {
+      view.runDone = true;
+      continue;
+    }
+    if (line === "RUN_BROKEN") {
+      continue;
+    }
     if (line.startsWith("ENGINE=")) {
       const v = line.slice("ENGINE=".length);
-      r.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
+      view.engine = ["running", "not-running", "no-password", "runtime-missing", "probe-fail"].includes(v) ? v : "probe-fail";
       continue;
     }
-    if (line === "PUSH parse-fail") {
-      r.failed.push({ id: "(payload)", reason: "\u63A8\u9001\u8F7D\u8377\u89E3\u6790\u5931\u8D25" });
+    if (line === "AUTHFILE=MISSING") {
+      view.authFile = "missing";
       continue;
     }
-    if (line.startsWith("PUSH list-HTTP-")) {
-      r.failed.push({ id: "(list)", reason: `\u5F15\u64CE\u51ED\u636E\u5217\u8868 HTTP ${line.slice("PUSH list-HTTP-".length)}` });
+    const af = /^AUTHFILE ([0-9a-f]{64})$/.exec(line);
+    if (af) {
+      view.authFile = { sha: af[1] };
       continue;
     }
-    if (line.startsWith("OK ")) r.updated.push(line.slice(3).trim());
-    else if (line.startsWith("ERR ")) {
-      const rest = line.slice(4).trim();
-      const sp = rest.indexOf(" ");
-      r.failed.push(sp === -1 ? { id: rest, reason: "\u672A\u77E5" } : { id: rest.slice(0, sp), reason: rest.slice(sp + 1) });
+    if (/^\d{9,11}$/.test(line) && view.authFile && view.authFile !== "missing") {
+      ;
+      view.authFile.mtime = Number(line);
+      continue;
     }
+    if (line === "DB=present") {
+      view.db = "present";
+      continue;
+    }
+    if (line === "DB=missing") {
+      view.db = "missing";
+      continue;
+    }
+    let m = /^BIND=unknown reason=(\S+)$/.exec(line);
+    if (m) {
+      view.bind = { ok: false, reason: m[1] };
+      continue;
+    }
+    m = /^BIND ok=1 app=(\S+) serve=(\S+) engine=(\S+)$/.exec(line);
+    if (m) {
+      view.bind = { ok: true, app: m[1], serve: m[2], engine: m[3] };
+      continue;
+    }
+    m = /^GEN phase=(bind|pre|post) ok=([01])$/.exec(line);
+    if (m) {
+      view.gen = view.gen ?? {};
+      view.gen[m[1]] = m[2] === "1";
+      continue;
+    }
+    if (line === "CREDS parse-fail") {
+      view.credsParseFail = true;
+      continue;
+    }
+    m = /^CREDS phase=(pre|post)$/.exec(line);
+    if (m) {
+      credsPhase = m[1];
+      continue;
+    }
+    m = /^CRED (\S+) ([01?])(?: ([0-9a-f]{12}) (\d+) (\S{1,8}))?/.exec(line);
+    if (m) {
+      const cred = m[3] ? { id: m[1], active: m[2], fp: m[3], len: Number(m[4]), tail4: m[5] } : { id: m[1], active: m[2] };
+      view.creds.push(cred);
+      if (credsPhase === "pre") view.credsPre.push(cred);
+      else if (credsPhase === "post") view.credsPost.push(cred);
+      continue;
+    }
+    m = /^REPLY (ok|err) (\S+)(?: (\S+))?$/.exec(line);
+    if (m) {
+      view.replies.push({ ok: m[1] === "ok", id: m[2], reason: m[3] });
+      continue;
+    }
+    probeLines.push(line);
   }
-  return r;
+  view.probe = parseProviderProbe(probeLines.join("\n"));
+  if (locLines.length > 0 && !view.locBad) {
+    view.transcript = parseLocatorTranscript(locLines.join("\n"));
+  }
+  return view;
 }
 function enginePushEntries(authJson) {
   const j = JSON.parse(authJson);
@@ -3820,12 +4478,13 @@ function listStaged(dir) {
   if (existsSync6(dir)) walk(dir);
   return out.sort();
 }
-var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, PEER_CRED_FINGERPRINTER, PROVIDER_PROBE_MARKER, PEER_CRED_PUSHER;
+var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, BINDING_REASON_TEXT, PROVIDER_PROBE_MARKER, AUTHSYNC_RUN_MARKER;
 var init_instance_config = __esm({
   "../../src/core/instance-config.ts"() {
     "use strict";
     init_jsonc();
     init_config_merge();
+    init_remote_instance();
     init_components();
     PEER_CONFIG_DIR = "$HOME/.config/opencode";
     PEER_AUTH_PATH = "$HOME/.local/share/opencode/auth.json";
@@ -3848,66 +4507,24 @@ var init_instance_config = __esm({
       { id: "mcp.servers", path: ["mcp", "servers"] }
     ];
     MAX_PULL_BYTES = 512 * 1024 * 1024;
-    PEER_CRED_FINGERPRINTER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', () => {
-  const crypto = require('node:crypto')
-  try {
-    const j = JSON.parse(raw)
-    const rows = Array.isArray(j) ? j : (j.data ?? [])
-    for (const c of rows) {
-      const key = c.value && typeof c.value === 'object' ? (c.value.key ?? c.value.access) : undefined
-      const id = c.integrationID ?? c.integration_id ?? '?'
-      if (typeof key === 'string' && key) {
-        console.log('CRED ' + id + ' ' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 12) + ' ' + key.length + ' ' + key.slice(-4))
-      } else {
-        console.log('CRED ' + id + ' no-key(' + (c.value && c.value.type ? c.value.type : '?') + ')')
-      }
-    }
-  } catch { console.log('CREDS parse-fail') }
-})
-`;
+    BINDING_REASON_TEXT = {
+      "no-managed-paths": "\u53D7\u7BA1\u8DEF\u5F84\u6216\u5F15\u64CE pin \u7F3A\u5931\u2014\u2014\u65E0\u6CD5\u8BC1\u5B9E\u5F52\u5C5E\uFF08\u5148 apply/plan \u56FA\u5B9A\u5F15\u64CE\uFF09",
+      "no-app-listener": "\u5E94\u7528\u7AEF\u53E3\u65E0\u76D1\u542C\u8005\u2014\u2014\u76EE\u6807\u5B9E\u4F8B\u672A\u8FD0\u884C\uFF08\u542F\u52A8\u540E\u518D\u8BD5\uFF09",
+      "multi-app-listener": "\u5E94\u7528\u7AEF\u53E3\u76D1\u542C\u8005\u4E0D\u552F\u4E00\u2014\u2014\u4E0D\u80FD\u786E\u8BA4\u76EE\u6807\u5B9E\u4F8B",
+      "app-not-managed": "\u7AEF\u53E3\u76D1\u542C\u8005\u4E0D\u5728\u53D7\u7BA1\u8DEF\u5F84\u2014\u2014\u4E0D\u662F\u672C\u5DE5\u5177\u7BA1\u7406\u7684\u5B9E\u4F8B",
+      "uid-mismatch": "\u8FDB\u7A0B\u5C5E\u4E3B\u4E0E SSH \u4F1A\u8BDD\u4E0D\u4E00\u81F4\u2014\u2014\u4E0D\u505A\u5F52\u5C5E\u731C\u6D4B",
+      "no-opencode-binary": "serve \u542F\u52A8\u8FDB\u7A0B\u6CA1\u6709 OPENCODE_BINARY \u8BC1\u636E\u2014\u2014\u5F52\u5C5E\u4E0D\u53EF\u8BC1\u5B9E",
+      "bin-mismatch": "OPENCODE_BINARY \u4E0E\u6863\u6848 pin \u4E0D\u4E00\u81F4\u2014\u2014\u5F15\u64CE\u5DF2\u88AB\u6362\u51FA",
+      "no-serve": "\u6CA1\u6709\u627E\u5230\u53D7\u7BA1 serve \u542F\u52A8\u8FDB\u7A0B",
+      "multi-serve": "\u53D7\u7BA1 serve \u542F\u52A8\u8FDB\u7A0B\u4E0D\u552F\u4E00\u2014\u2014\u4E0D\u80FD\u786E\u8BA4\u76EE\u6807",
+      "chain-broken": "\u8FDB\u7A0B\u94FE\u8DEF\u65E0\u6CD5\u8BC1\u5B9E\uFF08\u7956\u5148\u94FE\u7F3A\u5931\u6216\u4E0D\u8FDE\u7EED\uFF09",
+      "no-engine": "\u53D7\u7BA1\u94FE\u4E0A\u6CA1\u6709\u5F15\u64CE\u8FDB\u7A0B\u2014\u2014\u5F15\u64CE\u672A\u8FD0\u884C\u6216\u5DF2\u6362\u51FA",
+      "multi-engine": "\u5F15\u64CE\u5019\u9009\u4E0D\u552F\u4E00\u2014\u2014\u4E0D\u505A\u9996\u8FDB\u7A0B\u56DE\u9000",
+      "engine-no-listen": "\u5F15\u64CE\u672A\u6301\u6709\u76EE\u6807\u73AF\u56DE\u76D1\u542C\u5957\u63A5\u5B57",
+      "engine-port-unknown": "\u5F15\u64CE\u7AEF\u53E3\u65E0\u6CD5\u5B9A\u4F4D"
+    };
     PROVIDER_PROBE_MARKER = "OCRC-PROVIDER-PROBE";
-    PEER_CRED_PUSHER = `
-let raw = ''
-process.stdin.on('data', (d) => { raw += d })
-process.stdin.on('end', async () => {
-  let providers
-  try { providers = JSON.parse(raw).providers } catch { console.log('PUSH parse-fail'); return }
-  const auth = 'Basic ' + Buffer.from('opencode:' + process.env.OC_PW).toString('base64')
-  const base = 'http://127.0.0.1:' + process.env.OC_PORT
-  const listRes = await fetch(base + '/api/credential', { headers: { authorization: auth } })
-  if (!listRes.ok) { console.log('PUSH list-HTTP-' + listRes.status); return }
-  const list = await listRes.json()
-  const old = new Map()
-  for (const c of (Array.isArray(list) ? list : (list.data ?? []))) {
-    const k = c.integrationID ?? c.integration_id
-    if (!k) continue
-    if (!old.has(k)) old.set(k, [])
-    old.get(k).push(c.id)
-  }
-  for (const p of providers) {
-    try {
-      const body = JSON.stringify({ integrationID: p.id, label: 'ocrc sync', value: { type: 'key', key: p.key }, activate: true })
-      let made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      if (made.status === 409) {
-        for (const oid of (old.get(p.id) ?? [])) await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => {})
-        made = await fetch(base + '/api/credential', { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body })
-      }
-      if (!made.ok) { console.log('ERR ' + p.id + ' HTTP ' + made.status); continue }
-      const created = await made.json().catch(() => ({}))
-      const newId = (created && created.data && created.data.id) || (created && created.id)
-      for (const oid of (old.get(p.id) ?? [])) {
-        if (oid === newId) continue
-        const del = await fetch(base + '/api/credential/' + oid, { method: 'DELETE', headers: { authorization: auth } }).catch(() => null)
-        if (!del || !del.ok) console.log('WARN ' + p.id + ' \u65E7\u884C\u6E05\u7406\u5931\u8D25')
-      }
-      console.log('OK ' + p.id)
-    } catch (e) { console.log('ERR ' + p.id + ' ' + String((e && e.message) || e).slice(0, 80)) }
-  }
-})
-`;
+    AUTHSYNC_RUN_MARKER = "OCRC-AUTHSYNC-RUN";
   }
 });
 
@@ -4480,35 +5097,70 @@ function configDocNote(plan, local) {
 var EXTERNAL_MONITOR_MS = 2e4;
 var LOG_CAP = 200;
 var PROVIDER_PROBE_ENDPOINTS = ["/api/config", "/api/provider", "/api/model", "/api/model/default"];
+function projectModelDeclaration(raw) {
+  if (typeof raw === "string") {
+    let s = raw;
+    let variant;
+    const hi = s.indexOf("#");
+    if (hi !== -1) {
+      variant = s.slice(hi + 1);
+      s = s.slice(0, hi);
+    }
+    const si = s.indexOf("/");
+    if (si <= 0 || si === s.length - 1) return void 0;
+    const providerID = s.slice(0, si);
+    const modelID = s.slice(si + 1);
+    if (!providerID || !modelID || modelID.includes("#")) return void 0;
+    return variant ? { providerID, modelID, variant } : { providerID, modelID };
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const o = raw;
+    const providerID = typeof o.providerID === "string" ? o.providerID : "";
+    const modelRaw = typeof o.model === "string" ? o.model : "";
+    let variant;
+    if (typeof o.variant === "string" && o.variant) variant = o.variant;
+    if (!providerID || !modelRaw) return void 0;
+    let modelID = modelRaw;
+    const hi = modelID.indexOf("#");
+    if (hi !== -1) {
+      if (!variant) variant = modelID.slice(hi + 1) || void 0;
+      modelID = modelID.slice(0, hi);
+    }
+    if (!modelID) return void 0;
+    return { providerID, modelID, variant };
+  }
+  return void 0;
+}
 function extractProviderExpectation(local) {
   if (local.layerErrors.length > 0) {
-    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF\u914D\u7F6E\u89E3\u6790\u5931\u8D25\uFF08${local.layerErrors.join("\uFF1B")}\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
+    return { state: "refused", providerKeys: [], packageById: {}, legacyNpmById: {}, refusedReason: `\u63A7\u5236\u7AEF\u914D\u7F6E\u89E3\u6790\u5931\u8D25\uFF08${local.layerErrors.join("\uFF1B")}\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
   }
   const providerKeys = /* @__PURE__ */ new Set();
-  const npmById = {};
+  const packageById = {};
+  const legacyNpmById = {};
   for (const coll of ["provider", "providers"]) {
     const node = local.effective[coll];
     if (!node || typeof node !== "object" || Array.isArray(node)) continue;
     for (const [id, entry] of Object.entries(node)) {
       providerKeys.add(id);
-      if (entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.npm === "string") {
-        npmById[id] = entry.npm;
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const e = entry;
+        if (coll === "providers" && typeof e.package === "string" && e.package) packageById[id] = e.package;
+        if (typeof e.npm === "string" && e.npm) legacyNpmById[id] = e.npm;
       }
     }
   }
   const rawModel = local.effective.model;
   if (rawModel === void 0 || rawModel === null) {
-    if (providerKeys.size === 0) return { state: "n/a", providerKeys: [], npmById: {} };
-    return { state: "ok", providerKeys: [...providerKeys], npmById };
+    if (providerKeys.size === 0) return { state: "n/a", providerKeys: [], packageById: {}, legacyNpmById: {} };
+    return { state: "ok", providerKeys: [...providerKeys], packageById, legacyNpmById };
   }
-  if (typeof rawModel !== "string") {
-    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF model \u5F62\u72B6\u4E0D\u652F\u6301\uFF08${Array.isArray(rawModel) ? "\u6570\u7EC4" : typeof rawModel}\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
+  const projected = projectModelDeclaration(rawModel);
+  if (!projected) {
+    return { state: "refused", providerKeys: [], packageById: {}, legacyNpmById: {}, refusedReason: `\u63A7\u5236\u7AEF model \u5F62\u72B6\u4E0D\u652F\u6301\uFF08${Array.isArray(rawModel) ? "\u6570\u7EC4" : typeof rawModel === "object" ? "\u5BF9\u8C61\u5B57\u6BB5\u6B8B\u7F3A" : JSON.stringify(rawModel)}\uFF1A\u987B\u4E3A <provider>/<model> \u6216 {providerID, model}\uFF0C\u6BB5\u975E\u7A7A\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
   }
-  const m = /^([^/]+)\/([^/]+)$/.exec(rawModel);
-  if (!m || !m[1] || !m[2]) {
-    return { state: "refused", providerKeys: [], npmById: {}, refusedReason: `\u63A7\u5236\u7AEF model \u5F62\u72B6\u4E0D\u652F\u6301\uFF08${JSON.stringify(rawModel)}\uFF1A\u987B\u4E3A <provider>/<model> \u975E\u7A7A\u4E24\u6BB5\uFF09\u2014\u2014\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316\uFF0C\u5B9A\u4E49\u9762\u96F6\u8BF7\u6C42\u62D2\u7EDD` };
-  }
-  return { state: "ok", providerKeys: [...providerKeys], npmById, model: { raw: rawModel, providerID: m[1], modelID: m[2] } };
+  const rawStr = `${projected.providerID}/${projected.modelID}${projected.variant ? `#${projected.variant}` : ""}`;
+  return { state: "ok", providerKeys: [...providerKeys], packageById, legacyNpmById, model: { raw: rawStr, ...projected } };
 }
 function classifyProviderVerify(o) {
   const checks = [];
@@ -4539,8 +5191,12 @@ function classifyProviderVerify(o) {
     state = "n/a";
     return finish();
   }
-  if (probe.engine !== "running") {
-    unknownBecause("engine", probe.engine === "not-running" ? "\u5F15\u64CE\u672A\u8FD0\u884C\uFF0C\u5B9A\u4E49\u6838\u9A8C\u4E0D\u53EF\u7528" : `\u5F15\u64CE\u72B6\u6001\u4E0D\u53EF\u7528\uFF08${probe.engine}\uFF09`);
+  if (probe.envFail.length > 0) {
+    unknownBecause("location", `location \u4FE1\u5C01\u7F3A\u5931\u6216\u4E0D\u5339\u914D\uFF08${probe.envFail.join("\u3001")}\uFF09\u2014\u2014\u5DE5\u4F5C\u4F4D\u7F6E\u4E0D\u80FD\u786E\u8BA4`);
+    return finish();
+  }
+  if (probe.deadline) {
+    unknownBecause("budget", "\u8FDC\u7AEF\u63A2\u6D4B\u9884\u7B97\u5230\u671F\uFF08DEADLINE\uFF09\u2014\u2014\u540E\u7EED\u8BF7\u6C42\u672A\u5B8C\u6210");
     return finish();
   }
   const badEndpoint = probe.endpoints.find((e) => PROVIDER_PROBE_ENDPOINTS.includes(e.endpoint));
@@ -4550,15 +5206,15 @@ function classifyProviderVerify(o) {
     return finish();
   }
   if (probe.docsBad || probe.docsDone === void 0) {
-    unknownBecause("cfgdoc", "/api/config \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    unknownBecause("cfgdoc", "/api/config \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790\uFF08\u542B\u6BB5\u843D\u8BA1\u6570\u4E0D\u7B26\uFF09");
     return finish();
   }
   if (probe.provBad || probe.provDone === void 0) {
-    unknownBecause("providers", "/api/provider \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    unknownBecause("providers", "/api/provider \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790\uFF08\u542B\u6BB5\u843D\u8BA1\u6570\u4E0D\u7B26/\u540C id \u77DB\u76FE\uFF09");
     return finish();
   }
   if (probe.modelBad) {
-    unknownBecause("model", "/api/model \u8BC1\u636E\u7F3A\u5931\u6216\u4E0D\u53EF\u89E3\u6790");
+    unknownBecause("model", "/api/model \u8BC1\u636E\u7F3A\u5931\u3001\u4E0D\u53EF\u89E3\u6790\u6216\u540C\u6A21\u578B\u5BF9\u77DB\u76FE");
     return finish();
   }
   if (probe.def === void 0) {
@@ -4568,20 +5224,45 @@ function classifyProviderVerify(o) {
   if (probe.truncated !== void 0) {
     unknownBecause("cfgdoc", `\u914D\u7F6E\u6587\u6863 ${probe.truncated} \u6761\u8D85\u51FA 16 \u6761\u4E0A\u9650\uFF0C\u8BC1\u636E\u88AB\u622A\u65AD\uFF08CFGDOC_TRUNC\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
   } else {
-    const docs = probe.docs.filter((d) => !d.dir);
-    const declaring = docs.filter((d) => d.hasModel);
+    const targetDocs = probe.docs.filter((d) => d.cls === "TARGET_SYNC");
+    const modelDecls = targetDocs.filter((d) => d.hasModel);
+    const adjudicated = modelDecls.length > 0 ? [...modelDecls].sort((a, b) => a.seq - b.seq).at(-1) : void 0;
     if (exp.model) {
-      for (const d of declaring) {
-        if (d.model !== exp.model.raw) failPartial("cfgdoc", `\u914D\u7F6E\u6587\u6863 model \u51B2\u7A81\uFF1Adoc ${d.sha8} \u58F0\u660E ${d.model ?? "?"} \u2260 \u671F\u671B ${exp.model.raw}`);
+      if (!targetDocs.length) {
+        failPartial("cfgdoc", "\u914D\u7F6E\u6587\u6863\u6CA1\u6709 TARGET_SYNC\uFF08opencode.json/jsonc\uFF09\u5206\u7C7B\u884C\u2014\u2014\u58F0\u660E\u8BC1\u636E\u7F3A\u5931\uFF0C\u4E0D\u4F5C\u8BC1\u636E");
+      } else if (!adjudicated) {
+        failPartial("cfgdoc", `TARGET \u6587\u6863\u672A\u58F0\u660E model\u2014\u2014\u671F\u671B ${exp.model.raw} \u65E0\u58F0\u660E\u8BC1\u636E`);
+      } else {
+        const adjudicatedPair = adjudicated.model;
+        if (adjudicated.modelUnusable || !adjudicatedPair) {
+          unknownBecause("cfgdoc", `TARGET \u6587\u6863 ${adjudicated.sha8} \u7684 model \u58F0\u660E\u4E0D\u53EF\u89E3\u6790\u2014\u2014\u5E94\u7B54\u4E0D\u53EF\u89E3\u6790\u4E3A unknown`);
+        } else if (adjudicatedPair !== `${exp.model.providerID}/${exp.model.modelID}`) {
+          const others = modelDecls.filter((d) => d !== adjudicated).map((d) => `doc ${d.sha8} \u58F0\u660E ${d.model ?? "?"}`);
+          failPartial("cfgdoc", `TARGET \u58F0\u660E\u6309\u6700\u540E\u6587\u6863\u88C1\u51B3\u4E3A ${adjudicatedPair}\uFF08doc ${adjudicated.sha8}\uFF09\u2260 \u671F\u671B ${exp.model.raw}${others.length ? `\uFF1B\u5176\u4F59\u58F0\u660E\uFF1A${others.join("\u3001")}` : ""}`);
+        } else {
+          const variantNote = adjudicated.variant !== void 0 && adjudicated.variant !== exp.model.variant ? `\uFF1B\u58F0\u660E\u53D8\u4F53 #${adjudicated.variant} \u2260 \u671F\u671B${exp.model.variant ? ` #${exp.model.variant}` : "\uFF08\u65E0\uFF09"}` : "";
+          if (variantNote) failPartial("cfgdoc", `TARGET \u58F0\u660E ${adjudicatedPair} \u5339\u914D\uFF0C\u4F46\u53D8\u4F53\u4E0D\u7B26${variantNote}`);
+          else note("cfgdoc", `TARGET \u58F0\u660E\u6309\u6700\u540E\u6587\u6863\uFF08\u6700\u9AD8\u4F18\u5148\u7EA7\uFF09\u88C1\u51B3\u4E3A ${adjudicatedPair}\uFF08doc ${adjudicated.sha8}\uFF09\uFF0C\u4E0E\u671F\u671B\u4E00\u81F4\uFF08${targetDocs.length} \u4EFD TARGET \u6587\u6863\uFF09`);
+        }
+        const adjPair = adjudicated ? adjudicated.model : void 0;
+        for (const d of probe.docs) {
+          if (d.cls === "TARGET_SYNC" || d.cls === "DIR" || !d.hasModel || d.modelUnusable || !d.model) continue;
+          if (d.model !== adjPair) {
+            unknownBecause("cfgdoc", `${d.cls === "MANAGED_LAYER" ? "\u53D7\u7BA1\u5C42" : d.cls === "ORIGIN_UNKNOWN" ? "\u6765\u6E90\u4E0D\u660E\u6587\u6863" : "\u5176\u5B83\u5DF2\u52A0\u8F7D\u6587\u6863"} ${d.sha8} \u58F0\u660E ${d.model}\uFF0C\u4E0E TARGET \u88C1\u51B3 ${adjPair ?? "?"} \u51B2\u7A81\u4E14\u4F18\u5148\u7EA7\u4E0D\u53EF\u5EFA\u7ACB\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
+          }
+        }
       }
     } else {
-      for (const d of declaring) failPartial("cfgdoc", `\u63A7\u5236\u7AEF\u672A\u914D\u7F6E model\uFF0C\u4F46\u914D\u7F6E\u6587\u6863 ${d.sha8} \u58F0\u660E\u4E86 model\u2014\u2014\u5BF9\u7AEF\u914D\u7F6E\u6F02\u79FB`);
+      if (adjudicated) note("cfgdoc", `\u63A7\u5236\u7AEF\u672A\u6307\u5B9A\u9ED8\u8BA4\u6A21\u578B\uFF1BTARGET \u6587\u6863 ${adjudicated.sha8} \u58F0\u660E\u4E86 ${adjudicated.model ?? "?"}\uFF08\u4E0D\u6784\u6210\u51B2\u7A81\uFF09`);
     }
-    const union = new Set(docs.flatMap((d) => d.providerKeys));
+    const union = new Set(targetDocs.flatMap((d) => d.providerKeys));
+    if (targetDocs.some((d) => d.providerKeysUnusable)) {
+      unknownBecause("cfgdoc", "TARGET \u6587\u6863 provider \u952E\u6295\u5F71\u8D85\u8FC7 4096 \u5B57\u8282\uFF08?\uFF09\u2014\u2014\u952E\u6E05\u5355\u4E0D\u53EF\u7528");
+    }
     for (const key of exp.providerKeys) {
       if (!union.has(key)) failPartial("cfgdoc", `\u914D\u7F6E\u6587\u6863 providers \u5E76\u96C6\u7F3A\u5C11\u671F\u671B\u952E ${key}`);
     }
-    if (!checks.some((c) => c.id === "cfgdoc")) note("cfgdoc", `\u914D\u7F6E\u6587\u6863 model/providers \u4E0E\u671F\u671B\u4E00\u81F4\uFF08${docs.length} \u4E2A\u6587\u6863\uFF09`);
+    if (!checks.some((c) => c.id === "cfgdoc")) note("cfgdoc", `\u914D\u7F6E\u6587\u6863 providers \u5E76\u96C6\u4E0E\u671F\u671B\u4E00\u81F4\uFF08${targetDocs.length} \u4EFD TARGET \u6587\u6863\uFF09`);
   }
   for (const key of exp.providerKeys) {
     const row = probe.providers.find((p) => p.id === key);
@@ -4589,18 +5270,37 @@ function classifyProviderVerify(o) {
       failPartial(`provider:${key}`, `provider ${key} \u4E0D\u5728\u5F15\u64CE /api/provider`);
       continue;
     }
-    if (row.activation !== void 0 && row.activation !== "active") {
-      failPartial(`provider:${key}`, `provider ${key} activation=${row.activation} \u975E active`);
-    } else if (row.activation === void 0) {
+    const act = row.activation;
+    if (act === void 0) {
       note(`provider:${key}`, `provider ${key} \u7F3A activation\uFF08\u6CE8\u8BB0\uFF0C\u4E0D\u963B\u65AD\uFF09`);
-    }
-    const npm = exp.npmById[key];
-    if (npm !== void 0) {
-      if (row.package === void 0) unknownBecause(`provider:${key}`, `provider ${key} \u914D\u7F6E\u4E86 npm=${npm} \u4F46\u5F15\u64CE package \u7F3A\u5931`);
-      else if (row.package !== npm) failPartial(`provider:${key}`, `provider ${key} package=${row.package} \u2260 \u914D\u7F6E npm=${npm}`);
-      else note(`provider:${key}`, `provider ${key} package \u4E0E\u914D\u7F6E npm \u4E00\u81F4`);
+    } else if (act === "?") {
+      unknownBecause(`provider:${key}`, `provider ${key} activation \u4E0D\u53EF\u8BFB\uFF08?\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
+    } else if (act === "disabled") {
+      failPartial(`provider:${key}`, `provider ${key} activation=disabled\u2014\u2014\u660E\u786E\u4E0D\u901A\u8FC7`);
+    } else if (act === "auto" || act === "enabled") {
+      if (row.available === void 0) {
+        unknownBecause(`provider:${key}`, `provider ${key} activation=${act} \u4F46\u53EF\u7528\u6027\u7F3A\u5931\u2014\u2014\u53EF\u4FE1\u53EF\u7528\u5217\u8868\u4E0D\u53EF\u8BFB`);
+      } else if (row.available === "?") {
+        unknownBecause(`provider:${key}`, `provider ${key} \u53EF\u7528\u6027\u4E0D\u53EF\u8BFB\uFF08?\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
+      } else if (row.available === true) {
+        note(`provider:${key}`, `provider ${key} activation=${act}\uFF0C\u5728\u53EF\u4FE1\u53EF\u7528\u5217\u8868\u901A\u8FC7`);
+      } else {
+        failPartial(`provider:${key}`, `provider ${key} activation=${act} \u4F46\u4E0D\u5728\u53EF\u7528\u5217\u8868\uFF08available=false\uFF09`);
+      }
     } else {
-      note(`provider:${key}`, `provider ${key} \u672A\u914D\u7F6E npm\u2014\u2014package=${row.package ?? "-"}\uFF08\u6CE8\u8BB0\uFF0C\u4E0D\u5224\u5931\u8D25\uFF09`);
+      unknownBecause(`provider:${key}`, `provider ${key} activation=${act} \u4E0D\u662F auto/enabled/disabled\u2014\u2014\u503C\u57DF\u5916\uFF0C\u4E0D\u80FD\u5224\u5B9A`);
+    }
+    const wantPkg = exp.packageById[key];
+    const legacyNpm = exp.legacyNpmById[key];
+    if (wantPkg !== void 0) {
+      if (row.package === "?") unknownBecause(`provider:${key}`, `provider ${key} package \u4E0D\u53EF\u8BFB\uFF08?\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
+      else if (row.package === void 0) unknownBecause(`provider:${key}`, `provider ${key} \u914D\u7F6E\u4E86 package=${wantPkg} \u4F46\u5F15\u64CE package \u7F3A\u5931`);
+      else if (row.package !== wantPkg) failPartial(`provider:${key}`, `provider ${key} package=${row.package} \u2260 \u914D\u7F6E ${wantPkg}`);
+      else note(`provider:${key}`, `provider ${key} package \u4E0E\u914D\u7F6E\u4E00\u81F4`);
+    } else if (legacyNpm !== void 0) {
+      unknownBecause(`provider:${key}`, `provider ${key} \u914D\u7F6E\u7684\u662F\u65E7\u683C\u5F0F npm=${legacyNpm}\u2014\u2014\u65E7\u683C\u5F0F\u5305\u6765\u6E90\u672A\u6838\u9A8C\uFF0C\u7EF4\u6301 unknown`);
+    } else {
+      note(`provider:${key}`, `provider ${key} \u672A\u914D\u7F6E\u5305\u6765\u6E90\u2014\u2014package=${row.package ?? "-"}\uFF08\u6CE8\u8BB0\uFF0C\u4E0D\u5224\u5931\u8D25\uFF09`);
     }
   }
   for (const key of exp.providerKeys) {
@@ -4609,6 +5309,10 @@ function classifyProviderVerify(o) {
       continue;
     }
     const row = probe.providers.find((p) => p.id === key);
+    if (row?.integrationID === "?") {
+      unknownBecause(`hook:${key}`, `provider ${key} \u7684 integrationID \u4E0D\u53EF\u7528\uFF08?\uFF09\u2014\u2014\u4E0D\u56DE\u9000 entry.id`);
+      continue;
+    }
     const hookKey = row?.integrationID ?? key;
     if (o.effectiveIds.includes(hookKey)) {
       note(`hook:${key}`, `provider ${key} \u6302\u63A5\u51ED\u636E ${hookKey} \u5728\u672C\u6B21\u751F\u6548\u5217\u8868`);
@@ -4616,18 +5320,24 @@ function classifyProviderVerify(o) {
       failPartial(`hook:${key}`, `provider ${key} \u6302\u63A5\u51ED\u636E ${hookKey} \u4E0D\u5728\u672C\u6B21\u751F\u6548\u5217\u8868\u2014\u2014\u91CD\u8DD1 sync-auth/verify-auth`);
     }
   }
-  if (exp.model) {
+  if (!exp.model) {
+    failPartial("default-model", "\u9ED8\u8BA4\u6A21\u578B\u672A\u6BD4\u5BF9\u2014\u2014\u63A7\u5236\u7AEF\u672A\u6307\u5B9A\u9ED8\u8BA4\u6A21\u578B");
+  } else {
     const pair = exp.model;
     const row = probe.models.find((mo) => mo.providerID === pair.providerID && mo.modelID === pair.modelID);
+    const defPairOk = probe.def !== void 0 && !("missing" in probe.def) && !("unusable" in probe.def) && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID;
     if (!row) {
-      failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} \u5728 /api/model 200 \u5E94\u7B54\u4E2D\u65E0\u884C`);
+      if (defPairOk && !checks.some((c) => c.id === "cfgdoc" && !c.ok)) {
+        failPartial("default-model", `\u5F15\u64CE\u6A21\u578B\u5FEB\u7167\u53EF\u80FD\u672A\u5B9A\u578B\u2014\u2014\u7A0D\u540E\u91CD\u8DD1 verify-auth\uFF08\u671F\u671B\u5BF9 ${pair.raw} \u5728 /api/model \u4ECD\u65E0\u884C${probe.delayedReread ? "\uFF0C\u5EF6\u8FDF\u91CD\u8BFB\u540E\u4ECD\u7F3A" : ""}\uFF1BTARGET \u58F0\u660E\u4E0E DEF \u5747\u4E00\u81F4\uFF09`);
+      } else {
+        failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} \u5728 /api/model 200 \u5E94\u7B54\u4E2D\u65E0\u884C`);
+      }
     } else if (row.enabled === false) {
-      failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} enabled=0`);
+      failPartial("default-model", `\u671F\u671B\u5BF9 ${pair.raw} enabled=false\uFF08\u660E\u786E\u7981\u7528\uFF09`);
+    } else if (row.enabled === "?") {
+      unknownBecause("default-model", `\u671F\u671B\u5BF9 ${pair.raw} \u7684 enabled \u4E0D\u53EF\u8BFB\uFF08?\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
     } else if (row.enabled === void 0) {
-      const defOk = probe.def !== void 0 && !("missing" in probe.def) && !("unusable" in probe.def) && probe.def.providerID === pair.providerID && probe.def.modelID === pair.modelID;
-      const cfgOk = !checks.some((c2) => c2.id === "cfgdoc" && !c2.ok);
-      if (defOk && cfgOk) note("default-model", `MODEL \u884C\u7F3A enabled\u2014\u2014\u964D\u7EA7 DEF+CFGDOC \u8054\u5224\u901A\u8FC7`);
-      else failPartial("default-model", `MODEL \u884C\u7F3A enabled \u4E14 DEF/CFGDOC \u8054\u5224\u4E0D\u901A\u8FC7`);
+      unknownBecause("default-model", `\u671F\u671B\u5BF9 ${pair.raw} \u5728\u6A21\u578B\u5217\u8868\u7F3A enabled \u5B57\u6BB5\u2014\u2014\u4E0D\u80FD\u5224\u5B9A\uFF08DEF \u547D\u4E2D\u4E0D\u6784\u6210\u8BC1\u660E\uFF09`);
     }
     if (probe.def === void 0) {
       unknownBecause("default-model", "/api/model/default \u8BFB\u56DE\u7F3A\u5931");
@@ -4638,50 +5348,73 @@ function classifyProviderVerify(o) {
     } else if (probe.def.providerID !== pair.providerID || probe.def.modelID !== pair.modelID) {
       failPartial("default-model", `\u5B9E\u9645\u9ED8\u8BA4\u6A21\u578B DEF ${probe.def.providerID}/${probe.def.modelID} \u2260 \u671F\u671B ${pair.raw}`);
     }
-  } else {
-    note("default-model", "\u63A7\u5236\u7AEF\u672A\u914D\u7F6E model\u2014\u2014\u9ED8\u8BA4\u6A21\u578B\u4E0D\u505A\u5B9A\u4E49\u7EA7\u6838\u9A8C\uFF08P3\uFF1A\u56DE\u9000\u94FE\u9ED8\u8BA4\u4E0D\u6784\u6210\u51B2\u7A81\uFF09");
   }
   return finish();
 }
 var fp12 = (key) => createHash5("sha256").update(key).digest("hex").slice(0, 12);
-function indexReadback(creds) {
+function indexActiveReadback(creds) {
   const m = /* @__PURE__ */ new Map();
+  let unusable = false;
   for (const c of creds) {
+    if (c.id === "?") {
+      unusable = true;
+      continue;
+    }
+    if (c.active === "?") {
+      unusable = true;
+      continue;
+    }
+    if (c.active !== "1") continue;
     if (!c.fp) continue;
     const list = m.get(c.id) ?? [];
     list.push(c.fp);
     m.set(c.id, list);
   }
-  return m;
+  return { byId: m, unusable };
+}
+function judgeBindConsistent(view, instance) {
+  if (!view.bind) return { ok: false, reason: "\u8FDC\u7AEF\u6CA1\u6709 BIND \u88C1\u51B3\u884C\uFF08\u7A0B\u5E8F\u672A\u5B8C\u6210\uFF09" };
+  if (!view.bind.ok) return { ok: false, reason: BINDING_REASON_TEXT[view.bind.reason ?? ""] ?? `\u7ED1\u5B9A\u5931\u8D25\uFF08${view.bind.reason ?? "\u539F\u56E0\u672A\u77E5"}\uFF09` };
+  if (view.locBad || !view.transcript) return { ok: false, reason: "\u8FDB\u7A0B\u8F6C\u5F55\u7F3A\u5931\u6216\u8D8A\u754C\u2014\u2014\u8BC1\u636E\u94FE\u4E0D\u53EF\u7528" };
+  const managed = resolveManagedPaths({ appVersion: instance.appVersion, home: view.transcript.home, enginePath: instance.enginePath });
+  if (!managed) return { ok: false, reason: BINDING_REASON_TEXT["no-managed-paths"] };
+  const local = judgeInstanceBinding(view.transcript, managed);
+  if (!local.ok) return { ok: false, reason: BINDING_REASON_TEXT[local.reason] ?? `\u7ED1\u5B9A\u5224\u5B9A\u672A\u8FC7\uFF08${local.reason}\uFF09` };
+  return { ok: true };
 }
 function classifyAuthSync(o) {
   const ids = Object.keys(o.pushedFp);
-  const readback = indexReadback(o.post.creds);
-  const failedById = new Map(o.push.failed.map((f) => [f.id, f.reason]));
+  const { byId, unusable } = indexActiveReadback(o.post.credsPost.length > 0 ? o.post.credsPost : o.post.creds);
+  const failedById = new Map(o.replies.filter((r) => !r.ok).map((r) => [r.id, r.reason ?? "\u5F15\u64CE\u5E94\u7B54\u9519\u8BEF"]));
   const effective = [];
   const failed = [];
   const pending = [];
   const notes = [];
   let ambiguous = false;
   const finishUnknown = () => ({ credentialState: "unknown", effective, failed, pending, notes });
-  if (o.push.engine !== "running") {
-    if (o.post.engine === "not-running" && o.post.db === "missing") {
-      return { credentialState: "staged", effective: [], failed, pending: ids, notes };
-    }
-    if (o.post.engine === "not-running" && o.post.db === "present") {
-      return {
-        credentialState: o.phase === "sync" ? "refused" : "unknown",
-        effective: [],
-        failed,
-        pending: o.phase === "sync" ? [] : ids,
-        notes: o.phase === "sync" ? ["\u5F15\u64CE\u5728\u5199\u5165\u540E\u672A\u8FD0\u884C\u4E14\u5E93\u5DF2\u521D\u59CB\u5316\u2014\u2014auth.json \u5BF9\u5B83\u662F\u6B7B\u4FE1"] : ["\u5F15\u64CE\u672A\u8FD0\u884C\uFF0C\u65E0\u6CD5\u8BFB\u56DE"]
-      };
-    }
-    notes.push("\u63A8\u9001\u540E\u5F15\u64CE\u72B6\u6001/\u8BFB\u56DE\u4E0D\u53EF\u7528\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+  if (o.post.gen?.post !== true) {
+    notes.push("\u63D0\u4EA4\u540E\u4EE3\u9645\u590D\u9A8C\u7F3A\u5931\u6216\u5931\u8D25\u2014\u2014\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4");
     return finishUnknown();
   }
-  if (o.post.engine !== "running" || o.post.credsParseFail) {
-    notes.push(o.post.credsParseFail ? "\u5F15\u64CE /api/credential \u8BFB\u56DE\u89E3\u6790\u5931\u8D25" : "\u63A8\u9001\u540E\u8BFB\u56DE\u4E0D\u53EF\u7528\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+  if (o.post.gen?.pre !== true) {
+    notes.push("\u63D0\u4EA4\u524D\u4EE3\u9645\u590D\u9A8C\u7F3A\u5931\u6216\u5931\u8D25\u2014\u2014\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4");
+    return finishUnknown();
+  }
+  if (o.post.engine !== "running") {
+    notes.push("\u63D0\u4EA4\u540E\u5F15\u64CE\u72B6\u6001\u4E0D\u53EF\u7528\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+    return finishUnknown();
+  }
+  if (o.post.credsParseFail) {
+    notes.push("\u5F15\u64CE /api/credential \u5199\u540E\u8BFB\u56DE\u89E3\u6790\u5931\u8D25");
+    return finishUnknown();
+  }
+  if (unusable) {
+    notes.push("\u8BFB\u56DE\u884C integrationID \u6216\u6D3B\u52A8\u4F4D\u4E0D\u53EF\u7528\uFF08?\uFF09\u2014\u2014\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4\uFF0C\u4E0D\u56DE\u9000");
+    return finishUnknown();
+  }
+  const anyRows = ids.some((id) => (byId.get(id)?.length ?? 0) > 0);
+  if (!anyRows && ids.length > 0 && o.replies.some((r) => r.ok)) {
+    notes.push("\u5199\u540E\u8BFB\u56DE\u4E0D\u53EF\u7528\uFF08\u65E0\u6D3B\u52A8\u884C\uFF09\u2014\u2014\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4");
     return finishUnknown();
   }
   for (const id of ids) {
@@ -4690,24 +5423,23 @@ function classifyAuthSync(o) {
       failed.push({ id, reason });
       continue;
     }
-    if (!o.push.updated.includes(id)) {
-      failed.push({ id, reason: "\u672A\u51FA\u73B0\u5728\u5F15\u64CE\u5E94\u7B54\u7684 updated \u5217\u8868" });
+    if (!o.replies.some((r) => r.ok && r.id === id)) {
+      failed.push({ id, reason: "\u672A\u51FA\u73B0\u5728\u5F15\u64CE\u5E94\u7B54\u7684\u63D0\u4EA4\u6210\u529F\u5217\u8868" });
       continue;
     }
-    const fps = readback.get(id);
+    const fps = byId.get(id);
     if (!fps || fps.length === 0) {
       pending.push(id);
-      notes.push(`${id}\uFF1A\u63A8\u9001\u5E94\u7B54 OK \u4F46\u8BFB\u56DE\u7F3A\u5931\u2014\u2014\u5F15\u64CE\u4FA7\u72B6\u6001\u5F85\u786E\u8BA4`);
+      notes.push(`${id}\uFF1A\u63D0\u4EA4\u5E94\u7B54 OK \u4F46\u5199\u540E\u8BFB\u56DE\u65E0\u6D3B\u52A8\u884C\u2014\u2014\u5F15\u64CE\u4FA7\u72B6\u6001\u5F85\u786E\u8BA4`);
       continue;
     }
-    const uniq = [...new Set(fps)];
-    if (uniq.length > 1) {
+    if (fps.length > 1) {
       ambiguous = true;
-      notes.push(`${id}\uFF1A\u5F15\u64CE\u91CC\u6709 ${fps.length} \u884C\u4E0D\u540C\u6307\u7EB9\u7684\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4`);
+      notes.push(`${id}\uFF1A\u5F15\u64CE\u91CC\u6709 ${fps.length} \u884C\u6D3B\u52A8\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4`);
       continue;
     }
-    const a = uniq[0] === o.pushedFp[id];
-    const b = uniq[0] === o.controlFp[id];
+    const a = fps[0] === o.pushedFp[id];
+    const b = fps[0] === o.controlFp[id];
     if (a && b) effective.push(id);
     else if (!a && b) {
       effective.push(id);
@@ -4717,11 +5449,67 @@ function classifyAuthSync(o) {
       notes.push(`${id}\uFF1A\u5BF9\u7AEF\u5DF2\u751F\u6548\u9996\u8FDE\u65F6\u7684 key\uFF0C\u63A7\u5236\u7AEF\u671F\u95F4\u5DF2\u66F4\u6362\uFF08${id}\uFF09\u2014\u2014\u91CD\u8DD1 sync-auth`);
     } else {
       ambiguous = true;
-      notes.push(`${id}\uFF1A\u8BFB\u56DE\u6307\u7EB9\u4E0E\u63A8\u9001\u8F7D\u8377\u3001\u63A7\u5236\u7AEF\u90FD\u4E0D\u4E00\u81F4`);
+      notes.push(`${id}\uFF1A\u8BFB\u56DE\u6307\u7EB9\u4E0E\u63D0\u4EA4\u8F7D\u8377\u3001\u63A7\u5236\u7AEF\u90FD\u4E0D\u4E00\u81F4`);
     }
   }
   if (ambiguous) return finishUnknown();
   if (failed.length > 0 || pending.length > 0) {
+    return { credentialState: "partial", effective, failed, pending, notes };
+  }
+  return { credentialState: "verified", effective, failed, pending, notes };
+}
+function classifyAuthReadback(o) {
+  const ids = Object.keys(o.baselineFp);
+  const notes = [];
+  const failed = [];
+  const pending = [];
+  const effective = [];
+  const unknown = () => ({ credentialState: "unknown", effective, failed, pending, notes });
+  if (!o.bindOk) {
+    return { credentialState: "unknown", effective: [], failed, pending, notes: [o.bindReason ?? "\u76EE\u6807\u7ED1\u5B9A\u5931\u8D25\u2014\u2014\u4E0D\u80FD\u786E\u8BA4"] };
+  }
+  if (o.view.gen?.bind !== true) {
+    notes.push("\u7ED1\u5B9A\u65F6\u70B9\u4EE3\u9645\u590D\u9A8C\u7F3A\u5931\u2014\u2014\u8BC1\u636E\u94FE\u4E0D\u5B8C\u6574");
+    return unknown();
+  }
+  if (o.view.gen?.post !== true) {
+    notes.push("\u53D6\u8BC1\u7ED3\u675F\u4EE3\u9645\u590D\u9A8C\u7F3A\u5931\u6216\u5931\u8D25\u2014\u2014\u8FDB\u7A0B\u66F4\u6362\u4E0D\u80FD\u6392\u9664");
+    return unknown();
+  }
+  if (o.view.engine !== "running") {
+    notes.push(o.view.engine === "not-running" ? "\u5F15\u64CE\u672A\u8FD0\u884C\uFF0C\u8BFB\u56DE\u4E0D\u53EF\u7528" : o.view.engine === "no-password" ? "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09" : "\u5F15\u64CE\u72B6\u6001\u4E0D\u53EF\u7528\uFF0C\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4");
+    return unknown();
+  }
+  if (o.view.credsParseFail) {
+    notes.push("\u5F15\u64CE /api/credential \u8BFB\u56DE\u89E3\u6790\u5931\u8D25");
+    return unknown();
+  }
+  const { byId, unusable } = indexActiveReadback(o.view.creds);
+  if (unusable) {
+    notes.push("\u8BFB\u56DE\u884C integrationID \u6216\u6D3B\u52A8\u4F4D\u4E0D\u53EF\u7528\uFF08?\uFF09\u2014\u2014\u4E0D\u56DE\u9000\uFF0C\u4E0D\u80FD\u786E\u8BA4");
+    return unknown();
+  }
+  let ambiguous = false;
+  for (const id of ids) {
+    const fps = byId.get(id);
+    if (!fps || fps.length === 0) {
+      pending.push(id);
+      notes.push(`${id}\uFF1A\u5F15\u64CE\u91CC\u6CA1\u6709\u6D3B\u52A8\u51ED\u636E\u884C\u2014\u2014\u91CD\u8DD1 sync-auth \u8865\u9F50`);
+      continue;
+    }
+    if (fps.length > 1) {
+      ambiguous = true;
+      notes.push(`${id}\uFF1A\u5F15\u64CE\u91CC\u6709 ${fps.length} \u884C\u6D3B\u52A8\u51ED\u636E\uFF0C\u751F\u6548\u503C\u4E0D\u80FD\u786E\u8BA4`);
+      continue;
+    }
+    if (fps[0] === o.baselineFp[id]) effective.push(id);
+    else {
+      pending.push(id);
+      notes.push(`${id}\uFF1A\u8BFB\u56DE\u6307\u7EB9\u4E0E\u57FA\u51C6\u4E0D\u4E00\u81F4\u2014\u2014\u91CD\u8DD1 sync-auth \u5BF9\u9F50`);
+    }
+  }
+  if (ambiguous) return unknown();
+  if (pending.length > 0 || failed.length > 0) {
     return { credentialState: "partial", effective, failed, pending, notes };
   }
   return { credentialState: "verified", effective, failed, pending, notes };
@@ -5154,8 +5942,18 @@ ${err.message}` }));
       verdict = { sync: "unknown", reason: `\u672C\u673A\u6CA1\u6709\u53EF\u7528\u7684 auth.json\uFF08${local.authPath}\uFF09\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider` };
     } else {
       try {
-        const out = await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4);
-        verdict = decideAuthSyncV2({ local: localLines, probe: parseAuthSyncProbe(out.stdout) });
+        const out = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: "creds",
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: false
+        }), 45e3);
+        const view = parseAuthSyncRun(out.stdout);
+        verdict = decideAuthSyncV2({
+          local: localLines,
+          probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail }
+        });
       } catch (err) {
         verdict = { sync: "unknown", reason: `\u63A2\u6D4B\u5931\u8D25\uFF08\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\uFF1A${err.message}\uFF09` };
       }
@@ -6547,6 +7345,12 @@ ${err.message}` }));
       pushLog(id, detail);
       return { ok: true, detail, bytes: preamble.bytes, pulled, backedUp, backupRoot: backedUp.length > 0 ? backupRoot : void 0, skipped: extracted.skipped };
     },
+    /** sync-auth（显式同步，核验修正规格 §2）：**一个 ssh 程序内**完成
+     *  绑定 → 读凭据 → 代际复验 → 提交 → 写后读回 → 代际再核。绑定失败在
+     *  任何变更之前拒绝（远端程序不消费载荷，零 POST）；不重连重发；提交后
+     *  回执丢失或提交时发生代际变化 → 「结果不能确认」（unknown），绝不声称
+     *  零写或已回滚。auth.json 白名单合并写已退役出本流程（共享文件不作写
+     *  目标）；停机实例一律 refused +「启动目标实例后再同步」。 */
     async syncAuth(id) {
       const instance = need(id);
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
@@ -6574,106 +7378,91 @@ ${err.message}` }));
         pushLog(id, `sync-auth: ${detail2}`);
         return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      const pre = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
-      if (pre.engine === "not-running" && pre.db === "present") {
-        const detail2 = `\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5E93\u5DF2\u521D\u59CB\u5316\uFF0C\u5F15\u64CE\u4E0D\u518D\u8BFB auth.json\u2014\u2014\u8FD9\u6B21\u5199\u4E86\u4E5F\u4E0D\u4F1A\u751F\u6548\u3002\u542F\u52A8\u5B9E\u4F8B\u540E\u518D\u540C\u6B65\u4E00\u6B21\uFF0C\u51ED\u636E\u5C06\u76F4\u63A5\u5199\u8FDB\u5F15\u64CE`;
-        pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
-      }
-      if (pre.engine === "no-password") {
-        const detail2 = "\u672C\u673A\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u65E0\u6CD5\u5199\u5165\uFF0C\u53EA\u5199 auth.json \u4E0D\u4F1A\u751F\u6548";
-        pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
-      }
       const pushedFp = {};
       for (const p of entries.providers) pushedFp[p.id] = fp12(p.key);
       const total = entries.providers.length;
       const skippedNote = entries.skippedOauth.length ? `\uFF1B\u8DF3\u8FC7 oauth \u7C7B\uFF1A${entries.skippedOauth.join("\u3001")}` : "";
-      const casExpect = pre.authFile === "missing" ? "missing" : pre.authFile?.sha ?? "missing";
-      const merge = await sshRunWithStdin(
-        instance,
-        buildAuthPushScript(NODE_RUNTIME.version, casExpect),
-        JSON.stringify({ entries: Object.fromEntries(entries.providers.map((p) => [p.id, p.key])) }),
-        { timeoutMs: 45e3 }
-      );
-      if (merge.code !== 0) {
-        const detail2 = `\u51ED\u636E\u540C\u6B65\u5931\u8D25\uFF1Aauth.json \u5408\u5E76\u5199\u5165\u5931\u8D25\uFF08exit ${merge.code}\uFF09\uFF1A${cleanSshNoise(merge.stderr || merge.stdout).trim().split("\n").pop() ?? ""}`;
-        pushLog(id, detail2);
-        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+      let reply;
+      try {
+        reply = await sshRunWithStdin(
+          instance,
+          buildAuthSyncRunScript(NODE_RUNTIME.version, {
+            mode: "sync",
+            appVersion: instance.appVersion,
+            instancePort: instance.instancePort,
+            enginePath: instance.enginePath,
+            providers: false
+          }),
+          JSON.stringify({ providers: entries.providers }),
+          { timeoutMs: 45e3 }
+        );
+      } catch (err) {
+        const detail2 = `\u51ED\u636E\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4\uFF1A\u8FDE\u63A5\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014\u63D0\u4EA4\u7ED3\u679C\u672A\u77E5\uFF0C\u91CD\u8DD1 sync-auth \u6536\u53E3`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      const merged = parseAuthMergeResult(merge.stdout);
-      if (merged.kind === "conflict") {
-        const detail2 = "\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5BF9\u7AEF\u6587\u4EF6\u5728\u5408\u5E76\u671F\u95F4\u88AB\u6539\u52A8\uFF08sha256 CAS \u4E0D\u7B26\uFF09\u2014\u2014\u96F6\u5199\u5165\uFF1B\u91CD\u8DD1 sync-auth \u4F1A\u91CD\u8BFB\u5BF9\u7AEF\u5E76\u91CD\u8BD5";
+      const view = parseAuthSyncRun(reply.stdout);
+      if (reply.code !== 0 || !view.runDone) {
+        const why = reply.code === 0 ? "\u8FDC\u7AEF\u7A0B\u5E8F\u672A\u5B8C\u6210\uFF08\u65E0 RUN_DONE\uFF09" : `\u8FDE\u63A5\u4E2D\u65AD\uFF08exit ${reply.code ?? "?"}\uFF09`;
+        const detail2 = `\u51ED\u636E\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4\uFF1A${why}\u2014\u2014\u63D0\u4EA4\u7ED3\u679C\u672A\u77E5\uFF0C\u91CD\u8DD1 sync-auth \u6536\u53E3`;
+        pushLog(id, `sync-auth: ${detail2}`);
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail: detail2 };
+      }
+      const bind = judgeBindConsistent(view, instance);
+      if (!bind.ok) {
+        const detail2 = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u76EE\u6807\u7ED1\u5B9A\u5931\u8D25\uFF08${bind.reason}\uFF09\u2014\u2014\u542F\u52A8\u76EE\u6807\u5B9E\u4F8B\u540E\u518D\u540C\u6B65\uFF1B\u672C\u6B21\u672A\u63D0\u4EA4\u4EFB\u4F55\u51ED\u636E`;
         pushLog(id, `sync-auth: ${detail2}`);
         return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      if (merged.kind === "node-missing") {
-        const detail2 = "\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u8FDC\u7A0B\u673A\u5668\u7F3A\u8FD0\u884C\u65F6 node\uFF0C\u65E0\u6CD5\u5B89\u5168\u5408\u5E76 auth.json\uFF08\u96F6\u5199\u5165\uFF09\u2014\u2014\u5148\u5B89\u88C5\uFF08apply/upgrade\uFF09";
+      if (view.engine === "no-password") {
+        const detail2 = "\u51ED\u636E\u672A\u540C\u6B65\uFF1A\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5F15\u64CE\u51ED\u636E\u65E0\u6CD5\u5199\u5165\uFF0C\u7ED1\u5B9A\u4E0D\u53EF\u8BC1\u5B9E";
         pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+        return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      if (merged.kind !== "merged") {
-        const detail2 = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A\u5408\u5E76\u811A\u672C\u5E94\u7B54\u5F02\u5E38\uFF08${merged.kind}\uFF09\u2014\u2014\u96F6\u5199\u5165`;
+      if (view.gen?.pre === false || view.gen?.pre === void 0) {
+        const detail2 = "\u51ED\u636E\u7ED3\u679C\u4E0D\u80FD\u786E\u8BA4\uFF1A\u63D0\u4EA4\u524D\u4EE3\u9645\u590D\u9A8C\u672A\u901A\u8FC7\u2014\u2014\u63D0\u4EA4\u672A\u53D1\u751F\u6216\u7ED3\u679C\u672A\u77E5\uFF0C\u91CD\u8DD1 sync-auth \u6536\u53E3";
         pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: [], skippedOauth: entries.skippedOauth, detail: detail2 };
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail: detail2 };
       }
-      pushLog(id, `sync-auth: auth.json \u767D\u540D\u5355\u5408\u5E76\u5199\u5165\uFF080600\uFF0C\u65E7\u6587\u4EF6\u5DF2\u5907\u4EFD\uFF1B\u66F4\u65B0 ${merged.updated}\u3001\u4FDD\u7559\u8FDC\u7AEF\u72EC\u6709 ${merged.kept}\uFF09`);
-      let push;
-      try {
-        const reply = await sshRunWithStdin(
-          instance,
-          buildEngineCredentialPushScript(NODE_RUNTIME.version),
-          JSON.stringify({ providers: entries.providers }),
-          { timeoutMs: 9e4 }
-        );
-        push = parseEngineCredentialPush(reply.stdout);
-      } catch (err) {
-        const detail2 = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A\u5F15\u64CE\u51ED\u636E\u63A8\u9001\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014auth.json \u5DF2\u5408\u5E76\u5199\u5165\uFF0C\u5F15\u64CE\u4FA7\u672A\u786E\u8BA4\uFF1B\u91CD\u8DD1 sync-auth \u6536\u53E3`;
-        pushLog(id, `sync-auth: ${detail2}`);
-        return { ok: false, credentialState: "failed", effective: [], failed: [], pending: entries.providers.map((p) => p.id), skippedOauth: entries.skippedOauth, detail: detail2 };
-      }
-      const post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
       const controlFp = {};
       try {
         for (const p of enginePushEntries(readFileSync7(local.authPath, "utf8")).providers) controlFp[p.id] = fp12(p.key);
       } catch {
       }
-      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: "sync" });
+      const c = classifyAuthSync({ replies: view.replies, post: view, pushedFp, controlFp });
       rt(id).lastCred = { state: c.credentialState, at: Date.now() };
       const live = opts.store.get(instance.id) ?? instance;
       opts.store.update(instance.id, {
-        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: Object.entries(controlFp).map(([pid, fp]) => ({ id: pid, fp })), probe: post }).sync, at: Date.now() } }
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: Object.entries(controlFp).map(([pid, fp]) => ({ id: pid, fp })), probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail } }).sync, at: Date.now() } }
       });
-      const engineNote = push.engine === "running" ? `\u5F15\u64CE\u51ED\u636E\uFF1A${push.updated.length}/${total} \u4E2A provider \u5DF2\u66F4\u65B0${push.failed.length ? `\uFF1B\u5931\u8D25 ${push.failed.map((f) => `${f.id}(${f.reason})`).join("\u3001")}` : ""}` : "\u5F15\u64CE\u672A\u5728\u8FD0\u884C\u2014\u2014\u5F15\u64CE\u4FA7\u672A\u66F4\u65B0";
       let detail;
       switch (c.credentialState) {
         case "verified":
-          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08auth.json \u767D\u540D\u5355\u5408\u5E76\u5199\u5165 0600\uFF09\uFF1B${engineNote}${skippedNote}\uFF1B\u6307\u7EB9\u590D\u6838\u4E00\u81F4${c.notes.length ? `\uFF1B${c.notes.join("\uFF1B")}` : ""}`;
-          break;
-        case "staged":
-          detail = `\u51ED\u636E\u5DF2\u9884\u7F6E\uFF08${raw.length} \u5B57\u8282 \u2192 \u8FDC\u7A0B\u673A\u5668 auth.json 0600\uFF0C\u767D\u540D\u5355\u5408\u5E76\uFF09\uFF1B\u5F15\u64CE\u5C1A\u672A\u521D\u59CB\u5316\u2014\u2014\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u65F6\u8FD9\u6279\u51ED\u636E\u4F1A\u8FC1\u5165\u5F15\u64CE\uFF1B\u542F\u52A8\u540E\u8DD1\u4E00\u6B21\u540C\u6B65\u51ED\u636E\u6216 verify-auth \u6536\u53E3${skippedNote}`;
+          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08\u7ED1\u5B9A\u540C\u4E00\u5B9E\u4F8B\u540C\u4EE3\u9645\u63D0\u4EA4\uFF09\uFF1B${c.notes.length ? `${c.notes.join("\uFF1B")}\uFF1B` : ""}\u6307\u7EB9\u590D\u6838\u4E00\u81F4${skippedNote}`;
           break;
         case "partial":
-          detail = `\u51ED\u636E\u90E8\u5206\u751F\u6548 ${c.effective.length}/${total}\uFF1B${[...c.notes, engineNote].filter(Boolean).join("\uFF1B")}${skippedNote}`;
+          detail = `\u51ED\u636E\u90E8\u5206\u751F\u6548 ${c.effective.length}/${total}\uFF1B${[...c.notes].join("\uFF1B")}${skippedNote}`;
           break;
         case "unknown":
-          detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${[...c.notes].join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}\u2014\u2014auth.json \u5DF2\u5408\u5E76\u5199\u5165\uFF1B\u91CD\u8DD1 sync-auth \u590D\u6838${skippedNote}`;
+          detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${[...c.notes].join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}\u2014\u2014\u91CD\u8DD1 sync-auth \u590D\u6838${skippedNote}`;
           break;
         default:
           detail = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A${c.notes.join("\uFF1B") || "\u5F15\u64CE\u4FA7\u672A\u786E\u8BA4"}${skippedNote}`;
       }
       pushLog(id, `sync-auth: ${detail}`);
-      const ok = c.credentialState === "verified" || c.credentialState === "staged";
+      const ok = c.credentialState === "verified";
       return { ok, credentialState: c.credentialState, effective: c.effective, failed: c.failed, pending: c.pending, skippedOauth: entries.skippedOauth, detail, pushedFp };
     },
-    /** verify-auth（首连承接，规格 §5）：bootstrap 在 up 健康后、pairlink 前调用。
-     *  以首连冻结的推送载荷指纹为基准读回；缺失/失败子集做**一次**有界引擎推送
-     *  （不循环、不写 auth.json）→ 再读回 → 终态。只推引擎面，任何情况都不把
-     *  「读回缺失」粉饰成 verified。 */
+    /** verify-auth（只读复核，核验修正规格 §2）：**永远只读**——无推送、无
+     *  文件写、无自动重试、无补推路径。入口先解析控制端期望：无效源端配置
+     *  → refused，零 SSH、零引擎请求、零写。通过后走**同一个绑定运行程序**
+     *  （mode=verify：绑定 + 凭据读回 + 定义面只读端点），绑定裁决由远端内嵌
+     *  判定器与控制端同源判定器交叉核验；缺项/歧义/解析失败/换进程一律不
+     *  触发任何写。 */
     async verifyAuth(id, vopts = {}) {
       const instance = need(id);
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
-      const providerSkipped = (reason) => ({ state: "unknown", checks: [], detail: reason });
+      const expectation = extractProviderExpectation(local);
       const controlFp = {};
       let controlProviders = [];
       if (local.authPresent) {
@@ -6685,83 +7474,84 @@ ${err.message}` }));
       }
       const pushedFp = vopts.pushed && Object.keys(vopts.pushed).length > 0 ? { ...vopts.pushed } : controlFp;
       const total = Object.keys(pushedFp).length;
-      const refused = (detail2) => ({ ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: detail2, provider: providerSkipped("\u51ED\u636E\u9762\u62D2\u7EDD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") });
-      if (total === 0) {
-        return refused("verify-auth\uFF1A\u6CA1\u6709\u53EF\u6838\u5BF9\u7684\u51ED\u636E\u57FA\u51C6\uFF08\u9996\u8FDE\u6CA1\u6709\u63A8\u9001\u3001\u63A7\u5236\u7AEF\u4E5F\u6CA1\u6709 api \u51ED\u636E\uFF09");
-      }
-      const read1 = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
-      const readback = indexReadback(read1.creds);
-      const missing = Object.keys(pushedFp).filter((pid) => {
-        const fps = readback.get(pid) ?? [];
-        return fps.length !== 1 || fps[0] !== pushedFp[pid];
+      const providerSkipped = (reason) => ({ state: "unknown", checks: [], detail: reason });
+      const refused = (detail2, provider2) => ({
+        ok: false,
+        credentialState: "refused",
+        effective: [],
+        failed: [],
+        pending: [],
+        skippedOauth: [],
+        detail: detail2,
+        provider: provider2
       });
-      let post = read1;
-      let push = { engine: read1.engine === "running" ? "running" : read1.engine, updated: Object.keys(pushedFp), failed: [] };
-      if (missing.length > 0 && read1.engine === "running") {
-        const subset = controlProviders.filter((p) => missing.includes(p.id));
-        if (subset.length > 0) {
-          try {
-            const reply = await sshRunWithStdin(
-              instance,
-              buildEngineCredentialPushScript(NODE_RUNTIME.version),
-              JSON.stringify({ providers: subset }),
-              { timeoutMs: 9e4 }
-            );
-            push = parseEngineCredentialPush(reply.stdout);
-            const subsetIds = new Set(subset.map((p) => p.id));
-            push = {
-              ...push,
-              updated: [...push.updated, ...Object.keys(pushedFp).filter((pid) => !subsetIds.has(pid))]
-            };
-          } catch (err) {
-            const detail2 = `verify-auth\uFF1A\u5F15\u64CE\u63A8\u9001\u5F02\u5E38\uFF08${err.message}\uFF09\u2014\u2014\u4E00\u6B21\u6709\u754C\u63A8\u9001\u672A\u5B8C\u6210\uFF0C\u91CD\u8DD1\u6536\u53E3`;
-            pushLog(id, `verify-auth: ${detail2}`);
-            rt(id).lastCred = { state: "unknown", at: Date.now() };
-            return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: subset.map((p) => p.id), skippedOauth: [], detail: detail2, provider: providerSkipped("\u5F15\u64CE\u63A8\u9001\u5F02\u5E38\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };
-          }
-          post = parseAuthSyncProbe((await ssh(instance, buildAuthSyncProbeScript(NODE_RUNTIME.version), 3e4)).stdout);
-        }
+      if (expectation.state === "refused") {
+        return refused(`verify-auth\uFF1A${expectation.refusedReason ?? "\u63A7\u5236\u7AEF\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316"}\u2014\u2014\u96F6 SSH\u3001\u96F6\u5F15\u64CE\u8BF7\u6C42\u3001\u96F6\u5199`, { state: "refused", checks: [], detail: expectation.refusedReason ?? "\u5B9A\u4E49\u9762\u671F\u671B\u4E0D\u53EF\u516C\u5F0F\u5316" });
       }
-      const c = classifyAuthSync({ push, post, pushedFp, controlFp, phase: "verify" });
-      const expectation = extractProviderExpectation(local);
-      const credentialIds = controlProviders.map((p) => p.id);
+      if (total === 0) {
+        return refused("verify-auth\uFF1A\u6CA1\u6709\u53EF\u6838\u5BF9\u7684\u51ED\u636E\u57FA\u51C6\uFF08\u9996\u8FDE\u6CA1\u6709\u63A8\u9001\u3001\u63A7\u5236\u7AEF\u4E5F\u6CA1\u6709 api \u51ED\u636E\uFF09\u2014\u2014\u96F6 SSH\u3001\u96F6\u5F15\u64CE\u8BF7\u6C42\u3001\u96F6\u5199", providerSkipped("\u51ED\u636E\u57FA\u51C6\u7F3A\u5931\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C"));
+      }
+      const hasProviders = expectation.state === "ok";
+      let reply;
+      try {
+        reply = await ssh(instance, buildAuthSyncRunScript(NODE_RUNTIME.version, {
+          mode: "verify",
+          appVersion: instance.appVersion,
+          instancePort: instance.instancePort,
+          enginePath: instance.enginePath,
+          providers: hasProviders,
+          expected: hasProviders && expectation.model ? { pairs: [[expectation.model.providerID, expectation.model.modelID]], providerIds: expectation.providerKeys } : { pairs: [], providerIds: hasProviders ? expectation.providerKeys : [] }
+        }), 45e3);
+      } catch (err) {
+        const detail2 = `verify-auth\uFF1A\u8FDE\u63A5\u8FDC\u7A0B\u673A\u5668\u5931\u8D25\uFF08${err.message}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
+        pushLog(id, `verify-auth: ${detail2}`);
+        rt(id).lastCred = { state: "unknown", at: Date.now() };
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail: detail2, provider: providerSkipped("\u8BFB\u56DE\u4E2D\u65AD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };
+      }
+      const view = parseAuthSyncRun(reply.stdout);
+      if (reply.code !== 0 || !view.runDone) {
+        const detail2 = `verify-auth\uFF1A\u8FDC\u7AEF\u7A0B\u5E8F\u672A\u5B8C\u6210\uFF08${reply.code === 0 ? "\u65E0 RUN_DONE" : `exit ${reply.code ?? "?"}`}\uFF09\u2014\u2014\u8BFB\u56DE\u4E0D\u80FD\u786E\u8BA4`;
+        pushLog(id, `verify-auth: ${detail2}`);
+        rt(id).lastCred = { state: "unknown", at: Date.now() };
+        return { ok: false, credentialState: "unknown", effective: [], failed: [], pending: Object.keys(pushedFp), skippedOauth: [], detail: detail2, provider: providerSkipped("\u8BFB\u56DE\u4E2D\u65AD\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C") };
+      }
+      const bind = judgeBindConsistent(view, instance);
+      const c = classifyAuthReadback({ view, bindOk: bind.ok, bindReason: bind.reason, baselineFp: pushedFp, controlFp });
       let provider;
-      if (expectation.state === "refused" || expectation.state === "n/a") {
+      if (expectation.state === "n/a") {
         provider = classifyProviderVerify({
           expectation,
-          probe: { engine: "probe-fail", docs: [], providers: [], models: [], endpoints: [] },
+          probe: { docs: [], providers: [], models: [], endpoints: [], envFail: [] },
           effectiveIds: c.effective,
-          credentialIds
+          credentialIds: controlProviders.map((p) => p.id)
         });
+      } else if (!bind.ok) {
+        provider = providerSkipped(`\u76EE\u6807\u7ED1\u5B9A\u5931\u8D25\uFF08${bind.reason}\uFF09\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C`);
+      } else if (view.engine !== "running") {
+        provider = providerSkipped(view.engine === "no-password" ? "\u5F15\u64CE\u5728\u8DD1\u4F46\u53D6\u4E0D\u5230\u5B83\u7684 API \u5BC6\u7801\uFF08\u5916\u90E8\u5B9E\u4F8B\uFF09\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C" : "\u5F15\u64CE\u72B6\u6001\u4E0D\u53EF\u7528\u2014\u2014\u5B9A\u4E49\u9762\u672A\u6838\u9A8C");
       } else {
-        const probe = parseProviderProbe((await ssh(
-          instance,
-          buildProviderProbeScript(NODE_RUNTIME.version, {
-            pairs: expectation.model ? [[expectation.model.providerID, expectation.model.modelID]] : [],
-            providerIds: expectation.providerKeys
-          }),
-          45e3
-        )).stdout);
-        provider = classifyProviderVerify({ expectation, probe, effectiveIds: c.effective, credentialIds });
+        provider = classifyProviderVerify({
+          expectation,
+          probe: view.probe,
+          effectiveIds: c.effective,
+          credentialIds: controlProviders.map((p) => p.id)
+        });
       }
       rt(id).lastCred = { state: c.credentialState, providerState: provider.state, at: Date.now() };
       const live = opts.store.get(instance.id) ?? instance;
       opts.store.update(instance.id, {
-        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id] })).filter((x) => x.fp), probe: post }).sync, at: Date.now() } }
+        observed: { ...live.observed, auth: { sync: decideAuthSyncV2({ local: controlProviders.map((p) => ({ id: p.id, fp: controlFp[p.id] })).filter((x) => x.fp), probe: { authFile: view.authFile, db: view.db, engine: view.engine, creds: view.creds, credsParseFail: view.credsParseFail } }).sync, at: Date.now() } }
       });
       let detail;
       switch (c.credentialState) {
         case "verified":
-          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08\u9996\u8FDE\u8F7D\u8377\u8BFB\u56DE\u4E00\u81F4\uFF09${c.notes.length ? `\uFF1B${c.notes.join("\uFF1B")}` : ""}`;
-          break;
-        case "staged":
-          detail = `\u51ED\u636E\u4ECD\u672A\u751F\u6548\uFF1A\u5F15\u64CE\u672A\u521D\u59CB\u5316\uFF08\u5E93\u7F3A\u5931\uFF09\u2014\u2014auth.json \u5728\uFF0C\u7B49\u5B9E\u4F8B\u9996\u6B21\u542F\u52A8\u8FC1\u79FB\u540E\u91CD\u8DD1 verify-auth`;
+          detail = `\u51ED\u636E\u5DF2\u9A8C\u8BC1 ${c.effective.length}/${total}\uFF08\u7ED1\u5B9A\u540C\u4E00\u5B9E\u4F8B\u540C\u4EE3\u9645\u53EA\u8BFB\u590D\u6838\uFF09${c.notes.length ? `\uFF1B${c.notes.join("\uFF1B")}` : ""}`;
           break;
         case "partial":
           detail = `\u51ED\u636E\u90E8\u5206\u751F\u6548 ${c.effective.length}/${total}\uFF1B${[...c.notes].join("\uFF1B")}`;
           break;
         case "refused":
-          detail = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A${c.notes.join("\uFF1B") || "\u5F15\u64CE\u5E93\u5DF2\u521D\u59CB\u5316\u4F46\u672A\u8FD0\u884C"}`;
+          detail = `\u51ED\u636E\u672A\u540C\u6B65\uFF1A${c.notes.join("\uFF1B") || "\u7ED1\u5B9A\u5931\u8D25"}`;
           break;
         default:
           detail = `\u51ED\u636E\u72B6\u6001\u4E0D\u80FD\u786E\u8BA4\uFF1A${c.notes.join("\uFF1B") || "\u8BFB\u56DE\u8BC1\u636E\u4E0D\u53EF\u7528"}`;

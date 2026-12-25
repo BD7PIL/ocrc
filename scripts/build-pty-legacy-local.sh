@@ -35,15 +35,28 @@ done
 [ -x "$NODE_DIR/bin/node" ] || { echo "node not found: $NODE_DIR/bin/node" >&2; exit 1; }
 
 APP="$TREE/lib/node_modules/@openchamber/web"
-# npm's layout is not guaranteed: a global-style install nests deps under the
-# package, `npm ci` hoists them beside it. Both resolve at runtime.
-MODS=""
-for d in "$APP/node_modules" "$TREE/lib/node_modules"; do
-  if [ -d "$d/node-pty" ] && [ -d "$d/node-addon-api" ]; then MODS="$d"; break; fi
+# npm's layout is not guaranteed. Two published shapes so far:
+#   2.11.x  node-pty was a plain dep → hoisted beside the app
+#           ($TREE/lib/node_modules/{node-pty,node-addon-api}).
+#   2.12.0  node-pty moved into the app's bundleDependencies → the published
+#           tarball ships it INSIDE @openchamber/web/node_modules, and the
+#           bundle packs transitive deps nested per-package, so its
+#           node-addon-api lives at node-pty/node_modules/node-addon-api
+#           (the 2.12.0 pack-legacy CI failure run 51779096953: the old
+#           same-dir search saw neither location).
+# Find them independently — node-pty wherever it lives, node-addon-api beside
+# it OR nested under the bundled node-pty. Both resolve for require() from the
+# app either way; the legacy rebuild only needs the headers on its module path.
+PKG=""
+for d in "$APP/node_modules/node-pty" "$TREE/lib/node_modules/node-pty"; do
+  if [ -d "$d" ]; then PKG="$d"; break; fi
 done
-[ -n "$MODS" ] || { echo "node-pty/node-addon-api not found under $APP/node_modules or $TREE/lib/node_modules" >&2; exit 1; }
-PKG="$MODS/node-pty"
-ADDON="$MODS/node-addon-api"
+[ -n "$PKG" ] || { echo "node-pty not found under $APP/node_modules or $TREE/lib/node_modules" >&2; exit 1; }
+ADDON=""
+for d in "$APP/node_modules/node-addon-api" "$TREE/lib/node_modules/node-addon-api" "$PKG/node_modules/node-addon-api"; do
+  if [ -d "$d" ]; then ADDON="$d"; break; fi
+done
+[ -n "$ADDON" ] || { echo "node-addon-api not found under $APP/node_modules, $TREE/lib/node_modules or $PKG/node_modules" >&2; exit 1; }
 
 DEVTOOLSET=""
 for v in 12 11 10 9; do

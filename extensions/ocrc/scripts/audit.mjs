@@ -319,10 +319,12 @@ for (const item of PLAN.filter((p) => !only || p.id.includes(only))) {
     await send('Emulation.setDeviceMetricsOverride', { width, height: full, deviceScaleFactor: 2, mobile: false })
   }
   for (const step of item.steps ?? []) {
-    // kit 菜单项不是 <button>（role=menuitem），所以匹配面放宽到可点角色。
+    // kit 菜单项不是 <button>（role=menuitem），所以匹配面放宽到可点角色；
+    // 分段开关（KitSegmented，方向 A）的段钮是 label.oc-seg-btn（内含原生 radio）
+    // ——同规则入列（2026-12-25 方向 A 批）。
     const ok = await evaluate(`(() => {
       const want = ${JSON.stringify(step.click)};
-      const all = [...document.querySelectorAll('button, [role="menuitem"], [role="option"]')];
+      const all = [...document.querySelectorAll('button, [role="menuitem"], [role="option"], .oc-seg-btn')];
       const b = all.filter((x) => {
         const t = (x.textContent ?? '').trim();
         return t === want || t.startsWith(want);

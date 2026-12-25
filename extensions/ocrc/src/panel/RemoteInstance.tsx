@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
 import { egressModeLabel, networkLabel, phaseLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
 import { buildFileTree, checkState, leafPaths, minCover, setSubtree, type TreeNode } from '../shared/file-tree.js'
-import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch, KitTabs, SubCard } from '../shared/kit.js'
+import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSegmented, KitSeparator, KitSpinner, KitSwitch, KitTabs, SubCard } from '../shared/kit.js'
 import { post, type RequestFn } from '../shared/service-client.js'
 
 /**
@@ -377,13 +377,57 @@ const EMPTY_TREE = { checkedDeletes: {}, checkedPush: {}, directions: {}, checke
 const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
 
 /**
- * 差异树的一区（0.11）：目录行 = 折叠 + 名称 + 计数徽章（+ 忽略入口），叶子 =
- * 勾选 + 文件名。勾选级联（目录勾 = 整棵子树）；「两边不同」区每行另有方向
- * 切换（推/拉，目录级联）。展开默认：<50 个文件展开一层，否则全折叠。
- * 缩进走 rem（1rem = guest 根字号，默认 14px 时 = 14px，与旧 px 写法视觉等效，
- * 且随宿主界面字号缩放——内联裸数字会被 React 渲染成不缩放的 px，门禁禁用）。
+ * 差异树的一区（方向 A 表格式，0.11 树语义不变）：每节点一行，列 = ☑+路径 |
+ * 类型 | 处理。☑ 与路径合为可点击单元（KitCheck 的 label 即路径——无障碍名与
+ * 既有测试按名找 checkbox 的断言都靠它）；目录行 = 折叠 caret + 加粗路径 +
+ * 「N 个文件」灰注；ASCII 路径走等宽 12.5（data-mono，CJK 路径保持正文 sans
+ * ——不进等宽回退栈）；勾选级联（目录勾 = 整棵子树）。
+ * 「两边不同」区：处理列 = 分段开关「推过去 | 拉回来」（原推/拉 ghost 钮换装，
+ * 语义/级联不变）；「只在远程机器」区：处理列 = 分段开关「仅拉回 | 删除」（原
+ * 拉回勾 + 删勾两个独立勾选收编为 ☑+段选——☑=按当前段纳入操作，段选即改写
+ * 对应标志，两标志互斥；下游 minCover/checkedDeletes 消费不变）。
+ * 展开默认：<50 个文件展开一层，否则全折叠。缩进走 rem（1rem = guest 根字号，
+ * 随宿主界面字号缩放——内联裸 px 会被门禁禁用），写在 .oc-diff-path 上让
+ * 类型/处理两列跨行对齐。
  * 纯展示 + 回调——树语义在 shared/file-tree.ts，那里有单测。
  */
+/** 行内分段开关（xs 档）：两段互斥（真实 radio，同 name 原生分组），on=第二段
+ *  选中。name 由 DiffTree 用 useId 逐区隔名——跨卡互不顶掉选中态。 */
+function rowSegmented(props: {
+  label: string
+  name: string
+  on: boolean
+  labels: [string, string]
+  onFlip: (second: boolean) => void
+}) {
+  return (
+    <span className="oc-seg-track oc-seg-xs" role="radiogroup" aria-label={props.label}>
+      <label className="oc-seg-btn" data-on={!props.on ? 'true' : 'false'}>
+        <input
+          type="radio"
+          className="oc-seg-input"
+          name={props.name}
+          checked={!props.on}
+          onChange={() => props.onFlip(false)}
+          aria-label={props.labels[0]}
+        />
+        {props.labels[0]}
+      </label>
+      <label className="oc-seg-btn" data-on={props.on ? 'true' : 'false'}>
+        <input
+          type="radio"
+          className="oc-seg-input"
+          name={props.name}
+          checked={props.on}
+          onChange={() => props.onFlip(true)}
+          aria-label={props.labels[1]}
+        />
+        {props.labels[1]}
+      </label>
+    </span>
+  )
+}
+
 function DiffTree(props: {
   tree: TreeNode
   region: string
@@ -398,43 +442,42 @@ function DiffTree(props: {
   /** 「两边不同」区专用：方向（false=推 默认 / true=拉），叶子粒度。 */
   directions?: Record<string, boolean>
   onDirection?: (node: TreeNode, pull: boolean) => void
-  /** 「只在远程机器」区专用第二列（删）。 */
-  extraLabel?: string
-  extraOverrides?: Record<string, boolean>
-  onExtra?: (node: TreeNode, value: boolean) => void
+  /** 「只在远程机器」区专用：处理方式分段（true=仅拉回 / false=删除）。 */
+  segOf?: (node: TreeNode) => boolean
+  onSegment?: (node: TreeNode, pull: boolean) => void
   onIgnore?: (dirPath: string) => void
   /** 终审R3#5：写锁在位时「忽略」入口禁用并带原因（ignoreadd 是写操作）。 */
   ignoreDisabled?: boolean
   ignoreTitle?: string
 }) {
   const { tree, depth } = props
+  // 行内分段的 radio 分组名（useId 逐 DiffTree 实例隔离——无 form 时同名 radio
+  // 在文档级分组，两台卡的表格会互相顶掉选中态）。
+  const segName = `${useId()}-${props.region}`
+  // 等宽（12.5）只给纯 ASCII 路径——CJK 路径保持正文 sans（13），不进等宽回退栈。
+  const ascii = /^[\x20-\x7F]*$/.test(tree.name)
   if (!tree.dir) {
     const pull = props.directions ? props.directions[tree.path] === true : false
-    const onExtra = props.extraOverrides && props.onExtra ? props.onExtra : undefined
-    const onDir = props.directions && props.onDirection ? props.onDirection : undefined
+    const segPull = props.segOf ? props.segOf(tree) : undefined
     return (
-      <div className="oc-tree-row" style={{ paddingLeft: `${depth}rem` }}>
-        {/* 差异树的选择用 checkbox（KitCheck）不是开关（宿主明文原则：选中保持中性，H7 U1⑦）。 */}
-        <KitCheck
-          label={tree.name}
-          checked={props.overrides[tree.path] ?? props.defaultOn}
-          onChange={(v) => props.onCheck(tree, v)}
-        />
-        {onDir ? (
-          <KitButton
-            size="xs"
-            variant="ghost"
-            label={pull ? '拉' : '推'}
-            onClick={() => onDir(tree, !pull)}
-          />
-        ) : null}
-        {props.extraLabel && onExtra ? (
+      <div
+        className={`oc-diff-row oc-diff-cols-${props.region}`}
+        data-mono={ascii ? 'true' : undefined}
+        data-danger={segPull === false ? 'true' : undefined}
+      >
+        <span className="oc-diff-path" style={{ paddingLeft: `${depth}rem` }}>
+          {/* 差异树的选择用 checkbox（KitCheck）不是开关（宿主明文原则：选中保持中性，H7 U1⑦）。 */}
           <KitCheck
-            label={props.extraLabel}
-            checked={props.extraOverrides![tree.path] ?? false}
-            onChange={(v) => onExtra(tree, v)}
+            label={tree.name}
+            checked={props.overrides[tree.path] ?? props.defaultOn}
+            onChange={(v) => props.onCheck(tree, v)}
           />
-        ) : null}
+        </span>
+        <span className="oc-diff-type">文件</span>
+        <span className="oc-diff-ctl">
+          {props.onDirection ? rowSegmented({ label: `以哪边为准：${tree.name}`, name: `${segName}-dir`, on: pull, labels: ['推过去', '拉回来'], onFlip: (p) => props.onDirection!(tree, p) }) : null}
+          {props.onSegment ? rowSegmented({ label: `处理方式：${tree.name}`, name: `${segName}-seg`, on: segPull === false, labels: ['仅拉回', '删除'], onFlip: (del) => props.onSegment!(tree, !del) }) : null}
+        </span>
       </div>
     )
   }
@@ -442,42 +485,47 @@ function DiffTree(props: {
   const open = tree.path === '' ? true : props.expanded[`${props.region}:${tree.path}`] ?? (depth < 1 && props.defaultOpen)
   const state = checkState(tree, props.overrides, props.defaultOn)
   const dirPull = props.directions ? checkState(tree, props.directions, false) === 'on' : false
+  const dirSeg = props.segOf ? props.segOf(tree) : undefined
   return (
     <div className="oc-col">
       {tree.path !== '' ? (
-        <div className="oc-tree-row" style={{ paddingLeft: `${depth - 1}rem` }}>
-          <button
-            type="button"
-            className="oc-tree-caret"
-            aria-expanded={open}
-            onClick={() => props.toggleExpanded(tree.path)}
-          >
-            <KitIcon name="chevron" size={12} />
-          </button>
-          <KitCheck
-            label={tree.name}
-            checked={state !== 'off'}
-            onChange={(v) => props.onCheck(tree, v)}
-          />
-          <span className="oc-group-count">{tree.count}</span>
-          {props.onDirection ? (
-            <KitButton
-              size="xs"
-              variant="ghost"
-              label={dirPull ? '拉' : '推'}
-              onClick={() => props.onDirection!(tree, !dirPull)}
+        <div
+          className={`oc-diff-row oc-diff-cols-${props.region}`}
+          data-dir="true"
+          data-mono={ascii ? 'true' : undefined}
+          data-danger={dirSeg === false ? 'true' : undefined}
+        >
+          <span className="oc-diff-path" style={{ paddingLeft: `${depth - 1}rem` }}>
+            <button
+              type="button"
+              className="oc-tree-caret"
+              aria-expanded={open}
+              onClick={() => props.toggleExpanded(tree.path)}
+            >
+              <KitIcon name="chevron" size={12} />
+            </button>
+            <KitCheck
+              label={tree.name}
+              checked={state !== 'off'}
+              onChange={(v) => props.onCheck(tree, v)}
             />
-          ) : null}
-          {props.onIgnore ? (
-            <KitButton
-              size="xs"
-              variant="ghost"
-              label="忽略"
-              disabled={props.ignoreDisabled}
-              title={props.ignoreDisabled ? props.ignoreTitle : undefined}
-              onClick={() => props.onIgnore!(tree.path)}
-            />
-          ) : null}
+            <span className="oc-group-count">{`${tree.count} 个文件`}</span>
+          </span>
+          <span className="oc-diff-type">目录</span>
+          <span className="oc-diff-ctl">
+            {props.onDirection ? rowSegmented({ label: `以哪边为准：${tree.name}`, name: `${segName}-dir`, on: dirPull, labels: ['推过去', '拉回来'], onFlip: (p) => props.onDirection!(tree, p) }) : null}
+            {props.onSegment ? rowSegmented({ label: `处理方式：${tree.name}`, name: `${segName}-seg`, on: dirSeg === false, labels: ['仅拉回', '删除'], onFlip: (del) => props.onSegment!(tree, !del) }) : null}
+            {props.onIgnore ? (
+              <KitButton
+                size="xs"
+                variant="ghost"
+                label="忽略"
+                disabled={props.ignoreDisabled}
+                title={props.ignoreDisabled ? props.ignoreTitle : undefined}
+                onClick={() => props.onIgnore!(tree.path)}
+              />
+            ) : null}
+          </span>
         </div>
       ) : null}
       {open ? (
@@ -1289,6 +1337,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       pushCount: c.config.diff.change.filter((rel) => t.directions[rel] !== true).length,
       pullCount: c.config.diff.change.filter((rel) => t.directions[rel] === true).length,
       deleteCount: leafPaths(trees.peer).filter((rel) => t.checkedDeletes[rel] ?? false).length,
+      // 方向 A 表格：peer 区 ☑ = 按「仅拉回/删除」段选纳入操作——合并视图
+      // （拉回 ∨ 删任一为真即视为已勾选），段选互斥由 onSegment/onCheck 维护。
+      peerMerged: Object.fromEntries(
+        c.config.diff.peerOnly.map((rel) => [rel, (t.checkedPull[rel] ?? false) || (t.checkedDeletes[rel] ?? false)]),
+      ) as Record<string, boolean>,
     }
   }
 
@@ -1483,7 +1536,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           <KitSeparator label="登录" />
           <div className="oc-form">
             <div className="oc-form-cell">
-              <KitSelect
+              {/* 选项原则：2 个互斥选项用分段开关（可见控件），不下拉；选中项的
+                  hint 平移到分段下方，一句不丢。 */}
+              <KitSegmented
                 label="登录方式"
                 value={form.sshAuth}
                 options={[
@@ -1529,7 +1584,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   <KitField label="SSH 端口" value={form.port} mono onChange={(v) => setForm({ ...form, port: v })} />
                 </div>
                 <div className="oc-form-cell">
-                  <KitSelect
+                  <KitSegmented
                     label="安装方式"
                     value={form.provision}
                     options={[
@@ -1540,7 +1595,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   />
                 </div>
                 <div className="oc-form-cell">
-                  <KitSelect
+                  <KitSegmented
                     label="联网方式"
                     value={form.egress}
                     options={[
@@ -1552,7 +1607,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   />
                 </div>
                 <div className="oc-form-cell">
-                  <KitSelect
+                  <KitSegmented
                     label="访问范围"
                     value={form.bind}
                     options={[
@@ -1562,7 +1617,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     onChange={(id) => setForm({ ...form, bind: id === 'lan' ? 'lan' : 'loopback' })}
                   />
                   {/* H7 U3a④（H6-34）：选了「局域网直连」就给一行独立的暴露面警示——
-                      后果不能只藏在下拉选项的 hint 里。 */}
+                      后果不能只藏在选中项 hint 里。 */}
                   {form.bind === 'lan' ? (
                     <div className="oc-row">
                       <span className="oc-icon oc-warn"><KitIcon name="warn" size={14} /></span>
@@ -2344,6 +2399,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 summary={`推送 ${cfg.push.length}${c.config.diff.plan.configChanged ? ' + 配置文档' : ''} · 拉回 ${cfg.pull.length} · 凭据 ${c.config.diff.auth.local && c.config.diff.auth.peer ? '两边都有（以控制端为准）' : c.config.diff.auth.local ? '仅控制端有' : c.config.diff.auth.peer ? '仅远程机器有' : '两边都没有'}`}
                 defaultOpen
               >
+                {/* 汇总条（方向 A）：卡头下第一排状态胶囊，计数实时随勾选/方向切换
+                    更新——与动作区按钮同一口径（cfg.* 派生）。删除/不生效仅在发生
+                    时出现；两边相同补旧计数串的信息位。 */}
+                <div className="oc-row">
+                  <span className="oc-diff-pill oc-ok">{`↑ 推送 ${cfg.push.length}`}</span>
+                  <span className="oc-diff-pill oc-info">{`↓ 拉回 ${cfg.pull.length}`}</span>
+                  {cfg.deleteCount > 0 ? (
+                    <span className="oc-diff-pill oc-warn"><KitIcon name="close" size={10} />{`删除 ${cfg.deleteCount}`}</span>
+                  ) : null}
+                  {c.config.diff.plan.shadowed.length > 0 ? (
+                    <span className="oc-diff-pill oc-warn"><KitIcon name="warn" size={10} />{`${c.config.diff.plan.shadowed.length} 个键推过去不生效`}</span>
+                  ) : null}
+                  <span className="oc-diff-pill">{`两边相同 ${c.config.diff.same.length}`}</span>
+                  <span className="oc-diff-pill">{`凭据 ${c.config.diff.auth.local && c.config.diff.auth.peer ? '两边都有' : c.config.diff.auth.local ? '仅控制端' : c.config.diff.auth.peer ? '仅远程机器' : '两边都没有'}`}</span>
+                </div>
                 {c.config.diff.peerError ? <KitBanner tone="error" title="读远程机器失败" body={c.config.diff.peerError} /> : null}
                 {/* 同步预览块（H7 U3a②，H6-15）：「同步会做什么」从一条分隔线 + 散行
                     收进一个嵌套层盒子，开门见山给三行事实（推送/拉回/凭据）；机制话
@@ -2384,11 +2454,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 </div>
 
                 <KitSeparator label="差异" />
-                {/* 差异清单总览（保留原串：信息完整——per-region 计数见各区头徽章）。 */}
-                <div className="oc-xs oc-muted">
-                  {`只在控制端${c.config.diff.add.length}　·　两边不同${c.config.diff.change.length}　·　两边相同${c.config.diff.same.length}　·　只在远程机器${c.config.diff.peerOnly.length}　·　读不了内容${c.config.diff.unknown.length}${c.config.diff.unknown.length > 0 ? '（远程机器没算出文件指纹——这几项比不了，也不当作相同）' : ''}`}
-                </div>
-                {/* 路径走体系内等宽（--font-mono，ASCII 安全）；前缀保持正文 sans。 */}
+                {/* 路径走体系内等宽（--font-mono，ASCII 安全）；前缀保持正文 sans。
+                    （旧「只在控制端N · 两边不同N · …」散文计数串已撤——汇总条胶囊
+                    接管总数，各区头徽章接管分区计数，两边相同进胶囊。） */}
                 <div className="oc-xs oc-muted">控制端配置目录：<span className="oc-sdk-mono">{c.config.diff.localDir}</span></div>
 
                 {c.config.diff.ignore.patterns.length > 0 ? (
@@ -2407,11 +2475,18 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.add.length > 0 ? (
                   <>
-                    {/* 区头（视觉返工批）：区名 + kit 计数徽章（推 N）；操作说明降为
-                        注释行（.oc-xs oc-muted 既有弱化档，文本只去区名前缀与冒号）。 */}
+                    {/* 区头（方向 A）：区名（14/600）+ kit 计数徽章；操作说明降为
+                        注释行。表头 12.5 灰；add 区勾选即推送（唯一动作，无处理列
+                        控件——选项 ≤5 原则：1 个选项不需要控件），目录行保留忽略
+                        入口（ignoreadd 的唯一 UI 通道）。 */}
                     <div className="oc-region-head">
                       <span className="oc-truncate">只在控制端</span>
                       <KitBadge label={`推 ${c.config.diff.add.length}`} tone="info" />
+                    </div>
+                    <div className="oc-diff-head oc-diff-cols-add">
+                      <span>路径</span>
+                      <span>类型</span>
+                      <span />
                     </div>
                     <div className="oc-xs oc-muted">勾选 = 推过去（勾目录 = 整个目录都推）</div>
                     <DiffTree
@@ -2438,7 +2513,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <KitBadge label={`推 ${cfg.pushCount}`} tone="info" />
                       <KitBadge label={`拉 ${cfg.pullCount}`} tone="info" />
                     </div>
-                    <div className="oc-xs oc-muted">先勾选要处理的文件，再用行内「推/拉」选哪边为准（推 = 以本机为准写过去，拉 = 以远程为准拉回来）</div>
+                    <div className="oc-diff-head oc-diff-cols-change">
+                      <span>路径</span>
+                      <span>类型</span>
+                      <span>以哪边为准</span>
+                    </div>
+                    <div className="oc-xs oc-muted">勾选 = 纳入本次同步；「推过去」以本机为准写过去，「拉回来」以远程为准拉回来</div>
                     <DiffTree
                       tree={cfg.trees.change}
                       region="change"
@@ -2488,7 +2568,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <KitBadge label={`拉 ${c.config.diff.peerOnly.length}`} tone="info" />
                       {cfg.deleteCount > 0 ? <KitBadge label={`删 ${cfg.deleteCount}`} tone="warning" /> : null}
                     </div>
-                    <div className="oc-xs oc-muted">勾「拉回」= 拷贝回本机（远程独有的新文件，不会覆盖本机任何东西）；勾「删」= 同步时删掉远程这份（删前会先备份）</div>
+                    <div className="oc-diff-head oc-diff-cols-peer">
+                      <span>路径</span>
+                      <span>类型</span>
+                      <span>处理方式</span>
+                    </div>
+                    <div className="oc-xs oc-muted">勾选 = 纳入本次操作；「仅拉回」拷贝回本机（远程独有的新文件，不会覆盖本机任何东西），「删除」= 同步时删掉远程这份（删前会先备份，行会警示着色）</div>
                     <DiffTree
                       tree={cfg.trees.peer}
                       region="peer"
@@ -2496,12 +2581,31 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       defaultOpen={cfg.defaultOpen}
                       expanded={c.tree.cfgExpanded}
                       toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`peer:${p}`]: !(c.tree.cfgExpanded[`peer:${p}`] ?? true) } })}
-                      overrides={c.tree.checkedPull}
+                      overrides={cfg.peerMerged}
                       defaultOn={false}
-                      onCheck={(node, v) => patchTree(row.id, { checkedPull: setSubtree(node, { ...c.tree.checkedPull }, v) })}
-                      extraLabel="删"
-                      extraOverrides={c.tree.checkedDeletes}
-                      onExtra={(node, v) => patchTree(row.id, { checkedDeletes: setSubtree(node, { ...c.tree.checkedDeletes }, v) })}
+                      onCheck={(node, v) => {
+                        // ☑ = 按「仅拉回」段（默认段）纳入；取消 = 拉/删双标志清空。
+                        const paths = leafPaths(node)
+                        const nextPull = { ...c.tree.checkedPull }
+                        const nextDel = { ...c.tree.checkedDeletes }
+                        for (const p of paths) {
+                          if (v) nextPull[p] = true
+                          else { delete nextPull[p]; delete nextDel[p] }
+                        }
+                        patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
+                      }}
+                      segOf={(node) => !leafPaths(node).some((p) => c.tree.checkedDeletes[p] ?? false)}
+                      onSegment={(node, pull) => {
+                        // 段选 = 改写该子树的处理方式（互斥：选拉清删、选删清拉）。
+                        const paths = leafPaths(node)
+                        const nextPull = { ...c.tree.checkedPull }
+                        const nextDel = { ...c.tree.checkedDeletes }
+                        for (const p of paths) {
+                          if (pull) { nextPull[p] = true; delete nextDel[p] }
+                          else { nextDel[p] = true; delete nextPull[p] }
+                        }
+                        patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
+                      }}
                       onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
                       ignoreDisabled={writeBusy !== undefined}
                       ignoreTitle={writeLockTitle}
@@ -2523,18 +2627,30 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 {/* 「同步会做什么」段落已收进卡顶的同步预览块（H7 U3a②）；shadowed
                     警告也随之进了预览块——此处不再重复同一件事。 */}
 
-                {/* 配置项删除必须显式勾选：diff 只负责提出候选。 */}
+                {/* 配置项删除必须显式勾选：diff 只负责提出候选。键名等宽（纯 ASCII
+                    路径/键名等宽纪律）；「配置项」上下文由区块标题承载，标签只留
+                    collection:key 本名。 */}
                 {c.config.diff.plan.keyDeleteCandidates.length > 0 ? (
                   <>
                     <KitSeparator label="配置项删除（勾选才会删）" />
+                    <div className="oc-diff-head oc-diff-cols-add">
+                      <span>键名</span>
+                      <span />
+                      <span />
+                    </div>
                     <div className="oc-col">
                       {c.config.diff.plan.keyDeleteCandidates.map((kc) => (
-                        <KitCheck
-                          key={`key:${kc.collection}:${kc.key}`}
-                          label={`配置项 ${kc.collection}:${kc.key}`}
-                          checked={c.tree.checkedDeletes[`key:${kc.collection}:${kc.key}`] === true}
-                          onChange={(v) => patchTree(row.id, { checkedDeletes: { ...c.tree.checkedDeletes, [`key:${kc.collection}:${kc.key}`]: v } })}
-                        />
+                        <div key={`key:${kc.collection}:${kc.key}`} className="oc-diff-row oc-diff-cols-add" data-mono="true">
+                          <span className="oc-diff-path">
+                            <KitCheck
+                              label={`${kc.collection}:${kc.key}`}
+                              checked={c.tree.checkedDeletes[`key:${kc.collection}:${kc.key}`] === true}
+                              onChange={(v) => patchTree(row.id, { checkedDeletes: { ...c.tree.checkedDeletes, [`key:${kc.collection}:${kc.key}`]: v } })}
+                            />
+                          </span>
+                          <span className="oc-diff-type" />
+                          <span className="oc-diff-ctl" />
+                        </div>
                       ))}
                     </div>
                   </>

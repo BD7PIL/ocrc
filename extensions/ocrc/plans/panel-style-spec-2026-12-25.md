@@ -43,6 +43,8 @@
 
 ## 二、统一规则条文（guest 侧施工规则）
 
+> **2026-12-25 字阶基准修订**：本节 R1/R2 的字阶与字重条文、§一 表中「正文字号 / UI 行/标签字号 / 次要/说明字号 / micro / 区标题字号」五行**已被「字阶基准修订（RM 密度档）」（见文末 §四）整体替代**——密度基准由用户拍板改为 Resource Monitor 插件档，不再对齐官方核心页字阶。R3-R10（mono 口径 / ActionLane / 脚注位置 / 区头结构 / 表格 / 胶囊 / 无先例项 / 焦点）不受影响，继续有效；其中涉及字号数值的描述（R5 的「12.5/400/1.5」、R7 行高 1.45）以 §四 的 RM 档为准。
+
 guest 帧根 14px（SDK 注入 `font-size: tokens.fontSize ?? 0.875rem`、`line-height: 1.45`、字体族 = 宿主 tokens——零硬编码 font-family）。字号一律 `calc(Nrem / 14)`（len() 同式，门禁 FONT_SIZE_OK）；颜色只许白名单令牌 fallback；时长只在动效表内。
 
 R1 **字阶四档**（对应官方五档，guest 以两个既有类 + 区头承载）：
@@ -91,3 +93,55 @@ R10 **焦点**：不重置 outline；SDK 控件自带 focus ring（`--interactiv
 | 启动同意卡（56） | 预览块 Rows——无排字差异点 | — | ✅ 无需改 |
 
 > 更新纪律：每完成一张卡，把状态 ⬜→✅、补提交号，并随该阶段提交入库。
+
+## 四、字阶基准修订（RM 密度档）— 2026-12-25，替代 §一/§二 的字阶条文
+
+**决策**：用户四轮反馈「面板字体大了」。前一批（fix/official-style-alignment + 全面板统一落地）把字阶对齐到官方核心页（--text-meta 12.5 / ui-label 13.5 / ui-header 14）；但用户认可的**密度基准**是 Resource Monitor 扩展（维护者自己的面板插件，本机安装版 v1.6.0）——已明确以其为准。本节把全面板字阶整体切到 RM 档，**有意偏离**官方核心页字阶；偏离理由 = 用户指定的密度基准优先于官方页面惯例，且 RM 与本面板同为 guest 帧面板插件，密度可比性直接。
+
+**RM 实测源（本机 ground truth）**：
+`C:\Users\BD7PI\.config\openchamber\extensions\resource-monitor\src\shared\style.ts`
+
+- 基准 `html, body { font: 12px/1.4 var(--oc-font) }`——**绝对 px 定死，不吃宿主字号令牌**（与宿主 applyHostReady 落在 html 上的内联 font-size 并存：内联赢 html 本身，body 级规则赢全部 body 内容——本面板 guest.css 同构实现）。
+- 卡题/区头 13px/600；说明·标签·脚注·quiet 11px；行 12px；成员行 11.5px；成员详情 mono 11px/1.35；大数字 22px/600/1.1；origin 小徽章 10px；按钮/端口 chip 11-12px。
+- 颜色/圆角/等宽字体全吃宿主 `--oc-*` 令牌（本面板已一致，不动）。RM 参考布局值：#root padding 12px、gap 14px、行 padding 7px 2px、卡片 gap 8px/padding 12px——**仅作密度核对参考，未照抄**（audit 重拍实看：面板间距走 rem 随宿主缩放，降字后无失衡处，照抄反而破坏既有节奏）。
+
+### 逐元素前→后对照（本批实施值）
+
+| 元素（guest.css 类 / SDK 类） | 前（官方档） | 后（RM 档） | RM 出处 |
+| --- | --- | --- | --- |
+| 基准（html,body） | 宿主内联 14px/1.45 | **12px/1.4**（body 级规则压内联） | style.ts:4 |
+| `.oc-xs`（说明/quiet/树行灰注/状态区次行） | 12.5px | **11px** | .sub/.label/.footnote/.cols/.more |
+| `.oc-sm`（正文/服务器名/LAN 地址/syncResult） | 14px（1rem） | **12px** | 基准 12px |
+| `.oc-card-title`（卡题/SubCard 标题/操作台标题） | 14px/600/1.35 | **13px/600**（行高随基准 1.4） | .host-name 13/600 |
+| `.oc-group-head`（列表区头） | 14px/500 | **13px/600** | .group-head 13 + cell 600 |
+| `.oc-region-head`（差异卡区头） | 继承 14px/600 | **13px/600** | 同上 |
+| `.oc-group-count`（目录计数/头部计数） | 12px | **11px**（400/tabular 不变） | .cols/.more/.footnote 11px |
+| `.oc-pre`（日志/链接块 mono） | 12px/1.5 | **11px/1.35** | .pdetail 11px/1.35 mono |
+| `.oc-preview-head`（预览块头） | 12px/600 | **11px/600** | .label 11/600 |
+| `.oc-seg-label` / `.oc-seg-hint` | 12px | **11px** | 说明档 |
+| `.oc-seg-btn` / `.oc-seg-xs .oc-seg-btn` | 13px / 12px | **12px / 11px** | 按钮 11-12px |
+| `.oc-diff-row .oc-sdk-check-label`（树行） | 12.5px | **12px** | 行 12px |
+| `.oc-diff-row[data-code] .oc-sdk-check-label`（键名 mono） | 12px | **11px** | .pdetail mono 11px |
+| `.oc-diff-type`（类型列） | 12.5px | **11px**（muted 不变） | 说明档 |
+| `.oc-diff-note`（脚注） | 12.5px/1.5 | **11px/1.4** | .footnote 11px |
+| `.oc-diff-pill`（汇总胶囊） | 12px | **11px** | chip 档（.port 11px） |
+| `.oc-stage-row`（操作台阶段行） | 14px | **12px** | 行 12px |
+| `.oc-stage-time`（时间戳） | 12px | **11px**（tabular 不变） | 说明档 |
+| `.oc-result-chip`（结果 chip） | 12px | **11px** | chip 档 |
+| `.oc-sdk-badge`（kit 徽章） | 11px（kit len(11)） | **11px 不动** = RM chip 档 | .port 11px |
+| SDK 容器 `.oc-sdk` | 14px/1.45 | **12px/1.4**（body 前缀覆盖） | 基准 |
+| SDK 按钮 `.oc-sdk-btn`（md/sm/xs） | 14/13/12px | **12/11/11px** | 按钮 11-12px |
+| SDK 字段 `.oc-sdk-field-label` / `-note` | 13/12px | **12/11px** | 行 / 说明档 |
+| SDK 触发器/选项/页签/勾选行 | 13-14px | **12px** | 行 / 控件档 |
+| 选项 hint / 页签计数 | 12px | **11px** | 说明档 |
+| SDK 行 lead(mono)/sub/meta | 12px | **11px**（lead 保持 mono+muted） | .pdetail / 说明档 |
+| SDK 横幅/空态标题·正文 | 13px | **12px** | RM banner 继承基准 |
+
+SDK 文本覆盖一律 `body ` 前缀（特异性 0,1,1 > SDK 原语根双挂 `.oc-sdk` 的 0,1,0——SDK 样式表在 guest.css 之后注入，同特异性会输给它）；徽章/转圈因与 `.oc-sdk` 同元素竞争，在覆盖块内显式重钉 11px。
+
+### 门禁与实施注记
+
+- `scripts/check-style-tokens.mjs`：`FONT_SIZE_OK` 旁增 **RM_FONT_PX 白名单 = {11px, 12px, 13px}**（只放行面板实际采用的三档；lead 授权 2026-12-25，注释内注明 RM 源路径）；规则 4 的盒尺寸 px 扫描剥掉已过规则 3 验收的 `font-size: Npx` 声明（字号不是盒）。档外 px 字号照旧拦。
+- 行高：基准 1.4（body）；mono 详情/日志 1.35（RM .pdetail 同款）；标题不再单列 1.35（随基准 1.4，RM host-name 即如此）。
+- 被替代条文：§一 表「正文字号/UI 行/标签/次要/micro/区标题」五行、§二 R1（字阶四档）、R2 中字重档的字号载体、R5 的「12.5/400/1.5」、R7 的「行高 1.45」→ 均 以本节为准。§三 表中历史提交记录保留（事实史），不回改。
+- 未做项（如实）：SDK 输入框（`.oc-sdk-input`）字号保持 SDK 自管（0.875rem 及 coarse 档 `max(16px, …)` 的 iOS 缩放护栏——guest 覆盖会击穿该护栏，且前批已裁定表单输入为 SDK 管辖）；RM 大数字 22px 与 origin 徽章 10px 档本面板无对应元素，未引入；11.5px 成员行档无对应元素，未引入。

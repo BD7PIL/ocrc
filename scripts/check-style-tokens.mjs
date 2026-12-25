@@ -1005,10 +1005,17 @@ const findCssDeclTerminator = (text, start) => {
 /* ── 规则 3 的字号值验收（CSS 逐行/跨行 carry 共用） ─────────────────────── */
 
 const FONT_SIZE_OK = /^(?:\d*\.?\d+rem|calc\(\s*\d*\.?\d+rem\s*\/\s*14\s*\))$/
+/* RM 密度档 px 白名单（2026-12-25 lead 授权，用户拍板密度基准）：全面板字阶切到
+ * Resource Monitor 档——绝对 px、不吃宿主字号令牌，RM 先例即本机维护者面板插件
+ * C:\Users\BD7PI\.config\openchamber\extensions\resource-monitor\src\shared\style.ts
+ * （基准 12px/1.4、卡题/区头 13px、说明/脚注/chip 11px、行/按钮 12px）。只放行
+ * 面板实际采用的三档；档外 px 一律拦。修订详情 =
+ * extensions/ocrc/plans/panel-style-spec-2026-12-25.md「字阶基准修订（RM 密度档）」。 */
+const RM_FONT_PX = new Set(['11px', '12px', '13px'])
 const checkFontSizeValue = (where, raw) => {
   const v = raw.trim()
-  if (!FONT_SIZE_OK.test(v)) {
-    fail(where, `font-size 不合契约（只许 rem 相对值或 calc(Nrem/14)，即 len() 几何；禁 px、禁 --text-*）：${v}`)
+  if (!FONT_SIZE_OK.test(v) && !RM_FONT_PX.has(v.toLowerCase())) {
+    fail(where, `font-size 不合契约（rem 相对值、calc(Nrem/14)，或 RM 密度档 px 白名单 11/12/13——字阶基准修订见 plans/panel-style-spec-2026-12-25.md）：${v}`)
   }
 }
 /** 终审R6#20：同一行/跨行可以有多条 font-size；属性名大小写不敏感、冒号前允许
@@ -1279,6 +1286,9 @@ const unclosedVarAfter = (text) => {
     }
     rest = rest.replace(/calc\(\s*var\(\s*--radius[^()]*\)[^()]*[+-]\s*\d*\.?\d+px\s*\)/gi, ' ')
     rest = rest.replace(/var\(\s*--radius[^()]*\)/gi, ' ')
+    // RM 密度档 px 字号（规则 3 已按白名单逐条验收）不进盒尺寸 px 扫描——字号不是
+    // 盒；白名单外的 px 字号已在规则 3 处 fail，这里剥掉只为不重复报错。
+    rest = rest.replace(/font-size\s*:\s*\d*\.?\d+px/gi, ' ')
     rest = rest.replace(/(?:border(?:-(?:top|right|bottom|left))?(?:-width)?\s*:\s*)(?:\d*\.?\d+px)?/gi, (full) => {
       const value = full.slice(full.indexOf(':') + 1).trim()
       if (value && parseFloat(value) > 1) {

@@ -1784,14 +1784,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             </div>
             {/* ② 结构化字段区（D3）：地址 / 版本 / 网络 / 状态 / 下一步——一行一事实
                 的 Row 语法，缺的字段写「未知」，不再是 60–100 字符的 prose 行。 */}
-            <Row lead="地址" mono title={address} sub={row.sshAuth === 'password' ? '密码登录' : '密钥登录'} />
+            <Row lead="地址" title={address} sub={row.sshAuth === 'password' ? '密码登录' : '密钥登录'} />
             {/* 实测版与 pin 不一致时两个都说（sub 带锁定版本）。 */}
             <Row
               lead="OpenChamber"
               title={showVersion ?? '未知'}
               sub={st?.liveApp && st.liveApp !== row.appVersion ? `锁定版本 ${row.appVersion}` : undefined}
             />
-            <Row lead="OpenCode" mono title={st?.engine?.version ?? '未知'} />
+            <Row lead="OpenCode" title={st?.engine?.version ?? '未知'} />
             <Row lead="网络" title={networkLabel(st?.egress)} />
             {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。
                 新挂载播 150ms fade+rise（H7 U4②；下同，只标一处）。 */}
@@ -2082,7 +2082,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   title={`远程 ${row.instancePort} → 本机 ${row.localPort}`}
                   sub={row.bind === 'lan' ? '绑定 0.0.0.0，对局域网暴露' : '仅绑定远程 127.0.0.1'}
                 />
-                {st?.engine ? <Row lead="OpenCode" mono title={st.engine.path} /> : null}
+                {st?.engine ? <Row lead="OpenCode" title={st.engine.path} /> : null}
                 {st?.runtime ? <Row lead="运行时" title={`node ${st.runtime}`} /> : null}
                 {st?.proxy?.enabled && st?.egress?.relay ? <Row lead="本机转发" title={`:${st.proxy.localPort} → :${st.proxy.remotePort}`} /> : null}
                 {st?.egress ? (
@@ -2209,7 +2209,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                             <span className={`oc-icon ${reachable ? 'oc-ok' : 'oc-err'}`}>
                               <KitIcon name={reachable ? 'check' : 'close'} size={12} />
                             </span>
-                            <span className="oc-sm oc-sdk-mono oc-grow oc-truncate" title={`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}>
+                            <span className="oc-sm oc-grow oc-truncate" title={`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}>
                               {`http://${addr}:${c.lan!.info.port ?? row.instancePort}`}
                             </span>
                             <span className={`oc-xs ${reachable ? 'oc-ok' : 'oc-muted'}`}>
@@ -2363,10 +2363,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 {/* 行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。
                     D8：遮罩统一走 maskSecret（{ scheme: false } = 纯点串、无后缀句
                     ——后缀句与「显示」切换钮功能重复）。 */}
-                <Row lead="地址" mono title={c.secret.url} />
+                <Row lead="地址" title={c.secret.url} />
                 <div className="oc-sdk-row">
                   <span className="oc-sdk-row-lead">密码</span>
                   <span className="oc-sdk-row-main">
+                    {/* 密码值 = 凭据/代码语境（官方 --text-code 档）：保留等宽；地址等路径行 sans。 */}
                     <span className="oc-sdk-row-title oc-sdk-mono" data-testid={`secret-value-${row.id}`}>
                       {c.secretShown ? c.secret.uiPassword : maskSecret(c.secret.uiPassword, { scheme: false })}
                     </span>
@@ -2455,10 +2456,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 </div>
 
                 <KitSeparator label="差异" />
-                {/* 路径走体系内等宽（--font-mono，ASCII 安全）；前缀保持正文 sans。
+                {/* 路径按官方 Git 行口径用正文 sans（mono 只进代码/键名/凭据值）。
                     （旧「只在控制端N · 两边不同N · …」散文计数串已撤——汇总条胶囊
                     接管总数，各区头徽章接管分区计数，两边相同进胶囊。） */}
-                <div className="oc-xs oc-muted">控制端配置目录：<span className="oc-sdk-mono">{c.config.diff.localDir}</span></div>
+                <div className="oc-xs oc-muted">控制端配置目录：{c.config.diff.localDir}</div>
 
                 {c.config.diff.ignore.patterns.length > 0 ? (
                   <div className="oc-row">
@@ -2822,7 +2823,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       ? <Row tone="ok" lead="OpenChamber" title={plan.app} sub={plan.liveApp && plan.liveApp !== plan.app ? `正在跑的实例自报 ${plan.liveApp}` : undefined} />
                       : <Row tone="warn" lead="OpenChamber" title={plan.provision === 'reuse' ? '缺失——复用已安装不推送，要装请改回「推送安装」' : '缺失——安装时推送'} />}
                     {plan.engine
-                      ? <Row tone="ok" lead="OpenCode" mono title={`${plan.engine.path} → ${plan.engine.version}`} />
+                      ? <Row tone="ok" lead="OpenCode" title={`${plan.engine.path} → ${plan.engine.version}`} />
                       : <Row tone="err" lead="OpenCode" title="版本不符合要求（需要 v2）" />}
                     <Row
                       lead="兼容档"
@@ -2861,7 +2862,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     ) : null}
                     {plan.engineCandidates.length > 0 ? (
                       plan.engineCandidates.map((ec) => (
-                        <Row key={ec.path} lead="候选" mono title={ec.raw || '（版本未知）'} sub={ec.path} />
+                        <Row key={ec.path} lead="候选" title={ec.raw || '（版本未知）'} sub={ec.path} />
                       ))
                     ) : null}
                     {engineError && !engineErrorInFail ? <KitBanner tone="warning" title="OpenCode 版本要求" body={engineError} /> : null}

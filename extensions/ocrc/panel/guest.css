@@ -83,10 +83,12 @@ html, body {
 }
 
 /* 字阶：guest.css 自用最小字号 len(12)=12px（kit 自身另有 11px 的 badge 字号，见 docs/design/panel-tokens）。 */
-.oc-xs { font-size: calc(12rem / 14); }
+/* 字阶（官方对齐）：.oc-xs = 官方 meta 档 12.5（次要/说明/树行文字）；计数/
+   时间戳等 micro 档走 .oc-group-count 的 12px。 */
+.oc-xs { font-size: calc(12.5rem / 14); }
 .oc-sm { font-size: 1rem; }
 .oc-card-title {
-  font-size: calc(16rem / 14);
+  font-size: 1rem;
   font-weight: 600;
   line-height: 1.35;
 }
@@ -97,7 +99,7 @@ html, body {
   font-size: 1rem;
   font-weight: 500;
 }
-.oc-group-count { font-size: calc(12rem / 14); font-weight: 400; color: var(--surface-muted-foreground, inherit); }
+.oc-group-count { font-size: calc(12rem / 14); font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
 
 /* 卡片 = 宿主 Card 的面层语言：--surface-elevated 面 + 低透明 hairline +
    --radius；圆角偏移与 kit 的 controlRadius 同式（calc(radius - 2px)）。 */

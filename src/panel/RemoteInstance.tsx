@@ -377,15 +377,17 @@ const EMPTY_TREE = { checkedDeletes: {}, checkedPush: {}, directions: {}, checke
 const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
 
 /**
- * 差异树的一区（方向 A 表格式，0.11 树语义不变）：每节点一行，列 = ☑+路径 |
- * 类型 | 处理。☑ 与路径合为可点击单元（KitCheck 的 label 即路径——无障碍名与
- * 既有测试按名找 checkbox 的断言都靠它）；目录行 = 折叠 caret + 加粗路径 +
- * 「N 个文件」灰注；ASCII 路径走等宽 12.5（data-mono，CJK 路径保持正文 sans
- * ——不进等宽回退栈）；勾选级联（目录勾 = 整棵子树）。
+ * 差异树的一区（方向 A 表格式，官方对齐批，0.11 树语义不变）：每节点一行，列 =
+ * ☑+路径 | 类型 | 处理。排字对齐官方 ChangesTreeRows.tsx（Git 跟踪树行）：行文字
+ * meta 档 12.5 sans（typography-meta）、目录名弱化不加粗（官方目录行 muted）、
+ * 树行不用等宽（官方 mono 只进代码块）；☑ 与路径合为可点击单元（KitCheck 的
+ * label 即路径——无障碍名与既有测试按名找 checkbox 的断言都靠它）；目录行 =
+ * 折叠 caret + 「N 个文件」灰注（micro/tabular）；勾选级联（目录勾 = 整棵子树）。
  * 「两边不同」区：处理列 = 分段开关「推过去 | 拉回来」（原推/拉 ghost 钮换装，
  * 语义/级联不变）；「只在远程机器」区：处理列 = 分段开关「仅拉回 | 删除」（原
  * 拉回勾 + 删勾两个独立勾选收编为 ☑+段选——☑=按当前段纳入操作，段选即改写
- * 对应标志，两标志互斥；下游 minCover/checkedDeletes 消费不变）。
+ * 对应标志，两标志互斥；下游 minCover/checkedDeletes 消费不变）。忽略钮 =
+ * 官方 ActionLane 位形（行尾、muted、hover/focus 显形）。
  * 展开默认：<50 个文件展开一层，否则全折叠。缩进走 rem（1rem = guest 根字号，
  * 随宿主界面字号缩放——内联裸 px 会被门禁禁用），写在 .oc-diff-path 上让
  * 类型/处理两列跨行对齐。
@@ -454,15 +456,12 @@ function DiffTree(props: {
   // 行内分段的 radio 分组名（useId 逐 DiffTree 实例隔离——无 form 时同名 radio
   // 在文档级分组，两台卡的表格会互相顶掉选中态）。
   const segName = `${useId()}-${props.region}`
-  // 等宽（12.5）只给纯 ASCII 路径——CJK 路径保持正文 sans（13），不进等宽回退栈。
-  const ascii = /^[\x20-\x7F]*$/.test(tree.name)
   if (!tree.dir) {
     const pull = props.directions ? props.directions[tree.path] === true : false
     const segPull = props.segOf ? props.segOf(tree) : undefined
     return (
       <div
         className={`oc-diff-row oc-diff-cols-${props.region}`}
-        data-mono={ascii ? 'true' : undefined}
         data-danger={segPull === false ? 'true' : undefined}
       >
         <span className="oc-diff-path" style={{ paddingLeft: `${depth}rem` }}>
@@ -492,7 +491,6 @@ function DiffTree(props: {
         <div
           className={`oc-diff-row oc-diff-cols-${props.region}`}
           data-dir="true"
-          data-mono={ascii ? 'true' : undefined}
           data-danger={dirSeg === false ? 'true' : undefined}
         >
           <span className="oc-diff-path" style={{ paddingLeft: `${depth - 1}rem` }}>
@@ -516,14 +514,17 @@ function DiffTree(props: {
             {props.onDirection ? rowSegmented({ label: `以哪边为准：${tree.name}`, name: `${segName}-dir`, on: dirPull, labels: ['推过去', '拉回来'], onFlip: (p) => props.onDirection!(tree, p) }) : null}
             {props.onSegment ? rowSegmented({ label: `处理方式：${tree.name}`, name: `${segName}-seg`, on: dirSeg === false, labels: ['仅拉回', '删除'], onFlip: (del) => props.onSegment!(tree, !del) }) : null}
             {props.onIgnore ? (
-              <KitButton
-                size="xs"
-                variant="ghost"
-                label="忽略"
-                disabled={props.ignoreDisabled}
-                title={props.ignoreDisabled ? props.ignoreTitle : undefined}
-                onClick={() => props.onIgnore!(tree.path)}
-              />
+              /* 官方 ActionLane 惯例：动作钮 muted 幽灵化，hover/focus 显形（150ms ease-out）。 */
+              <span className="oc-diff-ignore">
+                <KitButton
+                  size="xs"
+                  variant="ghost"
+                  label="忽略"
+                  disabled={props.ignoreDisabled}
+                  title={props.ignoreDisabled ? props.ignoreTitle : undefined}
+                  onClick={() => props.onIgnore!(tree.path)}
+                />
+              </span>
             ) : null}
           </span>
         </div>
@@ -2475,20 +2476,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.add.length > 0 ? (
                   <>
-                    {/* 区头（方向 A）：区名（14/600）+ kit 计数徽章；操作说明降为
-                        注释行。表头 12.5 灰；add 区勾选即推送（唯一动作，无处理列
-                        控件——选项 ≤5 原则：1 个选项不需要控件），目录行保留忽略
-                        入口（ignoreadd 的唯一 UI 通道）。 */}
+                    {/* 区头（方向 A + 官方对齐）：区名 ui-header/600 + kit 计数徽章
+                        （官方 ChangesGroupHeader 同构：ui-header/600 + meta 计数）。
+                        add 区勾选即推送（唯一动作，无处理列控件——选项 ≤5 原则：
+                        1 个选项不需要控件），忽略入口保留（ignoreadd 的唯一 UI
+                        通道，官方 ActionLane 幽灵化位形）。 */}
                     <div className="oc-region-head">
                       <span className="oc-truncate">只在控制端</span>
                       <KitBadge label={`推 ${c.config.diff.add.length}`} tone="info" />
                     </div>
-                    <div className="oc-diff-head oc-diff-cols-add">
-                      <span>路径</span>
-                      <span>类型</span>
-                      <span />
-                    </div>
-                    <div className="oc-xs oc-muted">勾选 = 推过去（勾目录 = 整个目录都推）</div>
                     <DiffTree
                       tree={cfg.trees.add}
                       region="add"
@@ -2503,6 +2499,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       ignoreDisabled={writeBusy !== undefined}
                       ignoreTitle={writeLockTitle}
                     />
+                    {/* 官方惯例：操作说明是表下脚注（settings-description 档），不进
+                        表头区——"表头下紧跟两行说明"的层级噪音即出自此前排布。 */}
+                    <div className="oc-diff-note">勾选 = 推过去（勾目录 = 整个目录都推）</div>
                   </>
                 ) : null}
 
@@ -2513,12 +2512,6 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <KitBadge label={`推 ${cfg.pushCount}`} tone="info" />
                       <KitBadge label={`拉 ${cfg.pullCount}`} tone="info" />
                     </div>
-                    <div className="oc-diff-head oc-diff-cols-change">
-                      <span>路径</span>
-                      <span>类型</span>
-                      <span>以哪边为准</span>
-                    </div>
-                    <div className="oc-xs oc-muted">勾选 = 纳入本次同步；「推过去」以本机为准写过去，「拉回来」以远程为准拉回来</div>
                     <DiffTree
                       tree={cfg.trees.change}
                       region="change"
@@ -2558,6 +2551,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       ignoreDisabled={writeBusy !== undefined}
                       ignoreTitle={writeLockTitle}
                     />
+                    <div className="oc-diff-note">勾选 = 纳入本次同步；「推过去」以本机为准写过去，「拉回来」以远程为准拉回来</div>
                   </>
                 ) : null}
 
@@ -2568,12 +2562,6 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <KitBadge label={`拉 ${c.config.diff.peerOnly.length}`} tone="info" />
                       {cfg.deleteCount > 0 ? <KitBadge label={`删 ${cfg.deleteCount}`} tone="warning" /> : null}
                     </div>
-                    <div className="oc-diff-head oc-diff-cols-peer">
-                      <span>路径</span>
-                      <span>类型</span>
-                      <span>处理方式</span>
-                    </div>
-                    <div className="oc-xs oc-muted">勾选 = 纳入本次操作；「仅拉回」拷贝回本机（远程独有的新文件，不会覆盖本机任何东西），「删除」= 同步时删掉远程这份（删前会先备份，行会警示着色）</div>
                     <DiffTree
                       tree={cfg.trees.peer}
                       region="peer"
@@ -2610,6 +2598,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       ignoreDisabled={writeBusy !== undefined}
                       ignoreTitle={writeLockTitle}
                     />
+                    <div className="oc-diff-note">勾选 = 纳入本次操作；「仅拉回」拷贝回本机（远程独有的新文件，不会覆盖本机任何东西），「删除」= 同步时删掉远程这份（删前会先备份，行会警示着色）</div>
                   </>
                 ) : null}
 
@@ -2619,28 +2608,23 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       <span className="oc-truncate">读不了内容</span>
                       <KitBadge label={`${c.config.diff.unknown.length}`} />
                     </div>
-                    <div className="oc-xs oc-muted">同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试</div>
                     <pre className="oc-pre">{c.config.diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
+                    <div className="oc-diff-note">同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试</div>
                   </>
                 ) : null}
 
                 {/* 「同步会做什么」段落已收进卡顶的同步预览块（H7 U3a②）；shadowed
                     警告也随之进了预览块——此处不再重复同一件事。 */}
 
-                {/* 配置项删除必须显式勾选：diff 只负责提出候选。键名等宽（纯 ASCII
-                    路径/键名等宽纪律）；「配置项」上下文由区块标题承载，标签只留
-                    collection:key 本名。 */}
+                {/* 配置项删除必须显式勾选：diff 只负责提出候选。键名 = 官方代码档
+                    --text-code 12px mono（代码/键名语境才用等宽）；「配置项」上下文
+                    由区块标题承载，标签只留 collection:key 本名。 */}
                 {c.config.diff.plan.keyDeleteCandidates.length > 0 ? (
                   <>
                     <KitSeparator label="配置项删除（勾选才会删）" />
-                    <div className="oc-diff-head oc-diff-cols-add">
-                      <span>键名</span>
-                      <span />
-                      <span />
-                    </div>
                     <div className="oc-col">
                       {c.config.diff.plan.keyDeleteCandidates.map((kc) => (
-                        <div key={`key:${kc.collection}:${kc.key}`} className="oc-diff-row oc-diff-cols-add" data-mono="true">
+                        <div key={`key:${kc.collection}:${kc.key}`} className="oc-diff-row oc-diff-cols-add" data-code="true">
                           <span className="oc-diff-path">
                             <KitCheck
                               label={`${kc.collection}:${kc.key}`}

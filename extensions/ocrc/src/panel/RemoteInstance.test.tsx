@@ -1387,6 +1387,14 @@ describe('H7 U1 状态对账与安全', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await act(async () => { screen.getByText('启动').click() })
     await waitFor(() => expect(screen.getByText('启动', { selector: '.oc-card-title' })).toBeTruthy(), { timeout: 4000 })
+    // release-sweep 台账修复护栏（22 号两处居中）：头行只留 .oc-stage-time 自己的
+    // auto margin（秒表右贴「收起」，不再双 auto 悬中）；日志开合钮包在 .oc-row 真
+    // 行盒里（.oc-col 直下的裸 kit 按钮被 align-items:stretch 拉满宽、文字顶到行中）。
+    const headerRow = screen.getByText('启动', { selector: '.oc-card-title' }).closest('.oc-row')
+    expect(headerRow).toBeTruthy()
+    expect(headerRow!.querySelectorAll('.oc-push').length).toBe(0)
+    expect(headerRow!.querySelector('.oc-stage-time')).toBeTruthy()
+    expect(screen.getByText(/^连接日志/).closest('.oc-row')).toBeTruthy()
     // 收起 → 此前进度 UI 整体消失（H5§3.7#4 的隐形态）；现在留一行「运行中」
     await act(async () => { screen.getByText('收起').click() })
     await waitFor(() => expect(screen.getByText(/运行中/)).toBeTruthy())
@@ -1394,6 +1402,13 @@ describe('H7 U1 状态对账与安全', () => {
     // 点细行回操作台
     await act(async () => { screen.getByText(/运行中/).click() })
     await waitFor(() => expect(screen.getByText('启动', { selector: '.oc-card-title' })).toBeTruthy())
+  })
+
+  it('P3 回归（audit 台账）：阶段轨道连线过图标圆心——.oc-stage-icon 无全局 border-box，盒实宽 15+2 边框=17px、圆心 8.5px，连线 ::before 必须落在 left: calc(8rem / 14)（strip [8,9] 中心 8.5；曾落 7px 悬左 1px）', () => {
+    const hereUrl = import.meta.url
+    const here = hereUrl.startsWith('file:') ? dirname(fileURLToPath(hereUrl)) : join(process.cwd(), 'src', 'panel')
+    const css = readFileSync(join(here, '..', 'shared', 'guest.css'), 'utf-8')
+    expect(css).toMatch(/\.oc-stage-row:not\(:last-child\)::before\s*\{[^}]*left:\s*calc\(8rem \/ 14\)/)
   })
 
   it('#14 同卡互斥只封写操作：down 跑着时菜单里的升级项/保存禁用，日志/详情/打开界面豁免', { timeout: 10_000 }, async () => {

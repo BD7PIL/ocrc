@@ -180,7 +180,7 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
 | 件 | 资产名 | 版本轴 |
 |---|---|---|
 | 远程机器 openchamber 应用包 | `ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` | tag `ocrc-openchamber-pack-<ver>`，同时也在文件名里 |
-| 控制端扩展 | `ocrc.zip` / `ocrc-omo-view.zip` | tag `ocrc-<ver>`（钉）/ `ocrc-latest`（通道） |
+| 控制端扩展 | `ocrc.zip`（`ocrc-omo-view.zip` 已随 omo-view 扩展删除停发） | tag `ocrc-<ver>`（钉）/ `ocrc-latest`（通道） |
 
 应用包文件名**必须**带版本：`OCRC_PACK_DIR` 是平铺目录，离线镜像会把多个版本放在一起，
 tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所以文件名恒定、版本全交给 tag。
@@ -338,15 +338,16 @@ node extensions/ocrc/scripts/preview.mjs        # 起本地预览，打印两个
 slow / error / upfail / pw）。CI 绿不等于能用：第一轮就是靠它看出 `guest.css` 没被
 esbuild 注入（样式全丢）与 `.oc-row-between` 这个从批次 2 起就被用着、却一直没定义的类。
 
-**逐组件评审（24 项，可重复）**
+**逐组件评审（57 项，可重复）**
 
 ```bash
 node extensions/ocrc/scripts/audit.mjs            # 全套截图 → preview/audit/
 node extensions/ocrc/scripts/audit.mjs --only 15  # 只跑某一项
 ```
 
-清单是 `preview/audit/README.md` 里那张**组件 × 状态**表（面板 19 项 + 状态区 5 项），
-每项一张图；README 同时记着每轮的结论与「已知的 P3（记录不修）」。截图本身不入库
+清单是 `preview/audit/README.md` 里那张**组件 × 状态**表（面板 52 项 + 状态区 5 项），
+每项一张图；README 同时记着每轮的结论、本批记录与「已知的 P3（处置去向：
+修掉或移入规范「永久决策」，见 plans/panel-style-spec-2026-12-25.md §四）」。截图本身不入库
 （`audit/*.png` 已 gitignore，Chrome profile 放系统临时目录），需要时重跑即可。
 每张图看七件事：层次 / 对齐 / 折行 / 裁切 / 对比度 / 术语 / 动线。
 
@@ -372,6 +373,10 @@ npm run preflight   # 磁盘/lint/文档链接 → 重建扩展 → 三处 typec
   omo-view 同理（只有 panel，能力请求 `conversation`）。
 
 **omo（oh-my-opencode-slim）边界（D9）**
+
+> **已过时（2026-10-29）**：`ocrc-omo-view` 扩展已随 omo 引擎侧退役整体删除（见 AGENTS.md
+> 「已删除」），本节只作当年边界取证的历史记录保留，不再是现行运维事实；发布资产里也
+> 不再有 `ocrc-omo-view.zip`。
 
 - `ocrc-omo-view` 只是**只读视图**：它读面板宿主上 omo 的编排配置（per-agent 链、fallback），
   自己不做任何安装或改写。**面板宿主没装 omo 时它显示空**——这是如实，不是 bug。
@@ -554,12 +559,12 @@ ocrc remote plan <id>                      # 只读检查：连接/环境/引擎
 
 ```bash
 npm install && npm run build      # CLI（tsc）；零运行时依赖
-npm test                          # 248 项（实例线）
+npm test                          # 763 项（实例线；1 项运行时条件跳过）
 npm run typecheck && npm run typecheck:tests
-npm run preflight                 # 提交前必跑（重建两扩展 + 三处 typecheck + 三套测试 + guest 不变量）
+npm run preflight                 # 提交前必跑（lint/文档链接 + 重建 ocrc 扩展 + 三处 typecheck + CLI/扩展两套测试 + 覆盖率门槛 + guest/样式门禁 + 产物暂存）
 
-npm --prefix extensions/ocrc test          # 扩展测试（46 项）
-node extensions/ocrc/scripts/audit.mjs     # 逐组件截图（清单见 preview/audit/README.md）
+npm --prefix extensions/ocrc test          # 扩展测试（166 项）
+node extensions/ocrc/scripts/audit.mjs     # 逐组件截图（57 张清单见 preview/audit/README.md）
 bash scripts/accept-remote-instance.sh --target user@host   # 真机端到端验收
 ```
 

@@ -21,13 +21,13 @@
 
 ```bash
 npm install && npm run build          # CLI（tsc）
-npm test                              # 248 项（实例线）
+npm test                              # 763 项（实例线；1 项运行时条件跳过）
 npm run test:coverage && npm run check:coverage   # 覆盖率硬门槛（基线 scripts/coverage-baseline.json，只升不降）
 npm run typecheck && npm run typecheck:tests
-npm run preflight                     # 提交前必跑：重建两扩展 + 三处 typecheck + 三套测试 + 覆盖率门槛 + guest 不变量
-npm --prefix extensions/ocrc test     # 扩展测试（46 项）
+npm run preflight                     # 提交前必跑：lint + 文档链接 + 重建 ocrc 扩展 + 三处 typecheck + 两套测试 + 覆盖率门槛 + guest/样式门禁 + 产物暂存
+npm --prefix extensions/ocrc test     # 扩展测试（166 项）
 node extensions/ocrc/scripts/preview.mjs   # 真面板挂假宿主，?scenario= 切状态
-node extensions/ocrc/scripts/audit.mjs     # 逐组件截图（24 项清单见 preview/audit/README.md）
+node extensions/ocrc/scripts/audit.mjs     # 逐组件截图（57 张清单见 preview/audit/README.md）
 bash scripts/accept-remote-instance.sh --target user@host   # 真机验收（含真发消息）
 ```
 

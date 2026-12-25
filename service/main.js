@@ -3634,7 +3634,7 @@ function locatorScriptBody(o) {
     return `'${s.replaceAll("'", `'\\''`)}'`;
   };
   const engineRaw = o.enginePath?.trim() ?? "";
-  const hex = o.instancePort.toString(16).toUpperCase();
+  const hex = o.instancePort.toString(16).toUpperCase().padStart(4, "0");
   return [
     `PORT=${o.instancePort}`,
     `PHEX='${hex}'`,
@@ -4266,11 +4266,13 @@ function authSyncRunProgram() {
     '  const t = parseLocatorTranscript(Buffer.from(process.env.LOC_B64 || "", "base64").toString("utf8"));',
     '  if (!t) { out("LOCBAD"); out("ENGINE=probe-fail"); out("RUN_DONE"); return; }',
     "  // \u8F6C\u5F55\u539F\u6837\u56DE\u5410\uFF08\u767D\u540D\u5355\u884C\uFF1B\u63A7\u5236\u7AEF\u5224\u5B9A\u5668\u7528\u5B83\u505A\u540C\u6E90\u4EA4\u53C9\u6838\u9A8C\uFF09\u3002",
+    "  // \u7AEF\u53E3 hex \u4E0E\u5B9A\u4F4D\u5668\u540C\u89C4\u5219 4 \u4F4D\u8865\u96F6\uFF08/proc \u5730\u5740\u5217\u6052 %04X\uFF09\uFF1A\u8F6C\u5F55\u662F\u7ED1\u5B9A",
+    "  // \u8BC1\u636E\uFF0C\u4E24\u7AEF\u540C\u5F62\u624D\u53EF\u9010\u5B57\u5BF9\u8D26\uFF1B\u89E3\u6790\u7AEF\u53EA\u53D6\u6570\u503C\uFF0C\u4F46\u683C\u5F0F\u4E0D\u5F97\u6F02\u79FB\u3002",
     '  out("LOCBEGIN");',
     '  out("HOME " + t.home);',
     '  out("SELFUID " + t.selfUid);',
-    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase());',
-    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase());',
+    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase().padStart(4, "0"));',
+    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase().padStart(4, "0"));',
     "  for (const c of t.candidates) {",
     '    const b64 = (v) => (v === undefined ? "-" : Buffer.from(String(v), "utf8").toString("base64"));',
     '    out("CAND " + c.kind + " pid=" + c.pid + " start=" + c.start + " uid=" + c.uid + " ppid=" + c.ppid + " listen=" + (c.listen.length ? c.listen.join(",") : "-") + " args=" + b64(c.args.join("\\n")) + " exe=" + b64(c.exe) + " bin=" + b64(c.bin));',

@@ -86,7 +86,7 @@ html, body {
 .oc-xs { font-size: calc(12rem / 14); }
 .oc-sm { font-size: 1rem; }
 .oc-card-title {
-  font-size: 1rem;
+  font-size: calc(16rem / 14);
   font-weight: 600;
   line-height: 1.35;
 }
@@ -166,6 +166,28 @@ html, body {
   font-weight: 600;
   color: var(--surface-muted-foreground, inherit);
 }
+
+/* D1 SubCard：卡内折叠区原语（kit.tsx）。标题行 = chevron + 标题 + 折叠态摘要；
+   chevron 150ms ease-out 旋转（控件态迁移档，同 .oc-form-advanced）；无自绘
+   颜色——全部继承宿主令牌；几何走 len() 同式。展开态 children 播 .oc-in。 */
+.oc-subcard { display: flex; flex-direction: column; min-width: 0; }
+.oc-subcard-head {
+  display: flex;
+  align-items: center;
+  gap: calc(6rem / 14);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.oc-subcard-head .oc-icon { transition: transform 150ms ease-out; }
+.oc-subcard-head[aria-expanded='true'] .oc-icon { transform: rotate(180deg); }
+.oc-subcard-summary { flex: 1 1 auto; min-width: 0; }
+.oc-subcard-body { padding-top: calc(2rem / 14); }
 
 /* 首屏骨架（H7 U3a③，H3 规则 5/6）：占位块与真卡同构（标题/徽章/两行信息/
    分隔线/动作排布一致），到达即整块替换；扫光 = 伪元素 gradient 以 translateX

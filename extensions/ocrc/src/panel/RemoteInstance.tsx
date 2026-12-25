@@ -241,9 +241,11 @@ function dateTimeOf(iso: string): string {
   return Number.isNaN(at) ? iso : new Date(at).toLocaleString([], { hour12: false })
 }
 
-/** 配对链接/界面密码的遮罩（H7 U3a④，H6-14/16：明文常驻 = 截屏即泄露）。遮罩里
- *  保留 scheme（能看出这是什么链接），其余一概不打出来。 */
-function maskSecret(value: string): string {
+/** 配对链接/界面密码的遮罩（H7 U3a④，H6-14/16：明文常驻 = 截屏即泄露）。默认
+ *  保留 scheme（能看出这是什么链接）+ 一句「显示」指引；`{ scheme: false }` =
+ *  纯点串、无后缀句（D8：后缀句与密码卡既有的「显示」切换钮功能重复）。 */
+function maskSecret(value: string, opts?: { scheme?: boolean }): string {
+  if (opts?.scheme === false) return '••••••••••••••••'
   const scheme = /^openchamber:\/\/[a-z]+/.exec(value)?.[0]
   return `${scheme ?? '••••••••'}（已遮罩——「显示」查看全量）`
 }

@@ -1353,7 +1353,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
   const syncConfigNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'dryrun' : 'syncconfig'}:${id}`, async (actx) => {
     const c0 = card(id)
-    const deletes = Object.entries(c0.tree.checkedDeletes).filter(([k, v]) => v && k.startsWith('file:')).map(([k]) => k.slice(5))
+    // 键格式契约：checkedDeletes 的文件键 = 相对对端配置目录的裸 posix 路径（写入侧
+    // 段选/级联回调存叶子路径），服务端按 peerOnly 白名单精确匹配（syncconfig →
+    // planConfigSync，不匹配静默丢弃）；`key:` 前缀是配置项键族（collection:key）。
+    // 历史缺陷修复（2026-12-25）：此处曾要求 `file:` 前缀，而写入侧从未写过该前缀
+    // ——deletes 恒为空，勾选的文件删除从未进过载荷。
+    const deletes = Object.entries(c0.tree.checkedDeletes).filter(([k, v]) => v && !k.startsWith('key:')).map(([k]) => k)
     const keyDeletes = Object.entries(c0.tree.checkedDeletes).filter(([k, v]) => v && k.startsWith('key:')).map(([k]) => k.slice(4))
     // 树勾选的终端形态：`only` 用最小覆盖（目录整勾发目录，桥端按前缀展开）。
     // 空数组也是有效选择（只推合并后的配置文档）。

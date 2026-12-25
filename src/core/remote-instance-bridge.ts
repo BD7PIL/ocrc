@@ -456,9 +456,11 @@ export function extractProviderExpectation(local: {
 /** 六面判定（纯函数，核验修正规格 §3–§4 检查表 + 归并）。`effectiveIds` =
  *  本次读回**生效**凭据 id（唯一活动行指纹一致才算）。
  *
- *  判定值域（§3）：activation 只认 auto/enabled/disabled（auto/enabled 需在
- *  可信可用列表 available=true 通过，disabled 不通过，'active' 等未知值与
- *  '?' 一律 unknown，真缺失注记）；package 用 v2 原生 providers.<id>.package
+ *  判定值域（§3）：activation 只认 auto/enabled/disabled；行存在于
+ *  /api/provider 返回列表（钉版契约：返回列表即过滤后的可用列表，schema 无
+ *  available 字段——D-8 前的「available 缺失 → unknown」门已删）∧
+ *  auto/enabled → 通过，disabled → partial，'active' 等未知值与 '?' 一律
+ *  unknown，真缺失注记；package 用 v2 原生 providers.<id>.package
  *  精确比对（配了而缺失/不可用 unknown；旧 npm 键 → 「旧格式包来源未核验」
  *  维持 unknown 不误报 partial）；`-` 真缺失、`?` 不可用，? 不回退。
  *
@@ -594,15 +596,14 @@ export function classifyProviderVerify(o: {
     } else if (act === 'disabled') {
       failPartial(`provider:${key}`, `provider ${key} activation=disabled——明确不通过`)
     } else if (act === 'auto' || act === 'enabled') {
-      if (row.available === undefined) {
-        unknownBecause(`provider:${key}`, `provider ${key} activation=${act} 但可用性缺失——可信可用列表不可读`)
-      } else if (row.available === '?') {
-        unknownBecause(`provider:${key}`, `provider ${key} 可用性不可读（?）——不能判定`)
-      } else if (row.available === true) {
-        note(`provider:${key}`, `provider ${key} activation=${act}，在可信可用列表通过`)
-      } else {
-        failPartial(`provider:${key}`, `provider ${key} activation=${act} 但不在可用列表（available=false）`)
-      }
+      // 上游契约（钉版 2.6.6 packages/core/src/provider.ts：available 就是过滤
+      // 后的返回列表本身——disabled 已剔除、auto 由引擎自判可用性；2.6.7
+      // handler 直返 providers.available()，schema 无 available 字段；26.101
+      // R4 实测行键 id/integrationID/name/activation/package/settings）：
+      // 「行存在于返回列表」即可用性证明。available 不再作为判定输入——
+      // 钉版引擎恒缺失，旧门会把 enabled provider 压成 unknown、盖掉已累积
+      // 的 partial（D-8）。
+      note(`provider:${key}`, `provider ${key} activation=${act}，在可用列表（返回列表即可用列表）`)
     } else {
       unknownBecause(`provider:${key}`, `provider ${key} activation=${act} 不是 auto/enabled/disabled——值域外，不能判定`)
     }

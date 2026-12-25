@@ -1912,6 +1912,8 @@ function probeCoreJs(): string[] {
     '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
     '              if (!wanted.has(row.id)) continue;',
     '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    '              // av 投影列保留（协议行格式零变化）：钉版 2.6.6 契约里行对象无',
+    '              // available 字段——本列对钉版引擎恒 "-"，仅诊断用；判定器不读它。',
     '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
     '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
     '              n++;',

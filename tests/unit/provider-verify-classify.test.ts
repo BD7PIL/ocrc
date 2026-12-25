@@ -11,8 +11,10 @@ import {
  * Provider/默认模型定义核验的**判定器**（核验修正规格 §3–§4）——纯函数逐检查锁定：
  *   · 配置位置：只有 TARGET_SYNC 分类行可满足声明证据；两份 TARGET 文档同键按
  *     应答中最后（最高优先级 seq）文档裁决；信封不符 → unknown；
- *   · activation 只认 auto/enabled/disabled（auto/enabled 需可信可用列表通过），
- *     'active' 等未知值与 '?' 一律 unknown，真缺失注记；
+ *   · activation 只认 auto/enabled/disabled；行存在于 /api/provider 返回列表
+ *     （钉版契约：返回列表即过滤后的可用列表，无 available 字段）∧
+ *     auto/enabled → 通过，disabled → partial，'active' 等未知值与 '?'
+ *     一律 unknown，真缺失注记；
  *   · package 用 v2 原生 providers.<id>.package 精确比对；旧 npm 键 =
  *     「旧格式包来源未核验」维持 unknown；
  *   · 默认模型：enabled 明确 true 且 DEF 同对才证明；enabled 缺失 unknown；
@@ -223,9 +225,11 @@ describe('classifyProviderVerify（配置位置 / activation / package / 默认�
     def: { providerID: 'synth-a', modelID: 'mx' },
   })
 
-  it('activation 值域：auto/enabled 需可用列表通过；disabled 不通过；active/?/值域外 unknown；缺失注记', () => {
-    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto', available: true })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
-    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: false })), effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+  it('activation 值域（钉版契约：返回列表即可用列表）：行存在 ∧ auto/enabled → 通过；disabled → partial；active/?/值域外 → unknown；缺失注记；available 不再作为判定输入', () => {
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto' })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
+    // available 字段不在钉版契约里（v2.6.6 返回列表本身即过滤后的可用列表，
+    // 26.101 R4 实测行键无它）——可读与否都不改变裁决
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: false })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
     expect(JSON.stringify(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'disabled' })), effectiveIds: [], credentialIds: [] }).checks)).toContain('disabled')
     const rActive = classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'active' })), effectiveIds: [], credentialIds: [] })
     expect(rActive.state).toBe('unknown')
@@ -235,9 +239,44 @@ describe('classifyProviderVerify（配置位置 / activation / package / 默认�
     const rMiss = classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { available: true })), effectiveIds: [], credentialIds: [] })
     expect(rMiss.state).toBe('verified')
     expect(rMiss.checks.find((c) => c.id === 'provider:synth-a')?.reason).toContain('注记')
-    // auto/enabled 但可用性缺失/不可读 → unknown
-    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto' })), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
-    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: '?' })), effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'auto' })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(PROV_ROW('synth-a', { activation: 'enabled', available: '?' })), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
+  })
+
+  it('D-8 三态各钉（R4 真机行形状，无 available）：确定性不一致保 partial 不被压档；证据不可读才 unknown；enabled 行 → verified', () => {
+    // R4 真机实测行形状（id/integrationID/name/activation/package/settings，
+    // 无 available）投影后 available=undefined
+    const r4Row = PROV_ROW('synth-a', { activation: 'enabled', package: '@synth/pa', integrationID: 'synth-a' })
+    // ③ 场景：DEF 与期望确定性不一致（failPartial）——旧 available 门把它压成
+    // unknown；修复后 partial 保档
+    const defDiff = probe({
+      docs: [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })],
+      providers: [r4Row],
+      models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true }],
+      def: { providerID: 'other', modelID: 'zz' },
+    })
+    const rDef = classifyProviderVerify({ expectation: expWithModel(), probe: defDiff, effectiveIds: [], credentialIds: [] })
+    expect(rDef.state).toBe('partial')
+    expect(JSON.stringify(rDef.checks)).toContain('≠ 期望')
+    // 模型列表缺行（快照未定型）→ partial 保档
+    const snapshot = probe({
+      docs: [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })],
+      providers: [r4Row],
+      models: [],
+      def: { providerID: 'synth-a', modelID: 'mx' },
+      delayedReread: true,
+    })
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: snapshot, effectiveIds: [], credentialIds: [] }).state).toBe('partial')
+    // 证据不可读（activation '?'）→ unknown（压档合法：证据不可得）
+    const unreadable = probe({
+      docs: [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })],
+      providers: [PROV_ROW('synth-a', { activation: '?' })],
+      models: [{ providerID: 'synth-a', modelID: 'mx', enabled: true }],
+      def: { providerID: 'synth-a', modelID: 'mx' },
+    })
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: unreadable, effectiveIds: [], credentialIds: [] }).state).toBe('unknown')
+    // R4 行形状 + enabled → verified（2.6.6 下 enabled provider 首次可 verified）
+    expect(classifyProviderVerify({ expectation: expWithModel(), probe: withRow(r4Row), effectiveIds: [], credentialIds: [] }).state).toBe('verified')
   })
 
   it('package：v2 原生精确比对（配了缺失/不可用 unknown）；旧 npm 键 → 「旧格式包来源未核验」维持 unknown', () => {

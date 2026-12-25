@@ -3898,6 +3898,8 @@ function probeCoreJs() {
     '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
     "              if (!wanted.has(row.id)) continue;",
     '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    "              // av \u6295\u5F71\u5217\u4FDD\u7559\uFF08\u534F\u8BAE\u884C\u683C\u5F0F\u96F6\u53D8\u5316\uFF09\uFF1A\u9489\u7248 2.6.6 \u5951\u7EA6\u91CC\u884C\u5BF9\u8C61\u65E0",
+    '              // available \u5B57\u6BB5\u2014\u2014\u672C\u5217\u5BF9\u9489\u7248\u5F15\u64CE\u6052 "-"\uFF0C\u4EC5\u8BCA\u65AD\u7528\uFF1B\u5224\u5B9A\u5668\u4E0D\u8BFB\u5B83\u3002',
     '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
     '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
     "              n++;",
@@ -5327,15 +5329,7 @@ function classifyProviderVerify(o) {
     } else if (act === "disabled") {
       failPartial(`provider:${key}`, `provider ${key} activation=disabled\u2014\u2014\u660E\u786E\u4E0D\u901A\u8FC7`);
     } else if (act === "auto" || act === "enabled") {
-      if (row.available === void 0) {
-        unknownBecause(`provider:${key}`, `provider ${key} activation=${act} \u4F46\u53EF\u7528\u6027\u7F3A\u5931\u2014\u2014\u53EF\u4FE1\u53EF\u7528\u5217\u8868\u4E0D\u53EF\u8BFB`);
-      } else if (row.available === "?") {
-        unknownBecause(`provider:${key}`, `provider ${key} \u53EF\u7528\u6027\u4E0D\u53EF\u8BFB\uFF08?\uFF09\u2014\u2014\u4E0D\u80FD\u5224\u5B9A`);
-      } else if (row.available === true) {
-        note(`provider:${key}`, `provider ${key} activation=${act}\uFF0C\u5728\u53EF\u4FE1\u53EF\u7528\u5217\u8868\u901A\u8FC7`);
-      } else {
-        failPartial(`provider:${key}`, `provider ${key} activation=${act} \u4F46\u4E0D\u5728\u53EF\u7528\u5217\u8868\uFF08available=false\uFF09`);
-      }
+      note(`provider:${key}`, `provider ${key} activation=${act}\uFF0C\u5728\u53EF\u7528\u5217\u8868\uFF08\u8FD4\u56DE\u5217\u8868\u5373\u53EF\u7528\u5217\u8868\uFF09`);
     } else {
       unknownBecause(`provider:${key}`, `provider ${key} activation=${act} \u4E0D\u662F auto/enabled/disabled\u2014\u2014\u503C\u57DF\u5916\uFF0C\u4E0D\u80FD\u5224\u5B9A`);
     }

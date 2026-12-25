@@ -11,6 +11,7 @@ import {
   parseLocatorTranscript, parseProviderProbe, providerProbeProgram, resolveManagedPaths,
   authSyncRunProgram, type LocatorTranscript,
 } from '../../src/core/instance-config.js'
+import { classifyProviderVerify } from '../../src/core/remote-instance-bridge.js'
 import { NODE_RUNTIME } from '../../src/core/remote-instance.js'
 
 /**
@@ -1104,6 +1105,49 @@ describe('脚本形态', () => {
     expect(t).toBeDefined()
     expect(judgeInstanceBinding(t as LocatorTranscript, MANAGED)).toMatchObject({ ok: false, reason: 'no-app-listener' })
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('D-8 全链路（R4 真机行形状）：/api/provider 行 6 键无 available → 投影 av=- → 定义面 verified', async () => {
+    // R4 真机实测行形状（v2.6.6 契约）：6 键 id/integrationID/name/activation/
+    // package/settings——无 available（返回列表本身即过滤后的可用列表）
+    routes.set('/api/config', { code: 200, body: JSON.stringify([
+      { type: 'document', path: '/home/u/.config/opencode/opencode.json', info: { model: 'synth-a/mx', providers: { 'synth-a': { package: '@synth/pa' } } } },
+    ]) })
+    routes.set('/api/provider', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'synth-a', integrationID: 'synth-a', name: 'Synth A', activation: 'enabled', package: '@synth/pa', settings: {} },
+    ] }) })
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'm1', providerID: 'synth-a', modelID: 'mx', name: 'MX', status: 'ready', enabled: true },
+    ] }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'mx' } }) })
+    routes.set('/api/credential', { code: 200, body: JSON.stringify({ data: [] }) })
+    const { stdout } = await runProgram({
+      OC_PORT: String(port),
+      OC_PW: 'synth-engine-pw',
+      OCRC_HOME_DIR: '/home/u',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [['synth-a', 'mx']], providerIds: ['synth-a'] }), 'utf8').toString('base64'),
+    })
+    // 投影列保留（协议行格式零变化）：钉版引擎无 available → 恒 '-'（仅诊断用）
+    expect(stdout).toMatch(/^PROV synth-a enabled @synth\/pa synth-a -$/m)
+    const view = parseProviderProbe(stdout)
+    expect(view.providers[0]?.available).toBeUndefined()
+    expect(view.provBad).toBeFalsy()
+    // 定义面判定（分类器消费投影，不再读 available）→ verified 全链路
+    const verdict = classifyProviderVerify({
+      expectation: {
+        state: 'ok',
+        providerKeys: ['synth-a'],
+        packageById: { 'synth-a': '@synth/pa' },
+        legacyNpmById: {},
+        model: { raw: 'synth-a/mx', providerID: 'synth-a', modelID: 'mx' },
+      },
+      probe: view,
+      effectiveIds: ['synth-a'],
+      credentialIds: ['synth-a'],
+    })
+    expect(verdict.state).toBe('verified')
+    expect(verdict.checks.every((c) => c.ok)).toBe(true)
+    expect(JSON.stringify(verdict.checks)).toContain('在可用列表')
   })
 
   it('发射器片段：零秘密词、零 curl/ps 首进程回退', () => {

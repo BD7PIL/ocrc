@@ -3877,39 +3877,45 @@ function probeCoreJs() {
     "    }",
     "  }",
     "  {",
-    '    const r = await ocGet(port, pw, "/api/provider", locDir);',
-    '    if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
-    '    if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); }',
-    "    else {",
+    "    const wanted = new Set(expected.providerIds);",
+    "    let rows = null;",
+    "    let bad = false;",
+    "    let n = 0;",
+    "    // D-9 \u9884\u70ED\u7F1D\uFF1A\u5F15\u64CE\u9884\u70ED\u672A\u5B8C\u65F6\u9996\u67E5\u5076\u53D1\u7A7A\u5217\u8868\uFF08\u671F\u671B\u884C\u7F3A\u5931\uFF09\u2192 \u4E0E model \u6BB5",
+    "    // \u540C\u6B3E\u7684\u4E00\u6B21 \u22642s \u5EF6\u8FDF\u53EA\u8BFB\u91CD\u67E5\uFF08\u8BA1\u5165\u603B\u9884\u7B97\uFF09\uFF1B\u9519\u8BEF\u8DEF\u5F84\uFF08\u975E 200/\u89E3\u6790\u5931\u8D25\uFF09",
+    "    // \u4E0D\u91CD\u67E5\uFF0C\u7EF4\u6301 unknown\u3002\u91CD\u67E5\u884C\u6574\u6BB5\u66FF\u6362\u9996\u67E5\u884C\uFF08PROV_DELAYRE \u6807\u8BB0\uFF09\u3002",
+    "    for (let pass = 0; pass < 2; pass++) {",
+    '      const r = await ocGet(port, pw, "/api/provider", locDir);',
+    '      if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
+    '      if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); break; }',
     "      let j;",
     "      try { j = JSON.parse(r.body); } catch { j = undefined; }",
-    '      if (j === undefined) { out("PROV_BAD"); }',
-    "      else {",
-    "        const env = ocEnvelope(j, state);",
-    '        if (env.fail) { out("ENVFAIL /api/provider " + env.fail); }',
-    "        else {",
-    "          const rows = Array.isArray(env.data) ? env.data : null;",
-    '          if (rows === null) out("PROV_BAD");',
-    "          else {",
-    "            const wanted = new Set(expected.providerIds);",
-    "            let bad = false;",
-    "            let n = 0;",
-    "            for (const row of rows) {",
-    '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
-    "              if (!wanted.has(row.id)) continue;",
-    '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
-    "              // av \u6295\u5F71\u5217\u4FDD\u7559\uFF08\u534F\u8BAE\u884C\u683C\u5F0F\u96F6\u53D8\u5316\uFF09\uFF1A\u9489\u7248 2.6.6 \u5951\u7EA6\u91CC\u884C\u5BF9\u8C61\u65E0",
-    '              // available \u5B57\u6BB5\u2014\u2014\u672C\u5217\u5BF9\u9489\u7248\u5F15\u64CE\u6052 "-"\uFF0C\u4EC5\u8BCA\u65AD\u7528\uFF1B\u5224\u5B9A\u5668\u4E0D\u8BFB\u5B83\u3002',
-    '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
-    '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
-    "              n++;",
-    "            }",
-    '            if (bad) out("PROV_BAD");',
-    '            else out("PROVDONE " + n);',
-    "          }",
-    "        }",
+    '      if (j === undefined) { out("PROV_BAD"); break; }',
+    "      const env = ocEnvelope(j, state);",
+    '      if (env.fail) { out("ENVFAIL /api/provider " + env.fail); break; }',
+    "      const rr = Array.isArray(env.data) ? env.data : null;",
+    '      if (rr === null) { out("PROV_BAD"); break; }',
+    '      if (pass === 1) out("PROV_DELAYRE 1");',
+    "      rows = rr; bad = false; n = 0;",
+    "      for (const row of rr) {",
+    '        if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
+    "        if (!wanted.has(row.id)) continue;",
+    '        const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    "        // av \u6295\u5F71\u5217\u4FDD\u7559\uFF08\u534F\u8BAE\u884C\u683C\u5F0F\u96F6\u53D8\u5316\uFF09\uFF1A\u9489\u7248 2.6.6 \u5951\u7EA6\u91CC\u884C\u5BF9\u8C61\u65E0",
+    '        // available \u5B57\u6BB5\u2014\u2014\u672C\u5217\u5BF9\u9489\u7248\u5F15\u64CE\u6052 "-"\uFF0C\u4EC5\u8BCA\u65AD\u7528\uFF1B\u5224\u5B9A\u5668\u4E0D\u8BFB\u5B83\u3002',
+    '        const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
+    '        out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
+    "        n++;",
     "      }",
+    "      // \u671F\u671B provider \u9996\u67E5\u7F3A\u5931\u4E14\u9884\u7B97\u5141\u8BB8 \u2192 \u4E00\u6B21\u5EF6\u8FDF\u91CD\u67E5\uFF08\u9884\u7B97\u5C01\u9876\u540C model \u6BB5\uFF09\u3002",
+    "      const missing = expected.providerIds.length > 0 && expected.providerIds.some((id) => !rr.some((row) => row && row.id === id));",
+    "      if (!(pass === 0 && missing)) break;",
+    "      if (Date.now() - OC_T0 + OC_DELAYRE_MS + 1000 > OC_DEADLINE) break;",
+    "      await OC_SLEEP(OC_DELAYRE_MS);",
     "    }",
+    '    if (rows === null) out("PROV_BAD");',
+    '    else if (bad) out("PROV_BAD");',
+    '    else out("PROVDONE " + n);',
     "  }",
     "  {",
     '    const want = expected.pairs.map((p) => p[0] + "/" + p[1]);',
@@ -4026,6 +4032,14 @@ function parseProviderProbe(out) {
     }
     if (line === "PROV_BAD") {
       view.provBad = true;
+      continue;
+    }
+    if (line === "PROV_DELAYRE 1") {
+      view.providers = [];
+      provLines.length = 0;
+      view.provDone = void 0;
+      view.provBad = false;
+      view.provDelayedReread = true;
       continue;
     }
     m = /^PROVDONE (\d+)$/.exec(line);
@@ -5318,7 +5332,8 @@ function classifyProviderVerify(o) {
   for (const key of exp.providerKeys) {
     const row = probe.providers.find((p) => p.id === key);
     if (!row) {
-      failPartial(`provider:${key}`, `provider ${key} \u4E0D\u5728\u5F15\u64CE /api/provider`);
+      const warmup = probe.provDelayedReread ? "\uFF08\u5EF6\u8FDF\u91CD\u8BFB\u540E\u4ECD\u7F3A\u2014\u2014\u5F15\u64CE provider \u5FEB\u7167\u53EF\u80FD\u672A\u5B9A\u578B\uFF09" : "";
+      failPartial(`provider:${key}`, `provider ${key} \u4E0D\u5728\u5F15\u64CE /api/provider${warmup}`);
       continue;
     }
     const act = row.activation;

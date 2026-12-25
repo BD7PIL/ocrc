@@ -41,6 +41,15 @@ export type SshAuthMode = 'key' | 'password'
 export interface SshAuthSpec {
   sshAuth?: SshAuthMode
   sshPassword?: string
+  /** 密钥快选（2026-12-25，密钥身份落地）：key 档显式指定本机私钥路径 →
+   *  ssh 注入 `-i <path> -o IdentitiesOnly=yes`。缺省 = 现状（默认身份 + agent）。
+   *  只存路径元数据，密钥内容绝不进档案/进程参数之外的地方。 */
+  sshKeyPath?: string
+  /** ~/.ssh/config 的 Host 别名 → 拨号目标整体改用别名（config 自带
+   *  HostName/User/IdentityFile），档案里的 host/user/port 不再拼进 argv。
+   *  缺省 = 现状。与 sshKeyPath 互斥：同时存在时别名优先（config 是更完整的
+   *  身份描述），面板侧互斥写入。 */
+  sshAlias?: string
 }
 
 /** A password mode without a password is a configuration error, not "key mode". */

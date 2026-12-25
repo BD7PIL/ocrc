@@ -306,7 +306,9 @@ function buildInstanceStopCommand(appVersion, port) {
   return `${p.node} ${p.cli} stop --port ${port} || true`;
 }
 function sshAuthArgs(target) {
-  if (target.sshAuth !== "password") return ["-o", "BatchMode=yes"];
+  if (target.sshAuth !== "password") {
+    return target.sshKeyPath && !target.sshAlias ? ["-o", "BatchMode=yes", "-i", target.sshKeyPath, "-o", "IdentitiesOnly=yes"] : ["-o", "BatchMode=yes"];
+  }
   return [
     "-o",
     "BatchMode=no",
@@ -318,6 +320,10 @@ function sshAuthArgs(target) {
     "NumberOfPasswordPrompts=1"
   ];
 }
+function sshDialArgs(target) {
+  if (target.sshAlias) return [target.sshAlias];
+  return [target.user ? `${target.user}@${target.host}` : target.host];
+}
 function buildSshExecArgs(target, command) {
   return [
     ...sshAuthArgs(target),
@@ -325,9 +331,8 @@ function buildSshExecArgs(target, command) {
     "ConnectTimeout=10",
     "-o",
     "StrictHostKeyChecking=no",
-    "-p",
-    String(target.port || 22),
-    target.user ? `${target.user}@${target.host}` : target.host,
+    ...target.sshAlias ? [] : ["-p", String(target.port || 22)],
+    ...sshDialArgs(target),
     command
   ];
 }
@@ -452,13 +457,12 @@ function buildForwardArgs(spec) {
     "StrictHostKeyChecking=no",
     "-o",
     "ExitOnForwardFailure=yes",
-    "-p",
-    String(spec.port || 22),
+    ...spec.sshAlias ? [] : ["-p", String(spec.port || 22)],
     "-N",
     "-L",
     `127.0.0.1:${spec.localPort}:127.0.0.1:${spec.remotePort}`,
     ...spec.reverse ? ["-R", `127.0.0.1:${spec.reverse.remotePort}:127.0.0.1:${spec.reverse.localPort}`] : [],
-    spec.user ? `${spec.user}@${spec.host}` : spec.host
+    ...sshDialArgs(spec)
   ];
 }
 function buildRelayForwardArgs(spec) {
@@ -729,23 +733,23 @@ var init_tar = __esm({
 
 // ../../src/core/bin-cache.ts
 import { createHash } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync2, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync3, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { join as join4 } from "node:path";
+import { join as join5 } from "node:path";
 function bundleDir() {
-  return process.env.OCRC_BUNDLE_DIR ?? join4(binCacheRoot(), "bundle");
+  return process.env.OCRC_BUNDLE_DIR ?? join5(binCacheRoot(), "bundle");
 }
 function readBundleManifest(dir = bundleDir()) {
-  const p = join4(dir, "manifest.json");
+  const p = join5(dir, "manifest.json");
   if (!existsSync2(p)) return void 0;
   try {
-    return JSON.parse(readFileSync2(p, "utf-8"));
+    return JSON.parse(readFileSync3(p, "utf-8"));
   } catch {
     return void 0;
   }
 }
 function bundleArtifactPath(version, target, dir = bundleDir()) {
-  return join4(dir, `cli-${target}-${version}.tgz`);
+  return join5(dir, `cli-${target}-${version}.tgz`);
 }
 function takeBundleArtifact(version, target, dir = bundleDir()) {
   const file = bundleArtifactPath(version, target, dir);
@@ -756,15 +760,15 @@ function takeBundleArtifact(version, target, dir = bundleDir()) {
     return void 0;
   }
   const expected = digest.startsWith("sha512-") ? digest.slice(7) : digest;
-  const actual = createHash("sha512").update(readFileSync2(file)).digest("base64");
+  const actual = createHash("sha512").update(readFileSync3(file)).digest("base64");
   if (actual !== expected) {
     throw new Error(`bundle artifact digest mismatch for ${target}@${version}\uFF1A${file} \u4E0D\u662F CI \u4EA7\u51FA\u7684\u90A3\u4E00\u4EFD\uFF08\u62D2\u7EDD\u4F7F\u7528\uFF09`);
   }
   return { file, sha512: actual };
 }
 function binCacheRoot() {
-  const ocrcHome2 = process.env.OCRC_HOME ?? join4(homedir2(), ".ocrc");
-  return join4(ocrcHome2, "bin-cache");
+  const ocrcHome2 = process.env.OCRC_HOME ?? join5(homedir2(), ".ocrc");
+  return join5(ocrcHome2, "bin-cache");
 }
 function npmTargetFor(platform, arch) {
   const a = arch === "arm64" || arch === "aarch64" ? "arm64" : "x64";
@@ -772,7 +776,7 @@ function npmTargetFor(platform, arch) {
 }
 function verifyIntegrity(file, integrity) {
   const expected = integrity.startsWith("sha512-") ? integrity.slice(7) : integrity;
-  const actual = createHash("sha512").update(readFileSync2(file)).digest("base64");
+  const actual = createHash("sha512").update(readFileSync3(file)).digest("base64");
   return actual === expected;
 }
 function proxyAwareFetch(url, timeoutMs) {
@@ -791,8 +795,8 @@ async function fetchIntegrity(version, target, timeoutMs = 3e4) {
 }
 async function cacheArtifact(version, target, timeoutMs = 3e5) {
   const root = binCacheRoot();
-  const dir = join4(root, version);
-  const dest = join4(dir, `cli-${target}-${version}.tgz`);
+  const dir = join5(root, version);
+  const dest = join5(dir, `cli-${target}-${version}.tgz`);
   if (existsSync2(dest)) {
     log3.info(`cache hit: ${dest}`);
     return dest;
@@ -800,7 +804,7 @@ async function cacheArtifact(version, target, timeoutMs = 3e5) {
   mkdirSync4(dir, { recursive: true });
   const bundled = takeBundleArtifact(version, target);
   if (bundled) {
-    writeFileSync2(dest, readFileSync2(bundled.file), { mode: 420 });
+    writeFileSync2(dest, readFileSync3(bundled.file), { mode: 420 });
     log3.info(`bundle hit: ${bundled.file} \u2192 ${dest}\uFF08sha512 \u6821\u9A8C\u901A\u8FC7\uFF0C\u672A\u8D70\u7F51\u7EDC\uFF09`);
     return dest;
   }
@@ -823,7 +827,7 @@ async function cacheArtifact(version, target, timeoutMs = 3e5) {
 async function extractBinary(tgzPath, destDir) {
   mkdirSync4(destDir, { recursive: true });
   await extractTarArchive({ tgzPath, destDir, members: ["package/bin/opencode"] });
-  const bin = join4(destDir, "package", "bin", "opencode");
+  const bin = join5(destDir, "package", "bin", "opencode");
   if (!existsSync2(bin)) throw new Error(`binary missing after extract: ${bin}`);
   chmodSync(bin, 493);
   return bin;
@@ -844,7 +848,7 @@ var init_bin_cache = __esm({
 
 // ../../src/core/ssh-askpass.ts
 import { chmodSync as chmodSync2, mkdirSync as mkdirSync5, writeFileSync as writeFileSync3 } from "node:fs";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 function needsAskpass(spec) {
   return spec.sshAuth === "password" && !!spec.sshPassword;
 }
@@ -876,14 +880,14 @@ function askpassCmdWrapper() {
   ].join("\n");
 }
 function askpassDir(home = ocrcHome()) {
-  return join5(home, "ssh");
+  return join6(home, "ssh");
 }
 function ensureAskpassFiles(dir = askpassDir(), platform = process.platform) {
-  const wrapper = platform === "win32" ? join5(dir, "askpass.cmd") : join5(dir, "askpass.sh");
+  const wrapper = platform === "win32" ? join6(dir, "askpass.cmd") : join6(dir, "askpass.sh");
   if (written.has(wrapper)) return wrapper;
   mkdirSync5(dir, { recursive: true, mode: 448 });
   if (platform === "win32") {
-    writeFileSync3(join5(dir, "askpass.ps1"), askpassPowerShellScript());
+    writeFileSync3(join6(dir, "askpass.ps1"), askpassPowerShellScript());
     writeFileSync3(wrapper, askpassCmdWrapper());
   } else {
     writeFileSync3(wrapper, askpassShellScript(), { mode: 448 });
@@ -921,21 +925,21 @@ import {
   createReadStream,
   existsSync as existsSync3,
   mkdirSync as mkdirSync6,
-  readFileSync as readFileSync3,
+  readFileSync as readFileSync4,
   renameSync as renameSync3,
   rmSync as rmSync2,
-  statSync as statSync2,
+  statSync as statSync3,
   writeFileSync as writeFileSync4
 } from "node:fs";
-import { dirname as dirname2, join as join6, win32 as win32Path } from "node:path";
+import { dirname as dirname2, join as join7, win32 as win32Path } from "node:path";
 function appCacheDir(appVersion) {
-  return join6(binCacheRoot(), "remote-app", appVersion);
+  return join7(binCacheRoot(), "remote-app", appVersion);
 }
 function appTreeDir(appVersion) {
-  return join6(appCacheDir(appVersion), "tree");
+  return join7(appCacheDir(appVersion), "tree");
 }
 function appPayloadPath(appVersion) {
-  return join6(appCacheDir(appVersion), `app-${appVersion}.tar.gz`);
+  return join7(appCacheDir(appVersion), `app-${appVersion}.tar.gz`);
 }
 function appPackTierForGlibc(glibc) {
   const m = glibc?.match(/(\d+)\.(\d+)/);
@@ -948,7 +952,7 @@ function appPackName(appVersion, tier) {
   return `ocrc-openchamber-pack-${appVersion}-linux-x64-${tier}.tar.gz`;
 }
 function appPackPath(appVersion, tier) {
-  return join6(appCacheDir(appVersion), appPackName(appVersion, tier));
+  return join7(appCacheDir(appVersion), appPackName(appVersion, tier));
 }
 function appPackManifestUrl(appVersion) {
   const base = (process.env.OCRC_PACK_BASE ?? `https://github.com/BD7PIL/ocrc/releases/download/ocrc-openchamber-pack-${appVersion}`).replace(/\/+$/, "");
@@ -962,7 +966,7 @@ function parseAppPackManifest(raw, tier) {
 }
 function verifiedPack(file, marker) {
   if (!existsSync3(file) || !existsSync3(marker)) return void 0;
-  const sha = readFileSync3(marker, "utf-8").trim();
+  const sha = readFileSync4(marker, "utf-8").trim();
   if (!sha || sha512Base64(file) !== sha) return void 0;
   return { sha, shaHex: sha512Hex(file) };
 }
@@ -971,10 +975,10 @@ async function ensureAppPack(appVersion, tier, opts = {}) {
   const marker = `${file}.sha512`;
   if (!opts.force) {
     const cached = verifiedPack(file, marker);
-    if (cached) return { file, bytes: statSync2(file).size, sha: cached.sha, shaHex: cached.shaHex, prepared: false, tier };
+    if (cached) return { file, bytes: statSync3(file).size, sha: cached.sha, shaHex: cached.shaHex, prepared: false, tier };
   }
   for (const dir of [opts.packDir, process.env.OCRC_PACK_DIR].filter((d) => !!d?.trim())) {
-    const candidate = join6(dir, appPackName(appVersion, tier));
+    const candidate = join7(dir, appPackName(appVersion, tier));
     if (!existsSync3(candidate)) continue;
     const sha = sha512Base64(candidate);
     mkdirSync6(dirname2(file), { recursive: true });
@@ -982,7 +986,7 @@ async function ensureAppPack(appVersion, tier, opts = {}) {
     writeFileSync4(marker, `${sha}
 `);
     opts.onLog?.(`\u5E94\u7528\u5305\u5DF2\u5C31\u4F4D\uFF1A${appPackName(appVersion, tier)}\uFF08\u672C\u5730\u76EE\u5F55\uFF09`);
-    return { file, bytes: statSync2(file).size, sha, shaHex: sha512Hex(file), prepared: false, tier };
+    return { file, bytes: statSync3(file).size, sha, shaHex: sha512Hex(file), prepared: false, tier };
   }
   try {
     const doFetch = opts.fetchImpl ?? fetch;
@@ -1009,10 +1013,10 @@ async function ensureAppPack(appVersion, tier, opts = {}) {
   }
 }
 function runtimeCacheDir() {
-  return join6(binCacheRoot(), "remote-runtime", NODE_RUNTIME.version);
+  return join7(binCacheRoot(), "remote-runtime", NODE_RUNTIME.version);
 }
 function runtimePayloadPath() {
-  return join6(runtimeCacheDir(), NODE_RUNTIME.tarball);
+  return join7(runtimeCacheDir(), NODE_RUNTIME.tarball);
 }
 function npmBinary(platform = process.platform) {
   return platform === "win32" ? "npm.cmd" : "npm";
@@ -1046,24 +1050,24 @@ function buildPackInvocation(treeDirName, outFileName) {
 }
 function findAppPackageDir(treeDir) {
   for (const rel of ["lib/node_modules", "node_modules"]) {
-    const dir = join6(treeDir, rel, "@openchamber", "web");
-    if (existsSync3(join6(dir, "package.json"))) return dir;
+    const dir = join7(treeDir, rel, "@openchamber", "web");
+    if (existsSync3(join7(dir, "package.json"))) return dir;
   }
   return void 0;
 }
 function normalizeTreeLayout(treeDir) {
   const app = findAppPackageDir(treeDir);
   if (!app) throw new Error(`app package not found in tree: ${treeDir}\uFF08\u5148\u8DD1\u4EA4\u53C9\u5B89\u88C5\uFF09`);
-  if (app.startsWith(join6(treeDir, "lib"))) return { appPackageDir: app, moved: false };
-  const src = join6(treeDir, "node_modules");
-  const dest = join6(treeDir, "lib", "node_modules");
-  mkdirSync6(join6(treeDir, "lib"), { recursive: true });
+  if (app.startsWith(join7(treeDir, "lib"))) return { appPackageDir: app, moved: false };
+  const src = join7(treeDir, "node_modules");
+  const dest = join7(treeDir, "lib", "node_modules");
+  mkdirSync6(join7(treeDir, "lib"), { recursive: true });
   if (existsSync3(dest)) rmSync2(dest, { recursive: true, force: true });
   renameSync3(src, dest);
   for (const shim of ["openchamber", "openchamber.cmd", "openchamber.ps1"]) {
-    rmSync2(join6(treeDir, shim), { force: true });
+    rmSync2(join7(treeDir, shim), { force: true });
   }
-  return { appPackageDir: join6(dest, "@openchamber", "web"), moved: true };
+  return { appPackageDir: join7(dest, "@openchamber", "web"), moved: true };
 }
 function parseShasumsLine(text, name) {
   for (const line of (text ?? "").split("\n")) {
@@ -1162,10 +1166,10 @@ function buildStagingCleanupCommand() {
   return `rm -rf "${instancePaths("x").staging}" && echo "staging: cleaned"`;
 }
 function engineCacheDir(version, target = ENGINE_TARGET) {
-  return join6(binCacheRoot(), "remote-engine", `${version}-${target}`);
+  return join7(binCacheRoot(), "remote-engine", `${version}-${target}`);
 }
 function engineBinaryPath(version, target = ENGINE_TARGET) {
-  return join6(engineCacheDir(version, target), "package", "bin", "opencode");
+  return join7(engineCacheDir(version, target), "package", "bin", "opencode");
 }
 function controlDesktopEngineManifestPath(deps) {
   if (deps.platform !== "win32") return void 0;
@@ -1298,13 +1302,13 @@ function wrapForTrace(script, traceFile) {
   ].join("\n");
 }
 function sha512Base64(file) {
-  return createHash2("sha512").update(readFileSync3(file)).digest("base64");
+  return createHash2("sha512").update(readFileSync4(file)).digest("base64");
 }
 function sha512Hex(file) {
-  return createHash2("sha512").update(readFileSync3(file)).digest("hex");
+  return createHash2("sha512").update(readFileSync4(file)).digest("hex");
 }
 function sha256Hex(file) {
-  return createHash2("sha256").update(readFileSync3(file)).digest("hex");
+  return createHash2("sha256").update(readFileSync4(file)).digest("hex");
 }
 function stdinRunTransport(script, opts = {}) {
   const command = [
@@ -1380,7 +1384,7 @@ ${err.message}` }));
 }
 function pushFileOverSsh(target, file, script, opts = {}) {
   return new Promise((resolve2) => {
-    const total = statSync2(file).size;
+    const total = statSync3(file).size;
     let sent = 0;
     const child = spawn2("ssh", buildSshExecArgs(target, script), {
       stdio: ["pipe", "pipe", "pipe"],
@@ -1518,10 +1522,10 @@ async function ensureAppPayload(appVersion, opts = {}) {
   const { treeDir } = await ensureAppTree(appVersion, opts);
   const payload = appPayloadPath(appVersion);
   const marker = `${payload}.sha512`;
-  const fresh = existsSync3(payload) && existsSync3(marker) && statSync2(payload).mtimeMs >= statSync2(treeDir).mtimeMs;
+  const fresh = existsSync3(payload) && existsSync3(marker) && statSync3(payload).mtimeMs >= statSync3(treeDir).mtimeMs;
   if (fresh && !opts.force) {
-    const bytes = statSync2(payload).size;
-    return { file: payload, bytes, sha: readFileSync3(marker, "utf-8").trim(), shaHex: sha512Hex(payload), prepared: false };
+    const bytes = statSync3(payload).size;
+    return { file: payload, bytes, sha: readFileSync4(marker, "utf-8").trim(), shaHex: sha512Hex(payload), prepared: false };
   }
   const inv = buildPackInvocation("tree", `app-${appVersion}.tar.gz`);
   opts.onLog?.(`$ tar czf ${payload} -C ${treeDir} .`);
@@ -1529,15 +1533,15 @@ async function ensureAppPayload(appVersion, opts = {}) {
   const sha = sha512Base64(payload);
   writeFileSync4(marker, `${sha}
 `);
-  return { file: payload, bytes: statSync2(payload).size, sha, shaHex: sha512Hex(payload), prepared: true };
+  return { file: payload, bytes: statSync3(payload).size, sha, shaHex: sha512Hex(payload), prepared: true };
 }
 async function ensureRuntimePayload(opts = {}) {
   const file = runtimePayloadPath();
-  const sums = join6(runtimeCacheDir(), "SHASUMS256.txt");
+  const sums = join7(runtimeCacheDir(), "SHASUMS256.txt");
   const marker = `${file}.sha256`;
   if (existsSync3(file) && existsSync3(marker) && !opts.force) {
-    const sha2 = readFileSync3(marker, "utf-8").trim();
-    if (sha256Hex(file) === sha2) return { file, bytes: statSync2(file).size, sha: sha2, shaHex: sha2, prepared: false };
+    const sha2 = readFileSync4(marker, "utf-8").trim();
+    if (sha256Hex(file) === sha2) return { file, bytes: statSync3(file).size, sha: sha2, shaHex: sha2, prepared: false };
     opts.onLog?.(`\u7F13\u5B58\u6821\u9A8C\u4E0D\u7B26\uFF0C\u91CD\u65B0\u53D6\u4EF6\uFF1A${file}`);
     rmSync2(file, { force: true });
   }
@@ -1550,7 +1554,7 @@ async function ensureRuntimePayload(opts = {}) {
   };
   await fetchTo(`${NODE_RUNTIME.base}/SHASUMS256.txt`, sums);
   await fetchTo(`${NODE_RUNTIME.base}/${NODE_RUNTIME.tarball}`, file);
-  const expected = parseShasumsLine(readFileSync3(sums, "utf-8"), NODE_RUNTIME.tarball);
+  const expected = parseShasumsLine(readFileSync4(sums, "utf-8"), NODE_RUNTIME.tarball);
   if (!expected) throw new Error(`SHASUMS256.txt \u91CC\u6CA1\u6709 ${NODE_RUNTIME.tarball}`);
   const sha = sha256Hex(file);
   if (sha !== expected) {
@@ -1559,7 +1563,7 @@ async function ensureRuntimePayload(opts = {}) {
   }
   writeFileSync4(marker, `${sha}
 `);
-  return { file, bytes: statSync2(file).size, sha, shaHex: sha, prepared: true };
+  return { file, bytes: statSync3(file).size, sha, shaHex: sha, prepared: true };
 }
 function decorate(script, what, diag, label) {
   assertOfflineSafe(script, `${label}\u8FDC\u7A0B\u811A\u672C`);
@@ -1621,8 +1625,8 @@ async function ensureEngineBinary(opts = {}) {
   const marker = `${bin}.sha256`;
   if (existsSync3(bin) && existsSync3(marker) && !opts.force) {
     const sha2 = sha256Hex(bin);
-    if (sha2 === readFileSync3(marker, "utf-8").trim()) {
-      return { file: bin, bytes: statSync2(bin).size, sha: sha2, shaHex: sha2, prepared: false, version, target };
+    if (sha2 === readFileSync4(marker, "utf-8").trim()) {
+      return { file: bin, bytes: statSync3(bin).size, sha: sha2, shaHex: sha2, prepared: false, version, target };
     }
     opts.onLog?.(`\u5F15\u64CE\u7F13\u5B58\u6821\u9A8C\u4E0D\u7B26\uFF0C\u91CD\u65B0\u53D6\u4EF6\uFF1A${bin}`);
     rmSync2(bin, { force: true });
@@ -1633,7 +1637,7 @@ async function ensureEngineBinary(opts = {}) {
   const sha = sha256Hex(extracted);
   writeFileSync4(`${extracted}.sha256`, `${sha}
 `);
-  return { file: extracted, bytes: statSync2(extracted).size, sha, shaHex: sha, prepared: true, version, target };
+  return { file: extracted, bytes: statSync3(extracted).size, sha, shaHex: sha, prepared: true, version, target };
 }
 async function probeRemoteEngine(target) {
   const r = await sshRun(target, buildDeployedEngineProbeCommand(), { timeoutMs: 3e4 });
@@ -1696,7 +1700,7 @@ var init_remote_instance_push = __esm({
       exists: (p) => existsSync3(p),
       readText: (p) => {
         try {
-          return readFileSync3(p, "utf8");
+          return readFileSync4(p, "utf8");
         } catch {
           return void 0;
         }
@@ -1851,9 +1855,9 @@ var init_config_merge = __esm({
 // ../../src/core/components.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
-import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync7, readFileSync as readFileSync4, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync7, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync3, statSync as statSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir3, tmpdir } from "node:os";
-import { basename, dirname as dirname3, isAbsolute, join as join8, resolve, sep } from "node:path";
+import { basename, dirname as dirname3, isAbsolute, join as join9, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 function fail(source, message) {
   throw new Error(`${source}: ${message}`);
@@ -1963,7 +1967,7 @@ function parseComponentManifest(raw, source = "provision.json") {
   return manifest;
 }
 function tarBinary() {
-  return process.platform === "win32" ? join8(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+  return process.platform === "win32" ? join9(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 }
 function tarReadMember(tarball, member) {
   return execFileSync2(tarBinary(), ["-xOf", tarball, member], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
@@ -1978,11 +1982,11 @@ function reconcileVersion(manifest, packageJsonText) {
   return manifest;
 }
 function readManifestFromDir(dir) {
-  const file = join8(dir, "provision.json");
+  const file = join9(dir, "provision.json");
   if (!existsSync5(file)) throw new Error(`${dir}: \u6CA1\u6709 provision.json\uFF08\u7EC4\u4EF6\u5FC5\u987B\u81EA\u5E26\u5B89\u88C5\u5951\u7EA6\uFF09`);
-  const manifest = parseComponentManifest(JSON.parse(readFileSync4(file, "utf8")), file);
-  const pkgFile = join8(dir, "package.json");
-  return reconcileVersion(manifest, existsSync5(pkgFile) ? readFileSync4(pkgFile, "utf8") : null);
+  const manifest = parseComponentManifest(JSON.parse(readFileSync5(file, "utf8")), file);
+  const pkgFile = join9(dir, "package.json");
+  return reconcileVersion(manifest, existsSync5(pkgFile) ? readFileSync5(pkgFile, "utf8") : null);
 }
 function readManifestFromTarball(tarball) {
   let text;
@@ -2000,15 +2004,15 @@ function readManifestFromTarball(tarball) {
   return reconcileVersion(manifest, pkgText);
 }
 function componentCacheDir() {
-  const home = process.env.OCRC_HOME ?? join8(homedir3(), ".ocrc");
-  return join8(home, "component-cache");
+  const home = process.env.OCRC_HOME ?? join9(homedir3(), ".ocrc");
+  return join9(home, "component-cache");
 }
 function sha256File(file) {
-  return createHash3("sha256").update(readFileSync4(file)).digest("hex");
+  return createHash3("sha256").update(readFileSync5(file)).digest("hex");
 }
 function packDirectory(dir) {
-  const staging = join8(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
-  const target = join8(staging, "package");
+  const staging = join9(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
+  const target = join9(staging, "package");
   mkdirSync7(target, { recursive: true });
   cpSync(dir, target, {
     recursive: true,
@@ -2023,7 +2027,7 @@ function packDirectory(dir) {
   return out;
 }
 function packNpmSpec(spec) {
-  const dir = join8(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
+  const dir = join9(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
   mkdirSync7(dir, { recursive: true });
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   execFileSync2(npm, ["pack", spec, "--silent", "--pack-destination", dir], {
@@ -2031,9 +2035,9 @@ function packNpmSpec(spec) {
     // Node 24 on Windows refuses to spawn .cmd files without a shell.
     shell: process.platform === "win32"
   });
-  const tgz = readdirSync(dir).find((f) => f.endsWith(".tgz"));
+  const tgz = readdirSync2(dir).find((f) => f.endsWith(".tgz"));
   if (!tgz) throw new Error(`npm pack ${spec}: \u6CA1\u6709\u4EA7\u51FA tgz`);
-  return join8(dir, tgz);
+  return join9(dir, tgz);
 }
 function probeTarball(tarball) {
   let provision = null;
@@ -2064,7 +2068,7 @@ function fetchNpmSpec(spec) {
   const cache2 = componentCacheDir();
   const exact = exactNpmVersion(spec);
   if (exact) {
-    const cached = join8(cache2, `${exact.scopeless}-${exact.version}.tgz`);
+    const cached = join9(cache2, `${exact.scopeless}-${exact.version}.tgz`);
     if (existsSync5(cached)) {
       const probe2 = probeTarball(cached);
       if (probe2.kind === "component") return { kind: "component", manifest: probe2.manifest, tarball: cached, sha256: sha256File(cached) };
@@ -2076,9 +2080,9 @@ function fetchNpmSpec(spec) {
   if (probe.kind === "corrupt") throw new Error(`${spec}: ${probe.message}`);
   mkdirSync7(cache2, { recursive: true });
   if (probe.kind === "component") {
-    const cached = join8(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
+    const cached = join9(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
     if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
-      writeFileSync5(cached, readFileSync4(packed), { mode: 420 });
+      writeFileSync5(cached, readFileSync5(packed), { mode: 420 });
     }
     return { kind: "component", manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) };
   }
@@ -2086,9 +2090,9 @@ function fetchNpmSpec(spec) {
     const pkg = JSON.parse(tarReadMember(packed, "package/package.json"));
     const name = typeof pkg.name === "string" && pkg.name ? pkg.name.includes("/") ? pkg.name.split("/").pop() : pkg.name : void 0;
     if (name && typeof pkg.version === "string" && pkg.version) {
-      const cached = join8(cache2, `${name}-${pkg.version}.tgz`);
+      const cached = join9(cache2, `${name}-${pkg.version}.tgz`);
       if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
-        writeFileSync5(cached, readFileSync4(packed), { mode: 420 });
+        writeFileSync5(cached, readFileSync5(packed), { mode: 420 });
       }
       return { kind: "plain", tarball: cached };
     }
@@ -2101,7 +2105,7 @@ async function prepareComponent(source) {
   let temporary;
   let directory;
   let manifest;
-  if (existsSync5(source) && statSync3(source).isDirectory()) {
+  if (existsSync5(source) && statSync4(source).isDirectory()) {
     directory = source;
     manifest = readManifestFromDir(source);
     tarball = packDirectory(source);
@@ -2117,9 +2121,9 @@ async function prepareComponent(source) {
   }
   const cache2 = componentCacheDir();
   mkdirSync7(cache2, { recursive: true });
-  const cached = join8(cache2, `${manifest.name}-${manifest.version}.tgz`);
+  const cached = join9(cache2, `${manifest.name}-${manifest.version}.tgz`);
   if (!existsSync5(cached) || sha256File(cached) !== sha256File(tarball)) {
-    writeFileSync5(cached, readFileSync4(tarball), { mode: 420 });
+    writeFileSync5(cached, readFileSync5(tarball), { mode: 420 });
   }
   if (temporary) rmSync3(temporary, { force: true });
   return { manifest, tarball: cached, sha256: sha256File(cached), directory };
@@ -2128,7 +2132,7 @@ async function resolveComponentSources(opts = {}) {
   const out = { components: [], syncEntries: [], excludedLocal: [], names: [], notes: [], failures: [] };
   for (const source of opts.components ?? []) {
     const prepared = await prepareComponent(source);
-    const isDir = existsSync5(source) && statSync3(source).isDirectory();
+    const isDir = existsSync5(source) && statSync4(source).isDirectory();
     out.components.push({
       prepared,
       explicit: true,
@@ -2275,7 +2279,7 @@ function resolveLocalPathSpec(spec, configDir) {
   }
   if (/^file:/i.test(s)) return s.slice("file:".length);
   if (s === "~" || s.startsWith("~/") || s.startsWith(`~${sep}`)) {
-    return join8(process.env.HOME ?? process.env.USERPROFILE ?? "", s.slice(1));
+    return join9(process.env.HOME ?? process.env.USERPROFILE ?? "", s.slice(1));
   }
   if (isAbsolute(s)) return s;
   return resolve(configDir, s);
@@ -2307,8 +2311,8 @@ function classifyPluginEntry(value, configDir) {
   if (isLocalPathSpec(spec)) {
     const abs = resolveLocalPathSpec(spec, configDir);
     const exists = existsSync5(abs);
-    const isDir = exists && statSync3(abs).isDirectory();
-    const hasProvision = isDir && existsSync5(join8(abs, "provision.json"));
+    const isDir = exists && statSync4(abs).isDirectory();
+    const hasProvision = isDir && existsSync5(join9(abs, "provision.json"));
     return { kind: "local-path", entry, pkg: spec, abs, exists, isDir, hasProvision, options };
   }
   if (isUrlSpec(spec)) return { kind: "url", entry, pkg: spec, options };
@@ -2419,15 +2423,15 @@ async function remoteSha(target, dest) {
   return (r.stdout.trim().split("\n").pop() ?? "").trim();
 }
 async function fetchArtifact(artifact) {
-  const cache2 = join8(componentCacheDir(), "artifacts");
+  const cache2 = join9(componentCacheDir(), "artifacts");
   mkdirSync7(cache2, { recursive: true });
-  const dest = join8(cache2, `${artifact.id}-${artifact.version}`);
+  const dest = join9(cache2, `${artifact.id}-${artifact.version}`);
   if (existsSync5(dest) && sha256File(dest) === artifact.sha256) return dest;
   const buf = /^https?:/.test(artifact.url) ? await (async () => {
     const res = await proxyAwareFetch(artifact.url, 9e5);
     if (!res.ok || !res.body) throw new Error(`\u4E0B\u8F7D ${artifact.id} \u5931\u8D25\uFF1AHTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
-  })() : readFileSync4(artifact.url);
+  })() : readFileSync5(artifact.url);
   if (artifact.size !== void 0 && buf.length !== artifact.size) {
     throw new Error(`${artifact.id} \u5927\u5C0F\u4E0D\u7B26\uFF1A\u671F\u671B ${artifact.size}\uFF0C\u6536\u5230 ${buf.length}`);
   }
@@ -2489,7 +2493,7 @@ async function installPreparedComponent(target, component, opts) {
       else details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u4E0B\u8F7D\u5931\u8D25 HTTP ${res.status}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
     } else {
       try {
-        buf = readFileSync4(source);
+        buf = readFileSync5(source);
       } catch {
         details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u8BFB\u4E0D\u5230 ${source}\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
       }
@@ -2498,7 +2502,7 @@ async function installPreparedComponent(target, component, opts) {
       if (buf.subarray(0, 2).toString() !== "PK") {
         details.push(`\u6269\u5C55 ${ext.id}\uFF1A\u62FF\u5230\u7684\u4E0D\u662F zip\uFF08\u4E0D\u963B\u65AD\u5B9E\u4F8B\u542F\u52A8\uFF09`);
       } else {
-        const zipLocal = join8(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
+        const zipLocal = join9(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
         writeFileSync5(zipLocal, buf);
         const p = await pushFileOverSsh(target, zipLocal, [
           "set -e",
@@ -2702,13 +2706,13 @@ __export(instance_config_exports, {
   syncEntryCovering: () => syncEntryCovering,
   syncEntrySources: () => syncEntrySources
 });
-import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync8, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync8, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync4, statSync as statSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import { createHash as createHash4 } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { dirname as dirname4, join as join9, relative, sep as sep2 } from "node:path";
+import { dirname as dirname4, join as join10, relative, sep as sep2 } from "node:path";
 function expandTilde(p) {
   if (p !== "~" && !p.startsWith("~/") && !p.startsWith(`~${sep2}`)) return p;
-  return join9(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
+  return join10(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
 }
 function syncEntryCovering(rel) {
   return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`));
@@ -2735,25 +2739,25 @@ function toPosix(p) {
   return sep2 === "/" ? p : p.split(sep2).join("/");
 }
 function walkEntry(root, emit, sub, out) {
-  const abs = sub === "" ? root : join9(root, sub);
+  const abs = sub === "" ? root : join10(root, sub);
   if (!existsSync6(abs)) return;
-  const st = statSync4(abs);
+  const st = statSync5(abs);
   if (st.isFile()) {
-    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync5(abs)) });
+    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync6(abs)) });
     return;
   }
   if (!st.isDirectory()) return;
-  for (const name of readdirSync2(abs)) {
+  for (const name of readdirSync3(abs)) {
     const child = sub === "" ? name : `${sub}/${name}`;
-    const childAbs = join9(root, child);
-    const childStat = statSync4(childAbs);
+    const childAbs = join10(root, child);
+    const childStat = statSync5(childAbs);
     if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out);
-    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync5(childAbs)) });
+    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync6(childAbs)) });
   }
 }
-function parseLayer(basename2, raw) {
-  const format2 = basename2.endsWith(".jsonc") ? "jsonc" : "json";
-  const file = { basename: basename2, raw };
+function parseLayer(basename3, raw) {
+  const format2 = basename3.endsWith(".jsonc") ? "jsonc" : "json";
+  const file = { basename: basename3, raw };
   if (format2 === "jsonc" && /(^|\n)\s*(\/\/|\/\*)/.test(raw)) file.commentsWillBeLost = true;
   const parsed = parseConfig(format2 === "jsonc" ? stripJsonc(raw) : raw);
   if (parsed.ok) file.parsed = parsed.parsed;
@@ -2761,12 +2765,12 @@ function parseLayer(basename2, raw) {
   return file;
 }
 function readLocalEffectiveConfig(opts = {}) {
-  const dir = opts.dir ?? join9(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
+  const dir = opts.dir ?? join10(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
   const layers = [];
   for (const name of CONFIG_CANDIDATES) {
-    const abs = join9(dir, name);
+    const abs = join10(dir, name);
     if (!existsSync6(abs)) continue;
-    layers.push(parseLayer(name, readFileSync5(abs, "utf-8")));
+    layers.push(parseLayer(name, readFileSync6(abs, "utf-8")));
   }
   const { effective, errors } = mergeConfigLayers(layers);
   return { dir, layers, effective, layerErrors: errors };
@@ -2774,7 +2778,7 @@ function readLocalEffectiveConfig(opts = {}) {
 function readLocalConfig(opts = {}) {
   const cfg = readLocalEffectiveConfig({ dir: opts.dir });
   const dir = cfg.dir;
-  const authPath = opts.authPath ?? join9(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
+  const authPath = opts.authPath ?? join10(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
   const files = [];
   const warnings = [];
   for (const entry of INSTANCE_SYNC_ENTRIES) {
@@ -2960,9 +2964,9 @@ function planConfigSync(local, peer, opts = {}) {
   const notes = [];
   const jsoncLayer = peer.layers.find((l) => l.basename === "opencode.jsonc");
   const commentedTarget = !!jsoncLayer?.commentsWillBeLost;
-  const basename2 = commentedTarget && !opts.preferCommentedTarget ? "opencode.json" : peer.targetBasename;
+  const basename3 = commentedTarget && !opts.preferCommentedTarget ? "opencode.json" : peer.targetBasename;
   const plan = {
-    basename: basename2,
+    basename: basename3,
     files: [],
     configChanged: false,
     preservedPluginKey: false,
@@ -3212,15 +3216,15 @@ function stageConfigFiles(opts) {
     if (CONFIG_CANDIDATES.includes(rel)) continue;
     const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`));
     const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel;
-    const src = join9(mapped ? mapped.root : opts.sourceDir, sub);
+    const src = join10(mapped ? mapped.root : opts.sourceDir, sub);
     if (!existsSync6(src)) continue;
-    const dest = join9(opts.destDir, rel);
+    const dest = join10(opts.destDir, rel);
     mkdirSync8(dirname4(dest), { recursive: true });
     copyFileSync2(src, dest);
     staged.push(rel);
   }
   if (opts.mergedConfig) {
-    writeFileSync6(join9(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
+    writeFileSync6(join10(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
     staged.push(opts.mergedConfig.basename);
   }
   return staged;
@@ -4533,9 +4537,9 @@ function discardStaging(dir) {
 function listStaged(dir) {
   const out = [];
   const walk = (base) => {
-    for (const name of readdirSync2(base)) {
-      const abs = join9(base, name);
-      const st = statSync4(abs);
+    for (const name of readdirSync3(base)) {
+      const abs = join10(base, name);
+      const st = statSync5(abs);
       if (st.isDirectory()) walk(abs);
       else if (st.isFile()) out.push(toPosix(relative(dir, abs)));
     }
@@ -4822,6 +4826,73 @@ function createRemoteInstancesStore(path, opts = {}) {
   };
 }
 
+// ../../src/core/ssh-identities.ts
+import { readFileSync as readFileSync2, readdirSync, statSync as statSync2 } from "node:fs";
+import { join as join4 } from "node:path";
+var NON_KEY = /(^|\.)(pub|bak|old)$|^(known_hosts|authorized_keys|config)/;
+function enumerateSshIdentities(home) {
+  const sshDir = join4(home, ".ssh");
+  const candidates = [];
+  let dirEntries = [];
+  try {
+    dirEntries = readdirSync(sshDir, { withFileTypes: true }).map((e) => ({ name: e.name, isFile: e.isFile() }));
+  } catch {
+    return { candidates, error: `\u8BFB\u4E0D\u4E86 ${sshDir}\uFF08\u4E0D\u5B58\u5728\u6216\u4E0D\u53EF\u8BFB\uFF09` };
+  }
+  for (const entry of dirEntries) {
+    if (!entry.isFile || NON_KEY.test(entry.name)) continue;
+    const full = join4(sshDir, entry.name);
+    try {
+      if (!statSync2(full).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const hasPub = dirEntries.some((e) => e.isFile && e.name === `${entry.name}.pub`);
+    candidates.push({
+      kind: "key",
+      value: full,
+      label: hasPub ? `${entry.name}\uFF08\u6709 .pub\uFF09` : entry.name,
+      hasPub
+    });
+  }
+  let configText = "";
+  try {
+    configText = readFileSync2(join4(sshDir, "config"), "utf-8");
+  } catch {
+    return { candidates };
+  }
+  const lines = configText.split(/\r?\n/);
+  let active = null;
+  for (const raw of lines) {
+    if (raw.length > 2e3) continue;
+    const line = raw.replace(/(^|\s)#.*$/, "").trim();
+    if (!line) continue;
+    const eq = line.indexOf("=");
+    const sp = line.search(/\s/);
+    const cut = eq !== -1 && (sp === -1 || eq < sp) ? eq : sp;
+    if (cut <= 0) continue;
+    const keyword = line.slice(0, cut).toLowerCase();
+    const value = line.slice(cut + 1).trim();
+    if (keyword === "host") {
+      const names = value.split(/\s+/).filter(Boolean);
+      const literal = names.length > 0 && names.every((n) => !/[*?!]/.test(n)) ? names[0] : void 0;
+      active = literal ? { kind: "alias", value: literal, label: `${literal}\uFF08\u522B\u540D\xB7\u81EA\u5E26 IdentityFile\uFF09` } : null;
+      if (active) candidates.push(active);
+      continue;
+    }
+    if (keyword === "match") {
+      active = null;
+      continue;
+    }
+    if (!active) continue;
+    if (keyword === "hostname" && value) active.hostName = value;
+    else if (keyword === "user" && value) active.user = value;
+    else if (keyword === "identityfile" && value) active.identityFile ??= value;
+    else if (keyword === "identitiesonly" && value) active.identitiesOnly = /^yes$/i.test(value);
+  }
+  return { candidates };
+}
+
 // ../../src/core/remote-instance-bridge.ts
 init_paths();
 init_logger();
@@ -4829,9 +4900,9 @@ init_remote_common();
 import { spawn as spawn3 } from "node:child_process";
 import { createHash as createHash5 } from "node:crypto";
 import net2 from "node:net";
-import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync10, mkdtempSync, openSync, readFileSync as readFileSync7, writeFileSync as writeFileSync8 } from "node:fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync8, mkdirSync as mkdirSync10, mkdtempSync, openSync, readFileSync as readFileSync8, writeFileSync as writeFileSync8 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { dirname as dirname5, join as join11 } from "node:path";
+import { dirname as dirname5, join as join12 } from "node:path";
 
 // ../../src/core/remote-instance-proxy.ts
 init_logger();
@@ -4971,7 +5042,7 @@ init_remote_common();
 init_remote_instance_push();
 init_remote_common();
 import { existsSync as existsSync4 } from "node:fs";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 var PACK_TAG = /^ocrc-openchamber-pack-(\d+\.\d+\.\d+)$/;
 var TIERS = ["modern", "legacy-glibc217"];
 function packReleaseAssets(version) {
@@ -5063,7 +5134,7 @@ async function latestPublishedPack(opts = {}) {
 async function packReleaseAvailable(version, opts = {}) {
   for (const dir of [opts.packDir, process.env.OCRC_PACK_DIR].filter((d) => !!d?.trim())) {
     for (const tier of TIERS) {
-      if (existsSync4(join7(dir, appPackName(version, tier)))) return true;
+      if (existsSync4(join8(dir, appPackName(version, tier)))) return true;
     }
   }
   for (const tier of TIERS) {
@@ -5092,14 +5163,14 @@ init_ssh_askpass();
 
 // ../../src/core/forward-ownership.ts
 init_paths();
-import { existsSync as existsSync7, mkdirSync as mkdirSync9, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
-import { join as join10 } from "node:path";
+import { existsSync as existsSync7, mkdirSync as mkdirSync9, readFileSync as readFileSync7, readdirSync as readdirSync4, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
+import { join as join11 } from "node:path";
 function forwardMarkerDir(home = ocrcHome()) {
-  return join10(home, "forwards");
+  return join11(home, "forwards");
 }
 function forwardMarkerPath(instanceId, kind, home = ocrcHome()) {
   const safe = instanceId.replace(/[^A-Za-z0-9._@-]/g, "-").replace(/^\.+/, "_") || "_";
-  return join10(forwardMarkerDir(home), `${safe}.${kind}.json`);
+  return join11(forwardMarkerDir(home), `${safe}.${kind}.json`);
 }
 function isAlive(pid) {
   if (!Number.isFinite(pid) || pid <= 0) return false;
@@ -5128,7 +5199,7 @@ function readForwardMarker(instanceId, kind, home = ocrcHome()) {
   const path = forwardMarkerPath(instanceId, kind, home);
   if (!existsSync7(path)) return void 0;
   try {
-    return JSON.parse(readFileSync6(path, "utf-8"));
+    return JSON.parse(readFileSync7(path, "utf-8"));
   } catch {
     return void 0;
   }
@@ -5640,14 +5711,16 @@ function sshFields(instance) {
     port: instance.port,
     user: instance.user,
     sshAuth: instance.sshAuth,
-    sshPassword: instance.sshPassword
+    sshPassword: instance.sshPassword,
+    sshKeyPath: instance.sshKeyPath,
+    sshAlias: instance.sshAlias
   };
 }
 function createRemoteInstanceManager(opts) {
   const runtimes = /* @__PURE__ */ new Map();
   const detachedForwards = opts.forwards === "detached";
   const externalTunnel = opts.tunnelOwner === "external";
-  const forwardLogPath = opts.forwardLogPath ?? join11(opts.home ?? ocrcHome(), "remote-forward.log");
+  const forwardLogPath = opts.forwardLogPath ?? join12(opts.home ?? ocrcHome(), "remote-forward.log");
   const passthroughNames = opts.envPassthrough ?? (process.env.OCRC_INSTANCE_ENV ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const passthroughEnv = () => {
     const out = {};
@@ -5993,7 +6066,7 @@ ${err.message}` }));
     const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
     let localLines;
     if (local.authPresent) {
-      const raw = readFileSync7(local.authPath, "utf8");
+      const raw = readFileSync8(local.authPath, "utf8");
       try {
         localLines = enginePushEntries(raw).providers.map((p) => ({ id: p.id, fp: createHash5("sha256").update(p.key).digest("hex").slice(0, 12) }));
       } catch {
@@ -7266,7 +7339,7 @@ ${err.message}` }));
           detail: `\u8BD5\u8FD0\u884C\uFF1A\u5C06\u5199 ${plan.files.length} \u4E2A\u6587\u4EF6${plan.deletes.length ? `\u3001\u5220 ${plan.deletes.length} \u4E2A` : ""}${configDocNote(plan, local)}\uFF1B${plan.notes.join("\uFF1B")}`
         };
       }
-      const staging = mkdtempSync(join11(tmpdir2(), "ocrc-cfgsync-"));
+      const staging = mkdtempSync(join12(tmpdir2(), "ocrc-cfgsync-"));
       try {
         const content = plan.merged && plan.configChanged ? renderConfig(plan.merged) : void 0;
         const staged = stageConfigFiles({
@@ -7387,13 +7460,13 @@ ${err.message}` }));
         return { ok: false, detail: detail2, skipped: extracted.skipped };
       }
       const ts = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
-      const backupRoot = join11(opts.home ?? ocrcHome(), `pull-backup-${ts}`, instance.id);
+      const backupRoot = join12(opts.home ?? ocrcHome(), `pull-backup-${ts}`, instance.id);
       const backedUp = [];
       const pulled = [];
       for (const f of extracted.files) {
-        const dest = join11(local.dir, f.rel);
+        const dest = join12(local.dir, f.rel);
         if (existsSync8(dest)) {
-          const bak = join11(backupRoot, f.rel);
+          const bak = join12(backupRoot, f.rel);
           mkdirSync10(dirname5(bak), { recursive: true });
           copyFileSync3(dest, bak);
           backedUp.push(f.rel);
@@ -7420,7 +7493,7 @@ ${err.message}` }));
       if (!local.authPresent) {
         return { ok: false, credentialState: "refused", effective: [], failed: [], pending: [], skippedOauth: [], detail: `\u672C\u673A\u6CA1\u6709 ${local.authPath}\u2014\u2014\u5148\u5728\u672C\u673A\u767B\u5F55 provider\uFF08opencode auth login\uFF09` };
       }
-      const raw = readFileSync7(local.authPath);
+      const raw = readFileSync8(local.authPath);
       let doc;
       try {
         doc = JSON.parse(raw.toString("utf8"));
@@ -7491,7 +7564,7 @@ ${err.message}` }));
       }
       const controlFp = {};
       try {
-        for (const p of enginePushEntries(readFileSync7(local.authPath, "utf8")).providers) controlFp[p.id] = fp12(p.key);
+        for (const p of enginePushEntries(readFileSync8(local.authPath, "utf8")).providers) controlFp[p.id] = fp12(p.key);
       } catch {
       }
       const c = classifyAuthSync({ replies: view.replies, post: view, pushedFp, controlFp });
@@ -7532,7 +7605,7 @@ ${err.message}` }));
       let controlProviders = [];
       if (local.authPresent) {
         try {
-          controlProviders = enginePushEntries(readFileSync7(local.authPath, "utf8")).providers;
+          controlProviders = enginePushEntries(readFileSync8(local.authPath, "utf8")).providers;
           for (const p of controlProviders) controlFp[p.id] = fp12(p.key);
         } catch {
         }
@@ -7694,6 +7767,8 @@ init_paths();
 // src/service/remote-instance-ops.ts
 import { randomUUID } from "node:crypto";
 import net3 from "node:net";
+import { basename as basename2 } from "node:path";
+init_paths();
 async function firstFreeLocalPort(from = DEFAULT_LOCAL_PORT, window = 40) {
   for (let port = from; port < from + window; port += 1) {
     if (!await isPortListening(port)) return port;
@@ -7729,6 +7804,14 @@ function validateInstancePayload(payload) {
   if (bind !== void 0 && bind !== null && bind !== "loopback" && bind !== "lan") {
     return `\u8BBF\u95EE\u8303\u56F4\u4E0D\u5408\u6CD5\uFF1A${String(bind)}\uFF08\u53EA\u63A5\u53D7 loopback / lan\uFF09`;
   }
+  const keyPath = payload?.sshKeyPath;
+  if (keyPath !== void 0 && keyPath !== null && typeof keyPath !== "string") {
+    return "\u5BC6\u94A5\u8DEF\u5F84\u4E0D\u5408\u6CD5\uFF1A\u9700\u8981\u5B57\u7B26\u4E32\uFF08\u7A7A\u4E32 = \u6062\u590D\u9ED8\u8BA4\u8EAB\u4EFD\uFF09";
+  }
+  const alias = payload?.sshAlias;
+  if (alias !== void 0 && alias !== null && typeof alias !== "string") {
+    return "ssh \u522B\u540D\u4E0D\u5408\u6CD5\uFF1A\u9700\u8981\u5B57\u7B26\u4E32\uFF08\u7A7A\u4E32 = \u6062\u590D\u9ED8\u8BA4\u8EAB\u4EFD\uFF09";
+  }
   return void 0;
 }
 function verifyUnavailable(message) {
@@ -7752,7 +7835,8 @@ function createRemoteInstanceOps({
   manager,
   jobTtlMs = 10 * 6e4,
   latestPack = () => latestPublishedPack(),
-  latestEngine = () => latestEngineVersion()
+  latestEngine = () => latestEngineVersion(),
+  sshIdentities = () => enumerateSshIdentities(ocrcHome())
 }) {
   const jobs = /* @__PURE__ */ new Map();
   const prune = () => {
@@ -8031,6 +8115,11 @@ function createRemoteInstanceOps({
               logTail: job.instanceId ? manager.logs(job.instanceId).slice(-120) : void 0
             }
           };
+        }
+        case "sshidentities": {
+          const list = sshIdentities();
+          const recent = [...new Set(store.list().map((i) => (i.sshKeyPath ?? "").trim()).filter(Boolean))].filter((p) => !list.candidates.some((c) => c.value === p)).map((p) => ({ kind: "key", value: p, label: `${basename2(p)}\uFF08\u6700\u8FD1\u4F7F\u7528\uFF09` }));
+          return { status: 200, body: { ...list, candidates: [...list.candidates, ...recent] } };
         }
         default: {
           const exhaustive = op;

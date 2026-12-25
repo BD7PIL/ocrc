@@ -1011,13 +1011,15 @@ export function instanceUrl(localPort: number): string {
 /** The ssh fields every forward spec needs, taken from one place so no site can
  *  forget the auth mode — a tunnel that authenticates differently from the probe
  *  that just succeeded shows up as "预演通过，启动失败" and nothing else. */
-function sshFields(instance: RemoteInstance): Pick<ForwardSpec, 'host' | 'port' | 'user' | 'sshAuth' | 'sshPassword'> {
+function sshFields(instance: RemoteInstance): Pick<ForwardSpec, 'host' | 'port' | 'user' | 'sshAuth' | 'sshPassword' | 'sshKeyPath' | 'sshAlias'> {
   return {
     host: instance.host,
     port: instance.port,
     user: instance.user,
     sshAuth: instance.sshAuth,
     sshPassword: instance.sshPassword,
+    sshKeyPath: instance.sshKeyPath,
+    sshAlias: instance.sshAlias,
   }
 }
 

@@ -71,6 +71,10 @@ interface InstanceRow {
   reconnect?: boolean
   restoreOnStart?: boolean
   sshAuth?: 'key' | 'password'
+  /** 密钥快选（2026-12-25）：key 档显式身份。sshAlias 优先（拨号走别名）；
+   *  编辑表单据此回显快选。 */
+  sshKeyPath?: string
+  sshAlias?: string
   provision?: 'push' | 'reuse'
   egress?: 'auto' | 'relay' | 'direct'
   bind?: 'loopback' | 'lan'
@@ -116,6 +120,23 @@ interface Defaults {
   enginePin: string
   nodeRuntime: string
   taken: number[]
+}
+
+/** 密钥快选候选（service `sshidentities` op 的元数据行；密钥内容绝不过面板）。 */
+interface SshIdentityCandidate {
+  kind: 'key' | 'alias'
+  value: string
+  label: string
+  hasPub?: boolean
+  hostName?: string
+  user?: string
+  identityFile?: string
+  identitiesOnly?: boolean
+}
+
+interface SshIdentityList {
+  candidates: SshIdentityCandidate[]
+  error?: string
 }
 
 interface PairLink {
@@ -187,6 +208,11 @@ interface FormState {
   port: string
   sshAuth: 'key' | 'password'
   sshPassword: string
+  /** 密钥快选（2026-12-25）：key 档显式身份。sshAlias = ~/.ssh/config 别名
+   *  （拨号走别名，主机字段保持原样）；sshKeyPath = 本机私钥路径。两者互斥，
+   *  同空 = 现状默认身份。 */
+  sshKeyPath: string
+  sshAlias: string
   provision: 'push' | 'reuse'
   egress: 'auto' | 'relay' | 'direct'
   bind: 'loopback' | 'lan'
@@ -199,6 +225,7 @@ interface FormState {
 const EMPTY_FORM: FormState = {
   name: '', host: '', user: '', port: '22',
   sshAuth: 'key', sshPassword: '',
+  sshKeyPath: '', sshAlias: '',
   provision: 'push', egress: 'auto', bind: 'loopback',
   instancePort: '2610', localPort: '4610',
   reconnect: true, restoreOnStart: true,
@@ -393,9 +420,91 @@ const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
  * 类型/处理两列跨行对齐。
  * 纯展示 + 回调——树语义在 shared/file-tree.ts，那里有单测。
  */
+/**
+ * 密钥快选（2026-12-25）：候选 = 本机私钥候选 + ~/.ssh/config 别名 + 最近使用
+ * 路径（op 合并自既有实例档案）。控件形态按全局选项原则：**≤5 个候选**用按钮
+ * 组（可见控件），**>5** 用紧凑滚动列表；**路径手输是一等公民**——输入框常驻，
+ * 候选只是往里填值的加速器，密钥完全可以住在 ~/.ssh 之外的任意路径（真实案例：
+ * D:/develop/OCWF/ops/）。别名候选标注「别名·自带 IdentityFile」，选中后拨号
+ * 整体走 config（service 侧决定），主机字段保持原样。
+ */
+function SshKeyPick(props: {
+  list: SshIdentityList | null
+  valuePath: string
+  valueAlias: string
+  onPick: (pick: { keyPath?: string; alias?: string }) => void
+}) {
+  const candidates = props.list?.candidates ?? []
+  const asList = candidates.length > 5
+  const pick = (c: SshIdentityCandidate) =>
+    c.kind === 'alias' ? props.onPick({ keyPath: '', alias: c.value }) : props.onPick({ keyPath: c.value, alias: '' })
+  const isOn = (c: SshIdentityCandidate) =>
+    c.kind === 'alias' ? props.valueAlias === c.value : !props.valueAlias && props.valuePath === c.value
+  const detail = (c: SshIdentityCandidate): string =>
+    c.kind === 'alias'
+      ? [c.hostName, c.user, c.identityFile, c.identitiesOnly ? 'IdentitiesOnly' : undefined].filter(Boolean).join(' · ')
+      : c.value
+  return (
+    <div className="oc-keypick">
+      {props.list === null ? <div className="oc-xs oc-muted">正在读取本机 ssh 身份…</div> : null}
+      {props.list?.error ? <div className="oc-xs oc-muted">{props.list.error}</div> : null}
+      {props.list !== null && !props.list.error && candidates.length === 0 ? (
+        <div className="oc-xs oc-muted">本机 ~/.ssh 没有发现密钥或别名——直接在下方填密钥路径。</div>
+      ) : null}
+      {candidates.length > 0 && candidates.length <= 5 ? (
+        <div className="oc-row oc-chip-row oc-keychips">
+          {candidates.map((c) => (
+            <button
+              key={`${c.kind}:${c.value}`}
+              type="button"
+              className="oc-keychip"
+              data-on={isOn(c) ? 'true' : 'false'}
+              aria-pressed={isOn(c)}
+              title={detail(c) || c.value}
+              onClick={() => pick(c)}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {asList ? (
+        <div className="oc-keylist" role="listbox" aria-label="密钥身份候选">
+          {candidates.map((c) => (
+            <button
+              key={`${c.kind}:${c.value}`}
+              type="button"
+              className="oc-keyitem"
+              data-on={isOn(c) ? 'true' : 'false'}
+              role="option"
+              aria-selected={isOn(c)}
+              title={detail(c) || c.value}
+              onClick={() => pick(c)}
+            >
+              <span className="oc-truncate">{c.label}</span>
+              <span className="oc-xs oc-muted oc-truncate">{detail(c) || c.value}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {/* 路径手输（一等公民，常驻）：选中候选时这里同步显示完整路径；直接编辑
+          = 手动指定任意路径（~/.ssh 之外照用），别名选中时输入框让位置空。 */}
+      <div className="oc-keypath">
+        <KitField
+          label="密钥路径"
+          value={props.valueAlias ? '' : props.valuePath}
+          mono
+          onChange={(v) => props.onPick({ keyPath: v, alias: '' })}
+          placeholder="~/.ssh/id_ed25519 或任意绝对路径"
+          helper="选了别名时这里留空——连接整体走 ~/.ssh/config 的该别名（HostName/User/IdentityFile 由它自带）。"
+        />
+      </div>
+    </div>
+  )
+}
+
 /** 行内分段开关（xs 档）：两段互斥（真实 radio，同 name 原生分组），on=第二段
- *  选中。name 由 DiffTree 用 useId 逐区隔名——跨卡互不顶掉选中态。 */
-function rowSegmented(props: {
+ *  选中。name 由 DiffTree 用 useId 逐区隔名——跨卡互不顶掉选中态。 */function rowSegmented(props: {
   label: string
   name: string
   on: boolean
@@ -768,6 +877,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  只是不渲染——保存始终携带全部字段。每次打开表单回到第一屏（收起）。 */
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [defaults, setDefaults] = useState<Defaults | null>(null)
+  /** 密钥快选候选（打开表单时枚举一次）；null = 还没回来。 */
+  const [sshIdList, setSshIdList] = useState<SshIdentityList | null>(null)
   /** 归属模型（0.11.4）：每台服务器自己的全部附属卡状态。写一律走 patchCard（函数式
    *  更新），读一律走 card(id)（缺省 EMPTY）——不再有 `xxxFor?.id === row.id` 的门牌。 */
   const [cards, setCards] = useState<Record<string, ServerCards>>({})
@@ -1095,6 +1206,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  H7 U3b⑥：折叠回第一屏；H7 U3b⑥/#18：表单开着时列表互斥隐藏（下方渲染 gate）。 */
   const openForm = (row?: InstanceRow) => {
     setAdvancedOpen(false)
+    setSshIdList(null)
+    // 密钥快选候选：打开表单即枚举本机 ssh 身份材料（只读元数据；失败如实降级
+    // 成「无候选 + 手输」，不打断表单）。
+    void op<SshIdentityList>({ op: 'sshidentities' })
+      .then((list) => setSshIdList(list?.candidates ? list : { candidates: [] }))
+      .catch(() => setSshIdList({ candidates: [], error: '本机 ssh 身份枚举失败——可直接填密钥路径' }))
     void run('defaults', async () => {
       const d = await op<Defaults>({ op: 'defaults' })
       setDefaults(d)
@@ -1108,6 +1225,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             sshAuth: row.sshAuth === 'password' ? 'password' : 'key',
             // 密码永不回显：留空表示"不改"，填了才覆盖。
             sshPassword: '',
+            sshKeyPath: row.sshKeyPath ?? '',
+            sshAlias: row.sshAlias ?? '',
             provision: row.provision === 'reuse' ? 'reuse' : 'push',
             egress: row.egress ?? 'auto',
             bind: row.bind === 'lan' ? 'lan' : 'loopback',
@@ -1132,6 +1251,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       user: form.user.trim() || undefined,
       port,
       sshAuth: form.sshAuth,
+      // 密钥快选落地：别名优先、互斥写入；不选 = 双空串（store 里 '' = 默认身份，
+      // patch 语义下空串是显式「清除」，undefined 会被 JSON 丢掉清不掉旧值）。
+      sshKeyPath: form.sshAlias.trim() ? '' : form.sshKeyPath.trim(),
+      sshAlias: form.sshAlias.trim(),
       provision: form.provision,
       egress: form.egress,
       bind: form.bind,
@@ -1572,6 +1695,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   onChange={(v) => setForm({ ...form, sshPassword: v })}
                   placeholder={form.id ? '留空 = 不改' : '远程账户密码'}
                   helper="密码档会禁用公钥：否则带口令的私钥会先被试，报的错与密码无关。"
+                />
+              </div>
+            ) : null}
+            {form.sshAuth === 'key' ? (
+              <div className="oc-form-cell-wide">
+                {/* 密钥快选（2026-12-25）：打开表单时枚举本机身份材料；不选 = 现状
+                    默认身份 + agent（零回归）。手输路径是一等公民——密钥完全可能
+                    住在 ~/.ssh 之外的任意路径。oc-form-cell-wide 不带 oc-form-cell
+                    类：既有「登录节 1 cell（密钥档无密码格）」的守卫断言不因快选
+                    失真。 */}
+                <SshKeyPick
+                  list={sshIdList}
+                  valuePath={form.sshKeyPath}
+                  valueAlias={form.sshAlias}
+                  onPick={(p) => setForm({ ...form, sshKeyPath: p.keyPath ?? '', sshAlias: p.alias ?? '' })}
                 />
               </div>
             ) : null}

@@ -783,7 +783,11 @@ export interface SshTargetRef extends SshAuthSpec {
  * "预演通过，启动失败".
  *
  *   · **key** (default): `BatchMode=yes`. A prompt nobody can answer is an
- *     error we want immediately, not a hang.
+ *     error we want immediately, not a hang. `sshKeyPath`（密钥快选）时加
+ *     `-i <path> -o IdentitiesOnly=yes`：显式身份 + 只信它——否则默认身份 /
+ *     agent 先行，`Permission denied (publickey)` 的病灶（2026-12-25 面板
+ *     部署 26.101 实证）。argv 数组直接交给 spawn，无 shell 插值，路径含
+ *     空格天然安全（本地参数不走远端 q() 串）。
  *   · **password**: `BatchMode` must go off or ssh never consults the askpass
  *     helper. `PubkeyAuthentication=no` is not cosmetic: with a
  *     passphrase-protected key in `~/.ssh`, ssh would offer that key first, fail,
@@ -793,7 +797,13 @@ export interface SshTargetRef extends SshAuthSpec {
  *     from eating the whole 20 s host-proxy budget in retries.
  */
 export function sshAuthArgs(target: SshTargetRef): string[] {
-  if (target.sshAuth !== 'password') return ['-o', 'BatchMode=yes']
+  if (target.sshAuth !== 'password') {
+    // 别名优先（互斥语义的执行面）：别名档绝不带 -i/IdentitiesOnly——那会把
+    // config 别名的身份面收窄到某把无关密钥上（正是 26.101 案例的反面）。
+    return target.sshKeyPath && !target.sshAlias
+      ? ['-o', 'BatchMode=yes', '-i', target.sshKeyPath, '-o', 'IdentitiesOnly=yes']
+      : ['-o', 'BatchMode=yes']
+  }
   return [
     '-o', 'BatchMode=no',
     '-o', 'PubkeyAuthentication=no',
@@ -802,15 +812,26 @@ export function sshAuthArgs(target: SshTargetRef): string[] {
   ]
 }
 
+/** 拨号目标与端口（密钥快选别名档）：`sshAlias` 存在 → 目标串就是别名，
+ *  `-p`/`user@` 一并省略——HostName/User/Port 由 ~/.ssh/config 的别名块自带，
+ *  档案里的 host/user/port 只是记录（面板允许保持原样；-p 会覆盖 config 的
+ *  Port，别名档绝不发）。 */
+export function sshDialArgs(target: SshTargetRef): string[] {
+  if (target.sshAlias) return [target.sshAlias]
+  return [target.user ? `${target.user}@${target.host}` : target.host]
+}
+
 /** ssh argv for a **one-shot** remote command (probes, provisioning scripts).
- *  No `-N`, no forward: the remote shell runs `command` and exits. */
+ *  No `-N`, no forward: the remote shell runs `command` and exits.
+ *  别名档（密钥快选）：不发 `-p`/`user@`，目标串 = ~/.ssh/config 别名（见
+ *  sshDialArgs）。 */
 export function buildSshExecArgs(target: SshTargetRef, command: string): string[] {
   return [
     ...sshAuthArgs(target),
     '-o', 'ConnectTimeout=10',
     '-o', 'StrictHostKeyChecking=no',
-    '-p', String(target.port || 22),
-    target.user ? `${target.user}@${target.host}` : target.host,
+    ...(target.sshAlias ? [] : ['-p', String(target.port || 22)]),
+    ...sshDialArgs(target),
     command,
   ]
 }
@@ -1094,11 +1115,11 @@ export function buildForwardArgs(spec: ForwardSpec): string[] {
     '-o', 'ServerAliveCountMax=3',
     '-o', 'StrictHostKeyChecking=no',
     '-o', 'ExitOnForwardFailure=yes',
-    '-p', String(spec.port || 22),
+    ...(spec.sshAlias ? [] : ['-p', String(spec.port || 22)]),
     '-N',
     '-L', `127.0.0.1:${spec.localPort}:127.0.0.1:${spec.remotePort}`,
     ...(spec.reverse ? ['-R', `127.0.0.1:${spec.reverse.remotePort}:127.0.0.1:${spec.reverse.localPort}`] : []),
-    spec.user ? `${spec.user}@${spec.host}` : spec.host,
+    ...sshDialArgs(spec),
   ]
 }
 

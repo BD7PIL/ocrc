@@ -269,6 +269,60 @@ html, body {
 .oc-seg-xs .oc-seg-btn { font-size: 11px; padding: calc(2rem / 14) calc(8rem / 14); }
 .oc-seg-input { position: absolute; opacity: 0; pointer-events: none; margin: 0; }
 
+/* ── 密钥快选（表单，2026-12-25）─────────────────────────────────────────────
+   候选 = 私钥候选 + config 别名 + 最近使用路径；≤5 按钮组、>5 滚动列表
+   （全局选项原则）；路径手输一等公民（输入框常驻）。零自绘颜色——全部
+   interactive 令牌；字号 = RM chip/行 档。 */
+.oc-keypick { display: flex; flex-direction: column; gap: calc(4rem / 14); min-width: 0; }
+.oc-keychips { row-gap: calc(4rem / 14); }
+.oc-keychip {
+  display: inline-flex;
+  align-items: center;
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  color: var(--surface-muted-foreground, inherit);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.oc-keychip[data-on='true'] {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-keychip:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
+.oc-keylist {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  overflow: auto;
+  max-height: calc(160rem / 14);
+}
+.oc-keyitem {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1rem / 14);
+  align-items: stretch;
+  margin: 0;
+  padding: calc(4rem / 14) calc(8rem / 14);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.oc-keyitem + .oc-keyitem { border-top: 1px solid var(--interactive-border, transparent); }
+.oc-keyitem:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
+.oc-keyitem[data-on='true'] {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-keypath { display: flex; flex-direction: column; min-width: 0; }
+
 /* ── 差异表格（方向 A；字阶 2026-12-25 切 RM 密度档）──────────────────────────
    官方先例 = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx
    （Git 跟踪树行）：行文字 sans、目录行 muted（不加粗不 mono）、行内动作钮 muted

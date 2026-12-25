@@ -431,8 +431,114 @@ describe('远程服务器卡片', () => {
       .toMatchObject({ deletes: ['agent/old.md'] })
   })
 
-  it('表单两屏（U3b⑥）：第一屏必填 3 + 登录方式；其余收「高级（可选）」折叠，自动决定的值只显示不给控件', async () => {
+  // ── 密钥快选（2026-12-25）：候选 ≤5 按钮组 / >5 滚动列表；路径手输一等公民 ──
+
+  const KEY_CANDIDATES = [
+    { kind: 'key', value: 'C:/keys/demo_key', label: 'demo_key（有 .pub）', hasPub: true },
+    { kind: 'key', value: 'C:/keys/ocwf_v93000vm_demo_ed25519', label: 'ocwf_v93000vm_demo_ed25519' },
+    { kind: 'alias', value: 'V93000VM', label: 'V93000VM（别名·自带 IdentityFile）', hostName: '192.168.26.101', user: 'demo', identityFile: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519', identitiesOnly: true },
+  ]
+
+  it('密钥快选 ≤5：按钮组候选 + 别名标注 + 点选回填密钥路径；save 落地互斥字段', async () => {
     const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('添加服务器')).toBeTruthy())
+    await act(async () => { screen.getByText('添加服务器').click() })
+    await waitFor(() => expect(screen.getByText('V93000VM（别名·自带 IdentityFile）')).toBeTruthy())
+    // 按钮组形态（≤5）：三枚候选 chip；别名标注在场；无滚动列表
+    expect(document.querySelectorAll('.oc-keychip')).toHaveLength(KEY_CANDIDATES.length)
+    expect(document.querySelector('.oc-keylist')).toBeNull()
+    // 点别名候选：密钥路径清空、别名落地（拨号走 config，主机字段保持原样不受影响）
+    await act(async () => { screen.getByText('V93000VM（别名·自带 IdentityFile）').click() })
+    const hostInput = screen.getByPlaceholderText('192.0.2.10 或主机名') as HTMLInputElement
+    expect(hostInput.value).toBe('') // 主机字段没被动过（别名档由 service 决定拨号）
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText('demo（留空=本机当前用户）'), { target: { value: 'demo' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText('192.0.2.10 或主机名'), { target: { value: '192.168.26.101' } })
+    })
+    await act(async () => { screen.getByText('添加').click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { sshAlias: 'V93000VM', sshKeyPath: '' } })
+  })
+
+  it('密钥快选 >5：紧凑滚动列表形态；点选列表项回填；手输路径 = 一等公民（任意路径直达 save）', async () => {
+    const six = [...KEY_CANDIDATES, { kind: 'key', value: 'C:/keys/k4', label: 'k4' }, { kind: 'key', value: 'C:/keys/k5', label: 'k5' }, { kind: 'key', value: 'C:/keys/k6', label: 'k6' }]
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: six } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    const { container } = render(<RemoteInstance request={request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText('添加服务器')).toBeTruthy())
+    await act(async () => { screen.getByText('添加服务器').click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(6))
+    // 按钮组退场（>5 = 列表形态）
+    expect(container.querySelectorAll('.oc-keychip')).toHaveLength(0)
+    // 手输一等公民：不点任何候选，直接往常驻输入框填 ~/.ssh 之外的任意路径
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText('~/.ssh/id_ed25519 或任意绝对路径'), { target: { value: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText('192.0.2.10 或主机名'), { target: { value: '10.0.0.5' } })
+    })
+    await act(async () => { screen.getByText('添加').click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { sshKeyPath: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519', sshAlias: '' } })
+  })
+
+  it('编辑回显：档案里的 sshAlias 回填快选（别名 chip 选中态）并随 patch 原样落地', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshAlias: 'V93000VM', sshKeyPath: '' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('编辑').click() })
+    // 回显：别名 chip 呈选中态；保存（不改）→ patch 原样带上别名选择
+    await waitFor(() => expect(screen.getByText('V93000VM（别名·自带 IdentityFile）').getAttribute('data-on')).toBe('true'))
+    await act(async () => { screen.getByText('保存').click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshAlias: 'V93000VM', sshKeyPath: '' } })
+  })
+
+  it('密码档不渲染密钥快选（快选只属于 key 档）', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'password', sshPassword: 'pw' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('编辑').click() })
+    await waitFor(() => expect(screen.getByText('SSH 密码')).toBeTruthy())
+    expect(screen.queryByText('密钥路径')).toBeNull()
+    expect(document.querySelector('.oc-keypick')).toBeNull()
+  })
+
+  it('表单两屏（U3b⑥）：第一屏必填 3 + 登录方式；其余收「高级（可选）」折叠，自动决定的值只显示不给控件', async () => {    const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }

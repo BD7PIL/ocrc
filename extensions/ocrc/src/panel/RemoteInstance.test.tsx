@@ -36,6 +36,10 @@ function fakeRequest(handler: (call: Call) => Reply | Promise<Reply>) {
 
 const STUB_HOST = { openUrl: async () => {}, writeClipboard: async () => {} } as never
 
+/** 字段区（D3 结构化 Row）按 lead 取整行文本——lead 是 .oc-sdk-row-lead 定宽标签。 */
+const rowText = (lead: string): string =>
+  screen.getAllByText(lead, { exact: true }).map((el) => el.closest('.oc-sdk-row')?.textContent ?? '').join('\n')
+
 const ROW = {
   id: 'user@192.0.2.10', host: '192.0.2.10', user: 'user', port: 22,
   instancePort: 2610, localPort: 4610, appVersion: '2.3.3', enabled: true, name: 'EL7 box',
@@ -97,14 +101,18 @@ const DIFF_MIN = {
 }
 
 describe('远程服务器卡片', () => {
-  it('三行固定字段：名称+状态 / 地址+登录方式 / 版本+网络；地址只出现一次', async () => {
+  it('字段区固定行序：卡头 名称+状态徽章（+至多 1 行动徽章）；地址/版本/网络一行一事实；地址只出现一次', async () => {
     const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     expect(screen.getByText('在线')).toBeTruthy()
-    // 地址：只在第二行出现一次（它曾经既进标题又进第二行）
-    expect(screen.getAllByText(/user@192\.0\.2\.10:22 · 密钥登录/)).toHaveLength(1)
-    expect(screen.getByText(/OpenChamber 2\.3\.3 · OpenCode 2\.0\.27 · 经本机转发/)).toBeTruthy()
+    // 地址：只在字段区出现一次（它曾经既进标题又进第二行）
+    expect(screen.getAllByText('user@192.0.2.10:22')).toHaveLength(1)
+    expect(screen.getByText('密钥登录')).toBeTruthy()
+    // 版本/网络一行一事实（Row 语法，D3 拆掉「·」分隔的插值串）
+    expect(rowText('OpenChamber')).toContain('2.3.3')
+    expect(rowText('OpenCode')).toContain('2.0.27')
+    expect(rowText('网络')).toContain('经本机转发')
     // 在线不解释自己；详情默认收起
     expect(screen.queryByText(/隧道由桌面版持有/)).toBeNull()
     expect(screen.queryByText('/home/user/.ocrc/remote/engine/opencode')).toBeNull()
@@ -114,7 +122,9 @@ describe('远程服务器卡片', () => {
     const { request } = fakeRequest(() => ({ status: 200, body: { instances: [FRESH] } }))
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('新机器')).toBeTruthy())
-    expect(screen.getByText(/OpenChamber 未知 · OpenCode 未知 · 未探测/)).toBeTruthy()
+    expect(rowText('OpenChamber')).toContain('未知')
+    expect(rowText('OpenCode')).toContain('未知')
+    expect(rowText('网络')).toContain('未探测')
   })
 
   it('主动作随状态推进：未安装→检查并安装，已停止→启动，在线→打开界面；停止收进「···」菜单（U3b⑤）', async () => {
@@ -773,7 +783,7 @@ describe('远程服务器卡片', () => {
 })
 
 describe('升级链路与操作台（0.10.0）', () => {
-  it('渠道有新版：徽章「可升级 X」；主按钮仍是「启动」（H6-20 风险不对称不换位），「升级到 X」收进菜单且入口唯一（U3b #1/#2）', async () => {
+  it('渠道有新版：详情区「可升级到 2.5.0」信息行（D2 徽章收敛）；主动作仍是「启动」（H6-20 风险不对称不换位），「升级到 X」收进菜单且入口唯一（U3b #1/#2）', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
@@ -782,8 +792,11 @@ describe('升级链路与操作台（0.10.0）', () => {
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
-    // H7 U3b⑤/H6-20：升级不再占主按钮位——动作行没有「升级到 X」「检查更新」，
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    // D2：升级事实从卡头徽章移入详情区（tone=info Row）——卡头不再有「可升级」徽章
+    await act(async () => { screen.getByText('详情 ▾').click() })
+    await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
+    // H7 U3b⑤/H6-20：升级不再占主按钮位——动作行没有「升级到 2.5.0」「检查更新」，
     // 主动作仍是「启动」，且启动单入口（销账 H5§3.7#1：旧实现 primary 升级 +
     // outline 启动双位并存，upgradeTo 出现瞬间主按钮换位重绘）
     expect(screen.queryByText('升级到 2.5.0')).toBeNull()
@@ -807,7 +820,7 @@ describe('升级链路与操作台（0.10.0）', () => {
     expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0' } })
   })
 
-  it('引擎渠道跟随可见（裁决之二）：已装 OpenCode 落后于渠道时第二枚徽章，确认文案带跟随目标', async () => {
+  it('引擎渠道跟随可见（裁决之二）：已装 OpenCode 落后于渠道时详情区第二枚信息行（含基准说明），确认文案带跟随目标', async () => {
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
@@ -815,14 +828,16 @@ describe('升级链路与操作台（0.10.0）', () => {
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    // 两枚徽章并存：app 可升级 + 引擎可升级（已装 2.0.27 < 渠道 2.1.4）
-    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
-    await waitFor(() => expect(screen.getByText('OpenCode 可升级 2.1.4')).toBeTruthy())
-    // H7 U1⑨（H5§3.7#9）：UI 比对端实测版、服务端决策比 store pin——基准不同，徽章 title 明说；
-    // 评审⑥：机制词不出现在用户 tooltip（只说用户能懂的「只升不降」口径）
-    const engineBadgeTitle = screen.getByText('OpenCode 可升级 2.1.4').closest('[title]')?.getAttribute('title') ?? ''
-    expect(engineBadgeTitle).toMatch(/实测 OpenCode 版本/)
-    expect(engineBadgeTitle).not.toMatch(/store pin/)
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    // D2：两枚升级信息行都在详情区（可升级到 2.5.0 / 可升级到 2.1.4）
+    await act(async () => { screen.getByText('详情 ▾').click() })
+    await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('可升级到 2.1.4')).toBeTruthy())
+    // H7 U1⑨（H5§3.7#9）：UI 比对端实测版、服务端决策比 store pin——基准不同，Row 的
+    // title 属性明说；评审⑥：机制词不出现在用户可见文案（只说「只升不降」口径）
+    const engineRowTitle = screen.getByText('可升级到 2.1.4').closest('[title]')?.getAttribute('title') ?? ''
+    expect(engineRowTitle).toMatch(/实测 OpenCode 版本/)
+    expect(engineRowTitle).not.toMatch(/store pin/)
     await act(async () => { screen.getByText('更多').click() })
     await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('升级到 2.5.0').click() })
@@ -830,7 +845,7 @@ describe('升级链路与操作台（0.10.0）', () => {
     expect(screen.getByText(/OpenCode 将跟随渠道到 2\.1\.4（只升不降）/)).toBeTruthy()
   })
 
-  it('只升不降的显示面：渠道不比已装新（相等/更旧/查不到）就不出现引擎徽章', async () => {
+  it('只升不降的显示面：渠道不比已装新（相等/更旧/查不到）就不出现引擎升级信息行', async () => {
     let lastUnmount: (() => void) | undefined
     const renderWith = async (engineLatest: unknown) => {
       lastUnmount?.()
@@ -842,17 +857,18 @@ describe('升级链路与操作台（0.10.0）', () => {
       })
       const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
       lastUnmount = view.unmount
-      await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
+      await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+      await act(async () => { screen.getByText('详情 ▾').click() })
     }
     await renderWith({ version: '2.0.27' }) // 相等：不提示
-    expect(screen.queryByText(/OpenCode 可升级/)).toBeNull()
+    expect(screen.queryByText('可升级到 2.1.4')).toBeNull()
     await renderWith({ version: '2.0.20' }) // 更旧：不许降
-    expect(screen.queryByText(/OpenCode 可升级/)).toBeNull()
-    await renderWith({ error: 'registry unreachable' }) // 查不到：徽章不出现，也不报错
-    expect(screen.queryByText(/OpenCode 可升级/)).toBeNull()
+    expect(screen.queryByText('可升级到 2.1.4')).toBeNull()
+    await renderWith({ error: 'registry unreachable' }) // 查不到：信息行不出现，也不报错
+    expect(screen.queryByText('可升级到 2.1.4')).toBeNull()
   })
 
-  it('凭据漂移徽章（0.10.2）：drift 才亮 warning + 修法 hint；match/unknown/没查过都不出', async () => {
+  it('凭据漂移（0.10.2）：凭据行 + 「需要处理」行动徽章（D2 徽章收敛）；match/unknown/没查过都不出', async () => {
     let lastUnmount: (() => void) | undefined
     const renderWith = async (auth: unknown) => {
       lastUnmount?.()
@@ -867,21 +883,23 @@ describe('升级链路与操作台（0.10.0）', () => {
       await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
     }
     await renderWith({ sync: 'drift', reason: '远程机器是旧凭据（本机 auth.json 在上次同步后改过）', at: Date.now() })
-    expect(screen.getByText('凭据不一致')).toBeTruthy()
-    // H7 U1⑧（H5§3.7#8）+ 终审R4#5：徽章与提示行读**最近一次探测**的结论（列表不
-    // 重新 ssh，可能已过时——不再说「最长滞后 5 分钟」）；plan 卡的凭据行是现测。
-    expect(screen.getByText('凭据不一致').closest('[title]')?.getAttribute('title')).toMatch(/最近一次探测/)
-    expect(screen.getByText(/列表不重新连远程机器，可能已过时/)).toBeTruthy()
-    expect(screen.getByText(/停着时在菜单「检查更新」里现测/)).toBeTruthy()
+    // D2：卡头不再有「凭据不一致」徽章——事实由凭据行 + 「需要处理」行动徽章表达
+    expect(screen.getByText('需要处理')).toBeTruthy()
+    expect(screen.getByText(/与控制端不一致/)).toBeTruthy()
     // 修法 hint 连着说（引擎凭据走 /api/credential，热生效——实测不需要重启）
     expect(screen.getByText(/OpenCode 运行时立即生效/)).toBeTruthy()
     expect(screen.getByText(/远程机器是旧凭据/)).toBeTruthy()
+    // D3：100+ 字符机制说明（取材时效）移入详情区对应 Row 的 sub
+    await act(async () => { screen.getByText('详情 ▾').click() })
+    await waitFor(() => expect(screen.getByText(/列表不重新连远程机器，可能已过时/)).toBeTruthy())
+    expect(screen.getByText(/停着时在菜单「检查更新」里现测/)).toBeTruthy()
     await renderWith({ sync: 'match', at: Date.now() }) // 一致是好事，不吵
-    expect(screen.queryByText('凭据不一致')).toBeNull()
+    expect(screen.queryByText(/与控制端不一致/)).toBeNull()
+    expect(screen.queryByText('需要处理')).toBeNull()
     await renderWith({ sync: 'unknown', reason: '对端指纹取不到', at: Date.now() }) // 没查/失败不是坏消息
-    expect(screen.queryByText('凭据不一致')).toBeNull()
+    expect(screen.queryByText(/与控制端不一致/)).toBeNull()
     await renderWith(undefined) // 从未探测：字段都没有
-    expect(screen.queryByText('凭据不一致')).toBeNull()
+    expect(screen.queryByText(/与控制端不一致/)).toBeNull()
   })
 
   it('操作台：job 运行时自动展开、实时日志流、成功收起成结果 chip', { timeout: 20_000 }, async () => {
@@ -985,14 +1003,15 @@ describe('H7 U1 状态对账与安全', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('启动')).toBeTruthy())
     // 失败前还是旧口径「下一步：启动」
-    expect(screen.getByText(/已装好。下一步：启动/)).toBeTruthy()
+    expect(screen.getByText('启动 → 创建配对链接')).toBeTruthy()
 
     await act(async () => { screen.getByText('启动').click() })
-    // 失败对账：提示改说失败与出口，不再滞留旧口径（H7 U1②）
+    // 失败对账：提示改说失败与出口，不再滞留旧口径（H7 U1②）+ 卡头行动徽章亮起
     await waitFor(() => expect(screen.getByText(/上次启动失败/)).toBeTruthy())
-    // 原因文案出现两处以上（卡级横幅 + 提示行），都要在
+    expect(screen.getByText('需要处理')).toBeTruthy()
+    // 原因文案出现两处以上（卡级横幅 + 下一步行 sub），都要在
     expect(screen.getAllByText(/转发探活 connection refused/).length).toBeGreaterThan(0)
-    expect(screen.queryByText(/已装好。下一步：启动/)).toBeNull()
+    expect(screen.queryByText('启动 → 创建配对链接')).toBeNull()
     // 失败路径也补刷新（此前只在成功后刷新，rows 停在失败前的状态）——H7 U1①
     await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2))
     await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
@@ -1022,10 +1041,10 @@ describe('H7 U1 状态对账与安全', () => {
     })
     const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
     await waitFor(() => expect(screen.getByText('启动')).toBeTruthy())
-    expect(screen.getByText(/已装好。下一步：启动/)).toBeTruthy()
+    expect(screen.getByText('启动 → 创建配对链接')).toBeTruthy()
     await act(async () => { screen.getByText('启动').click() })
     await waitFor(() => expect(screen.getByTestId(`console-${STOPPED.id}`)).toBeTruthy())
-    expect(screen.queryByText(/已装好。下一步：启动/)).toBeNull()
+    expect(screen.queryByText('启动 → 创建配对链接')).toBeNull()
     view.unmount()
     releaseJob?.()
     await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
@@ -1564,6 +1583,8 @@ describe('H7 U3a 文案/信息层级/状态页/安全 UX', () => {
     const { container } = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
     await act(async () => { screen.getByText('检查并安装').click() })
     await waitFor(() => expect(screen.getByText('检查结果（只读，不写远程机器）')).toBeTruthy())
+    // D2：FAIL 闸是「需要处理」行动徽章的取材之一——徽章同屏亮起
+    expect(screen.getByText('需要处理')).toBeTruthy()
     // 行语法（宿主 .oc-sdk-row）+ FAIL 行语义化（lead=FAIL，红 ✗ 图标）
     expect(container.querySelectorAll('.oc-sdk-row').length).toBeGreaterThan(4)
     expect(screen.getByText('未通过')).toBeTruthy()
@@ -1614,6 +1635,8 @@ describe('H7 U3a 文案/信息层级/状态页/安全 UX', () => {
     await waitFor(() => expect(screen.getByText('检查结果（只读，不写远程机器）')).toBeTruthy())
     const armBtn = screen.getByRole('button', { name: /安装到远程机器/ }) as HTMLButtonElement
     expect(armBtn.disabled).toBe(false)
+    // 无 FAIL 行 → 行动徽章不亮
+    expect(screen.queryByText('需要处理')).toBeNull()
   })
 
   it('凭据不一致（H6-31）：行内「同步凭据」直达按钮发 syncauth；无漂移不出现', async () => {
@@ -1625,7 +1648,7 @@ describe('H7 U3a 文案/信息层级/状态页/安全 UX', () => {
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('凭据不一致')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/与控制端不一致/)).toBeTruthy())
     await act(async () => { screen.getByText('同步凭据').click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncauth')).toBe(true))
   })
@@ -1639,7 +1662,7 @@ describe('H7 U3a 文案/信息层级/状态页/安全 UX', () => {
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('凭据不一致')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(/与控制端不一致/)).toBeTruthy())
     await act(async () => { screen.getByText('同步凭据').click() })
     // 失败要看得见：卡级横幅（title「出错了」）+ 对端的 detail 原文
     await waitFor(() => expect(screen.getByText('出错了')).toBeTruthy())
@@ -2201,14 +2224,14 @@ describe('终审R7 回归（同步回显/并发 busy/复用确认/重复前缀�
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await act(async () => { screen.getByText('启动').click() })
     await waitFor(() => expect(screen.getByRole('button', { name: '启动' }).getAttribute('aria-busy')).toBe('true'))
-    expect(screen.queryByText(/已装好。下一步：启动/)).toBeNull()
+    expect(screen.queryByText(/启动 → 创建配对链接/)).toBeNull()
     await act(async () => { screen.getByText('日志').click() })
     await waitFor(() => expect(screen.getByText(/日志（三处/)).toBeTruthy())
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'peerlog')).toBe(true))
     await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
     // 日志（只读豁免）收尾后，up 仍是 loading，提示也不再冒出「下一步：启动」
     expect(screen.getByRole('button', { name: '启动' }).getAttribute('aria-busy')).toBe('true')
-    expect(screen.queryByText(/已装好。下一步：启动/)).toBeNull()
+    expect(screen.queryByText(/启动 → 创建配对链接/)).toBeNull()
   })
 
   it('R7#6：复用档干净 plan 的确认行是「确认检查」，不再说写盘/确认安装', async () => {
@@ -2718,7 +2741,9 @@ describe('启动缺备件同意卡与升级保留旧版（0ec0540c 面板补齐�
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
+    // D2：升级事实在详情区（信息行）——先展开详情
+    await act(async () => { screen.getByText('详情 ▾').click() })
+    await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('更多').click() })
     await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('升级到 2.5.0').click() })
@@ -2748,7 +2773,9 @@ describe('启动缺备件同意卡与升级保留旧版（0ec0540c 面板补齐�
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('可升级 2.5.0')).toBeTruthy())
+    // D2：升级事实在详情区（信息行）——先展开详情
+    await act(async () => { screen.getByText('详情 ▾').click() })
+    await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('更多').click() })
     await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('升级到 2.5.0').click() })

@@ -455,7 +455,11 @@ html, body {
 .oc-stage-row:not(:last-child)::before {
   content: "";
   position: absolute;
-  left: calc(7rem / 14);
+  /* 连线对中：guest.css 无全局 border-box（SDK 只管自己子树），.oc-stage-icon 的
+     width 是 content-box → 图标盒实宽 15+2 边框 = 17px，圆心在 8.5px；1px 连线
+     落 [8,9] 才过圆心（left:7px 是台账 P3 记录的 ~1px 错位来源，CDP 实测定位）。
+     top 22px 同口径 = 行 padding 3 + 图标 margin-top 2 + 图标盒高 17。 */
+  left: calc(8rem / 14);
   top: calc(22rem / 14);
   bottom: calc(-4rem / 14);
   border-left: 1px solid var(--interactive-border, transparent);
@@ -613,6 +617,12 @@ body .oc-sdk-row-meta { font-size: 11px; }
 body .oc-sdk-banner-title, body .oc-sdk-banner-body { font-size: 12px; }
 body .oc-sdk-empty-title, body .oc-sdk-empty-body { font-size: 12px; }
 body .oc-sdk-separator { font-size: 11px; }
+/* 输入框只在桌面档（pointer: fine）压到 RM 行档 12px；coarse 触屏不覆盖——SDK
+   自带 `font-size: max(16px, 0.875rem)` 的 iOS 聚焦缩放护栏（style.js @media
+   pointer:coarse）原样生效。弹层搜索框（菜单/选项过滤输入）同口径跟随。 */
+@media (pointer: fine) {
+  body .oc-sdk-input, body .oc-sdk-popup-search .oc-sdk-input { font-size: 12px; }
+}
 
 /* ── reduced-motion：guest 版全局 kill switch（H7 U4①，motion-design v2 规则 6）─
    宿主弹层自带的降级（DS/:918-922，只剩 opacity）管不到 guest 自己的 CSS。

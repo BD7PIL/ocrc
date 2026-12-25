@@ -611,8 +611,10 @@ function OperationConsole(props: {
         {state.phase === 'done' ? <span className="oc-ok oc-icon"><KitIcon name="check" size={12} /></span> : null}
         {state.phase === 'error' ? <span className="oc-err oc-icon"><KitIcon name="close" size={12} /></span> : null}
         <span className="oc-card-title">{state.label}</span>
+        {/* 标题居左、秒表+收起居右：这里只有 .oc-stage-time 自己的 margin-left:auto
+            一条 auto——此前再叠一枚 .oc-push 形成双 auto，free space 被均分，
+            秒表悬在行中（audit 台账 P3「22 号两处居中」之一）。 */}
         <span className="oc-stage-time">{elapsed}</span>
-        <span className="oc-push" />
         <KitButton size="xs" variant="ghost" label="收起" onClick={props.onCollapse} />
       </div>
       {state.phases.length > 0 ? (
@@ -641,12 +643,19 @@ function OperationConsole(props: {
       {state.phase === 'error' && state.summary ? (
         <div className="oc-in"><KitBanner tone="error" title={`${state.label}失败`} body={state.summary} /></div>
       ) : null}
-      <KitButton
-        size="xs"
-        variant="ghost"
-        label={logsOpen ? `收起日志（${state.lines.length}）` : `连接日志（${state.lines.length}）`}
-        onClick={() => setLogsOpen((v) => !v)}
-      />
+      {/* 日志开合钮包一层 .oc-row：KitButton 外的 .oc-kit 是 display:contents，
+          裸按钮作 .oc-col（column flex）的直接 flex 项会被 align-items:stretch
+          拉成整行宽、SDK 按钮内部 justify-content:center 把文字顶到行中——
+          行首对齐必须给它一个真行盒（同下方「复制日志」的既有习语；
+          audit 台账 P3「22 号两处居中」之二）。 */}
+      <div className="oc-row">
+        <KitButton
+          size="xs"
+          variant="ghost"
+          label={logsOpen ? `收起日志（${state.lines.length}）` : `连接日志（${state.lines.length}）`}
+          onClick={() => setLogsOpen((v) => !v)}
+        />
+      </div>
       {/* 日志块常驻（H7 U4②）：开合走 .oc-log-wrap 的 0.2s 高度过渡（grid 0fr↔1fr），
           不再条件卸载。收起态焦点挡住（inert），打开即恢复。 */}
       <div className="oc-log-wrap" data-open={logsOpen ? 'true' : 'false'}>

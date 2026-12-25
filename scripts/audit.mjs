@@ -58,6 +58,20 @@ const HAS_TEXT = (t) => `document.body.textContent.includes('${t}')`
 const HAS_EL = (sel) => `!!document.querySelector('${sel}')`
 const STAGE_TRACK = `${CONSOLE_PHASE('running')} && ${HAS_EL('.oc-stage-track')}`
 
+/** 点击指令的页面侧表达式（可点角色匹配面 + 起点/nth）——点击与弹层重放共用
+ *  同一份匹配逻辑（release-sweep：弹层被迟到的 resize 关掉时按原指令重放）。 */
+const clickExpr = (want, nth = 0) => `(() => {
+  const want = ${JSON.stringify(want)};
+  const all = [...document.querySelectorAll('button, [role="menuitem"], [role="option"], .oc-seg-btn')];
+  const b = all.filter((x) => {
+    const t = (x.textContent ?? '').trim();
+    return t === want || t.startsWith(want);
+  })[${nth}];
+  if (!b) return false;
+  b.click();
+  return true;
+})()`
+
 /** 清单：每项 = 一个组件状态。`steps` 依次点击；`settle` 是等渲染/应答的时间；
  *  `waitFor` 是截图前必须落地的页面状态（等不到 → warn）；`reducedMotion` 模拟
  *  prefers-reduced-motion: reduce。 */
@@ -317,27 +331,33 @@ for (const item of PLAN.filter((p) => !only || p.id.includes(only))) {
   if (item.popup) {
     const full = await evaluate('document.documentElement.scrollHeight')
     await send('Emulation.setDeviceMetricsOverride', { width, height: full, deviceScaleFactor: 2, mobile: false })
+    // release-sweep 修复（10 号菜单竞态）：CDP 视口 override 异步落到渲染进程，
+    // 此前设高后**立即**合成点击，resize 事件晚于 click 到达、SDK 菜单「resize
+    // 即关」→ 弹层缺失（10 号截图常拍不到弹层；HEAD 基线可复现）。等页面真实
+    // 尺寸到位、再留一拍给 resize 监听器，然后才点击。
+    await waitForPage(`window.innerWidth === ${width} && Math.abs(window.innerHeight - ${full}) <= 1`, 5000)
+    await wait(300)
   }
   for (const step of item.steps ?? []) {
     // kit 菜单项不是 <button>（role=menuitem），所以匹配面放宽到可点角色；
     // 分段开关（KitSegmented，方向 A）的段钮是 label.oc-seg-btn（内含原生 radio）
     // ——同规则入列（2026-12-25 方向 A 批）。
-    const ok = await evaluate(`(() => {
-      const want = ${JSON.stringify(step.click)};
-      const all = [...document.querySelectorAll('button, [role="menuitem"], [role="option"], .oc-seg-btn')];
-      const b = all.filter((x) => {
-        const t = (x.textContent ?? '').trim();
-        return t === want || t.startsWith(want);
-      })[${step.nth}];
-      if (!b) return false;
-      b.click();
-      return true;
-    })()`)
+    const ok = await evaluate(clickExpr(step.click, step.nth))
     if (!ok) results.push({ id: item.id, note: item.note, warn: `点不到「${step.click}」` })
     if (ok && step.waitFor && !(await waitForPage(step.waitFor))) {
       results.push({ id: item.id, note: item.note, warn: `「${step.click}」后状态没落地（waitFor 超时）——截图是中间态` })
     }
     await wait(step.after ?? 800)
+  }
+  // release-sweep 兜底（同一竞态的第二道闸）：弹层若仍被迟到的 resize 关掉，
+  // 按最后一条点击指令原样重放一次（触发器此时 aria-expanded=false，重放即重开）。
+  if (item.popup && item.steps?.length) {
+    const last = item.steps[item.steps.length - 1]
+    if (!(await evaluate(`Boolean(document.querySelector('.oc-sdk-popup'))`))) {
+      const reopened = await evaluate(clickExpr(last.click, last.nth))
+      if (!reopened) results.push({ id: item.id, note: item.note, warn: `弹层重放也点不到「${last.click}」` })
+      await wait(last.after ?? 800)
+    }
   }
   if (item.waitFor && !(await waitForPage(item.waitFor))) {
     results.push({ id: item.id, note: item.note, warn: 'waitFor 超时：目标状态没落地——截图是中间态' })

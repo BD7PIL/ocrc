@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
-  mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountList, mountMenu, mountSelect,
+  mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountMenu,
   mountSeparator, mountSpinner, mountSwitch, mountTabs, mountTextField,
   type BadgeProps, type BannerProps, type ButtonProps, type CheckboxProps, type EmptyProps,
-  type Handle, type ListProps, type MenuProps, type SelectProps, type SeparatorProps, type SpinnerProps,
+  type Handle, type MenuProps, type SeparatorProps, type SpinnerProps,
   type TabItem, type TextFieldProps, type TabsProps,
 } from '@openchamber/sdk/ui'
 
@@ -62,10 +62,6 @@ export function KitField(props: TextFieldProps) {
   return <span ref={useKit(mountTextField, props)} className="oc-kit" />
 }
 
-export function KitSelect(props: SelectProps) {
-  return <span ref={useKit(mountSelect, props)} className="oc-kit" />
-}
-
 export function KitEmpty(props: EmptyProps) {
   return <span ref={useKit(mountEmpty, props)} className="oc-kit" />
 }
@@ -89,10 +85,6 @@ export function KitSwitch(props: CheckboxProps & { title?: string }) {
 
 export function KitSeparator(props: SeparatorProps) {
   return <span ref={useKit(mountSeparator, props)} className="oc-kit" />
-}
-
-export function KitList(props: ListProps) {
-  return <span ref={useKit(mountList, props)} className="oc-kit" />
 }
 
 /**

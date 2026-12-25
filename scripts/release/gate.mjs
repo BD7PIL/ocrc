@@ -821,12 +821,13 @@ export async function gatherRegistryFacts({ packageName, registryFetchImpl = reg
  * 镜像分支根清单（降级参照）。子树根 = 安装根：现网 #ocrc 分支（如 88a148e…）的根
  * package.json 就是 ocrc <version> / panel.id ocrc，嵌套路径 extensions/ocrc/… 是 404。
  *
- * 语义（绝不把"坏/查不到"当"未发布"）：
+ * 语义（绝不把"坏/查不到"当"未发布"，也绝不把错误身份的清单当有效发布）：
  *   · 镜像 ref 本体 404 → 真未发布 → known:true, absent:true, version:null（无降级约束）
- *   · ref 存在但根 package.json 404 / 坏清单 / 无版本 → known:false（拒绝，不可当作未发布）
+ *   · ref 存在但根 package.json 404 / 坏 JSON / 无版本 / name != 扩展 id（比如误推了整仓
+ *     的 CLI 清单 @bd7pil/ocrc）→ known:false（拒绝）
  *   · 其它 API 错误（权限/网络/限流）→ known:false（拒绝）
  */
-export async function gatherMirrorVersion({ repo, token, ref, fetchImpl = ghFetch }) {
+export async function gatherMirrorVersion({ repo, token, ref, expectId = 'ocrc', fetchImpl = ghFetch }) {
   const branchName = String(ref ?? '').replace(/^refs\/heads\//, '')
   let refExists = null
   try {
@@ -859,7 +860,11 @@ export async function gatherMirrorVersion({ repo, token, ref, fetchImpl = ghFetc
     if (!version) {
       return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json has no readable version` }
     }
-    return { known: true, absent: false, version, name: typeof pkg.name === 'string' ? pkg.name : null, reason: 'mirror root manifest read' }
+    const name = typeof pkg.name === 'string' ? pkg.name : null
+    if (name !== expectId) {
+      return { known: false, absent: false, version: null, name, reason: `mirror root manifest is ${JSON.stringify(name)}, not the ${JSON.stringify(expectId)} extension — a whole-repo or foreign root is not a published extension` }
+    }
+    return { known: true, absent: false, version, name, reason: 'mirror root manifest read' }
   } catch (e) {
     return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json read failed (${e?.message ?? e})` }
   }
@@ -1092,7 +1097,7 @@ async function main() {
     }
     if (mode === 'production') {
       const registry = await gatherRegistryFacts({ packageName: bp?.npm_package ?? '' })
-      const extMirror = await gatherMirrorVersion({ repo, token, ref: mirrorRef })
+      const extMirror = await gatherMirrorVersion({ repo, token, ref: mirrorRef, expectId: bp?.extension_id ?? 'ocrc' })
       const downgrade = judgeNoDowngrade({
         candidateVersion: parseStableVersion(tag ?? ''),
         npmKnown: registry.known,
@@ -1136,6 +1141,7 @@ async function main() {
     repo,
     token,
     ref: mirrorRefFor(facts.mode ?? 'production'),
+    expectId: parsePolicy(policyText).baseline.extension_id,
   })
   if (facts.tag?.peeledS) {
     facts.versionSync = await gatherVersionSync({ repo, token, ref: facts.tag.peeledS })

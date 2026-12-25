@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { compareVersions } from './candidate.mjs'
 
@@ -70,16 +70,18 @@ export function zipPayloadDirs(pkg) {
 
 /**
  * 用 OpenChamber SDK 校验扩展根清单（sdkModule 由调用方注入：工作流传真 SDK，
- * 测试传桩）。校验：解析通过、panel.id、版号、三个入口文件在镜像根树上都存在。
+ * 测试传桩）。校验：解析通过、panel.id、版号、三个入口文件在树上都存在。
  * @param {{
  *   sdkModule: {parseManifestJson: (json: string) => object},
  *   manifestJson: string,
  *   expectVersion: string,
  *   expectId: string,
- *   treeFiles?: string[],   // 子树根树上的文件清单（缺省不做文件存在性断言）
+ *   treeFiles?: string[],   // 树上的文件清单（缺省不做文件存在性断言）
+ *   treePrefix?: string,    // 树上入口文件的前缀：zip 形状是 'ocrc/'，镜像/子树根是 ''
  * }} p
  */
 export function verifyExtensionManifestWithSdk(p) {
+  const treePrefix = p.treePrefix ?? `${p.expectId}/`
   const reasons = []
   let manifest = null
   try {
@@ -112,7 +114,7 @@ export function verifyExtensionManifestWithSdk(p) {
   if (entryFiles.length === 0) reasons.push('sdk: no contribution entries declared')
   if (Array.isArray(p.treeFiles)) {
     for (const f of entryFiles) {
-      if (!p.treeFiles.includes(`${p.expectId}/${f}`)) reasons.push(`sdk: entry file missing from the subtree: ${f}`)
+      if (!p.treeFiles.includes(`${treePrefix}${f}`)) reasons.push(`sdk: entry file missing from the tree: ${treePrefix}${f}`)
     }
   }
   return { ok: reasons.length === 0, reasons, manifest, panelId, entryFiles }
@@ -219,11 +221,15 @@ export function oldVersionUpdateDiscovery(p) {
  * @param {{
  *   npm:    {present: boolean|null, digest: string|null},  // registry 实测（present/digest 未知 = null）
  *   fixedZip: {present: boolean|null, digest: string|null}, // vX.Y.Z Release 上 ocrc.zip 实测
+ *   fixedSidecar: {present: boolean|null, verified: boolean|null}, // ocrc.zip.sha256 实测并对账
  *   latestZip: {present: boolean|null, digest: string|null},// ocrc-latest 通道实测（指针，允许 clobber）
  * }} existing
  * @param {{npmDigest: string|null, zipDigest: string|null}} ours
  * @returns {{ok: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
- *  action ∈ publish | skip | upload | refresh | push-mirror | abort
+ *  action ∈ publish | skip | upload | repair-sidecar | repair-zip | refresh | push-mirror | abort
+ *
+ * 固定 ZIP 与侧车**分别对账、分别补缺**：缺哪半补哪半（repair-*），两边都齐且同字节才 skip；
+ * 任意已存在的固定资产冲突（字节/侧车内容对不上）即停，绝不覆盖。
  */
 export function planWriteSteps(existing, ours) {
   const steps = []
@@ -241,18 +247,39 @@ export function planWriteSteps(existing, ours) {
   } else {
     aborts.push('npm: same version, different artifact — refusing to overwrite')
   }
-  // 固定 zip：同 npm
+  // 固定 ZIP + 侧车：两半分别核，缺哪半补哪半
   const fixed = existing?.fixedZip ?? { present: null, digest: null }
+  const sidecar = existing?.fixedSidecar ?? { present: null, verified: null }
+  const zipAbsent = fixed.present === false
+  const zipSame = fixed.present === true && fixed.digest != null && ours.zipDigest != null && fixed.digest === ours.zipDigest
+  const zipConflict = fixed.present === true && fixed.digest != null && ours.zipDigest != null && fixed.digest !== ours.zipDigest
+  const sidecarAbsent = sidecar.present === false
+  const sidecarVerified = sidecar.present === true && sidecar.verified === true
+  const sidecarConflict = sidecar.present === true && sidecar.verified === false
   if (fixed.present === null) {
     aborts.push('fixedZip: release state unknown')
-  } else if (fixed.present === false) {
-    steps.push({ target: 'fixedZip', action: 'upload', reason: 'release has no ocrc.zip yet' })
-  } else if (fixed.digest == null) {
-    aborts.push('fixedZip: asset exists but its bytes could not be verified')
-  } else if (ours.zipDigest != null && fixed.digest === ours.zipDigest) {
-    steps.push({ target: 'fixedZip', action: 'skip', reason: 'release asset verified byte-identical' })
-  } else {
+  } else if (zipConflict) {
     aborts.push('fixedZip: same version, different artifact — refusing to overwrite')
+  } else if (fixed.present === true && fixed.digest == null) {
+    aborts.push('fixedZip: asset exists but its bytes could not be verified')
+  }
+  if (sidecar.present === null) {
+    aborts.push('fixedSidecar: sidecar state unknown')
+  } else if (sidecarConflict) {
+    aborts.push('fixedSidecar: sidecar exists but does not match the verified candidate (wrong basename or digest) — refusing to overwrite')
+  }
+  if (aborts.length === 0) {
+    if (zipAbsent && sidecarAbsent) {
+      steps.push({ target: 'fixedZip', action: 'upload', reason: 'release has neither ocrc.zip nor its sidecar' })
+    } else if (zipSame && sidecarAbsent) {
+      steps.push({ target: 'fixedZip', action: 'repair-sidecar', reason: 'zip verified byte-identical; only the sidecar is missing' })
+    } else if (zipAbsent && sidecarVerified) {
+      steps.push({ target: 'fixedZip', action: 'repair-zip', reason: 'sidecar verified against the candidate; only the zip is missing' })
+    } else if (zipSame && sidecarVerified) {
+      steps.push({ target: 'fixedZip', action: 'skip', reason: 'zip and sidecar both verified against the candidate' })
+    } else {
+      aborts.push('fixedZip: unreachable combination (state logic error)')
+    }
   }
   // latest 通道：指针，始终刷新为我们核验过的字节（读回仍要求逐字节一致）
   steps.push({ target: 'latestZip', action: 'refresh', reason: 'channel pointer follows the release' })
@@ -382,6 +409,93 @@ export async function releaseAssetTextState(repo, tag, assetName, token) {
     return { present: true, text, digest: sha256Hex(Buffer.from(text, 'utf8')), reason: 'asset downloaded' }
   } catch (e) {
     return { present: true, text: null, digest: null, reason: `asset download failed: ${e?.message ?? e}` }
+  }
+}
+
+/**
+ * 镜像树恒等（服务端核实）：镜像分支头 commit 的根树必须逐字节等于已验源码
+ * S:extensions/ocrc 的子树树对象（subtree split 与源码子树共享同一个 tree 对象）。
+ * @returns {{known: boolean, equal: boolean|null, sourceTree: string|null, mirrorTree: string|null, mirrorHead: string|null, reason: string}}
+ */
+export async function mirrorTreeState(repo, s, ref, token, fetchImpl = fetchRetry) {
+  const out = { known: false, equal: null, sourceTree: null, mirrorTree: null, mirrorHead: null, reason: '' }
+  const getJson = async (url, what) => {
+    const res = await fetchImpl(url, { headers: ghHeaders(token, 'application/vnd.github+json') })
+    const text = await res.text()
+    if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`)
+    return text.length > 0 ? JSON.parse(text) : null
+  }
+  try {
+    const sTree = await getJson(`https://api.github.com/repos/${repo}/git/trees/${s}`, 'tree of S')
+    const extEntry = (sTree.tree ?? []).find((e) => e.path === 'extensions' && e.type === 'tree')
+    if (!extEntry) {
+      return { ...out, reason: `S tree has no extensions/ entry` }
+    }
+    const extTree = await getJson(`https://api.github.com/repos/${repo}/git/trees/${extEntry.sha}`, 'tree of extensions')
+    const ocrcEntry = (extTree.tree ?? []).find((e) => e.path === 'ocrc' && e.type === 'tree')
+    if (!ocrcEntry) {
+      return { ...out, reason: `extensions tree has no ocrc/ entry at S` }
+    }
+    out.sourceTree = ocrcEntry.sha
+  } catch (e) {
+    return { ...out, reason: `S subtree lookup failed (${e?.message ?? e})` }
+  }
+  try {
+    const refJson = await getJson(`https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(String(ref ?? '').replace(/^refs\/heads\//, ''))}`, 'mirror ref')
+    out.mirrorHead = refJson?.object?.sha ?? null
+    if (!out.mirrorHead) return { ...out, reason: `mirror ref ${ref} carries no head commit` }
+    const headCommit = await getJson(`https://api.github.com/repos/${repo}/git/commits/${out.mirrorHead}`, 'mirror head commit')
+    out.mirrorTree = headCommit?.tree?.sha ?? null
+    if (!out.mirrorTree) return { ...out, reason: `mirror head commit has no root tree` }
+  } catch (e) {
+    return { ...out, reason: `mirror head lookup failed (${e?.message ?? e})` }
+  }
+  out.known = true
+  out.equal = out.sourceTree === out.mirrorTree
+  out.reason = out.equal
+    ? `mirror root tree ${out.mirrorTree} equals S:extensions/ocrc`
+    : `mirror root tree ${out.mirrorTree} != S:extensions/ocrc ${out.sourceTree} — the mirror is not the verified source subtree`
+  return out
+}
+
+/**
+ * 独立可核的旧客户端基线：从 Release 标签解析历史上已发布的扩展版本
+ * （`vX.Y.Z` 与旧钉 `ocrc-X.Y.Z`），取严格小于候选的最高版。排除候选本身，
+ * 因此重跑时镜像已推进到候选版本也不会冒充旧基线。
+ * @returns {{known: boolean, version: string|null, reason: string}}
+ */
+export function pickPreviousVersion(tags, candidateVersion) {
+  const versions = []
+  for (const t of tags ?? []) {
+    const m = /^(?:v|ocrc-)(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(String(t ?? ''))
+    if (m) versions.push(`${m[1]}.${m[2]}.${m[3]}`)
+  }
+  const below = versions.filter((v) => candidateVersion && compareVersions(v, candidateVersion) < 0)
+  if (!candidateVersion) return { known: false, version: null, reason: 'candidate version unknown' }
+  if (below.length === 0) {
+    // 没有任何更早发布 = 首次发布，旧客户端基线为空（发现检查空洞为真）
+    return { known: true, version: null, reason: 'no previous release below the candidate' }
+  }
+  const prev = below.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b))
+  return { known: true, version: prev, reason: `previous release ${prev} (from release tags)` }
+}
+
+export async function previousReleaseVersion(repo, candidateVersion, fetchImpl = fetchRetry) {
+  try {
+    const res = await fetchImpl(`https://api.github.com/repos/${repo}/releases?per_page=100`, {
+      headers: { 'user-agent': 'ocrc-release-artifacts', accept: 'application/vnd.github+json' },
+    })
+    const text = await res.text()
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const doc = text.length > 0 ? JSON.parse(text) : []
+    const tags = (doc ?? []).map((r) => r.tag_name)
+    const picked = pickPreviousVersion(tags, candidateVersion)
+    if ((doc ?? []).length >= 100) {
+      return { known: false, version: null, reason: 'release listing hit the 100 cap — baseline could be incomplete, refusing' }
+    }
+    return picked
+  } catch (e) {
+    return { known: false, version: null, reason: `release listing failed (${e?.message ?? e}) — old-client baseline unknown, refusing` }
   }
 }
 
@@ -575,23 +689,71 @@ async function main() {
       const ours = { npmDigest: argValue('--npm-digest'), zipDigest: argValue('--zip-digest') }
       const npm = await npmRegistryState(version, packageName)
       const fixed = await releaseAssetState(repo, tag, 'ocrc.zip', token)
-      const plan = planWriteSteps({ npm: { present: npm.present, digest: npm.digest }, fixedZip: { present: fixed.present, digest: fixed.digest } }, ours)
-      printAndExit({ ...plan, npm, fixedZip: fixed })
+      // 侧车单独对账：存在则必须是点名裸 ocrc.zip 且 hash 等于我们已验候选的记录
+      const sidecarAsset = await releaseAssetTextState(repo, tag, 'ocrc.zip.sha256', token)
+      const sidecar = { present: sidecarAsset.present, verified: null }
+      if (sidecarAsset.text != null && ours.zipDigest != null) {
+        sidecar.verified = verifySha256Sidecar(sidecarAsset.text, { expectedSha: ours.zipDigest, expectedName: 'ocrc.zip' }).ok
+      }
+      const plan = planWriteSteps(
+        {
+          npm: { present: npm.present, digest: npm.digest },
+          fixedZip: { present: fixed.present, digest: fixed.digest },
+          fixedSidecar: sidecar,
+        },
+        ours,
+      )
+      printAndExit({ ...plan, npm, fixedZip: fixed, fixedSidecar: { ...sidecar, asset: sidecarAsset } })
       break
     }
     case 'verify-mirror-root': {
+      // --root 指向一个按镜像根布局摆好的目录（package.json + panel/ + status/ + service/），
+      // 可信脚本路径由调用方绝对给出；SDK 可用时做解析级校验（panel.id/版号/三入口）。
+      const root = argValue('--root')
       const files = {}
-      files['package.json'] = readFileSync(argValue('--package-json'), 'utf8')
-      for (const rel of MIRROR_REQUIRED_ENTRIES) {
-        const p = argValue(`--${rel.replace('/', '-')}`)
-        if (p && existsSync(p)) files[rel] = readFileSync(p, 'utf8')
+      const manifestPath = join(root, 'package.json')
+      if (!existsSync(manifestPath)) {
+        printAndExit({ ok: false, reasons: [`mirror root: package.json missing under ${root}`] })
+        break
       }
-      const r = readMirrorRootManifest(files, { expectVersion: argValue('--expect-version'), expectId: argValue('--expect-id') })
+      files['package.json'] = readFileSync(manifestPath, 'utf8')
+      for (const rel of MIRROR_REQUIRED_ENTRIES) {
+        const p = join(root, rel)
+        if (existsSync(p)) files[rel] = readFileSync(p, 'utf8')
+      }
+      const expectId = argValue('--expect-id') ?? 'ocrc'
+      const expectVersion = argValue('--expect-version')
+      const r = readMirrorRootManifest(files, { expectVersion, expectId })
+      // SDK 解析（提供 --sdk-base 时）：与 build 作业同一校验器，镜像根树上入口无前缀
+      let sdk = null
+      const sdkBase = argValue('--sdk-base')
+      if (sdkBase) {
+        try {
+          sdk = await loadSdk(sdkBase)
+        } catch (e) {
+          r.ok = false
+          r.reasons.push(`sdk: unavailable (${e?.message ?? e})`)
+        }
+      }
+      if (sdk) {
+        const sdkCheck = verifyExtensionManifestWithSdk({
+          sdkModule: sdk,
+          manifestJson: files['package.json'],
+          expectVersion,
+          expectId,
+          treeFiles: Object.keys(files),
+          treePrefix: '',
+        })
+        if (!sdkCheck.ok) {
+          r.ok = false
+          r.reasons.push(...sdkCheck.reasons)
+        }
+      }
       const discovery = oldVersionUpdateDiscovery({
         installedVersion: argValue('--installed-version'),
         mirrorName: r.name ?? '',
         mirrorVersion: r.version,
-        expectId: argValue('--expect-id'),
+        expectId,
       })
       printAndExit({ ...r, discovery })
       break
@@ -724,12 +886,33 @@ async function main() {
         mirror.state === 'published' && mirror.version === version && mirror.name === (argValue('--expect-id') ?? 'ocrc'),
         `refs/heads/ocrc root version ${mirror.version ?? 'unknown'} want ${version} (${mirror.reason})`,
       )
+      // 镜像树恒等：镜像分支头 commit 的根树必须等于 S:extensions/ocrc 的子树树对象
+      const treeState = await mirrorTreeState(repo, argValue('--s'), 'refs/heads/ocrc', token)
+      const expectTree = argValue('--expect-tree')
+      let treeOk = treeState.known === true && treeState.equal === true
+      const treeDetailParts = [`known=${treeState.known}`, `source=${treeState.sourceTree ?? 'unknown'}`, `mirror=${treeState.mirrorTree ?? 'unknown'} (${treeState.reason})`]
+      if (expectTree) {
+        const matchesClaim = treeState.sourceTree === expectTree
+        treeOk = treeOk && matchesClaim
+        treeDetailParts.push(`claimed=${expectTree} ${matchesClaim ? 'matches' : 'MISMATCH'}`)
+      }
+      item('mirror tree identity (S:extensions/ocrc)', treeOk, treeDetailParts.join(' '))
+      // 旧客户端基线：从 Release 标签独立解析（排除候选本身），镜像已推进不冒充旧版
+      const baseline = await previousReleaseVersion(repo, version)
       const discovery = oldVersionUpdateDiscovery({
-        installedVersion: argValue('--installed-version'),
+        installedVersion: baseline.known ? baseline.version : null,
         mirrorName: mirror.name ?? '',
         mirrorVersion: mirror.version,
+        expectId: argValue('--expect-id') ?? 'ocrc',
       })
-      item('old-version discovery', discovery.available, discovery.reason)
+      const discoveryOk = baseline.known && discovery.available
+      item(
+        'old-version discovery',
+        discoveryOk,
+        baseline.known
+          ? `baseline ${baseline.version ?? '(no previous release)'} → ${discovery.reason}`
+          : `old-client baseline unknown — refusing honestly (${baseline.reason})`,
+      )
       const agg = aggregateReadback(statuses)
       const summary = { ok: agg.ok, summary: agg.summary, statuses }
       const out = outPath()

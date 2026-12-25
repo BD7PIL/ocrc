@@ -325,11 +325,13 @@ jobs:
             --sidecar rel/ocrc.zip.sha256
           echo "TGZ=rel/$TGZ" >> "$GITHUB_ENV"
 
-      - name: Conflict gate — same version must be the same bytes
+      - name: Pre-write state gate — npm + fixed zip + sidecar (conflicts abort before any write)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # 首笔公开写入前核清：本版本 registry 状态 + 固定 zip/侧车状态。任何一端已知
+          # 冲突（字节/侧车不符）都在这里停，不让并行作业各自先写。
           node src-d/scripts/release/artifacts.mjs plan \
             --version "${{ needs.gate.outputs.version }}" \
             --package @bd7pil/ocrc \
@@ -449,11 +451,13 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
-      - name: Attach the fixed zip (same bytes or skip — never overwrite)
+      - name: Attach the fixed zip + sidecar (per-plan: fill gaps, never overwrite)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # 首笔公开写入前核清两个产品与固定资产状态（npm + 固定 zip + 侧车）；
+          # 任意冲突 → plan.ok=false → 本步（以及并行的 npm 作业的同一 plan）直接红。
           node src-d/scripts/release/artifacts.mjs plan \
             --version "${{ needs.gate.outputs.version }}" \
             --package @bd7pil/ocrc \
@@ -463,15 +467,27 @@ jobs:
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/plan-fixed.json"
           ACTION="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan-fixed.json','utf8')).steps.find(s=>s.target==='fixedZip').action")"
-          if [ "$ACTION" = 'skip' ]; then
-            echo "fixed zip already on the release, verified byte-identical — skip"
-          elif [ "$ACTION" = 'upload' ]; then
-            gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
-            echo "attached the fixed ocrc.zip to ${{ needs.gate.outputs.tag }}"
-          else
-            echo "::error::fixed-zip plan produced $ACTION — refusing"
-            exit 1
-          fi
+          case "$ACTION" in
+            skip)
+              echo "fixed zip + sidecar both on the release and verified against the candidate — skip"
+              ;;
+            upload)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "attached the fixed ocrc.zip + ocrc.zip.sha256 to ${{ needs.gate.outputs.tag }}"
+              ;;
+            repair-sidecar)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "zip verified byte-identical; repaired the missing ocrc.zip.sha256 on ${{ needs.gate.outputs.tag }}"
+              ;;
+            repair-zip)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip -R "$GITHUB_REPOSITORY"
+              echo "sidecar verified against the candidate; repaired the missing ocrc.zip on ${{ needs.gate.outputs.tag }}"
+              ;;
+            *)
+              echo "::error::fixed-zip plan produced $ACTION — refusing"
+              exit 1
+              ;;
+          esac
 
   # ===========================================================================
   # 5. 镜像（生产/冒烟共用实现；推后先读回正确根树）
@@ -497,6 +513,8 @@ jobs:
       mirror_ok: ${{ steps.readback.outputs.mirror_ok }}
       mirror_ref: ${{ steps.ref.outputs.ref }}
       pre_push_mirror_version: ${{ steps.pre.outputs.version }}
+      mirror_tree: ${{ steps.readback.outputs.mirror_tree }}
+      source_tree: ${{ steps.readback.outputs.source_tree }}
     steps:
       - name: Checkout S (full history — the subtree split needs it)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -505,6 +523,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           path: src-s
+
+      - name: Install the extension's locked deps (OpenChamber SDK for root-manifest validation)
+        run: npm ci --prefix src-s/extensions/ocrc
 
       - name: Checkout D (trusted scripts)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -606,33 +627,46 @@ jobs:
 
       - id: readback
         name: Read back the mirror root tree before anything else advances
-        working-directory: src-s
         run: |
           set -euo pipefail
           REF="${{ steps.ref.outputs.ref }}"
-          git fetch --depth 1 origin "$REF" --force
+          git -C src-s fetch --depth 1 origin "$REF" --force
+          # 镜像根树恒等（服务端+本地双核）：subtree split 的根树必须逐字节等于
+          # 已验源码 S:extensions/ocrc 的子树树对象
+          MIRROR_TREE="$(git -C src-s rev-parse 'FETCH_HEAD^{tree}')"
+          SOURCE_TREE="$(git -C src-s rev-parse '${{ needs.gate.outputs.s }}:extensions/ocrc')"
+          echo "mirror root tree:  $MIRROR_TREE"
+          echo "S:extensions/ocrc:  $SOURCE_TREE"
+          test -n "$MIRROR_TREE" && test -n "$SOURCE_TREE"
+          if [ "$MIRROR_TREE" != "$SOURCE_TREE" ]; then
+            echo "::error::mirror root tree != S:extensions/ocrc — the pushed mirror is not the verified source subtree"
+            exit 1
+          fi
+          # 按镜像根的真实布局摆目录，复用 build 作业同一套核验器（含 OpenChamber SDK）
           rm -rf "$RUNNER_TEMP/mirror-root"
-          mkdir -p "$RUNNER_TEMP/mirror-root"
-          git show "FETCH_HEAD:package.json" > "$RUNNER_TEMP/mirror-root/package.json"
-          git show "FETCH_HEAD:panel/index.html" > "$RUNNER_TEMP/mirror-root/panel-index.html"
-          git show "FETCH_HEAD:status/index.html" > "$RUNNER_TEMP/mirror-root/status-index.html"
-          git show "FETCH_HEAD:service/main.js" > "$RUNNER_TEMP/mirror-root/service-main.js"
-          node src-d/scripts/release/artifacts.mjs verify-mirror-root \
-            --package-json "$RUNNER_TEMP/mirror-root/package.json" \
-            --panel-index-html "$RUNNER_TEMP/mirror-root/panel-index.html" \
-            --status-index-html "$RUNNER_TEMP/mirror-root/status-index.html" \
-            --service-main-js "$RUNNER_TEMP/mirror-root/service-main.js" \
+          mkdir -p "$RUNNER_TEMP/mirror-root/panel" "$RUNNER_TEMP/mirror-root/status" "$RUNNER_TEMP/mirror-root/service"
+          git -C src-s show "FETCH_HEAD:package.json" > "$RUNNER_TEMP/mirror-root/package.json"
+          git -C src-s show "FETCH_HEAD:panel/index.html" > "$RUNNER_TEMP/mirror-root/panel/index.html"
+          git -C src-s show "FETCH_HEAD:status/index.html" > "$RUNNER_TEMP/mirror-root/status/index.html"
+          git -C src-s show "FETCH_HEAD:service/main.js" > "$RUNNER_TEMP/mirror-root/service/main.js"
+          node "${{ github.workspace }}/src-d/scripts/release/artifacts.mjs" verify-mirror-root \
+            --root "$RUNNER_TEMP/mirror-root" \
+            --sdk-base src-s/extensions/ocrc \
             --expect-id ocrc \
             --expect-version "${{ needs.gate.outputs.version }}" \
             --installed-version "${{ steps.pre.outputs.version }}" \
             --out "$RUNNER_TEMP/mirror-verdict.json"
+          {
+            echo "mirror_tree=$MIRROR_TREE"
+            echo "source_tree=$SOURCE_TREE"
+          } >> "$GITHUB_OUTPUT"
           echo "mirror_ok=true" >> "$GITHUB_OUTPUT"
 
   # ===========================================================================
-  # 6. ocrc-latest 通道（镜像读回通过后才推进）
+  # 6. ocrc-latest 通道（移动通道）：等 npm、固定 ZIP 与验证过的镜像三个结果齐全才推进
   # ===========================================================================
   channel-latest:
-    needs: [gate, build, release-fixed, mirror]
+    needs: [gate, build, npm-publish, release-fixed, mirror]
     if: >-
       needs.gate.outputs.proceed == 'true' &&
       needs.gate.outputs.mode == 'production' &&
@@ -710,13 +744,13 @@ jobs:
   #    实测状态汇总出来——缺的渠道记 FAIL，绝不报全绿；本作业只读，不产生任何写入。
   # ===========================================================================
   verify-public:
-    needs: [gate, npm-publish, release-fixed, mirror, channel-latest]
+    needs: [gate, build, npm-publish, release-fixed, mirror, channel-latest]
     if: >-
       always() &&
       !cancelled() &&
       needs.gate.outputs.proceed == 'true' &&
       needs.gate.outputs.mode == 'production' &&
-      needs.gate.outputs.result == 'success' &&
+      needs.gate.result == 'success' &&
       needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -755,7 +789,7 @@ jobs:
             fi
           done
 
-      - name: Public read-back (registry + releases + mirror, explicit statuses)
+      - name: Public read-back (registry + releases + mirror + tree identity, explicit statuses)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -770,7 +804,8 @@ jobs:
             --npm-sha "$WANT_NPM" \
             --zip-sha "$WANT_ZIP" \
             --expect-id ocrc \
-            --installed-version "${{ needs.mirror.outputs.pre_push_mirror_version }}" \
+            --s "${{ needs.gate.outputs.s }}" \
+            --expect-tree "${{ needs.mirror.outputs.source_tree }}" \
             --out "$RUNNER_TEMP/readback.json" | tee "$GITHUB_STEP_SUMMARY"
 
       - name: Attach the verdict JSON to the run summary

@@ -233,8 +233,9 @@ export function checkVersionSync(versions) {
 }
 
 /**
- * 不降级：候选必须严格大于 npm latest 已发稳定版与镜像分支上的扩展版。
- * 任一参照未知 → 拒绝（fail closed），null 参照（比如镜像分支尚不存在）视为无约束。
+ * 不降级（gate 级语义）：候选**严格低于**已发布版本 = 降级，拒绝；**等版**不算降级——
+ * 等版只允许进入同一可信 run/tag/S 的对账（由写入作业的 plan 用实测字节决定 skip 或
+ * abort），绝不在此处凭版本号悄悄放行内容冲突；状态未知 = 拒绝。
  * @param {{
  *   candidateVersion: string|null,
  *   npmLatest: string|null, npmKnown: boolean,     // npmKnown=false = registry 取数失败
@@ -247,13 +248,13 @@ export function judgeNoDowngrade(f) {
   const c = f.candidateVersion
   if (!c) reasons.push('downgrade: candidate version unknown')
   if (!f.npmKnown) reasons.push('downgrade: npm registry state unknown (cannot prove non-downgrade)')
-  else if (f.npmLatest && c && compareVersions(c, f.npmLatest) <= 0) {
-    reasons.push(`downgrade: candidate ${c} is not newer than npm latest ${f.npmLatest}`)
+  else if (f.npmLatest && c && compareVersions(c, f.npmLatest) < 0) {
+    reasons.push(`downgrade: candidate ${c} is older than npm latest ${f.npmLatest}`)
   }
   if (!f.extMirrorKnown) {
     reasons.push(`downgrade: mirror state unknown or unusable — cannot prove non-downgrade${f.extMirrorReason ? ` (${f.extMirrorReason})` : ''}`)
-  } else if (f.extMirrorVersion && c && compareVersions(c, f.extMirrorVersion) <= 0) {
-    reasons.push(`downgrade: candidate ${c} is not newer than the published extension ${f.extMirrorVersion}`)
+  } else if (f.extMirrorVersion && c && compareVersions(c, f.extMirrorVersion) < 0) {
+    reasons.push(`downgrade: candidate ${c} is older than the published extension ${f.extMirrorVersion}`)
   }
   return verdict(reasons)
 }

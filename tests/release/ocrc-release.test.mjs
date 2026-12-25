@@ -15,7 +15,8 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -56,7 +57,9 @@ import {
   aggregateReadback,
   extractChangelogSection,
   mirrorManifestState,
+  mirrorTreeState,
   oldVersionUpdateDiscovery,
+  pickPreviousVersion,
   planWriteSteps,
   readMirrorRootManifest,
   TARBALL_REQUIRED_ENTRIES,
@@ -352,12 +355,15 @@ test('repo self-check: the checked-in manifests are six-point synced', () => {
 // 不降级
 // ---------------------------------------------------------------------------
 
-test('no-downgrade: candidate must be newer than npm latest and the mirror version', () => {
+test('no-downgrade: strictly older refuses; equal enters the same-run reconciliation; unknown refuses', () => {
   assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, true)
-  assert.equal(judgeNoDowngrade({ candidateVersion: '0.26.16', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, false, 'equal to npm latest is a downgrade')
-  assert.equal(judgeNoDowngrade({ candidateVersion: '0.13.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, false, 'equal to mirror is a downgrade')
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.26.16', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, true, 'equal npm latest = same candidate re-run: allowed into the digest reconciliation (write jobs still enforce same-bytes)')
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.26.10', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, false, 'strictly older than npm latest is a real downgrade')
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.27.0' }).ok, true, 'equal mirror version (re-run after the mirror advanced) is not a downgrade')
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.12.9', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, false, 'older than the mirror is a real downgrade')
   assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: false, npmLatest: null, extMirrorKnown: true, extMirrorVersion: '0.13.0' }).ok, false, 'unknown registry refuses')
-  assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: false, extMirrorVersion: null }).ok, false, 'unknown mirror refuses')
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: false, extMirrorVersion: null, extMirrorReason: 'broken mirror' }).ok, false, 'unknown mirror refuses')
+  assert.equal(deniedWith(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: false, extMirrorVersion: null, extMirrorReason: 'broken mirror' }), 'broken mirror'), true, 'the mirror reason is carried into the denial')
   assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: true, extMirrorVersion: null }).ok, true, 'missing mirror branch is no constraint')
 })
 
@@ -1126,7 +1132,7 @@ test('sdk manifest validation: parse failure / wrong id / wrong version / missin
     treeFiles: ['ocrc/panel/index.html'],
   })
   assert.equal(missingFile.ok, false)
-  assert.ok(deniedWith(missingFile, 'missing from the subtree'))
+  assert.ok(deniedWith(missingFile, 'missing from the tree'))
 
   const threw = verifyExtensionManifestWithSdk({
     sdkModule: { parseManifestJson: () => { throw new Error('kaboom') } },
@@ -1211,6 +1217,7 @@ test('write plan: fresh target publishes everything', () => {
     {
       npm: { present: false, digest: null },
       fixedZip: { present: false, digest: null },
+      fixedSidecar: { present: false, verified: null },
       latestZip: { present: false, digest: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
@@ -1228,6 +1235,7 @@ test('write plan: existing fixed assets verified byte-identical are skipped, gap
     {
       npm: { present: false, digest: null },
       fixedZip: { present: true, digest: 'sha-zip' },
+      fixedSidecar: { present: true, verified: true },
       latestZip: { present: true, digest: 'sha-zip' },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
@@ -1235,7 +1243,7 @@ test('write plan: existing fixed assets verified byte-identical are skipped, gap
   assert.equal(plan.ok, true)
   const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
   assert.equal(actions.npm, 'publish', 'missing npm fills')
-  assert.equal(actions.fixedZip, 'skip', 'same-bytes fixed zip skips')
+  assert.equal(actions.fixedZip, 'skip', 'same-bytes fixed zip + sidecar skip')
 })
 
 test('write plan: same version different artifact refuses (fixed zip)', () => {
@@ -1266,18 +1274,128 @@ test('write plan: same version different artifact refuses (npm)', () => {
 
 test('write plan: unknown states refuse (fail closed, never skip on unknown)', () => {
   const unknownNpm = planWriteSteps(
-    { npm: { present: true, digest: null }, fixedZip: { present: false, digest: null }, latestZip: { present: false, digest: null } },
+    { npm: { present: true, digest: null }, fixedZip: { present: false, digest: null }, fixedSidecar: { present: false, verified: null }, latestZip: { present: false, digest: null } },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
   assert.equal(unknownNpm.ok, false)
   assert.ok(unknownNpm.aborts.some((a) => a.includes('bytes could not be verified')))
 
   const unknownState = planWriteSteps(
-    { npm: { present: null, digest: null }, fixedZip: { present: false, digest: null }, latestZip: { present: false, digest: null } },
+    { npm: { present: null, digest: null }, fixedZip: { present: false, digest: null }, fixedSidecar: { present: false, verified: null }, latestZip: { present: false, digest: null } },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
   assert.equal(unknownState.ok, false)
   assert.ok(unknownState.aborts.some((a) => a.includes('registry state unknown')))
+
+  const unknownSidecar = planWriteSteps(
+    { npm: { present: false, digest: null }, fixedZip: { present: false, digest: null }, fixedSidecar: { present: null, verified: null }, latestZip: { present: false, digest: null } },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(unknownSidecar.ok, false)
+  assert.ok(unknownSidecar.aborts.some((a) => a.includes('sidecar state unknown')))
+})
+
+// ---------------------------------------------------------------------------
+// 续跑矩阵：npm 先成功 / 镜像先成功 / 固定 ZIP 缺侧车 / 侧车冲突 / 已有更高版本
+// ---------------------------------------------------------------------------
+
+test('resume: npm published first — gate allows the equal version, plan skips npm and fills the rest', () => {
+  // gate：npm latest 已是候选版（首次 run 发布成功），镜像仍 0.13.0 → 放行进入对账
+  const facts = prodFacts({ registry: { known: true, latest: '0.27.0', versions: ['0.26.16', '0.27.0'] } })
+  const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(verdict.allowed, true, `equal-version re-run must be gated in, not denied: ${verdict.reasons.join('; ')}`)
+  // plan：registry tarball 与本次候选同字节 → npm skip，固定资产补缺
+  const plan = planWriteSteps(
+    {
+      npm: { present: true, digest: 'sha-npm' },
+      fixedZip: { present: false, digest: null },
+      fixedSidecar: { present: false, verified: null },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(plan.ok, true)
+  const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
+  assert.equal(actions.npm, 'skip', 'same-bytes npm skips')
+  assert.equal(actions.fixedZip, 'upload', 'missing fixed assets fill')
+})
+
+test('resume: mirror advanced first — equal mirror version is not a downgrade', () => {
+  const facts = prodFacts({ extMirror: { known: true, absent: false, version: '0.27.0', reason: 'mirror root manifest read' } })
+  const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(verdict.allowed, true, `re-run with the mirror already at the candidate must pass: ${verdict.reasons.join('; ')}`)
+})
+
+test('resume: a higher published version still refuses (real downgrade)', () => {
+  const npmAhead = prodFacts({ registry: { known: true, latest: '0.28.0', versions: ['0.28.0'] } })
+  assert.equal(judgeFacts({ facts: npmAhead, policyText: OPEN_PROD_POLICY, expectD: D }).verdict.allowed, false)
+  const mirrorAhead = prodFacts({ extMirror: { known: true, absent: false, version: '0.28.0', reason: 'mirror root manifest read' } })
+  assert.equal(judgeFacts({ facts: mirrorAhead, policyText: OPEN_PROD_POLICY, expectD: D }).verdict.allowed, false)
+})
+
+test('resume: fixed zip present without its sidecar repairs only the sidecar', () => {
+  const plan = planWriteSteps(
+    {
+      npm: { present: true, digest: 'sha-npm' },
+      fixedZip: { present: true, digest: 'sha-zip' },
+      fixedSidecar: { present: false, verified: null },
+      latestZip: { present: true, digest: 'sha-zip' },
+    },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(plan.ok, true)
+  const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
+  assert.equal(actions.npm, 'skip')
+  assert.equal(actions.fixedZip, 'repair-sidecar', 'the missing sidecar is filled without touching the verified zip')
+})
+
+test('resume: a conflicting sidecar stops the whole plan (never overwritten)', () => {
+  const plan = planWriteSteps(
+    {
+      npm: { present: false, digest: null },
+      fixedZip: { present: true, digest: 'sha-zip' },
+      fixedSidecar: { present: true, verified: false },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(plan.ok, false, 'sidecar conflict aborts everything (冲突即停)')
+  assert.ok(plan.aborts.some((a) => a.includes('sidecar exists but does not match')))
+})
+
+test('resume: matching sidecar but missing zip repairs only the zip', () => {
+  const plan = planWriteSteps(
+    {
+      npm: { present: false, digest: null },
+      fixedZip: { present: false, digest: null },
+      fixedSidecar: { present: true, verified: true },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(plan.ok, true)
+  const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
+  assert.equal(actions.fixedZip, 'repair-zip', 'the missing zip is filled without touching the verified sidecar')
+})
+
+test('resume: old-client baseline comes from release tags, never from the advanced mirror', () => {
+  // 重跑时镜像已是 0.27.0；基线必须仍解析为 0.13.0（来自历史 ocrc-0.13.0 Release）
+  const picked = pickPreviousVersion(
+    ['v0.27.0', 'ocrc-0.13.0', 'ocrc-0.9.0', 'ocrc-openchamber-pack-2.3.3', 'ocrc-openchamber-pack-2.11.2'],
+    '0.27.0',
+  )
+  assert.equal(picked.known, true)
+  assert.equal(picked.version, '0.13.0', 'the highest release below the candidate')
+  const first = pickPreviousVersion(['v0.27.0'], '0.27.0')
+  assert.equal(first.known, true)
+  assert.equal(first.version, null, 'first-ever release has no previous baseline (honest, not unknown)')
+  const unknown = pickPreviousVersion(['ocrc-0.28.0'], '0.27.0')
+  assert.equal(unknown.known, true, 'releases above the candidate simply do not count as the baseline')
+  assert.equal(unknown.version, null)
+  const bad = pickPreviousVersion([], '0.27.0')
+  assert.equal(bad.known, true)
+  assert.equal(bad.version, null)
+  assert.equal(pickPreviousVersion(['ocrc-0.13.0'], null).known, false, 'unknown candidate = unknown baseline')
 })
 
 // ---------------------------------------------------------------------------
@@ -1333,10 +1451,39 @@ test('verify-public: reports on partial failure (always) and never claims all gr
   const v = jobBlock(WF_RELEASE(), 'verify-public')
   assert.ok(v, 'verify-public job exists')
   assert.match(v, /always\(\)\s*&&\s*!cancelled\(\)/, 'runs even when a write job failed, so the per-channel summary is produced')
-  assert.match(v, /needs\.gate\.outputs\.result == 'success'/, 'still requires the gate itself to have succeeded')
-  assert.match(v, /needs\.build\.result == 'success'/, 'and the candidate artifacts to exist')
+  // 真实 job result（gate/build 直接在 needs 里声明），不是不存在的 outputs.result
+  assert.match(v, /needs:\s*\[gate, build, npm-publish, release-fixed, mirror, channel-latest\]/, 'build is declared in needs')
+  assert.match(v, /needs\.gate\.result == 'success'/, 'gate job result (declared) gates the read-back')
+  assert.match(v, /needs\.build\.result == 'success'/, 'build job result (declared) gates the read-back')
+  assert.doesNotMatch(v, /needs\.gate\.outputs\.result/, 'no phantom needs.gate.outputs.result')
   assert.match(v, /be all green/i, 'the partial-failure wording is on the record')
   assert.match(v, /permissions:\s*\n\s*contents:\s*read/, 'verify-public stays read-only')
+  // 每个上游写入作业的结果都分别上报
+  for (const job of ['npm-publish', 'release-fixed', 'mirror', 'channel-latest']) {
+    assert.match(v, new RegExp(`needs\\.${job}\\.result`), `upstream ${job} result is reported`)
+  }
+})
+
+test('channel-latest: the moving channel waits for npm + fixed zip + verified mirror', () => {
+  const c = jobBlock(WF_RELEASE(), 'channel-latest')
+  assert.ok(c, 'channel-latest exists')
+  assert.match(c, /needs:\s*\[gate, build, npm-publish, release-fixed, mirror\]/, 'waits for npm, fixed zip and the verified mirror')
+  assert.match(c, /needs\.mirror\.outputs\.mirror_ok == 'true'/, 'proceeds only after the mirror read-back')
+})
+
+test('mirror readback: workspace-root script path, --root layout, tree identity assertions', () => {
+  const m = jobBlock(WF_RELEASE(), 'mirror')
+  const step = m.slice(m.indexOf('- id: readback'))
+  assert.ok(step, 'readback step exists')
+  assert.doesNotMatch(step, /working-directory: src-s/, 'no wrong working-directory for the trusted script call')
+  assert.match(step, /node "\$\{\{ github\.workspace \}\}\/src-d\/scripts\/release\/artifacts\.mjs" verify-mirror-root/, 'the trusted script is invoked by its absolute workspace path')
+  assert.match(step, /--root "\$RUNNER_TEMP\/mirror-root"/, 'the root-dir parameter replaces the per-file flags')
+  assert.doesNotMatch(step, /--panel-index-html|--status-index-html|--service-main-js|--package-json/, 'no mismatched per-file flags')
+  assert.match(step, /rev-parse 'FETCH_HEAD\^\{tree\}'/, 'the mirror root tree is read from the pushed commit')
+  assert.match(step, /rev-parse '\$\{\{ needs\.gate\.outputs\.s \}\}:extensions\/ocrc'/, 'the source subtree tree is read from S')
+  assert.match(step, /MIRROR_TREE" != "\$SOURCE_TREE/, 'tree inequality fails the job')
+  assert.match(step, /--sdk-base src-s\/extensions\/ocrc/, 'the OpenChamber SDK validates the root manifest')
+  assert.match(step, /mirror_tree=/, 'the mirror tree is exported for the final public reconciliation')
 })
 
 test('build + write jobs: sidecar is a bare-name record and every reverify checks it', () => {
@@ -1435,6 +1582,188 @@ test('policy stays closed (production=false, smoke=false) with the same schema',
   assert.equal(p.smoke, false)
   assert.equal(identityConfigured(p), false)
   assert.equal(baselineConfigured(p), false)
+})
+
+// ---------------------------------------------------------------------------
+// 真实 CLI 接线回归：verify-mirror-root 以 --root 调用成品目录（子进程真实执行，
+// 不是字符串锚定）——正确子树通过；错身份（整仓 CLI 清单）/缺入口/错版/坏清单失败。
+// ---------------------------------------------------------------------------
+
+const ARTIFACTS_CLI = join(ROOT, 'scripts', 'release', 'artifacts.mjs')
+const SDK_BASE = join(ROOT, 'extensions', 'ocrc')
+
+/** 在临时目录摆一个镜像根布局，跑真正的 verify-mirror-root CLI，返回 { code, json }。 */
+function runVerifyMirrorRoot(rootLayout, { expectVersion = '0.27.0', expectId = 'ocrc', withSdk = true } = {}) {
+  const tmp = join(ROOT, '.tmp-mirror-root-fixture')
+  rmSync(tmp, { recursive: true, force: true })
+  mkdirSync(join(tmp, 'panel'), { recursive: true })
+  mkdirSync(join(tmp, 'status'), { recursive: true })
+  mkdirSync(join(tmp, 'service'), { recursive: true })
+  writeFileSync(join(tmp, 'package.json'), rootLayout.manifest ?? goodManifest)
+  writeFileSync(join(tmp, 'panel', 'index.html'), rootLayout.panel ?? '<!doctype html>')
+  if (rootLayout.status !== null) writeFileSync(join(tmp, 'status', 'index.html'), rootLayout.status ?? '<!doctype html>')
+  if (rootLayout.service !== null) writeFileSync(join(tmp, 'service', 'main.js'), rootLayout.service ?? 'export {}')
+  const args = [
+    ARTIFACTS_CLI, 'verify-mirror-root',
+    '--root', tmp,
+    '--expect-id', expectId,
+    '--expect-version', expectVersion,
+    '--out', join(tmp, 'verdict.json'),
+  ]
+  if (withSdk) args.push('--sdk-base', SDK_BASE)
+  let code = 0
+  let out = ''
+  try {
+    out = execFileSync(process.execPath, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    code = e.status ?? 1
+    out = `${e.stdout ?? ''}${e.stderr ?? ''}`
+  }
+  let json = null
+  try {
+    json = JSON.parse(readFileSync(join(tmp, 'verdict.json'), 'utf8'))
+  } catch {
+    json = null
+  }
+  rmSync(tmp, { recursive: true, force: true })
+  return { code, out, json }
+}
+
+test('CLI verify-mirror-root: the correct subtree passes as a real process', (t) => {
+  if (!existsSync(join(SDK_BASE, 'node_modules', '@openchamber', 'sdk'))) {
+    t.skip('@openchamber/sdk not installed (npm ci at extensions/ocrc first)')
+    return
+  }
+  const r = runVerifyMirrorRoot({})
+  assert.equal(r.code, 0, `exit ${r.code}: ${r.out.slice(0, 400)}`)
+  assert.equal(r.json?.ok, true)
+  assert.equal(r.json?.discovery?.available, true, 'fresh/older install discovers 0.27.0')
+})
+
+test('CLI verify-mirror-root: the whole-repo CLI manifest is refused as a wrong identity', (t) => {
+  if (!existsSync(join(SDK_BASE, 'node_modules', '@openchamber', 'sdk'))) {
+    t.skip('@openchamber/sdk not installed')
+    return
+  }
+  const cliManifest = JSON.stringify({ name: '@bd7pil/ocrc', version: '0.27.0', bin: { ocrc: 'dist/cli/index.js' } })
+  const r = runVerifyMirrorRoot({ manifest: cliManifest, panel: null, status: null, service: null })
+  assert.notEqual(r.code, 0, 'a whole-repo root is not a published extension')
+  assert.ok(
+    (r.json?.reasons ?? []).some((x) => x.includes('@bd7pil/ocrc')),
+    `the refusal names the foreign identity: ${(r.json?.reasons ?? []).join('; ')}`,
+  )
+})
+
+test('CLI verify-mirror-root: missing entry file / wrong version / broken manifest fail', (t) => {
+  if (!existsSync(join(SDK_BASE, 'node_modules', '@openchamber', 'sdk'))) {
+    t.skip('@openchamber/sdk not installed')
+    return
+  }
+  const noStatus = runVerifyMirrorRoot({ status: null })
+  assert.notEqual(noStatus.code, 0, 'missing status/index.html fails')
+  assert.ok((noStatus.json?.reasons ?? []).some((x) => x.includes('status/index.html')))
+
+  const wrongVersion = runVerifyMirrorRoot({ manifest: JSON.stringify({ ...JSON.parse(goodManifest), version: '0.13.0' }) })
+  assert.notEqual(wrongVersion.code, 0, 'a stale version at the mirror root fails')
+  assert.ok((wrongVersion.json?.reasons ?? []).some((x) => x.includes('version')))
+
+  const broken = runVerifyMirrorRoot({ manifest: '{not json' })
+  assert.notEqual(broken.code, 0, 'a broken manifest fails')
+})
+
+// ---------------------------------------------------------------------------
+// 本地 Git 夹具：subtree split 的根树恒等于源码子树（工作流树恒等断言的数学基础）
+// ---------------------------------------------------------------------------
+
+test('git fixture: subtree split root tree equals S:extensions/ocrc', (t) => {
+  const tmp = join(ROOT, '.tmp-subtree-fixture')
+  rmSync(tmp, { recursive: true, force: true })
+  mkdirSync(join(tmp, 'extensions', 'ocrc', 'panel'), { recursive: true })
+  const run = (args, cwd = tmp) => execFileSync('git', args, { cwd, encoding: 'utf8' })
+  try {
+    run(['init', '-b', 'main'])
+    run(['config', 'user.email', 'test@example.com'])
+    run(['config', 'user.name', 'test'])
+    writeFileSync(join(tmp, 'extensions', 'ocrc', 'package.json'), '{"name":"ocrc","version":"0.27.0"}')
+    writeFileSync(join(tmp, 'extensions', 'ocrc', 'panel', 'index.html'), '<!doctype html>')
+    run(['add', '-A'])
+    run(['commit', '-m', 's'])
+    let splitOk = true
+    try {
+      run(['subtree', 'split', '--prefix=extensions/ocrc', '-b', 'split-ocrc', 'main'])
+    } catch {
+      splitOk = false // git subtree 不可用的环境跳过（CI ubuntu 自带）
+    }
+    if (!splitOk) {
+      t.skip('git subtree unavailable in this environment')
+      return
+    }
+    const sourceTree = run(['rev-parse', 'main:extensions/ocrc']).trim()
+    const mirrorTree = run(['rev-parse', 'split-ocrc^{tree}']).trim()
+    assert.equal(mirrorTree, sourceTree, 'the split root tree IS the subtree tree object — the workflow assertion is exact')
+    // 负例：分支内容被换掉则树必然不同（镜像树≠源码子树即 fail 的语义成立）
+    run(['checkout', 'split-ocrc'])
+    writeFileSync(join(tmp, 'package.json'), '{"name":"ocrc","version":"0.13.0"}')
+    run(['add', '-A'])
+    run(['commit', '-m', 'tamper'])
+    const tampered = run(['rev-parse', 'split-ocrc^{tree}']).trim()
+    assert.notEqual(tampered, sourceTree, 'a different mirror content cannot share the source tree hash')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('mirror tree identity: server-side gather maps the real trees API and judges equality', async () => {
+  const EXT_TREE = 'e'.repeat(40)
+  const OCRC_TREE = 'f'.repeat(40)
+  const MIRROR_COMMIT = 'd'.repeat(40)
+  const routes = {
+    [`https://api.github.com/repos/BD7PIL/ocrc/git/trees/${S}`]: { sha: S, tree: [{ path: 'extensions', type: 'tree', sha: EXT_TREE }, { path: 'package.json', type: 'blob', sha: '1'.repeat(40) }] },
+    [`https://api.github.com/repos/BD7PIL/ocrc/git/trees/${EXT_TREE}`]: { sha: EXT_TREE, tree: [{ path: 'ocrc', type: 'tree', sha: OCRC_TREE }] },
+    'https://api.github.com/repos/BD7PIL/ocrc/git/ref/heads/ocrc': { object: { sha: MIRROR_COMMIT } },
+    [`https://api.github.com/repos/BD7PIL/ocrc/git/commits/${MIRROR_COMMIT}`]: { sha: MIRROR_COMMIT, tree: { sha: OCRC_TREE } },
+  }
+  const fetchStub = async (url) => {
+    const body = routes[url]
+    if (!body) return { status: 500, ok: false, text: async () => '{"message":"no route"}' }
+    return { status: 200, ok: true, text: async () => JSON.stringify(body) }
+  }
+  const ok = await mirrorTreeState('BD7PIL/ocrc', S, 'refs/heads/ocrc', '', fetchStub)
+  assert.equal(ok.known, true)
+  assert.equal(ok.equal, true, 'mirror head root tree == S:extensions/ocrc subtree tree')
+  assert.equal(ok.sourceTree, OCRC_TREE)
+  assert.equal(ok.mirrorTree, OCRC_TREE)
+
+  const tampered = await mirrorTreeState('BD7PIL/ocrc', S, 'refs/heads/ocrc', '', async (url) => {
+    if (url.endsWith(`/git/commits/${MIRROR_COMMIT}`)) {
+      return { status: 200, ok: true, text: async () => JSON.stringify({ sha: MIRROR_COMMIT, tree: { sha: '9'.repeat(40) } }) }
+    }
+    return fetchStub(url)
+  })
+  assert.equal(tampered.equal, false, 'a different mirror tree is caught')
+  assert.match(tampered.reason, /not the verified source subtree/)
+
+  const noOcrc = await mirrorTreeState('BD7PIL/ocrc', S, 'refs/heads/ocrc', '', async (url) => {
+    if (url.includes(`/git/trees/${EXT_TREE}`)) return { status: 200, ok: true, text: async () => JSON.stringify({ sha: EXT_TREE, tree: [] }) }
+    return fetchStub(url)
+  })
+  assert.equal(noOcrc.known, false)
+  assert.match(noOcrc.reason, /no ocrc\/ entry/)
+
+  const apiFail = await mirrorTreeState('BD7PIL/ocrc', S, 'refs/heads/ocrc', '', async () => ({ status: 503, ok: false, text: async () => '{"message":"unavailable"}' }))
+  assert.equal(apiFail.known, false, 'API failure = unknown, honestly refused')
+})
+
+// ---------------------------------------------------------------------------
+// --reauthorize 的固化 D 与受审策略（源级接线断言）
+// ---------------------------------------------------------------------------
+
+test('reauthorize: policy comes from the trusted D checkout and D==S is required for production', () => {
+  const src = readFileSync(join(ROOT, 'scripts', 'release', 'gate.mjs'), 'utf8')
+  assert.match(src, /const POLICY_REL = resolve\(HERE, '\.\.\/\.\.\/\.github\/ocrc-release-policy\.json'\)/, 'the policy file is resolved relative to the trusted script checkout (D), not fetched from live main')
+  assert.match(src, /const policyText = readFileSync\(POLICY_REL, 'utf8'\)/, 'reauthorize reviews the audited policy shipped with D')
+  assert.match(src, /production writes require D == S/, 'production writes hard-require D == S')
+  assert.match(src, /trusted checkout is at .*expected the fixed D/, 'the trusted checkout must be the fixed D')
 })
 
 // ---------------------------------------------------------------------------

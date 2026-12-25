@@ -329,7 +329,9 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
 - **镜像预检与读回（子树根 = 安装根）**：`#ocrc` 分支的**根** `package.json` 就是安装清单
   （真实 88a148e…：ocrc 0.13.0 / panel.id ocrc；嵌套 `extensions/ocrc/…` 是 404）——不降级
   预检与公开读回都只读根清单。语义：分支本体 404 = 确凿未发布；分支存在但根清单 404 /
-  坏 JSON / 无版本 = **broken，绝不当作"未发布"**；其它 API 错误 = unknown 拒绝。
+  坏 JSON / 无版本 / **name 不是扩展 id（比如误推整仓的 CLI 清单）** = **broken，绝不当作
+  "未发布"或有效发布**；其它 API 错误 = unknown 拒绝。镜像读回另验**树恒等**（镜像头根树 ==
+  `S:extensions/ocrc`）与 SDK 认的 ID/版号/三入口。
 - **策略**：`.github/ocrc-release-policy.json`（严格 schema）——`production` / `smoke` 两个
   开关，`allowed_actor_ids` 与 `takeover_commit`（接管基线）任一未配置都保持关闭；
   **上游输入打不开它**，只有主干上的受审提交能改。
@@ -347,14 +349,21 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   兜底**。App client-id / 私钥是待配置项（`vars.OCRC_RELEASE_APP_CLIENT_ID` +
   `secrets.OCRC_RELEASE_APP_PRIVATE_KEY`，按 `ocrc-release` 环境作用域），本阶段不创建
   App、环境、密钥或规则。
-- **幂等与不覆盖**：npm / 固定 ZIP 已存在则**实际下载**校验同 S 同字节才准跳过，冲突即停；
-  部分完成按同一可信 run/tag/S 与原摘要对账补缺；不移动标签、不降级；写前再验（策略仍允许 +
-  可信检出 == 固化 D + tag 仍钉 S + 不降级）；镜像推后**先读回根树**再推进 `ocrc-latest`；
-  最终公开读回 npm tarball、固定与 latest ZIP（**含 `ocrc.zip.sha256` 侧车**，侧车写裸文件名、
-  下载目录 `sha256sum -c` 直接可用）、镜像（根清单）、旧版发现新版，各项出状态、双端全绿才算
-  完成；**部分完成时读回照跑**，缺的渠道记 FAIL、绝不报全绿。生产与冒烟共用镜像实现，严格
-  映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；隔离路径结构性挡在真实
-  OIDC / Release / npm / #ocrc 之外。
+- **幂等与不覆盖（续跑语义）**：npm / 固定 ZIP / 侧车**分别对账、分别补缺**——已存在则**实际
+  下载**校验同 S 同字节（侧车还须点名裸 `ocrc.zip` 且 hash 等于已验候选）才准跳过；缺哪半补
+  哪半（repair-zip / repair-sidecar），任意已存在的固定资产冲突即停、绝不覆盖；等版（候选 ==
+  已发布版）不算降级——只允许进入同一可信 run/tag/S 的字节对账，严格更低或状态未知才拒；
+  首笔公开写入前，npm 作业与固定 ZIP 作业各自先跑同一份只读 plan（registry + zip + 侧车），
+  任一端已知冲突即全线停。不移动标签、不重造官方版本；写前再验（策略仍允许 + 可信检出 ==
+  固化 D + tag 仍钉 S + 不降级）；镜像推后**先读回根树**（含**树恒等**：镜像头根树必须等于
+  `S:extensions/ocrc` 子树树对象）再推进 `ocrc-latest`；`ocrc-latest`（移动通道）等 npm、
+  固定 ZIP 与验证过的镜像三个结果齐全才推进；最终公开读回 npm tarball、固定与 latest ZIP
+  （**含 `ocrc.zip.sha256` 侧车**）、镜像根清单、**镜像树恒等**、旧版发现（基线从 Release
+  标签独立解析、排除候选本身——重跑时已推进的镜像版本不冒充旧客户端；基线解析不出则该项
+  如实失败），各项出状态；**部分完成时读回照跑**（`always() && !cancelled()`，gate/build
+  须成功），作业结果与渠道结果分别上报，缺的渠道记 FAIL、绝不报全绿。生产与冒烟共用镜像
+  实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；隔离路径结构性
+  挡在真实 OIDC / Release / npm / #ocrc 之外。
 - **退役**：`publish.yml`（ID 368725350，tag push 发 npm）与 `ocrc-extension.yml`
   （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
   按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。

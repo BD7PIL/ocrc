@@ -189,16 +189,110 @@ html, body {
 .oc-subcard-summary { flex: 1 1 auto; min-width: 0; }
 .oc-subcard-body { padding-top: calc(2rem / 14); }
 
-/* 配置差异卡区头（视觉返工批）：区名 + kit 计数徽章（推/拉 info、删 warning——
-   色由 kit 徽章令牌注入，此处零自绘颜色/字号）。字阶继承卡内 1rem，weight 500
-   与 .oc-group-head / .oc-preview-head 同一弱化标题惯例；几何 len() 同式
-   （gap 6 与树行/预览块同距，不引入新间距档）。 */
+/* 配置差异卡区头（方向 A）：区名（14px=1rem/600，规格钉死）+ kit 计数徽章
+   （推/拉 info、删 warning——色由 kit 徽章令牌注入，此处零自绘颜色/字号）。
+   几何 len() 同式（gap 6 与树行/预览块同距，不引入新间距档）。 */
 .oc-region-head {
   display: flex;
   align-items: center;
   gap: calc(6rem / 14);
   min-width: 0;
-  font-weight: 500;
+  font-weight: 600;
+}
+
+/* ── 分段开关（全局选项原则：≤5 个互斥选项用可见控件，不用下拉）──────────────
+   真实 radio input（原生键盘/分组语义）+ label 即段钮：选中段实底 =
+   --interactive-selection + --interactive-selection-foreground（kit 触发器同款
+   令牌，:has(:checked) 驱动），未选段弱化 = --surface-muted-foreground；边框/
+   圆角 = --interactive-border/--radius（radius 偏移 calc(radius-2px) 同 kit
+   controlRadius）。即时切换、无过渡（动效表外零条目）。 */
+.oc-seg { display: flex; flex-direction: column; gap: calc(4rem / 14); min-width: 0; }
+.oc-seg-label { font-size: calc(12rem / 14); color: var(--surface-muted-foreground, inherit); }
+.oc-seg-track {
+  display: inline-flex;
+  align-self: flex-start;
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  overflow: hidden;
+}
+.oc-seg-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  font: inherit;
+  cursor: pointer;
+  font-size: calc(13rem / 14);
+  padding: calc(4rem / 14) calc(12rem / 14);
+  color: var(--surface-muted-foreground, inherit);
+  white-space: nowrap;
+}
+.oc-seg-btn + .oc-seg-btn { border-left: 1px solid var(--interactive-border, transparent); }
+.oc-seg-btn:has(.oc-seg-input:checked) {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-seg-btn:has(.oc-seg-input:not(:checked)):hover { background: var(--interactive-hover, transparent); }
+/* 键盘焦点：不重置 outline——浏览器默认焦点环在 label:focus-within 上原样可见。 */
+.oc-seg-hint { font-size: calc(12rem / 14); color: var(--surface-muted-foreground, inherit); }
+/* 行内紧凑档（差异表格控制列）。input 视觉隐藏（仍可聚焦/进读屏），段钮文本由
+   label 承载；不落任何偏移——absolute 悬停在原位即可（点击走 label）。 */
+.oc-seg-xs .oc-seg-btn { font-size: calc(12rem / 14); padding: calc(2rem / 14) calc(8rem / 14); }
+.oc-seg-input { position: absolute; opacity: 0; pointer-events: none; margin: 0; }
+
+/* ── 差异表格（方向 A）────────────────────────────────────────────────────────
+   列 = ☑+路径 | 类型 | 处理（☑ 与路径合为可点击单元——无障碍名/既有测试保留）。
+   表头 12.5 灰、行正文 13、ASCII 路径 12.5 等宽（CJK 路径保持正文 sans——不进
+   等宽回退栈，font-stack 契约见 .oc-sdk-mono）；行分隔 hairline（1px 不缩放豁免）。
+   缩进由 DiffTree 按深度写在 .oc-diff-path 上（rem 缩放）；处理列宽按区钉死
+   （.oc-diff-cols-*），保证表头与各行同列对齐。 */
+.oc-diff-head, .oc-diff-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(56rem / 14) auto;
+  gap: calc(8rem / 14);
+  align-items: center;
+  min-width: 0;
+}
+.oc-diff-row.oc-diff-cols-add, .oc-diff-head.oc-diff-cols-add { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(72rem / 14); }
+.oc-diff-row.oc-diff-cols-change, .oc-diff-head.oc-diff-cols-change { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(184rem / 14); }
+.oc-diff-row.oc-diff-cols-peer, .oc-diff-head.oc-diff-cols-peer { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(168rem / 14); }
+.oc-diff-head {
+  padding-bottom: calc(2rem / 14);
+  font-size: calc(12.5rem / 14);
+  color: var(--surface-muted-foreground, inherit);
+}
+.oc-diff-row { padding: calc(3rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
+.oc-diff-path { display: inline-flex; align-items: center; gap: calc(6rem / 14); min-width: 0; }
+/* SDK 勾选壳默认 width:100%（弹层/表单语境），会把同单元的灰注挤到折行——
+   表格行内恢复 auto（旧 .oc-tree-row 同款中和）；label 省略号防长路径把行撑高。 */
+.oc-diff-row .oc-sdk-check { flex: none; width: auto; min-width: 0; }
+.oc-diff-row .oc-sdk-check-label {
+  font-size: calc(13rem / 14);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oc-diff-row[data-mono='true'] .oc-sdk-check-label {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: calc(12.5rem / 14);
+}
+.oc-diff-row[data-dir='true'] .oc-sdk-check-label { font-weight: 600; }
+.oc-diff-type { font-size: calc(12.5rem / 14); color: var(--surface-muted-foreground, inherit); }
+.oc-diff-ctl { display: inline-flex; align-items: center; gap: calc(6rem / 14); }
+.oc-diff-ctl > * { flex: none; }
+.oc-diff-row[data-danger='true'] { color: var(--status-warning, #886914); }
+
+/* 汇总条（方向 A 胶囊）：面 = --surface-muted（嵌套层档，同 .oc-result-chip），
+   语义色复用 .oc-ok/.oc-info/.oc-warn（--status-* 令牌，LIGHT fallback 白名单内）；
+   数字 tabular-nums 对齐（kit .oc-stage-time 同款惯例）。 */
+.oc-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  font-size: calc(12rem / 14);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 首屏骨架（H7 U3a③，H3 规则 5/6）：占位块与真卡同构（标题/徽章/两行信息/

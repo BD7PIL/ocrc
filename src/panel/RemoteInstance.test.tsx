@@ -353,21 +353,27 @@ describe('远程服务器卡片', () => {
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('配置差异与同步').click() })
     await waitFor(() => expect(screen.getByText(/配置差异（控制端 ↔ 远程机器/)).toBeTruthy())
-    // 树状：叶子按文件名展示，目录有计数徽章；peerOnly 行有「拉回勾选」+「删」两个开关
+    // 表格（方向 A）：叶子按文件名展示，目录行加粗 + 「N 个文件」灰注；peer 行
+    // 处理列 = 「仅拉回 | 删除」分段（原拉回勾 + 删勾收编）。
     expect(screen.getByText('new.md')).toBeTruthy()
     expect(screen.getByText('changed.md')).toBeTruthy()
     expect(screen.getByText('old.md')).toBeTruthy()
-    expect(screen.getByText('配置项 provider:acc-provider')).toBeTruthy()
+    expect(screen.getByText('provider:acc-provider')).toBeTruthy()
+    // 汇总条胶囊：与按钮同一口径的实时计数
+    expect(screen.getByText('↑ 推送 2')).toBeTruthy()
+    expect(screen.getByText('↓ 拉回 0')).toBeTruthy()
     // 忽略表可见
     expect(screen.getByText('**/__pycache__/')).toBeTruthy()
 
-    // 方向切换：按钮显示当前方向（默认推），目录行与叶子行各一个（目录=级联）。
-    // 点叶子那个（渲染顺序在目录行之后）切到「拉」→ 推送计数减一、拉回计数加一
+    // 方向分段开关（原推/拉 ghost 钮换装）：目录行与叶子行各一个（目录=级联）。
+    // 点叶子那个（渲染顺序在目录行之后）切到「拉回来」→ 推送计数减一、拉回计数加一
     expect(screen.getByText('同步配置（推 2）')).toBeTruthy()
-    const dirButtons = screen.getAllByText('推')
-    await act(async () => { dirButtons[dirButtons.length - 1]!.click() })
+    const pullSegs = screen.getAllByRole('radio', { name: '拉回来' })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
     expect(screen.getByText('同步配置（推 1）')).toBeTruthy()
     expect(screen.getByText('拉回所选（1）')).toBeTruthy()
+    // 汇总条胶囊跟着翻转
+    expect(screen.getByText('↓ 拉回 1')).toBeTruthy()
 
     // 试运行带上树勾选的最小覆盖（目录整勾发目录）；changed.md 已切「拉」，不在推送里
     await act(async () => { screen.getByText('试运行（不写远程机器）').click() })
@@ -386,8 +392,8 @@ describe('远程服务器卡片', () => {
     expect((pull as { body: { payload: { paths: string[]; dryRun: boolean } } }).body.payload)
       .toEqual({ paths: ['command'], dryRun: false })
 
-    // 配置项删除 + 同步
-    await act(async () => { screen.getByText('配置项 provider:acc-provider').click() })
+    // 配置项删除 + 同步（键名标签只留 collection:key 本名，等宽列）
+    await act(async () => { screen.getByText('provider:acc-provider').click() })
     await act(async () => { screen.getByText('同步配置（推 1）').click() })
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(2))
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
@@ -1568,7 +1574,7 @@ describe('H7 U1 状态对账与安全', () => {
     expect(screen.queryByRole('switch', { name: 'new.md' })).toBeNull()
     expect(screen.getByRole('checkbox', { name: 'old.md' })).toBeTruthy()
     expect(screen.getByRole('checkbox', { name: 'skill' })).toBeTruthy()
-    expect(screen.getByRole('checkbox', { name: '配置项 provider:acc-provider' })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: 'provider:acc-provider' })).toBeTruthy()
     // 详情里的设置开关不受影响——设置不是选择
     await openDetails()
     expect(screen.getByRole('switch', { name: '自动重连' })).toBeTruthy()
@@ -1865,6 +1871,95 @@ describe('H7 U3b 动作行与表单结构', () => {
     const cells = formGrids[1]!.querySelectorAll('.oc-form-cell')
     expect(cells).toHaveLength(2)
     expect(cells[1]!.textContent).toContain('SSH 密码')
+  })
+})
+
+// ── 差异表格与分段开关（方向 A；全局选项原则：≤5 选项用可见控件）─────────────
+
+describe('差异表格与分段开关（方向 A）', () => {
+  const DIFF_T = {
+    localDir: '/home/u/.config/opencode',
+    add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+    auth: { local: true, peer: false },
+    ignore: { patterns: ['**/__pycache__/'], filtered: 0 },
+    plan: {
+      basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+      keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [],
+      droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: ['provider.acc.baseURL'], notes: [],
+    },
+  }
+  const openDiff = async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_T }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText('更多').click() })
+    await act(async () => { screen.getByText('配置差异与同步').click() })
+    await waitFor(() => expect(screen.getByText(/配置差异（控制端 ↔ 远程机器/)).toBeTruthy())
+  }
+
+  it('汇总条胶囊：实时计数（推送/拉回/不生效/两边相同/凭据），随勾选与方向切换翻转', async () => {
+    await openDiff()
+    expect(screen.getByText('↑ 推送 2')).toBeTruthy()
+    expect(screen.getByText('↓ 拉回 0')).toBeTruthy()
+    expect(screen.getByText('1 个键推过去不生效')).toBeTruthy()
+    expect(screen.getByText('两边相同 0')).toBeTruthy()
+    expect(screen.getByText('凭据 仅控制端')).toBeTruthy()
+    // changed.md 切「拉回来」→ 拉回胶囊 +1、推送胶囊 -1（与按钮计数同源）
+    const pullSegs = screen.getAllByRole('radio', { name: '拉回来' })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
+    expect(screen.getByText('↑ 推送 1')).toBeTruthy()
+    expect(screen.getByText('↓ 拉回 1')).toBeTruthy()
+  })
+
+  it('peer 分段开关「仅拉回 | 删除」：段选即改写处理方式（行警示着色 + 删徽章/胶囊），☑ 与段选联动', async () => {
+    await openDiff()
+    expect(screen.queryByText('删除 1')).toBeNull()
+    // old.md 的处理段切「删除」（叶子行 = 该区最后一个同名 radio）
+    const delSegs = screen.getAllByRole('radio', { name: '删除' })
+    await act(async () => { delSegs[delSegs.length - 1]!.click() })
+    // 行级联动：勾选列随段选亮起（☑=按当前段纳入操作）+ 行警示着色
+    expect((screen.getByRole('checkbox', { name: 'old.md' }).getAttribute('aria-checked'))).toBe('true')
+    expect(screen.getByText('old.md').closest('[data-danger="true"]')).toBeTruthy()
+    // 区头删徽章 + 汇总条胶囊出现；拉回计数为 0（删除段不进拉回）
+    expect(screen.getByText('删 1')).toBeTruthy()
+    expect(screen.getByText('删除 1')).toBeTruthy()
+    expect(screen.getByText('拉回所选（0）')).toBeTruthy()
+    // 切回「仅拉回」：拉回候选恢复、删标志清零
+    const pullOnlySegs = screen.getAllByRole('radio', { name: '仅拉回' })
+    await act(async () => { pullOnlySegs[pullOnlySegs.length - 1]!.click() })
+    expect(screen.getByRole('checkbox', { name: 'old.md' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.queryByText('删除 1')).toBeNull()
+    expect(screen.getByText('拉回所选（1）')).toBeTruthy()
+    // ☑ 取消 = 拉/删双清
+    await act(async () => { screen.getByRole('checkbox', { name: 'old.md' }).click() })
+    expect(screen.getByText('拉回所选（0）')).toBeTruthy()
+    expect(screen.queryByText('删 1')).toBeNull()
+  })
+
+  it('表单分段开关（登录方式）：段选切「密码」出 SSH 密码格，选中项 hint 平移到分段下方', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText('添加服务器').click() })
+    // 默认密钥段：密钥 hint 可见（下拉弹层文案平移），无 SSH 密码格
+    expect((screen.getByRole('radio', { name: '密钥' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('用本机 ~/.ssh 与 ssh-agent（不弹密码提示）')).toBeTruthy()
+    expect(screen.queryByText('SSH 密码')).toBeNull()
+    // 切「密码」段：SSH 密码格出现，hint 换密码档文案
+    await act(async () => { screen.getByRole('radio', { name: '密码' }).click() })
+    await waitFor(() => expect(screen.getByText('SSH 密码')).toBeTruthy())
+    expect(screen.getByText(/密码只存在控制端本机记录/)).toBeTruthy()
+    // 切回「密钥」段：密码格收起
+    await act(async () => { screen.getByRole('radio', { name: '密钥' }).click() })
+    await waitFor(() => expect(screen.queryByText('SSH 密码')).toBeNull())
   })
 })
 
@@ -2258,9 +2353,9 @@ describe('终审R7 回归（同步回显/并发 busy/复用确认/重复前缀�
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('配置差异与同步').click() })
     await waitFor(() => expect(screen.getByText(/配置差异（控制端 ↔ 远程机器/)).toBeTruthy())
-    // changed.md 方向从「推」切到「拉」→ 拉回列表有 1 个
-    const dirButtons = screen.getAllByText('推')
-    await act(async () => { dirButtons[dirButtons.length - 1]!.click() })
+    // changed.md 方向从「推过去」切到「拉回来」（分段开关）→ 拉回列表有 1 个
+    const pullSegs = screen.getAllByRole('radio', { name: '拉回来' })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
     await act(async () => { screen.getByText('试运行拉取').click() })
     await waitFor(() => expect(screen.getByText('成功：拉回试运行通过')).toBeTruthy())
     await act(async () => { screen.getByText('拉回所选（1）').click() })
@@ -2535,19 +2630,19 @@ describe('终审R7 回归（同步回显/并发 busy/复用确认/重复前缀�
     expect(isChecked()).toBe(false)
     expect(screen.getByText('同步配置（推 1）')).toBeTruthy()
     expect(screen.getByText('拉回所选（0）')).toBeTruthy()
-    const pushes = screen.getAllByText('推')
-    await act(async () => { pushes[pushes.length - 1]!.click() })
+    const pushSegs = screen.getAllByRole('radio', { name: '拉回来' })
+    await act(async () => { pushSegs[pushSegs.length - 1]!.click() })
     expect(isChecked()).toBe(false)
     expect(screen.getByText('同步配置（推 1）')).toBeTruthy()
     expect(screen.getByText('拉回所选（0）')).toBeTruthy()
-    const pulls = screen.getAllByText('拉')
-    await act(async () => { pulls[pulls.length - 1]!.click() })
+    const pullSegs = screen.getAllByRole('radio', { name: '推过去' })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
     expect(isChecked()).toBe(false)
     expect(screen.getByText('同步配置（推 1）')).toBeTruthy()
     await act(async () => { box().click() })
     expect(isChecked()).toBe(true)
-    const pushes2 = screen.getAllByText('推')
-    await act(async () => { pushes2[pushes2.length - 1]!.click() })
+    const pushSegs2 = screen.getAllByRole('radio', { name: '拉回来' })
+    await act(async () => { pushSegs2[pushSegs2.length - 1]!.click() })
     expect(isChecked()).toBe(true)
     expect(screen.getByText('拉回所选（1）')).toBeTruthy()
   })

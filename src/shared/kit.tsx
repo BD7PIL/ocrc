@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountList, mountMenu, mountSelect,
@@ -199,6 +199,50 @@ export function KitMenu(props: MenuProps & { title?: string }) {
     else btn.removeAttribute('title')
   })
   return <span ref={ref} className="oc-kit" />
+}
+
+/**
+ * 分段开关（方向 A；全局选项原则：≤5 个互斥选项用可见控件，不用下拉）。
+ * 真实 radio input（宿主建议的原语义元素；同 name 分组内原生键盘箭头导航）+
+ * label 即段钮：选中段实底 = --interactive-selection + --interactive-selection-
+ * foreground（kit 触发器同款令牌，:has(:checked) 驱动），未选段弱化 =
+ * --surface-muted-foreground。`hint` = 选中项的说明——下拉弹层里的选项 hint
+ * 文案平移到选中态下方，一句不丢。即时切换无过渡（动效表外零条目）。
+ * `xs` = 行内紧凑档（差异表格控制列）；默认档给表单字段。name 用 useId 逐实例
+ * 隔离——无 form 包裹时同名 radio 在文档级分组，跨卡会互相顶掉选中态。
+ */
+export function KitSegmented(props: {
+  label?: string
+  value: string
+  options: Array<{ id: string; label: string; hint?: string }>
+  onChange: (id: string) => void
+  size?: 'md' | 'xs'
+}) {
+  const group = useId()
+  const selected = props.options.find((o) => o.id === props.value)
+  const cls = `oc-seg${props.size === 'xs' ? ' oc-seg-xs' : ''}`
+  return (
+    <span className={cls}>
+      {props.label ? <span className="oc-seg-label">{props.label}</span> : null}
+      <span className="oc-seg-track" role="radiogroup" aria-label={props.label}>
+        {props.options.map((o) => (
+          <label key={o.id} className="oc-seg-btn" data-on={o.id === props.value ? 'true' : 'false'}>
+            <input
+              type="radio"
+              className="oc-seg-input"
+              name={`oc-seg-${group}`}
+              value={o.id}
+              checked={o.id === props.value}
+              onChange={() => props.onChange(o.id)}
+              aria-label={o.label}
+            />
+            {o.label}
+          </label>
+        ))}
+      </span>
+      {selected?.hint ? <span className="oc-seg-hint">{selected.hint}</span> : null}
+    </span>
+  )
 }
 
 /**

@@ -3503,8 +3503,11 @@ function parseLocatorTranscript(text) {
         ppid: Number(m[5]),
         listen: m[6] === "-" ? [] : m[6].split(",").filter(Boolean),
         args,
-        exe: m[8] === "-" ? void 0 : Buffer.from(m[8], "base64").toString("utf8"),
-        bin: m[9] === "-" ? void 0 : Buffer.from(m[9], "base64").toString("utf8")
+        // exe/bin 是标量：剥一个尾 \n，兼容旧行式发射（readlink/sed 输出的尾
+        // 换行被 base64 进载荷）——新发射端已在源头规整，此处是双端收口的容错。
+        // args 是 \n 分隔列表，尾 \n 属列表语义，不剥离。
+        exe: m[8] === "-" ? void 0 : Buffer.from(m[8], "base64").toString("utf8").replace(/\n$/, ""),
+        bin: m[9] === "-" ? void 0 : Buffer.from(m[9], "base64").toString("utf8").replace(/\n$/, "")
       };
       if (args.some((a) => a === void 0)) return void 0;
       t.candidates.push(cand);
@@ -3682,8 +3685,13 @@ function locatorScriptBody(o) {
     "  _kind=$1; _pid=$2",
     `  _args=$(tr '\\0' '\\n' < "/proc/$_pid/cmdline" 2>/dev/null | base64 2>/dev/null | tr -d '\\n')`,
     '  [ -n "$_args" ] || return 0',
-    `  _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null | base64 2>/dev/null | tr -d '\\n'); [ -n "$_exe" ] || _exe=-`,
-    `  _bin=$(tr '\\0' '\\n' < "/proc/$_pid/environ" 2>/dev/null | sed -n 's/^OPENCODE_BINARY=//p' | sed -n 1p | base64 2>/dev/null | tr -d '\\n'); [ -n "$_bin" ] || _bin=-`,
+    "  # exe/bin \u662F\u5355\u503C\u6807\u91CF\uFF1Areadlink/sed \u8F93\u51FA\u7684\u5C3E \\n \u4F1A\u88AB base64 \u8FDB\u8F7D\u8377\uFF08\u89E3\u7801\u7AEF",
+    "  # \u9010\u5B57\u6BD4\u5BF9\u5373 bin-mismatch/app-not-managed\uFF09\u2014\u2014\u5148\u7ECF\u547D\u4EE4\u66FF\u6362\u6355\u83B7\uFF08\u5929\u7136\u5265\u5C3E",
+    "  # \u6362\u884C\uFF09\u518D\u7F16\u7801\u3002args \u662F \\n \u5206\u9694\u5217\u8868\uFF0C\u5C3E \\n \u5C5E\u5217\u8868\u8BED\u4E49\uFF0C\u4E0D\u5728\u6B64\u89C4\u6574\u3002",
+    `  _exe_raw=$(readlink "/proc/$_pid/exe" 2>/dev/null); [ -n "$_exe_raw" ] || _exe_raw=''`,
+    `  _exe=$(printf '%s' "$_exe_raw" | base64 2>/dev/null | tr -d '\\n'); [ -n "$_exe" ] || _exe=-`,
+    `  _bin_raw=$(tr '\\0' '\\n' < "/proc/$_pid/environ" 2>/dev/null | sed -n 's/^OPENCODE_BINARY=//p' | sed -n 1p)`,
+    `  _bin=$(printf '%s' "$_bin_raw" | base64 2>/dev/null | tr -d '\\n'); [ -n "$_bin" ] || _bin=-`,
     '  _uid=$(stat -c %u "/proc/$_pid" 2>/dev/null); [ -n "$_uid" ] || _uid=?',
     `  _listen=$(ls -l "/proc/$_pid/fd" 2>/dev/null | sed -n 's/.*socket:\\[\\([0-9]\\{1,\\}\\)\\].*/\\1/p' | tr '\\n' ',' | sed 's/,$//'); [ -n "$_listen" ] || _listen=-`,
     `  _sline=$(sed 's/.*) //' "/proc/$_pid/stat" 2>/dev/null) || return 0`,

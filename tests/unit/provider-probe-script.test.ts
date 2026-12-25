@@ -395,6 +395,32 @@ describe('judgeInstanceBinding（合成 /proc 转录）', () => {
     expect(noServeNoBin).toMatchObject({ ok: false, reason: 'no-opencode-binary' })
   })
 
+  it('D-7 罐装兼容：旧行式输出的 exe/bin 尾换行伪影（b64 带 \\n）→ 解码端剥离，判定整链仍绿', () => {
+    const text = makeTranscript({
+      socks: GOOD_SOCKS,
+      app: { pid: 2000, start: 987654321, listen: ['900001'] },
+      serve: { start: 12345678 },
+      engines: [{ pid: 3000, start: 9876543210, listen: ['900002'] }],
+    })
+    // 旧行式发射（修复前）：readlink/sed 输出的尾 \n 被 base64 进载荷——把
+    // exe/bin 字段的投影整体换成带尾换行的伪影形态（exe=/bin= 字段锚定：
+    // 裸 b64 replaceAll 会命中 args 载荷的 3 字节对齐前缀，把 args 打碎）
+    const artifact = (v: string): string => Buffer.from(v + '\n', 'utf8').toString('base64')
+    const clean = (v: string): string => Buffer.from(v, 'utf8').toString('base64')
+    const withArtifact = text
+      .replaceAll('exe=' + clean(MANAGED.runtimeNode), 'exe=' + artifact(MANAGED.runtimeNode))
+      .replaceAll('bin=' + clean(ENGINE_PIN), 'bin=' + artifact(ENGINE_PIN))
+    expect(withArtifact).not.toBe(text) // 伪影确实注入（防 replace 落空）
+    expect(withArtifact).toContain(artifact(MANAGED.runtimeNode))
+    // 解码端剥一个尾 \n（对旧行式输出的兼容）：exe/bin 与受管路径逐字相等
+    const t = parseLocatorTranscript(withArtifact)
+    expect(t).toBeDefined()
+    expect(t!.candidates.find((c) => c.kind === 'app')!.exe).toBe(MANAGED.runtimeNode)
+    expect(t!.candidates.find((c) => c.kind === 'serve')!.bin).toBe(ENGINE_PIN)
+    // 判定器整链（exeOk/appPathOk/serve binOk/链）在伪影剥离后全绿
+    expect(judgeInstanceBinding(t!, MANAGED)).toMatchObject({ ok: true })
+  })
+
   it('serve 多候选 → multi-serve；引擎多候选 → multi-engine（不做首进程回退）；无引擎 → no-engine', () => {
     expect(judge(makeTranscript({ socks: GOOD_SOCKS, serve2: { pid: 1501 } }))).toMatchObject({ ok: false, reason: 'multi-serve' })
     expect(judge(makeTranscript({ socks: GOOD_SOCKS, engines: [{ pid: 3000 }, { pid: 3001, start: 1101 }] }))).toMatchObject({ ok: false, reason: 'multi-engine' })
@@ -841,12 +867,25 @@ describe('脚本形态', () => {
       writeFileSync(join(procRoot, 'net', 'tcp6'), '')
       const procStat = (pid: number, ppid: number, start: number): string =>
         `${pid} (proc) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 10 5 0 0 20 0 1 0 0 ${start} 12345678 18446744073709551615 1 0\n`
-      for (const [pid, ppid, start] of [[2000, 1500, 987654321], [1500, 1400, 111111111], [1400, 1, 222222222], [1, 0, 333333333]] as const) {
+      for (const [pid, ppid, start] of [[2000, 1500, 987654321], [1500, 1400, 111111111], [1400, 1, 222222222], [1, 0, 333333333], [3000, 2000, 9876543210]] as const) {
         mkdirSync(join(procRoot, String(pid), 'fd'), { recursive: true })
         writeFileSync(join(procRoot, String(pid), 'stat'), procStat(pid, ppid, start))
       }
-      writeFileSync(join(procRoot, '2000', 'cmdline'), 'node\0/app/lib/cli.js\0')
-      writeFileSync(join(procRoot, '2000', 'environ'), 'OPENCODE_BINARY=/engine/bin\0HOME=/home/u\0')
+      // 真机 $HOME 形状探测（Git sh 会把 TEMP 下的 HOME 翻译成 /tmp/…；发射器
+      // 的 NODE_BIN/CLI_JS 用的是这个翻译形）——夹具 cmdline/environ 与之一致，
+      // 判定器 MANAGED 也用它构造，三方同源。
+      const tHome = (await runSh('echo "$HOME"', '', { HOME: home.replaceAll('\\', '/') })).stdout.trim()
+      const managedT = resolveManagedPaths({ appVersion: '2.11.0', home: tHome, enginePath: ENGINE_PIN })!
+      const appCmdline = [managedT.runtimeNode, `${managedT.appPrefix}/lib/node_modules/@openchamber/web/server/index.js`, '--port', '2610', '-'].join('\0') + '\0'
+      const serveCmdline = [managedT.runtimeNode, managedT.cliJs, 'serve', '--hostname', '127.0.0.1', '--port', '2610'].join('\0') + '\0'
+      const engineCmdline = [ENGINE_PIN, 'serve', '--port', '40960'].join('\0') + '\0'
+      const environ = `OPENCODE_BINARY=${ENGINE_PIN}\0HOME=${tHome}\0`
+      writeFileSync(join(procRoot, '2000', 'cmdline'), appCmdline)
+      writeFileSync(join(procRoot, '2000', 'environ'), environ)
+      writeFileSync(join(procRoot, '1500', 'cmdline'), serveCmdline)
+      writeFileSync(join(procRoot, '1500', 'environ'), environ)
+      writeFileSync(join(procRoot, '3000', 'cmdline'), engineCmdline)
+      writeFileSync(join(procRoot, '3000', 'environ'), environ)
       // 假 node 桩钉在受管路径：把 LOC_B64 解码落到 LOC_DUMP（字节级取证），
       // stdout 只吐 STUB_DONE——转录若漏 stdout 在此当场可见
       const nodeBin = join(home, '.ocrc', 'remote', 'runtime', `node-v${NODE_RUNTIME.version}`, 'bin', 'node')
@@ -892,7 +931,7 @@ describe('脚本形态', () => {
       // 冒号文件名——同 D-1 的 ADS 坑）；随后启动器编排全链路：launcher 文本
       // 本身就是 shell 代码（不得加引号当路径），payload 走 stdin（与
       // spawn('ssh', args) 同构）；PATH 前插 rm 桩目录。
-      const command = `: > '${fdDir}/socket:[123456789]'; PATH='${msys(stubDir)}':"$PATH"\nexport PATH\n${t.command}`
+      const command = `: > '${fdDir}/socket:[123456789]'; : > '${procRoot.replaceAll('\\', '/')}/3000/fd/socket:[424242]'; PATH='${msys(stubDir)}':"$PATH"\nexport PATH\n${t.command}`
       // payload 走 stdin：仅做 /proc 根 shim（同 D-1；其余字节不动）
       // payload 走 stdin：t.payload 是 base64(script)——先解码做 /proc 根 shim
       // （同 D-1；其余字节不动）再按传输契约重新编码（直接对 base64 文本做
@@ -928,6 +967,17 @@ describe('脚本形态', () => {
       expect(parsed!.candidates.find((c) => c.kind === 'app')?.start).toBe(987654321)
       // LOC_B64 字节级送达程序环境：桩解码出的转录与 $LOC 逐字节相等
       expect(readFileSync(locDump, 'utf8')).toBe(loc)
+      // ── D-7 真执行断言：exe/bin 无尾换行伪影，判定器整链全绿 ───────────
+      // bin 由真实 sed 投影（输出天然带尾 \n）——修复前解码含尾换行，
+      // binOk 恒假 → ok:false。strict 逐字相等是本批主断言。
+      const serveBin = parsed!.candidates.find((c) => c.kind === 'serve')?.bin
+      expect(serveBin).toBe(ENGINE_PIN)
+      // exe：本夹具 /proc/2000/exe 是普通文件（无符号链接），readlink 失败 →
+      // '-' → undefined → exeOk 走 args[0] 回退分支（exe 投影由罐装用例覆盖）
+      expect(parsed!.candidates.find((c) => c.kind === 'app')!.exe).toBeUndefined()
+      const judgeHome = parsed!.home
+      const managedLive = resolveManagedPaths({ appVersion: '2.11.0', home: judgeHome, enginePath: ENGINE_PIN })!
+      expect(judgeInstanceBinding(parsed!, managedLive)).toMatchObject({ ok: true, app: { pid: 2000 }, serve: { pid: 1500 }, engine: { pid: 3000 } })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -146,6 +146,31 @@ SDK 文本覆盖一律 `body ` 前缀（特异性 0,1,1 > SDK 原语根双挂 `.
 - 被替代条文：§一 表「正文字号/UI 行/标签/次要/micro/区标题」五行、§二 R1（字阶四档）、R2 中字重档的字号载体、R5 的「12.5/400/1.5」、R7 的「行高 1.45」→ 均 以本节为准。§三 表中历史提交记录保留（事实史），不回改。
 - **SDK 输入框（2026-12-25 release-sweep 起桌面档入 RM）**：`.oc-sdk-input` 与弹层搜索框在 `@media (pointer: fine)` 下覆盖为 12px（guest.css SDK 覆盖块尾）；**coarse 触屏档不覆盖**——SDK 自带 `font-size: max(16px, 0.875rem)` 的 iOS 聚焦缩放护栏（SDK style.js @media pointer:coarse）原样生效，护栏与全面板 RM 档兼得。
 
+### 间距密度档（RM 节奏）— 2026-12-25 fix/rm-spacing 批
+
+字阶批只压了字号、行盒间距保持 SDK 默认——用户在 53 号实拍指出「行间距特别大」（CDP
+实测：字段区单行行距 36.8px、检查结果两行行距 50.2px、计划步骤行 32.8px）。本批把
+**垂直节奏**补完到 RM 档。机制不变：间距仍走 `calc(Nrem/14)`（len() 同式），px 白名单
+不扩；压「行与行之间」，不压「行内层次」（title/sub 行内无额外 gap，行高自然分隔）。
+
+RM 值 → 面板落点映射（file:line 以本批提交为准）：
+
+| RM 值（style.ts） | 面板落点 | 落点位置 |
+| --- | --- | --- |
+| `.list` 无 gap 列表（:62） | 新增 `.oc-rows` 零间隙栈，行距只由行自身 padding 提供 | guest.css:143；栈住点：字段区 RemoteInstance.tsx:1803、详情行段 :2078、检查结果行段 :2832、「将要做的」:2905、同步预览 :2450、同意卡清单 :1899 |
+| `.row` 水平 2px（:71）；组内行 5px 的再收档 | SDK 行垂直 padding 覆盖 `4px 2px`（单行行距 24.8px ≈ 2×字号；两行 40.2px ≈ RM .who 40.7） | guest.css:637（`body .oc-sdk-row`，SDK 覆盖块） |
+| `.card` padding 12px / gap 8px（:41） | `.oc-card` padding 10→12px（gap 8 原已对齐） | guest.css:120-126 |
+| `#root` gap 14px（:31） | `.oc-page` gap 10→14px（padding 12px 原已对齐） | guest.css:62-65 |
+| `.section` gap 6px（:56） | SubCard body `.oc-col` gap 6 原已对齐；开关行与行段之间保持该间隔 | — |
+| `.ports` gap 4px（:150） | 新增 `.oc-chip-row`：汇总胶囊行（RemoteInstance.tsx:2431）、忽略表 chip 行（:2492） | guest.css:146 |
+| STATUS `#root` gap 6px（:144） | `.oc-rail` gap 8→6px | guest.css:561 |
+| —（无表单先例，适度收） | `.oc-form` gap 8/10 → 6/8（两列网格不挤） | guest.css（.oc-form 块） |
+| —（已紧凑） | 差异表格行（padding 4px 0，单行 24.8px）、日志 pre（11px/1.35）、行内 title/sub 层次 | 本批不动 |
+
+**实测前后对照（CDP，fresh 场景检查结果卡）**：单行行距 36.8→**24.8px**、两行行距
+50.2→**40.2px**、计划步骤行 32.8→**24.8px**；53 号（用户点名）重拍实看 = 字段区/检查
+结果/计划行全部落 RM 视觉档、折行干净无挤压。实看清单：53/12/19/20/09/17/26/15 全过。
+
 ### 永久决策（有意为之，不挂账）
 
 - **RM 大数字 22px / origin 徽章 10px / 成员行 11.5px 三档未引入**：面板无对应元素（无大数字读数、无 origin 标注、无成员嵌套行）。出现对应形态时再取档，不预造（出处：RM style.ts 实测对照表，2026-12-25 fix/rm-type-scale）。

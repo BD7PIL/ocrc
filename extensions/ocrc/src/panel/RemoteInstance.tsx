@@ -1797,72 +1797,76 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               {needsAttention ? <KitBadge label="需要处理" tone="warning" title={attentionTitle} /> : null}
             </div>
             {/* ② 结构化字段区（D3）：地址 / 版本 / 网络 / 状态 / 下一步——一行一事实
-                的 Row 语法，缺的字段写「未知」，不再是 60–100 字符的 prose 行。 */}
-            <Row lead="地址" title={address} sub={row.sshAuth === 'password' ? '密码登录' : '密钥登录'} />
-            {/* 实测版与 pin 不一致时两个都说（sub 带锁定版本）。 */}
-            <Row
-              lead="OpenChamber"
-              title={showVersion ?? '未知'}
-              sub={st?.liveApp && st.liveApp !== row.appVersion ? `锁定版本 ${row.appVersion}` : undefined}
-            />
-            <Row lead="OpenCode" title={st?.engine?.version ?? '未知'} />
-            <Row lead="网络" title={networkLabel(st?.egress)} />
-            {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。
-                新挂载播 150ms fade+rise（H7 U4②；下同，只标一处）。 */}
-            {error?.scope === row.id ? (
-              <div className="oc-in"><KitBanner tone="error" title="出错了" body={error.message} /></div>
-            ) : null}
-            {/* 需要人管的状态才解释；在线不需要解释（它的解释在详情里）。 */}
-            {st && st.state !== 'online' && st.detail ? <Row lead="状态" title={st.detail} /> : null}
-            {/* 首跑动线：装完但没启动时，把下一步说出来——「创建配对链接」在装完前是隐藏的。
-                有新版时主推升级，但启动当前版永远是一条路。实测过在线的（observed 有版本）
-                不说「下一步」——启动会复用不重启，别吓人。
-                H7 U1②: 提示取材加入失败——上次启动失败时改说失败与出口（日志/检查更新），
-                不再滞留「下一步：启动」的旧口径。prose 压缩为 ≤40 字符摘要（D3）。 */}
-            {provisioned && !isUp && !isDisabled && !busyHas(row.id, `up:${row.id}`) ? (
-              startFail ? (
-                <Row
-                  tone="warn"
-                  lead="下一步"
-                  title="先看「日志」或「检查更新」弄清原因"
-                  sub={`上次启动失败${startFailMessage ? `——${startFailMessage}` : ''}`}
-                />
-              ) : row.observed?.app ? (
-                <Row
-                  lead="下一步"
-                  title="启动会复用不重启"
-                  sub={`此前在线（${row.observed.app}）${upgradeTo ? ` · 可升级到 ${upgradeTo}` : ''}`}
-                />
-              ) : upgradeTo ? (
-                <Row lead="下一步" title={`启动当前版，或升级到 ${upgradeTo}`} sub={`已装好（${row.appVersion}）`} />
-              ) : (
-                <Row lead="下一步" title="启动 → 创建配对链接" sub={`已装好（${row.appVersion}）`} />
-              )
-            ) : null}
-            {/* 凭据漂移（H7 U3a①，H6-31）：行语法 + 状态图标 + **直达修法按钮**——
-                知道怎么修就给按钮，不再让用户自己绕「更多 → 配置差异 → 同步凭据」。
-                点完的结果不看 syncResult（那住在配置卡里）：成功 = 下一轮刷新后徽章
-                消失；失败 = 本卡错误横幅。机制说明（100+ 字符）已移入详情区对应
-                Row 的 sub（D3），本行 sub 压缩为一句修法摘要。 */}
-            {authDrift ? (
-              <div className="oc-sdk-row oc-row-wrap">
-                <span className="oc-icon oc-warn"><KitIcon name="warn" size={12} /></span>
-                <span className="oc-sdk-row-lead">凭据</span>
-                <span className="oc-sdk-row-main">
-                  <span className="oc-sdk-row-title" title={`与控制端不一致${authDrift.reason ? `——${authDrift.reason}` : ''}`}>与控制端不一致{authDrift.reason ? `——${authDrift.reason}` : ''}</span>
-                  <span className="oc-sdk-row-sub" title="「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。">「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。</span>
-                </span>
-                <KitButton
-                  size="xs"
-                  variant="outline"
-                  label="同步凭据"
-                  disabled={writeBusy !== undefined}
-                  title={writeLockTitle}
-                  loading={busyHas(row.id, `syncauth:${row.id}`)}
-                  onClick={() => void syncAuthNow(row.id)}
-                />
-              </div>
-            ) : null}
+                的 Row 语法，缺的字段写「未知」，不再是 60–100 字符的 prose 行。
+                RM 间距密度档：行住 .oc-rows 零间隙栈（RM .list 同构），行距只由
+                行自身垂直 padding 提供（CDP 实测单行 36.8→24.8px）。 */}
+            <div className="oc-rows">
+              <Row lead="地址" title={address} sub={row.sshAuth === 'password' ? '密码登录' : '密钥登录'} />
+              {/* 实测版与 pin 不一致时两个都说（sub 带锁定版本）。 */}
+              <Row
+                lead="OpenChamber"
+                title={showVersion ?? '未知'}
+                sub={st?.liveApp && st.liveApp !== row.appVersion ? `锁定版本 ${row.appVersion}` : undefined}
+              />
+              <Row lead="OpenCode" title={st?.engine?.version ?? '未知'} />
+              <Row lead="网络" title={networkLabel(st?.egress)} />
+              {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。
+                  新挂载播 150ms fade+rise（H7 U4②；下同，只标一处）。 */}
+              {error?.scope === row.id ? (
+                <div className="oc-in"><KitBanner tone="error" title="出错了" body={error.message} /></div>
+              ) : null}
+              {/* 需要人管的状态才解释；在线不需要解释（它的解释在详情里）。 */}
+              {st && st.state !== 'online' && st.detail ? <Row lead="状态" title={st.detail} /> : null}
+              {/* 首跑动线：装完但没启动时，把下一步说出来——「创建配对链接」在装完前是隐藏的。
+                  有新版时主推升级，但启动当前版永远是一条路。实测过在线的（observed 有版本）
+                  不说「下一步」——启动会复用不重启，别吓人。
+                  H7 U1②: 提示取材加入失败——上次启动失败时改说失败与出口（日志/检查更新），
+                  不再滞留「下一步：启动」的旧口径。prose 压缩为 ≤40 字符摘要（D3）。 */}
+              {provisioned && !isUp && !isDisabled && !busyHas(row.id, `up:${row.id}`) ? (
+                startFail ? (
+                  <Row
+                    tone="warn"
+                    lead="下一步"
+                    title="先看「日志」或「检查更新」弄清原因"
+                    sub={`上次启动失败${startFailMessage ? `——${startFailMessage}` : ''}`}
+                  />
+                ) : row.observed?.app ? (
+                  <Row
+                    lead="下一步"
+                    title="启动会复用不重启"
+                    sub={`此前在线（${row.observed.app}）${upgradeTo ? ` · 可升级到 ${upgradeTo}` : ''}`}
+                  />
+                ) : upgradeTo ? (
+                  <Row lead="下一步" title={`启动当前版，或升级到 ${upgradeTo}`} sub={`已装好（${row.appVersion}）`} />
+                ) : (
+                  <Row lead="下一步" title="启动 → 创建配对链接" sub={`已装好（${row.appVersion}）`} />
+                )
+              ) : null}
+              {/* 凭据漂移（H7 U3a①，H6-31）：行语法 + 状态图标 + **直达修法按钮**——
+                  知道怎么修就给按钮，不再让用户自己绕「更多 → 配置差异 → 同步凭据」。
+                  点完的结果不看 syncResult（那住在配置卡里）：成功 = 下一轮刷新后徽章
+                  消失；失败 = 本卡错误横幅。机制说明（100+ 字符）已移入详情区对应
+                  Row 的 sub（D3），本行 sub 压缩为一句修法摘要。 */}
+              {authDrift ? (
+                <div className="oc-sdk-row oc-row-wrap">
+                  <span className="oc-icon oc-warn"><KitIcon name="warn" size={12} /></span>
+                  <span className="oc-sdk-row-lead">凭据</span>
+                  <span className="oc-sdk-row-main">
+                    <span className="oc-sdk-row-title" title={`与控制端不一致${authDrift.reason ? `——${authDrift.reason}` : ''}`}>与控制端不一致{authDrift.reason ? `——${authDrift.reason}` : ''}</span>
+                    <span className="oc-sdk-row-sub" title="「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。">「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。</span>
+                  </span>
+                  <KitButton
+                    size="xs"
+                    variant="outline"
+                    label="同步凭据"
+                    disabled={writeBusy !== undefined}
+                    title={writeLockTitle}
+                    loading={busyHas(row.id, `syncauth:${row.id}`)}
+                    onClick={() => void syncAuthNow(row.id)}
+                  />
+                </div>
+              ) : null}
+            </div>
 
             {/* ④ 操作台（job 运行时自动展开；成功收起成 chip）——本机自己的。
                 H7 U4②：挂载点只有这一个——操作台 ↔ chip 的换装发生在
@@ -1892,7 +1896,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 />
                 <div className="oc-preview">
                   <div className="oc-preview-head">将推送的组件</div>
-                  {c.upConsent.actions.map((a, i) => <Row key={String(i)} lead="步骤" title={a} />)}
+                  <div className="oc-rows">
+                    {c.upConsent.actions.map((a, i) => <Row key={String(i)} lead="步骤" title={a} />)}
+                  </div>
                 </div>
                 <div className="oc-row">
                   <KitButton
@@ -2067,49 +2073,53 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               title="详情"
               summary="端口 · OpenCode · 运行时 · 联网 · 上次结果（含两个连接开关）"
             >
-                {upgradeTo ? (
-                  <Row tone="info" lead="OpenChamber" title={`可升级到 ${upgradeTo}`} sub="渠道最新——入口在「···」菜单的「升级到」" />
-                ) : null}
-                {/* H7 U1⑨（H5§3.7#9）：UI 拿渠道最新比**对端实测引擎版**，服务端升级决策
-                    比 store pin——基准不同就明说，不装成同一个结论。 */}
-                {engineUpgradeTo ? (
+                {/* RM 间距密度档：行段住 .oc-rows 零间隙栈（开关行留在外面，与行段
+                    之间保持 SubCard body 的 section gap 6 = RM .section）。 */}
+                <div className="oc-rows">
+                  {upgradeTo ? (
+                    <Row tone="info" lead="OpenChamber" title={`可升级到 ${upgradeTo}`} sub="渠道最新——入口在「···」菜单的「升级到」" />
+                  ) : null}
+                  {/* H7 U1⑨（H5§3.7#9）：UI 拿渠道最新比**对端实测引擎版**，服务端升级决策
+                      比 store pin——基准不同就明说，不装成同一个结论。 */}
+                  {engineUpgradeTo ? (
+                    <Row
+                      tone="info"
+                      lead="OpenCode"
+                      title={`可升级到 ${engineUpgradeTo}`}
+                      sub="按远程机器实测版本判断，只升不降"
+                      titleAttr={`按远程机器实测 OpenCode 版本（${st?.engine?.version ?? '未知'}）判断可升级；控制端升级只升不降，不会自动降级`}
+                    />
+                  ) : null}
+                  {/* H7 U1⑧（H5§3.7#8）+ 终审R4#5：凭据结论读**最近一次探测**（rt
+                      缓存 / store.observed；列表不重新 ssh，可能已过时）；检查结果里
+                      的凭据行由 manager.plan 以 bust 强制现测。 */}
+                  {authDrift ? (
+                    <Row
+                      lead="凭据"
+                      title="结论的取材与时效"
+                      sub="凭据行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）；「同步凭据」把本机 auth.json 拷到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效。"
+                    />
+                  ) : null}
                   <Row
-                    tone="info"
-                    lead="OpenCode"
-                    title={`可升级到 ${engineUpgradeTo}`}
-                    sub="按远程机器实测版本判断，只升不降"
-                    titleAttr={`按远程机器实测 OpenCode 版本（${st?.engine?.version ?? '未知'}）判断可升级；控制端升级只升不降，不会自动降级`}
+                    lead="端口"
+                    title={`远程 ${row.instancePort} → 本机 ${row.localPort}`}
+                    sub={row.bind === 'lan' ? '绑定 0.0.0.0，对局域网暴露' : '仅绑定远程 127.0.0.1'}
                   />
-                ) : null}
-                {/* H7 U1⑧（H5§3.7#8）+ 终审R4#5：凭据结论读**最近一次探测**（rt
-                    缓存 / store.observed；列表不重新 ssh，可能已过时）；检查结果里
-                    的凭据行由 manager.plan 以 bust 强制现测。 */}
-                {authDrift ? (
-                  <Row
-                    lead="凭据"
-                    title="结论的取材与时效"
-                    sub="凭据行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）；「同步凭据」把本机 auth.json 拷到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效。"
-                  />
-                ) : null}
-                <Row
-                  lead="端口"
-                  title={`远程 ${row.instancePort} → 本机 ${row.localPort}`}
-                  sub={row.bind === 'lan' ? '绑定 0.0.0.0，对局域网暴露' : '仅绑定远程 127.0.0.1'}
-                />
-                {st?.engine ? <Row lead="OpenCode" title={st.engine.path} /> : null}
-                {st?.runtime ? <Row lead="运行时" title={`node ${st.runtime}`} /> : null}
-                {st?.proxy?.enabled && st?.egress?.relay ? <Row lead="本机转发" title={`:${st.proxy.localPort} → :${st.proxy.remotePort}`} /> : null}
-                {st?.egress ? (
-                  <Row
-                    lead="联网方式"
-                    title={egressModeLabel(st.egress.mode)}
-                    sub={st.egress.reason}
-                  />
-                ) : null}
-                {st?.inspected ? <Row lead="远程机器" title={st.inspected.uname ?? '?'} sub={st.inspected.glibc ? `glibc ${st.inspected.glibc}` : undefined} /> : null}
-                {st?.forwardAttempts ? <Row lead="转发重连" title={`${st.forwardAttempts} 次`} /> : null}
-                {(st?.holders ?? []).map((line) => <Row key={line} lead="转发持有者" title={line} />)}
-                {st?.detail ? <Row lead="上次结果" title={st.detail} /> : null}
+                  {st?.engine ? <Row lead="OpenCode" title={st.engine.path} /> : null}
+                  {st?.runtime ? <Row lead="运行时" title={`node ${st.runtime}`} /> : null}
+                  {st?.proxy?.enabled && st?.egress?.relay ? <Row lead="本机转发" title={`:${st.proxy.localPort} → :${st.proxy.remotePort}`} /> : null}
+                  {st?.egress ? (
+                    <Row
+                      lead="联网方式"
+                      title={egressModeLabel(st.egress.mode)}
+                      sub={st.egress.reason}
+                    />
+                  ) : null}
+                  {st?.inspected ? <Row lead="远程机器" title={st.inspected.uname ?? '?'} sub={st.inspected.glibc ? `glibc ${st.inspected.glibc}` : undefined} /> : null}
+                  {st?.forwardAttempts ? <Row lead="转发重连" title={`${st.forwardAttempts} 次`} /> : null}
+                  {(st?.holders ?? []).map((line) => <Row key={line} lead="转发持有者" title={line} />)}
+                  {st?.detail ? <Row lead="上次结果" title={st.detail} /> : null}
+                </div>
                 <div className="oc-row">
                   <KitSwitch
                     label="自动重连"
@@ -2418,7 +2428,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 {/* 汇总条（方向 A）：卡头下第一排状态胶囊，计数实时随勾选/方向切换
                     更新——与动作区按钮同一口径（cfg.* 派生）。删除/不生效仅在发生
                     时出现；两边相同补旧计数串的信息位。 */}
-                <div className="oc-row">
+                <div className="oc-row oc-chip-row">
                   <span className="oc-diff-pill oc-ok">{`↑ 推送 ${cfg.push.length}`}</span>
                   <span className="oc-diff-pill oc-info">{`↓ 拉回 ${cfg.pull.length}`}</span>
                   {cfg.deleteCount > 0 ? (
@@ -2436,37 +2446,40 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     （深合并/流式 tar/git clean）在这里翻成人话。 */}
                 <div className="oc-preview">
                   <div className="oc-preview-head">这次同步将执行</div>
-                  <Row
-                    lead="推送"
-                    title={`${cfg.push.length} 个勾选文件${c.config.diff.plan.configChanged ? ` + 配置文档 ${c.config.diff.plan.basename}` : ''}`}
-                    sub={cfg.push.length === 0 && !c.config.diff.plan.configChanged
-                      ? '没有要推的（可以只同步凭据，或先在上面勾选差异）'
-                      : c.config.diff.plan.configChanged
-                        ? `合并进远程的 ${c.config.diff.plan.basename}——远程独有的键保留；被替换的文件会先备份`
-                        : `远程的 ${c.config.diff.plan.basename} 已与控制端一致——这次只推勾选的文件，不重写配置文档（provider 等键无差异）`}
-                  />
-                  <Row
-                    lead="拉回"
-                    title={cfg.pull.length === 0 ? '不拉回' : `${cfg.pull.length} 个`}
-                    sub={cfg.pull.length === 0
-                      ? undefined
-                      : cfg.overwrite > 0
-                        ? `${cfg.overwrite} 个会覆盖本机现值——覆盖前先备份到 ~/.ocrc/pull-backup-<时间>（这是唯一的退路）`
-                        : '全部是远程独有的新文件，不覆盖任何本机文件'}
-                  />
-                  <Row
-                    lead="凭据"
-                    title={`控制端${c.config.diff.auth.local ? '有' : '无'} auth.json，远程${c.config.diff.auth.peer ? '有' : '无'}`}
-                    sub={`「同步凭据」把控制端的 auth.json 拷到远程（在远程机器写成仅属主可读的 0600 文件，不回显）${c.config.diff.auth.local && c.config.diff.auth.peer ? '；两边都有时以控制端为准覆盖' : ''}`}
-                  />
-                  {c.config.diff.plan.shadowed.length > 0 ? (
+                  {/* RM 间距密度档：预览行段零间隙栈（行距只由行 padding 提供）。 */}
+                  <div className="oc-rows">
                     <Row
-                      tone="warn"
-                      lead="不生效"
-                      title={`${c.config.diff.plan.shadowed.join('、')} 这几个键推过去也不生效`}
-                      sub={`远程的 jsonc 配置（opencode.jsonc 一层）优先级更高，同步后仍按它的现值跑；要改就改远程那个文件`}
+                      lead="推送"
+                      title={`${cfg.push.length} 个勾选文件${c.config.diff.plan.configChanged ? ` + 配置文档 ${c.config.diff.plan.basename}` : ''}`}
+                      sub={cfg.push.length === 0 && !c.config.diff.plan.configChanged
+                        ? '没有要推的（可以只同步凭据，或先在上面勾选差异）'
+                        : c.config.diff.plan.configChanged
+                          ? `合并进远程的 ${c.config.diff.plan.basename}——远程独有的键保留；被替换的文件会先备份`
+                          : `远程的 ${c.config.diff.plan.basename} 已与控制端一致——这次只推勾选的文件，不重写配置文档（provider 等键无差异）`}
                     />
-                  ) : null}
+                    <Row
+                      lead="拉回"
+                      title={cfg.pull.length === 0 ? '不拉回' : `${cfg.pull.length} 个`}
+                      sub={cfg.pull.length === 0
+                        ? undefined
+                        : cfg.overwrite > 0
+                          ? `${cfg.overwrite} 个会覆盖本机现值——覆盖前先备份到 ~/.ocrc/pull-backup-<时间>（这是唯一的退路）`
+                          : '全部是远程独有的新文件，不覆盖任何本机文件'}
+                    />
+                    <Row
+                      lead="凭据"
+                      title={`控制端${c.config.diff.auth.local ? '有' : '无'} auth.json，远程${c.config.diff.auth.peer ? '有' : '无'}`}
+                      sub={`「同步凭据」把控制端的 auth.json 拷到远程（在远程机器写成仅属主可读的 0600 文件，不回显）${c.config.diff.auth.local && c.config.diff.auth.peer ? '；两边都有时以控制端为准覆盖' : ''}`}
+                    />
+                    {c.config.diff.plan.shadowed.length > 0 ? (
+                      <Row
+                        tone="warn"
+                        lead="不生效"
+                        title={`${c.config.diff.plan.shadowed.join('、')} 这几个键推过去也不生效`}
+                        sub={`远程的 jsonc 配置（opencode.jsonc 一层）优先级更高，同步后仍按它的现值跑；要改就改远程那个文件`}
+                      />
+                    ) : null}
+                  </div>
                 </div>
 
                 <KitSeparator label="差异" />
@@ -2476,7 +2489,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 <div className="oc-xs oc-muted">控制端配置目录：{c.config.diff.localDir}</div>
 
                 {c.config.diff.ignore.patterns.length > 0 ? (
-                  <div className="oc-row">
+                  <div className="oc-row oc-chip-row">
                     <span className="oc-xs oc-muted">忽略表（已滤 {c.config.diff.ignore.filtered} 个）：</span>
                     {c.config.diff.ignore.patterns.map((p) => (
                       <span key={p} className="oc-row oc-row-nowrap">
@@ -2814,17 +2827,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       : '检查通过'}
                   defaultOpen
                 >
-                {plan.reachable ? (
-                  <Row
-                    tone="ok"
-                    lead="系统"
-                    title={plan.inspected?.uname ?? '?'}
-                    sub={plan.inspected?.home ? `HOME=${plan.inspected.home}` : undefined}
-                    meta={plan.inspected?.glibc ? `glibc ${plan.inspected.glibc}` : undefined}
-                  />
-                ) : (
-                  <Row tone="err" lead="系统" title={`连不上远程机器：${plan.sshError ?? '未知原因'}`} />
-                )}
+                {/* RM 间距密度档：检查结果行段住 .oc-rows 零间隙栈（用户点名的重灾区：
+                    两行行距 CDP 实测 50.2→40.2px）；「将要做的」预览行同口径。 */}
+                <div className="oc-rows">
+                  {plan.reachable ? (
+                    <Row
+                      tone="ok"
+                      lead="系统"
+                      title={plan.inspected?.uname ?? '?'}
+                      sub={plan.inspected?.home ? `HOME=${plan.inspected.home}` : undefined}
+                      meta={plan.inspected?.glibc ? `glibc ${plan.inspected.glibc}` : undefined}
+                    />
+                  ) : (
+                    <Row tone="err" lead="系统" title={`连不上远程机器：${plan.sshError ?? '未知原因'}`} />
+                  )}
                 {/* 终审R5#6：ssh 不可达时 core 只回 reachable/sshError/空 actions——
                     没探测到对端，不许把 undefined 渲染成「缺失/版本不符合/推送安装」等
                     事实断言（43 号实拍曾一边说 ssh 不可达、一边定对端版本）。 */}
@@ -2882,20 +2898,23 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     {engineError && !engineErrorInFail ? <KitBanner tone="warning" title="OpenCode 版本要求" body={engineError} /> : null}
                   </>
                 ) : null}
+                </div>
                 {plan.reachable ? (
                   <div className="oc-preview">
                     <div className="oc-preview-head">将要做的</div>
-                    {plan.actions.map((a, i) => {
-                      const fail = a.startsWith('FAIL')
-                      const pass = a.startsWith('检查通过')
-                      return fail ? (
-                        <Row key={String(i)} tone="err" lead="未通过" title={a.replace(/^FAIL\s*/, '')} />
-                      ) : pass ? (
-                        <Row key={String(i)} tone="ok" lead="通过" title={a} />
-                      ) : (
-                        <Row key={String(i)} lead="步骤" title={a} />
-                      )
-                    })}
+                    <div className="oc-rows">
+                      {plan.actions.map((a, i) => {
+                        const fail = a.startsWith('FAIL')
+                        const pass = a.startsWith('检查通过')
+                        return fail ? (
+                          <Row key={String(i)} tone="err" lead="未通过" title={a.replace(/^FAIL\s*/, '')} />
+                        ) : pass ? (
+                          <Row key={String(i)} tone="ok" lead="通过" title={a} />
+                        ) : (
+                          <Row key={String(i)} lead="步骤" title={a} />
+                        )
+                      })}
+                    </div>
                   </div>
                 ) : (
                   <div className="oc-xs oc-muted">连不上远程机器——没探测到它，这一步没有可执行的检查步骤。</div>

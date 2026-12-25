@@ -39,9 +39,13 @@ import {
 } from '../../scripts/release/candidate.mjs'
 import {
   assertSmokeIsolation,
-  identityConfigured,
   baselineConfigured,
+  gatherCiEvidence,
+  gatherDownstreamRun,
+  gatherMirrorVersion,
+  identityConfigured,
   judgeCiSource,
+  judgeDownstreamRun,
   judgeEntryRun,
   judgeFacts,
   judgePolicy,
@@ -49,12 +53,15 @@ import {
   POLICY_SCHEMA_ID,
 } from '../../scripts/release/gate.mjs'
 import {
+  aggregateReadback,
   extractChangelogSection,
+  mirrorManifestState,
   oldVersionUpdateDiscovery,
   planWriteSteps,
   readMirrorRootManifest,
   TARBALL_REQUIRED_ENTRIES,
   verifyExtensionManifestWithSdk,
+  verifySha256Sidecar,
   verifyTarballList,
   verifyZipTopLevel,
   zipPayloadDirs,
@@ -67,6 +74,61 @@ const OTHER = 'c'.repeat(40)
 const ENTRY_PATH = '.github/workflows/ocrc-release-request.yml'
 const CI_PATH = '.github/workflows/ci.yml'
 const APP_ID = 15368
+
+// ---------------------------------------------------------------------------
+// 真实 CI 正例（2026-12-26 只读 gh api 核对；无关字段按真实响应剥除）：
+//   run 51817534509  = ci.yml @ ba0808d53c9e2dbc3c84a696f9dfa1913313849a
+//                      event=push head_branch=main completed/success
+//   jobs (filter=latest, attempt 1)：test (20) / test (24)，各带 check_run_url
+//   check-run 160196620403 / 160196620051：head_sha=S、check_suite 只有 {id}（140053185152）、
+//     app.id=15368（github-actions）、completed/success；head_branch 字段为 null（不可依赖）
+//   check-suite 140053185152：head_branch=main、head_sha=S、app.id=15368、completed/success
+// 同名异源检查（publish/mirror/bundle 等）挂在别的 suite / 别的 App——绑定链天然排除。
+// ---------------------------------------------------------------------------
+const REAL_CI_RUN_ID = 51817534509
+const REAL_CI_SHA = 'ba0808d53c9e2dbc3c84a696f9dfa1913313849a'
+const REAL_CI_SUITE_ID = 140053185152
+const REAL_CHECK_RUN_20 = 160196620403
+const REAL_CHECK_RUN_24 = 160196620051
+
+/** 按真实响应形状构造 CI 证据（默认绑到符号 S；传 realSha 则用真实 SHA 全链一致）。 */
+function ciEvidence(s = S, over = {}) {
+  const url20 = `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_20}`
+  const url24 = `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}`
+  return {
+    runs: {
+      known: true,
+      truncated: false,
+      runs: [{ id: REAL_CI_RUN_ID, path: CI_PATH, event: 'push', headBranch: 'main', headSha: s, status: 'completed', conclusion: 'success' }],
+    },
+    jobs: {
+      known: true,
+      truncated: false,
+      jobs: [
+        { id: REAL_CHECK_RUN_20, name: 'test (20)', status: 'completed', conclusion: 'success', checkRunUrl: url20 },
+        { id: REAL_CHECK_RUN_24, name: 'test (24)', status: 'completed', conclusion: 'success', checkRunUrl: url24 },
+      ],
+    },
+    checks: {
+      known: true,
+      byUrl: {
+        [url20]: { id: REAL_CHECK_RUN_20, name: 'test (20)', headSha: s, status: 'completed', conclusion: 'success', appId: APP_ID, suiteId: REAL_CI_SUITE_ID },
+        [url24]: { id: REAL_CHECK_RUN_24, name: 'test (24)', headSha: s, status: 'completed', conclusion: 'success', appId: APP_ID, suiteId: REAL_CI_SUITE_ID },
+      },
+    },
+    suite: { known: true, id: REAL_CI_SUITE_ID, headSha: s, headBranch: 'main', appId: APP_ID, status: 'completed', conclusion: 'success' },
+    ...over,
+  }
+}
+
+// 真实镜像根清单形状（#ocrc @ 88a148e…：子树根 package.json = ocrc 0.13.0 / panel.id ocrc；
+// 嵌套 extensions/ocrc/package.json 是 HTTP 404——已用 gh api 只读核对）。
+const REAL_MIRROR_SHA = '88a148ec8165927061474a7b4d1757750d1c87e6'
+const REAL_MIRROR_ROOT = JSON.stringify({
+  name: 'ocrc',
+  version: '0.13.0',
+  openchamber: { apiVersion: 1, contributes: { panel: { id: 'ocrc' } } },
+})
 
 // 真实策略文件：当前状态必须是 production=false、smoke=false（生产与冒烟都关闭）。
 const REAL_POLICY = readFileSync(join(ROOT, '.github/ocrc-release-policy.json'), 'utf8')
@@ -112,25 +174,21 @@ function entryRun(over = {}) {
   }
 }
 
-/** CI check-run 事实（默认：默认分支 suite at S、App 15368、success）。 */
-function check(name, over = {}) {
-  return {
-    name,
-    conclusion: 'success',
-    appId: APP_ID,
-    suiteId: 77,
-    suiteHeadBranch: 'main',
-    suiteHeadSha: S,
-    ...over,
-  }
-}
-
 /** production happy-path 事实（judgeFacts 输入）。 */
 function prodFacts(over = {}) {
   return {
     candidate: 'v0.27.0',
     defaults: { defaultBranch: 'main', fullName: 'BD7PIL/ocrc' },
-    liveD: D,
+    liveDefaultHead: D, // 信息性：实时 main tip；触发后 main 移动不影响判定
+    downstream: {
+      known: true,
+      runId: 9001,
+      headSha: D, // 下游 ocrc-release run 的服务端 head_sha == 固化 GITHUB_SHA
+      event: 'workflow_run',
+      path: '.github/workflows/ocrc-release.yml',
+      headBranch: 'main',
+      repositoryName: 'BD7PIL/ocrc',
+    },
     entryWorkflow: { known: true, id: 1001, path: ENTRY_PATH, state: 'active' },
     entry: { known: true, run: entryRun(), reasons: [] },
     tag: { state: REF_FOUND, tagRefSha: sha40('1'), tagObjectType: 'commit', peeledS: S },
@@ -139,21 +197,15 @@ function prodFacts(over = {}) {
     commitS: { known: true, sha: S, treeSha: sha40('2') },
     compareMain: { known: true, status: 'behind', aheadBy: 0, behindBy: 3 },
     compareBaseline: { known: true, status: 'ahead', aheadBy: 2, behindBy: 0 },
-    ciRuns: {
-      known: true,
-      truncated: false,
-      runs: [{ id: 9, event: 'push', headBranch: 'main', headSha: S, path: CI_PATH, conclusion: 'success' }],
-    },
-    checkRuns: { known: true, truncated: false, runs: [check('test (20)'), check('test (24)')] },
+    ci: ciEvidence(S),
     registry: { known: true, latest: '0.26.16', versions: ['0.26.16'] },
-    extMirror: { known: true, version: '0.13.0' },
+    extMirror: { known: true, absent: false, version: '0.13.0', reason: 'mirror root manifest read' },
     versionSync: { ok: true, version: '0.27.0', drift: [], reasons: [] },
     ...over,
   }
-
 }
 
-/** smoke happy-path 事实（冒烟车道不需要 main 可达性 / CI 事实）。 */
+/** smoke happy-path 事实（冒烟车道不需要 main 可达性 / CI 证据）。 */
 function smokeFacts(over = {}) {
   const base = prodFacts(over)
   const smokeTag = 'ocrc-guard-smoke-r1'
@@ -163,8 +215,6 @@ function smokeFacts(over = {}) {
     entry: { known: true, run: entryRun({ head_branch: smokeTag, head_sha: S }), reasons: [] },
     tag: { state: REF_FOUND, tagRefSha: sha40('3'), tagObjectType: 'commit', peeledS: S },
     sameNameBranch: { state: REF_ABSENT, branchHeadSha: null }, // 冒烟标签与冒烟分支不同名
-    ciRuns: { known: true, truncated: false, runs: [] },
-    checkRuns: { known: true, truncated: false, runs: [] },
     versionSync: { ok: true, version: '0.27.0', drift: [], reasons: [] },
     ...over,
   }
@@ -477,70 +527,257 @@ test('entry run: push event only — manual events refused', () => {
 })
 
 // ---------------------------------------------------------------------------
-// CI 来源：实际 main-push run + App 15368 的 test (20)/(24)，不借同名 PR 检查
+// CI 来源：绑定到同一个经服务端核实的 main-push ci.yml run 及其已完成 attempt
+//（run → jobs(filter=latest) → check_run_url → check-run → check-suite 全链对账）
 // ---------------------------------------------------------------------------
 
-test('ci source: happy path — one push run, both checks from one default-branch suite at S', () => {
-  const r = judgeCiSource({
-    checkRuns: [check('test (20)'), check('test (24)')],
-    ciRuns: [{ id: 9, event: 'push', headBranch: 'main', headSha: S, path: CI_PATH, conclusion: 'success' }],
-    ciPath: CI_PATH,
-    defaultBranch: 'main',
-    appId: APP_ID,
-    checkNames: ['test (20)', 'test (24)'],
-    s: S,
-  })
+const CI_PARAMS = { ciPath: CI_PATH, defaultBranch: 'main', appId: APP_ID, checkNames: ['test (20)', 'test (24)'] }
+
+test('ci evidence: the verified real main-push run (51817534509) passes end to end', () => {
+  // 真实形状 + 真实 SHA：run/jobs/check-runs/suite 全链一致（2026-12-26 gh api 只读核对）
+  const r = judgeCiSource(ciEvidence(REAL_CI_SHA), CI_PARAMS, REAL_CI_SHA)
   assert.equal(r.ok, true, r.reasons.join('; '))
+  assert.equal(r.run.id, REAL_CI_RUN_ID)
 })
 
-test('ci source: same-named PR checks do not count', () => {
-  const r = judgeCiSource({
-    checkRuns: [check('test (20)', { suiteHeadBranch: 'feat/x' }), check('test (24)', { suiteHeadBranch: 'feat/x' })],
-    ciRuns: [{ id: 9, event: 'push', headBranch: 'main', headSha: S, path: CI_PATH, conclusion: 'success' }],
-    ciPath: CI_PATH,
-    defaultBranch: 'main',
-    appId: APP_ID,
-    checkNames: ['test (20)', 'test (24)'],
-    s: S,
-  })
-  assert.equal(r.ok, false)
-  assert.ok(deniedWith(r, 'not on the default-branch suite'))
+test('ci evidence: symbolic happy path passes and picks the run', () => {
+  const r = judgeCiSource(ciEvidence(S), CI_PARAMS, S)
+  assert.equal(r.ok, true, r.reasons.join('; '))
+  assert.equal(r.run.id, REAL_CI_RUN_ID)
 })
 
-test('ci source: wrong app id / wrong conclusion / missing check all refuse', () => {
-  const run = { id: 9, event: 'push', headBranch: 'main', headSha: S, path: CI_PATH, conclusion: 'success' }
-  const args = (checkRuns, ciRuns) => ({
-    checkRuns,
-    ciRuns,
-    ciPath: CI_PATH,
-    defaultBranch: 'main',
-    appId: APP_ID,
-    checkNames: ['test (20)', 'test (24)'],
-    s: S,
+test('ci evidence: PR / wrong-workflow / no push run at S all refuse', () => {
+  const prOnly = ciEvidence(S, {
+    runs: { known: true, truncated: false, runs: [{ id: 9, path: CI_PATH, event: 'pull_request', headBranch: 'feat/x', headSha: S, status: 'completed', conclusion: 'success' }] },
   })
-  assert.equal(judgeCiSource(args([check('test (20)', { appId: 999 }), check('test (24)')], [run])).ok, false, 'foreign app id')
-  assert.equal(judgeCiSource(args([check('test (20)'), check('test (24)', { conclusion: 'failure' })], [run])).ok, false, 'failing check')
-  assert.equal(judgeCiSource(args([check('test (20)')], [run])).ok, false, 'missing test (24)')
-  assert.equal(judgeCiSource(args([check('test (20)'), check('test (24)')], [])).ok, false, 'no push run at all')
-  assert.equal(
-    judgeCiSource(args([check('test (20)'), check('test (24)')], [{ id: 9, event: 'pull_request', headBranch: 'feat/x', headSha: S, path: CI_PATH, conclusion: 'success' }])).ok,
-    false,
-    'a PR run is not a main-push run',
-  )
+  const r1 = judgeCiSource(prOnly, CI_PARAMS, S)
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'no completed push-event'), 'a PR run is not a main-push run')
+
+  const wrongWorkflow = ciEvidence(S, {
+    runs: { known: true, truncated: false, runs: [{ id: 9, path: '.github/workflows/other.yml', event: 'push', headBranch: 'main', headSha: S, status: 'completed', conclusion: 'success' }] },
+  })
+  const r2 = judgeCiSource(wrongWorkflow, CI_PARAMS, S)
+  assert.equal(r2.ok, false, 'another workflow must not satisfy the ci.yml requirement')
+  assert.ok(deniedWith(r2, 'no completed push-event'))
+
+  const none = judgeCiSource(ciEvidence(S, { runs: { known: true, truncated: false, runs: [] } }), CI_PARAMS, S)
+  assert.equal(none.ok, false)
 })
 
-test('ci source: checks from different suites refuse (must be the same run)', () => {
-  const r = judgeCiSource({
-    checkRuns: [check('test (20)', { suiteId: 77 }), check('test (24)', { suiteId: 88 })],
-    ciRuns: [{ id: 9, event: 'push', headBranch: 'main', headSha: S, path: CI_PATH, conclusion: 'success' }],
+test('ci evidence: incomplete / failed / multiple-run cherry-picking refuses', () => {
+  const inProgress = ciEvidence(S, {
+    runs: { known: true, truncated: false, runs: [{ id: REAL_CI_RUN_ID, path: CI_PATH, event: 'push', headBranch: 'main', headSha: S, status: 'in_progress', conclusion: null }] },
+  })
+  const r1 = judgeCiSource(inProgress, CI_PARAMS, S)
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'not completed/success'), 'an unfinished attempt cannot pass')
+
+  const twoRuns = ciEvidence(S, {
+    runs: {
+      known: true,
+      truncated: false,
+      runs: [
+        { id: REAL_CI_RUN_ID, path: CI_PATH, event: 'push', headBranch: 'main', headSha: S, status: 'completed', conclusion: 'success' },
+        { id: 111, path: CI_PATH, event: 'push', headBranch: 'main', headSha: S, status: 'completed', conclusion: 'failure' },
+      ],
+    },
+  })
+  const r2 = judgeCiSource(twoRuns, CI_PARAMS, S)
+  assert.equal(r2.ok, false, 'cannot pick the good run while a failed main-push run at S exists')
+  assert.ok(deniedWith(r2, 'is not completed/success'))
+})
+
+test('ci evidence: jobs — missing / failing / duplicated / no check_run_url refuse', () => {
+  const missing = ciEvidence(S, {
+    jobs: { known: true, truncated: false, jobs: [{ id: 1, name: 'test (20)', status: 'completed', conclusion: 'success', checkRunUrl: 'https://api.github.com/repos/BD7PIL/ocrc/check-runs/1' }] },
+  })
+  const r1 = judgeCiSource(missing, CI_PARAMS, S)
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'no job "test (24)"'))
+
+  const failing = ciEvidence(S, {
+    jobs: { known: true, truncated: false, jobs: [
+      { id: REAL_CHECK_RUN_20, name: 'test (20)', status: 'completed', conclusion: 'failure', checkRunUrl: `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_20}` },
+      { id: REAL_CHECK_RUN_24, name: 'test (24)', status: 'completed', conclusion: 'success', checkRunUrl: `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}` },
+    ] },
+  })
+  const r2 = judgeCiSource(failing, CI_PARAMS, S)
+  assert.equal(r2.ok, false)
+  assert.ok(deniedWith(r2, '"test (20)" of run #51817534509 is completed/failure'))
+
+  const duplicated = ciEvidence(S, {
+    jobs: { known: true, truncated: false, jobs: [
+      { id: 1, name: 'test (20)', status: 'completed', conclusion: 'success', checkRunUrl: 'u1' },
+      { id: 2, name: 'test (20)', status: 'completed', conclusion: 'success', checkRunUrl: 'u2' },
+      { id: REAL_CHECK_RUN_24, name: 'test (24)', status: 'completed', conclusion: 'success', checkRunUrl: `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}` },
+    ] },
+  })
+  const r3 = judgeCiSource(duplicated, CI_PARAMS, S)
+  assert.equal(r3.ok, false)
+  assert.ok(deniedWith(r3, 'ambiguous attempt/job layout'))
+
+  const noUrl = ciEvidence(S, {
+    jobs: { known: true, truncated: false, jobs: [
+      { id: 1, name: 'test (20)', status: 'completed', conclusion: 'success', checkRunUrl: null },
+      { id: REAL_CHECK_RUN_24, name: 'test (24)', status: 'completed', conclusion: 'success', checkRunUrl: `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}` },
+    ] },
+  })
+  const r4 = judgeCiSource(noUrl, CI_PARAMS, S)
+  assert.equal(r4.ok, false)
+  assert.ok(deniedWith(r4, 'carries no check_run_url'))
+})
+
+test('ci evidence: check-run reconciliation — foreign app / wrong head / failing refuse', () => {
+  const foreignApp = ciEvidence(S, {
+    checks: {
+      known: true,
+      byUrl: Object.fromEntries(
+        Object.entries(ciEvidence(S).checks.byUrl).map(([url, cr]) => [url, { ...cr, appId: 999 }]),
+      ),
+    },
+  })
+  const r1 = judgeCiSource(foreignApp, CI_PARAMS, S)
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'was reported by app 999'))
+
+  const wrongHead = ciEvidence(S, {
+    checks: {
+      known: true,
+      byUrl: Object.fromEntries(
+        Object.entries(ciEvidence(S).checks.byUrl).map(([url, cr]) => [url, { ...cr, headSha: OTHER }]),
+      ),
+    },
+  })
+  const r2 = judgeCiSource(wrongHead, CI_PARAMS, S)
+  assert.equal(r2.ok, false)
+  assert.ok(deniedWith(r2, 'is on head'))
+
+  const failing = ciEvidence(S, {
+    checks: {
+      known: true,
+      byUrl: Object.fromEntries(
+        Object.entries(ciEvidence(S).checks.byUrl).map(([url, cr]) => [url, { ...cr, conclusion: 'failure' }]),
+      ),
+    },
+  })
+  const r3 = judgeCiSource(failing, CI_PARAMS, S)
+  assert.equal(r3.ok, false)
+  assert.ok(deniedWith(r3, 'not completed/success'))
+
+  const missingEntry = ciEvidence(S)
+  delete missingEntry.checks.byUrl[`https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_20}`]
+  const r4 = judgeCiSource(missingEntry, CI_PARAMS, S)
+  assert.equal(r4.ok, false)
+  assert.ok(deniedWith(r4, 'could not be fetched and verified'))
+})
+
+test('ci evidence: cross-suite and unverified suite refuse (same-named foreign checks excluded by construction)', () => {
+  const crossSuite = ciEvidence(S, {
+    checks: {
+      known: true,
+      byUrl: Object.fromEntries(
+        Object.entries(ciEvidence(S).checks.byUrl).map(([url, cr], i) => [url, { ...cr, suiteId: i === 0 ? 111 : REAL_CI_SUITE_ID }]),
+      ),
+    },
+  })
+  const r1 = judgeCiSource(crossSuite, CI_PARAMS, S)
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'different suites'))
+
+  const suiteUnknown = ciEvidence(S, { suite: { known: false, reason: 'HTTP 502' } })
+  const r2 = judgeCiSource(suiteUnknown, CI_PARAMS, S)
+  assert.equal(r2.ok, false)
+  assert.ok(deniedWith(r2, 'check-suite 140053185152 detail unavailable'))
+
+  const suiteOnPr = ciEvidence(S, { suite: { known: true, id: REAL_CI_SUITE_ID, headSha: S, headBranch: 'feat/x', appId: APP_ID, status: 'completed', conclusion: 'success' } })
+  const r3 = judgeCiSource(suiteOnPr, CI_PARAMS, S)
+  assert.equal(r3.ok, false)
+  assert.ok(deniedWith(r3, 'same-named PR/other-workflow checks do not count'))
+
+  const suiteForeignApp = ciEvidence(S, { suite: { known: true, id: REAL_CI_SUITE_ID, headSha: S, headBranch: 'main', appId: 29110, status: 'completed', conclusion: 'success' } })
+  const r4 = judgeCiSource(suiteForeignApp, CI_PARAMS, S)
+  assert.equal(r4.ok, false)
+  assert.ok(deniedWith(r4, 'belongs to app 29110'))
+})
+
+test('ci evidence: unknown stages (API errors) refuse — never pass on missing facts', () => {
+  const runsUnknown = judgeCiSource(ciEvidence(S, { runs: { known: false, runs: [], reason: 'HTTP 403' } }), CI_PARAMS, S)
+  assert.equal(runsUnknown.ok, false)
+  assert.ok(deniedWith(runsUnknown, 'workflow-run listing for S is unavailable'))
+
+  const jobsUnknown = judgeCiSource(ciEvidence(S, { jobs: { known: false, reason: 'HTTP 502' } }), CI_PARAMS, S)
+  assert.equal(jobsUnknown.ok, false)
+  assert.ok(deniedWith(jobsUnknown, 'jobs of run #51817534509 unavailable'))
+
+  const checksUnknown = judgeCiSource(ciEvidence(S, { checks: { known: false, reason: 'HTTP 429' } }), CI_PARAMS, S)
+  assert.equal(checksUnknown.ok, false)
+  assert.ok(deniedWith(checksUnknown, 'check-run reconciliation for run #51817534509 unavailable'))
+
+  const truncated = judgeCiSource(ciEvidence(S, { runs: { known: true, truncated: true, runs: ciEvidence(S).runs.runs } }), CI_PARAMS, S)
+  assert.equal(truncated.ok, false)
+  assert.ok(deniedWith(truncated, 'truncated'))
+})
+
+test('gatherCiEvidence: stubbed real-shaped responses produce verifiable evidence; failures degrade to unknown', async () => {
+  const s = REAL_CI_SHA
+  const url20 = `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_20}`
+  const url24 = `https://api.github.com/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}`
+  // 按 gh api 真实返回形状构造的最小路由（无关字段剥除）
+  const routes = {
+    [`/repos/BD7PIL/ocrc/actions/runs?head_sha=${s}&per_page=100`]: {
+      total_count: 1,
+      workflow_runs: [{ id: REAL_CI_RUN_ID, event: 'push', head_branch: 'main', head_sha: s, path: CI_PATH, status: 'completed', conclusion: 'success' }],
+    },
+    [`/repos/BD7PIL/ocrc/actions/runs/${REAL_CI_RUN_ID}/jobs?filter=latest&per_page=100`]: {
+      total_count: 2,
+      jobs: [
+        { id: REAL_CHECK_RUN_20, name: 'test (20)', status: 'completed', conclusion: 'success', check_run_url: url20 },
+        { id: REAL_CHECK_RUN_24, name: 'test (24)', status: 'completed', conclusion: 'success', check_run_url: url24 },
+      ],
+    },
+    [`/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_20}`]: { id: REAL_CHECK_RUN_20, name: 'test (20)', head_sha: s, head_branch: null, status: 'completed', conclusion: 'success', check_suite: { id: REAL_CI_SUITE_ID }, app: { id: APP_ID } },
+    [`/repos/BD7PIL/ocrc/check-runs/${REAL_CHECK_RUN_24}`]: { id: REAL_CHECK_RUN_24, name: 'test (24)', head_sha: s, head_branch: null, status: 'completed', conclusion: 'success', check_suite: { id: REAL_CI_SUITE_ID }, app: { id: APP_ID } },
+    [`/repos/BD7PIL/ocrc/check-suites/${REAL_CI_SUITE_ID}`]: { id: REAL_CI_SUITE_ID, head_branch: 'main', head_sha: s, status: 'completed', conclusion: 'success', app: { id: APP_ID } },
+  }
+  const okFetch = async (path) => {
+    const body = routes[path]
+    if (!body) return { status: 500, ok: false, text: async () => JSON.stringify({ message: 'no route' }) }
+    return { status: 200, ok: true, text: async () => JSON.stringify(body) }
+  }
+  const ev = await gatherCiEvidence({
+    repo: 'BD7PIL/ocrc',
+    token: '',
+    s,
     ciPath: CI_PATH,
     defaultBranch: 'main',
-    appId: APP_ID,
     checkNames: ['test (20)', 'test (24)'],
-    s: S,
+    fetchImpl: okFetch,
   })
-  assert.equal(r.ok, false)
-  assert.ok(deniedWith(r, 'different suites'))
+  const judged = judgeCiSource(ev, CI_PARAMS, s)
+  assert.equal(judged.ok, true, judged.reasons.join('; '))
+
+  // jobs 404 → unknown → 拒绝（不能把取数失败当没有 job）
+  const jobsFail = async (path) =>
+    path.includes('/jobs?') ? { status: 500, ok: false, text: async () => '{"message":"boom"}' } : okFetch(path)
+  const ev2 = await gatherCiEvidence({
+    repo: 'BD7PIL/ocrc', token: '', s, ciPath: CI_PATH, defaultBranch: 'main',
+    checkNames: ['test (20)', 'test (24)'], fetchImpl: jobsFail,
+  })
+  const judged2 = judgeCiSource(ev2, CI_PARAMS, s)
+  assert.equal(judged2.ok, false)
+  assert.ok(deniedWith(judged2, 'jobs of run #51817534509 unavailable'))
+
+  // suite 取数失败 → unknown → 拒绝
+  const suiteFail = async (path) =>
+    path.includes('/check-suites/') ? { status: 500, ok: false, text: async () => '{"message":"boom"}' } : okFetch(path)
+  const ev3 = await gatherCiEvidence({
+    repo: 'BD7PIL/ocrc', token: '', s, ciPath: CI_PATH, defaultBranch: 'main',
+    checkNames: ['test (20)', 'test (24)'], fetchImpl: suiteFail,
+  })
+  const judged3 = judgeCiSource(ev3, CI_PARAMS, s)
+  assert.equal(judged3.ok, false)
+  assert.ok(deniedWith(judged3, 'detail unavailable'))
 })
 
 // ---------------------------------------------------------------------------
@@ -574,11 +811,84 @@ test('gate: wrong S (tag peels elsewhere) refuses', () => {
   assert.ok(deniedWith(verdict, 'tag peels to'))
 })
 
-test('gate: wrong D (live default branch moved off the fixed D) refuses', () => {
-  const facts = prodFacts({ liveD: OTHER })
+test('gate: frozen D binds to the downstream run — server head_sha must equal GITHUB_SHA', () => {
+  const wrongDownstream = prodFacts({ downstream: { known: true, runId: 9001, headSha: OTHER, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
+  const r1 = judgeFacts({ facts: wrongDownstream, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(r1.verdict.allowed, false)
+  assert.ok(deniedWith(r1.verdict, '!= the frozen GITHUB_SHA'), 'a live tip substituted for D must be caught')
+
+  const unknownDownstream = prodFacts({ downstream: { known: false, headSha: null, reason: 'HTTP 502' } })
+  const r2 = judgeFacts({ facts: unknownDownstream, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(r2.verdict.allowed, false)
+  assert.ok(deniedWith(r2.verdict, 'downstream ocrc-release run not fetched from the server'))
+
+  const wrongEvent = prodFacts({ downstream: { known: true, headSha: D, event: 'push', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
+  const r3 = judgeFacts({ facts: wrongEvent, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(r3.verdict.allowed, false)
+  assert.ok(deniedWith(r3.verdict, 'not workflow_run'))
+
+  const wrongPath = prodFacts({ downstream: { known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/other.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
+  const r4 = judgeFacts({ facts: wrongPath, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(r4.verdict.allowed, false)
+  assert.ok(deniedWith(r4.verdict, 'path'))
+
+  const missingDownstream = prodFacts()
+  delete missingDownstream.downstream
+  const r5 = judgeFacts({ facts: missingDownstream, policyText: OPEN_PROD_POLICY, expectD: D })
+  assert.equal(r5.verdict.allowed, false)
+  assert.ok(deniedWith(r5.verdict, 'frozen D is unverified'))
+})
+
+test('gate: main moving after the trigger does NOT deny — the frozen D stays (provenance)', () => {
+  // liveDefaultHead（实时 main tip）已经前进到 OTHER：D 仍是触发时固化的值，
+  // 下游 run 的服务端 head_sha 仍等于 D → 放行（不允许用实时 main 顶替 D）。
+  const facts = prodFacts({ liveDefaultHead: OTHER })
   const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
-  assert.equal(verdict.allowed, false)
-  assert.ok(deniedWith(verdict, 'D: fixed D'))
+  assert.equal(verdict.allowed, true, `reasons: ${verdict.reasons.join('; ')}`)
+  assert.equal(judgeDownstreamRun(facts.downstream, { expectedD: D, repoFullName: 'BD7PIL/ocrc', defaultBranch: 'main' }).ok, true)
+})
+
+test('judgeDownstreamRun: shapes and rejections', () => {
+  const ok = judgeDownstreamRun({ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' }, { expectedD: D, repoFullName: 'BD7PIL/ocrc', defaultBranch: 'main' })
+  assert.equal(ok.ok, true)
+  const cases = [
+    [{ known: true, headSha: null, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', repositoryName: 'BD7PIL/ocrc' }, 'head_sha unknown'],
+    [{ known: true, headSha: D, event: 'workflow_dispatch', path: '.github/workflows/ocrc-release.yml', repositoryName: 'BD7PIL/ocrc' }, 'not workflow_run'],
+    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/other.yml', repositoryName: 'BD7PIL/ocrc' }, 'is not .github/workflows/ocrc-release.yml'],
+    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', repositoryName: 'someone/else' }, 'repository'],
+    [{ known: false, reason: 'HTTP 403' }, 'not fetched from the server'],
+    [null, 'not fetched from the server'],
+  ]
+  for (const [run, fragment] of cases) {
+    const r = judgeDownstreamRun(run, { expectedD: D, repoFullName: 'BD7PIL/ocrc' })
+    assert.equal(r.ok, false, `${JSON.stringify(run).slice(0, 60)} must be denied`)
+    assert.ok(deniedWith(r, fragment), `reason should mention ${fragment}`)
+  }
+})
+
+test('gatherDownstreamRun: maps the real run shape and degrades on API errors', async () => {
+  const ok = await gatherDownstreamRun({
+    repo: 'BD7PIL/ocrc',
+    token: '',
+    runId: 9001,
+    fetchImpl: async () => ({
+      status: 200,
+      ok: true,
+      text: async () => JSON.stringify({ id: 9001, head_sha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } }),
+    }),
+  })
+  assert.equal(ok.known, true)
+  assert.equal(ok.headSha, D)
+  const fail = await gatherDownstreamRun({
+    repo: 'BD7PIL/ocrc',
+    token: '',
+    runId: 9001,
+    fetchImpl: async () => ({ status: 502, ok: false, text: async () => '{"message":"bad gateway"}' }),
+  })
+  assert.equal(fail.known, false)
+  const judged = judgeDownstreamRun(fail, { expectedD: D })
+  assert.equal(judged.ok, false)
+  assert.ok(deniedWith(judged, 'HTTP 502'), 'the underlying API failure is named')
 })
 
 test('gate: missing expectations refuse (拒绝不明事实)', () => {
@@ -616,29 +926,29 @@ test('gate: S not reachable from main / not after the takeover baseline refuses'
 })
 
 test('gate: ci-listing truncation refuses (facts incomplete)', () => {
-  const facts = prodFacts({ ciRuns: { known: true, truncated: true, runs: [] } })
+  const facts = prodFacts({ ci: ciEvidence(S, { runs: { known: true, truncated: true, runs: ciEvidence(S).runs.runs } }) })
   const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(verdict.allowed, false)
   assert.ok(deniedWith(verdict, 'truncated'))
 })
 
-test('gate: CI listing API errors refuse without pretending there was no run', () => {
+test('gate: CI evidence API errors refuse without pretending there was no run', () => {
   const noRuns = judgeFacts({
-    facts: prodFacts({ ciRuns: { known: false, truncated: false, runs: [] } }),
+    facts: prodFacts({ ci: ciEvidence(S, { runs: { known: false, truncated: false, runs: [], reason: 'HTTP 403' } }) }),
     policyText: OPEN_PROD_POLICY,
     expectD: D,
   })
   assert.equal(noRuns.verdict.allowed, false)
   assert.ok(deniedWith(noRuns.verdict, 'workflow-run listing for S is unavailable'), 'API error is named')
-  assert.equal(deniedWith(noRuns.verdict, 'no push-event'), false, 'must not read as "no run exists"')
+  assert.equal(deniedWith(noRuns.verdict, 'no completed push-event'), false, 'must not read as "no run exists"')
 
-  const noChecks = judgeFacts({
-    facts: prodFacts({ checkRuns: { known: false, truncated: false, runs: [] } }),
+  const noJobs = judgeFacts({
+    facts: prodFacts({ ci: ciEvidence(S, { jobs: { known: false, truncated: false, reason: 'HTTP 502' } }) }),
     policyText: OPEN_PROD_POLICY,
     expectD: D,
   })
-  assert.equal(noChecks.verdict.allowed, false)
-  assert.ok(deniedWith(noChecks.verdict, 'check-run listing for S is unavailable'))
+  assert.equal(noJobs.verdict.allowed, false)
+  assert.ok(deniedWith(noJobs.verdict, 'jobs of run #51817534509 unavailable'))
 })
 
 test('gate: unknown ref facts refuse without pretending absence', () => {
@@ -694,7 +1004,7 @@ test('gate: smoke does not need main reachability or CI facts, production does',
   }
   const { verdict } = judgeFacts({ facts: smokeNoCi, policyText: OPEN_SMOKE_POLICY, expectD: D })
   assert.equal(verdict.allowed, true, `smoke must not require compare facts: ${verdict.reasons.join('; ')}`)
-  const prodNoCi = prodFacts({ ciRuns: { known: false, truncated: false, runs: [] }, checkRuns: { known: false, truncated: false, runs: [] } })
+  const prodNoCi = prodFacts({ ci: { runs: { known: false, truncated: false, runs: [] }, jobs: { known: false }, checks: { known: false }, suite: { known: false } } })
   const pv = judgeFacts({ facts: prodNoCi, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(pv.verdict.allowed, false)
   assert.ok(deniedWith(pv.verdict, 'ci'))
@@ -995,6 +1305,51 @@ const WF_REQUEST = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release
 const WF_RELEASE = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release.yml'), 'utf8')
 const APP_TOKEN_SHA = 'acaece7d8da19e4b5d04e168913c70a76932682e' // actions/create-github-app-token v3.5.0
 
+test('gate job: D is the frozen GITHUB_SHA verified against the downstream run — never the live main tip', () => {
+  const gate = jobBlock(WF_RELEASE(), 'gate')
+  assert.ok(gate, 'gate job exists')
+  const dStep = gate.slice(gate.indexOf('- id: d'), gate.indexOf('- name: Checkout D'))
+  assert.ok(dStep, 'the D-fixing step exists')
+  // 负面断言只看代码行（注释里点到 API 路径不算数）
+  const dStepCode = dStep
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('#'))
+    .join('\n')
+  // 回归断言 1：不得用实时 main ref 顶替固化 D（这正是本次被退回的 YAML 回归）
+  assert.ok(!dStepCode.includes('git/ref/heads'), 'the D step must not query the live main ref')
+  assert.doesNotMatch(dStepCode, /--jq\s+\.object\.sha/, 'no live ref object.sha shortcut')
+  // 回归断言 2：D 取触发时固化的 GITHUB_SHA，并按服务端 head_sha/仓库/工作流/事件核对
+  assert.match(dStepCode, /FROZEN_SHA:\s*\$\{\{ github\.sha \}\}/, 'D comes from the trigger-frozen github.sha')
+  assert.match(dStepCode, /actions\/runs\/\$RUN_ID/, 'the downstream run itself is fetched from the server')
+  assert.match(dStepCode, /run\.head_sha === frozen/, 'server head_sha must equal the frozen SHA')
+  assert.match(dStepCode, /run\.event === 'workflow_run'/, 'the downstream run must be a workflow_run')
+  assert.match(dStepCode, /ocrc-release\.yml/, 'the downstream run path is pinned to ocrc-release.yml')
+  assert.match(dStepCode, /run\.head_branch === repo\.default_branch/, 'the downstream run sits on the default branch')
+  // gate.mjs 也拿到 --this-run-id 做第二重对账
+  assert.match(gate, /--this-run-id "\$THIS_RUN_ID"/, 'the gate script re-verifies the downstream run server-side')
+})
+
+test('verify-public: reports on partial failure (always) and never claims all green', () => {
+  const v = jobBlock(WF_RELEASE(), 'verify-public')
+  assert.ok(v, 'verify-public job exists')
+  assert.match(v, /always\(\)\s*&&\s*!cancelled\(\)/, 'runs even when a write job failed, so the per-channel summary is produced')
+  assert.match(v, /needs\.gate\.outputs\.result == 'success'/, 'still requires the gate itself to have succeeded')
+  assert.match(v, /needs\.build\.result == 'success'/, 'and the candidate artifacts to exist')
+  assert.match(v, /be all green/i, 'the partial-failure wording is on the record')
+  assert.match(v, /permissions:\s*\n\s*contents:\s*read/, 'verify-public stays read-only')
+})
+
+test('build + write jobs: sidecar is a bare-name record and every reverify checks it', () => {
+  const wf = WF_RELEASE()
+  const build = jobBlock(wf, 'build')
+  assert.match(build, /sha256sum ocrc\.zip > ocrc\.zip\.sha256/, 'sidecar written with the bare basename (sha256sum -c works from the download dir)')
+  assert.ok(!/sha256sum "\$RUNNER_TEMP\/rel\/ocrc\.zip" >/.test(build), 'no runner-absolute path inside the sidecar')
+  for (const job of ['npm-publish', 'release-fixed', 'channel-latest']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /--sidecar rel\/ocrc\.zip\.sha256/, `${job} re-verifies the sidecar against the summary digest`)
+  }
+})
+
 test('entry workflow: stable tags enter via push, never workflow_dispatch', () => {
   const wf = WF_REQUEST()
   assert.ok(/tags:\s*\n\s*-\s+'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'/.test(wf), 'push.tags must list the stable vX.Y.Z glob')
@@ -1080,4 +1435,140 @@ test('policy stays closed (production=false, smoke=false) with the same schema',
   assert.equal(p.smoke, false)
   assert.equal(identityConfigured(p), false)
   assert.equal(baselineConfigured(p), false)
+})
+
+// ---------------------------------------------------------------------------
+// 镜像根清单（子树根 = 安装根）：预检/不降级 与 公开读回都读 #ocrc 的根 package.json
+//（真实 #ocrc @ 88a148e… 的根清单 = ocrc 0.13.0 / panel.id ocrc；嵌套路径 404）
+// ---------------------------------------------------------------------------
+
+/** 按 gh api 真实形状构造 fetch 桩（同时兼容 gate 的路径型与 artifacts 的全 URL 型调用）。 */
+function mirrorFetch({ refExists = true, rootStatus = 200, rootBody = REAL_MIRROR_ROOT } = {}) {
+  return async (path) => {
+    if (path.includes('/git/ref/heads/')) {
+      return refExists ? { status: 200, ok: true, text: async () => JSON.stringify({ object: { sha: REAL_MIRROR_SHA } }) } : { status: 404, ok: false, text: async () => '{"message":"Not Found"}' }
+    }
+    if (path.includes('/contents/package.json?')) {
+      return rootStatus === 200
+        ? { status: 200, ok: true, text: async () => rootBody }
+        : { status: rootStatus, ok: false, text: async () => `{"message":"Not Found","status":"${rootStatus}"}` }
+    }
+    return { status: 500, ok: false, text: async () => '{"message":"no route"}' }
+  }
+}
+
+test('mirror preflight: the published #ocrc root manifest is read (ocrc 0.13.0 — real shape)', async () => {
+  const m = await gatherMirrorVersion({ repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc', fetchImpl: mirrorFetch() })
+  assert.equal(m.known, true)
+  assert.equal(m.absent, false)
+  assert.equal(m.version, '0.13.0', 'the root package.json of the mirror subtree is the installed version')
+  assert.equal(m.name, 'ocrc')
+  // 降级判定：候选 0.26.16 不高于现网扩展 0.13.0 → 通过；候选 0.13.0 → 拒绝降级
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.27.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: m.known, extMirrorVersion: m.version }).ok, true)
+  assert.equal(judgeNoDowngrade({ candidateVersion: '0.13.0', npmKnown: true, npmLatest: '0.26.16', extMirrorKnown: m.known, extMirrorVersion: m.version }).ok, false)
+})
+
+test('mirror preflight: branch truly absent = no constraint; API error = refuse', async () => {
+  const absent = await gatherMirrorVersion({ repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc', fetchImpl: mirrorFetch({ refExists: false }) })
+  assert.equal(absent.known, true, 'a genuinely missing branch is the only "unpublished" answer')
+  assert.equal(absent.absent, true)
+  assert.equal(absent.version, null)
+
+  const errFetch = async (path) => {
+    if (path.includes('/git/ref/heads/')) return { status: 502, ok: false, text: async () => '{"message":"bad gateway"}' }
+    throw new Error('unexpected')
+  }
+  const unknown = await gatherMirrorVersion({ repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc', fetchImpl: errFetch })
+  assert.equal(unknown.known, false, 'API failure must not be treated as unpublished')
+  assert.match(unknown.reason, /lookup failed/)
+})
+
+test('mirror preflight: existing mirror with broken root refuses (never "unpublished")', async () => {
+  const missingRoot = await gatherMirrorVersion({
+    repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc',
+    fetchImpl: mirrorFetch({ refExists: true, rootStatus: 404 }),
+  })
+  assert.equal(missingRoot.known, false, 'a 404 root on an EXISTING mirror branch is a broken mirror, not "unpublished"')
+  assert.match(missingRoot.reason, /broken or misconfigured mirror is not "unpublished"/)
+
+  const badJson = await gatherMirrorVersion({
+    repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc',
+    fetchImpl: mirrorFetch({ refExists: true, rootBody: '{not json' }),
+  })
+  assert.equal(badJson.known, false)
+  assert.match(badJson.reason, /not valid JSON/)
+
+  const noVersion = await gatherMirrorVersion({
+    repo: 'BD7PIL/ocrc', token: '', ref: 'refs/heads/ocrc',
+    fetchImpl: mirrorFetch({ refExists: true, rootBody: JSON.stringify({ name: 'ocrc' }) }),
+  })
+  assert.equal(noVersion.known, false)
+  assert.match(noVersion.reason, /no readable version/)
+})
+
+test('mirror read-back: published root recognized, broken/absent/unknown reported, never all-green', async () => {
+  const published = await mirrorManifestState('BD7PIL/ocrc', 'refs/heads/ocrc', '', mirrorFetch())
+  assert.equal(published.state, 'published')
+  assert.equal(published.version, '0.13.0')
+
+  const broken = await mirrorManifestState('BD7PIL/ocrc', 'refs/heads/ocrc', '', mirrorFetch({ refExists: true, rootStatus: 404 }))
+  assert.equal(broken.state, 'broken')
+  assert.equal(broken.known, false)
+  assert.match(broken.reason, /broken mirror/)
+
+  const absent = await mirrorManifestState('BD7PIL/ocrc', 'refs/heads/ocrc', '', mirrorFetch({ refExists: false }))
+  assert.equal(absent.state, 'absent')
+
+  const unknown = await mirrorManifestState('BD7PIL/ocrc', 'refs/heads/ocrc', '', async () => ({ status: 403, ok: false, text: async () => '{"message":"Forbidden"}' }))
+  assert.equal(unknown.state, 'unknown')
+  assert.equal(unknown.known, false)
+})
+
+// ---------------------------------------------------------------------------
+// ZIP 侧车（sha256sum -c 兼容）与公开读回局部失败汇总
+// ---------------------------------------------------------------------------
+
+const SIDECAR_HASH = '3a985da74fe225b2045c172d6bd3efdd69740138579ec7ca6c23e08e2e9acfc8'
+
+test('zip sidecar: bare-name records verify from the download directory', () => {
+  const good = verifySha256Sidecar(`${SIDECAR_HASH}  ocrc.zip\n`, { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' })
+  assert.equal(good.ok, true, good.reasons.join('; '))
+  // 二进制模式（hash 与名字之间一个空格 + 星号）也是 sha256sum 的合法输出
+  const binary = verifySha256Sidecar(`${SIDECAR_HASH} *ocrc.zip`, { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' })
+  assert.equal(binary.ok, true)
+  // 带 runner 绝对路径的旧格式必须拒绝——sha256sum -c 在下载目录会找不到文件
+  const withPath = verifySha256Sidecar(`${SIDECAR_HASH}  /home/runner/work/ocrc/ocrc/rel/ocrc.zip`, { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' })
+  assert.equal(withPath.ok, false)
+  assert.match(withPath.reasons.join(' '), /bare file name/)
+  // hash 不符 / 名字不符 / 空文件 / 坏行 全拒绝
+  assert.equal(verifySha256Sidecar(`${'0'.repeat(64)}  ocrc.zip`, { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' }).ok, false)
+  assert.equal(verifySha256Sidecar(`${SIDECAR_HASH}  other.zip`, { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' }).ok, false)
+  assert.equal(verifySha256Sidecar('', { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' }).ok, false)
+  assert.equal(verifySha256Sidecar('not a checksum line', { expectedSha: SIDECAR_HASH, expectedName: 'ocrc.zip' }).ok, false)
+  assert.equal(verifySha256Sidecar(`${SIDECAR_HASH}  ocrc.zip`, { expectedSha: null, expectedName: 'ocrc.zip' }).ok, false, 'unknown expected digest refuses')
+})
+
+test('read-back aggregation: partial failure is reported, never all green', () => {
+  const allGreen = aggregateReadback([
+    { name: 'npm tarball', ok: true, detail: 'digest ok' },
+    { name: 'fixed zip', ok: true, detail: 'digest ok' },
+    { name: 'mirror root manifest', ok: true, detail: '0.27.0' },
+  ])
+  assert.equal(allGreen.ok, true)
+  assert.match(allGreen.summary, /all 3 read-back items green/)
+
+  const partial = aggregateReadback([
+    { name: 'npm tarball', ok: false, detail: 'version absent from the registry (npm-publish failed)' },
+    { name: 'fixed zip', ok: true, detail: 'digest ok' },
+    { name: 'latest zip', ok: false, detail: 'release has no ocrc.zip (channel-latest skipped)' },
+    { name: 'mirror root manifest', ok: true, detail: '0.27.0' },
+  ])
+  assert.equal(partial.ok, false, 'some channels failed — NOT all green')
+  assert.equal(partial.failed.length, 2)
+  assert.match(partial.summary, /2\/4 read-back item\(s\) failed/)
+  assert.ok(partial.failed.some((f) => f.includes('npm tarball')))
+  assert.ok(partial.green.includes('fixed zip'))
+
+  const empty = aggregateReadback([])
+  assert.equal(empty.ok, false, 'no items at all is not green')
 })

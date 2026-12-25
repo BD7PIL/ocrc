@@ -12,9 +12,11 @@
   无 checkout/凭据/工件/远端写入；冒烟推 `ocrc-guard-smoke-<后缀>`，与冒烟分支不同名）→
   `.github/workflows/ocrc-release.yml`（workflow_run 接续：只读 gate 用服务端元数据核对入口
   身份/精确 tag/同名 ref 歧义/S==入口 head_sha，push 事件之外一律拒绝；production 另验 S
-  可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的 test (20)/(24) 由
-  GitHub Actions App 15368 上报成功，不借同名 PR 检查）。**push → workflow_run 全链路接续
-  尚待隔离实测**。
+  可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的 test (20)/(24)
+  经 run→jobs→check_run_url→check-run/suite 全链对账（App 15368，不借同名检查，幻影字段
+  不读）；**D = 下游 run 触发时固化的 GITHUB_SHA**（服务端对账，实时 main tip 不顶替）；
+  镜像预检/读回只认 `#ocrc` 的**根**清单（子树根=安装根，坏根清单绝不当作未发布）。
+  **push → workflow_run 全链路接续尚待隔离实测**。
 - **策略文件**：`.github/ocrc-release-policy.json`（严格 schema）——`production=false`、
   `smoke=false`：身份/基线未配置前发布线保持关闭，上游输入打不开它。
 - **同源工件**：构建作业无发布凭据，从显式 S 重建、一次 npm pack（核验 dist/index.js、

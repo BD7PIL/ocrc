@@ -361,20 +361,136 @@ export async function releaseAssetState(repo, tag, assetName, token) {
   }
 }
 
-/** 镜像分支根 manifest（公开读回用）。 */
-export async function mirrorManifestState(repo, ref, token) {
+/**
+ * Release 侧车文本（sha256sum 记录等小文件）：存在则取回文本 + 摘要。
+ * @returns {{present: boolean|null, text: string|null, digest: string|null, reason: string}}
+ */
+export async function releaseAssetTextState(repo, tag, assetName, token) {
+  let doc
   try {
-    const res = await fetchRetry(
-      `https://api.github.com/repos/${repo}/contents/extensions/ocrc/package.json?ref=${encodeURIComponent(ref)}`,
+    doc = await fetchJson(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers: ghHeaders(token, 'application/vnd.github+json') }, `release ${tag}`)
+  } catch (e) {
+    if (e?.status === 404) return { present: false, text: null, digest: null, reason: `release ${tag} does not exist` }
+    return { present: null, text: null, digest: null, reason: `release lookup failed: ${e?.message ?? e}` }
+  }
+  const asset = (doc?.assets ?? []).find((a) => a.name === assetName)
+  if (!asset) return { present: false, text: null, digest: null, reason: `release ${tag} has no ${assetName}` }
+  try {
+    const res = await fetchRetry(asset.url, { headers: ghHeaders(token, 'application/octet-stream'), redirect: 'follow' })
+    if (!res.ok) return { present: true, text: null, digest: null, reason: `asset download HTTP ${res.status}` }
+    const text = await res.text()
+    return { present: true, text, digest: sha256Hex(Buffer.from(text, 'utf8')), reason: 'asset downloaded' }
+  } catch (e) {
+    return { present: true, text: null, digest: null, reason: `asset download failed: ${e?.message ?? e}` }
+  }
+}
+
+/**
+ * 镜像分支根 manifest（公开读回用）。子树根 = 安装根：#ocrc 分支的根 package.json 就是
+ * ocrc <version> / panel.id ocrc（真实 88a148e… 即此布局），嵌套路径是 404。
+ * 分支不存在 = absent（确凿）；ref 存在但根清单缺失/坏 JSON/无版本 = broken（绝不当作
+ * "未发布"或"不存在"）；其它 HTTP 错误 = unknown。
+ */
+export async function mirrorManifestState(repo, ref, token, fetchImpl = fetchRetry) {
+  const branchName = String(ref ?? '').replace(/^refs\/heads\//, '')
+  try {
+    const refRes = await fetchImpl(
+      `https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(branchName)}`,
+      { headers: ghHeaders(token, 'application/vnd.github+json') },
+    )
+    if (refRes.status === 404) {
+      return { state: 'absent', known: true, absent: true, version: null, name: null, raw: null, reason: `mirror branch ${ref} does not exist` }
+    }
+    if (!refRes.ok) {
+      return { state: 'unknown', known: false, absent: false, version: null, name: null, raw: null, reason: `mirror branch lookup failed (HTTP ${refRes.status})` }
+    }
+  } catch (e) {
+    return { state: 'unknown', known: false, absent: false, version: null, name: null, raw: null, reason: `mirror branch lookup failed (${e?.message ?? e})` }
+  }
+  try {
+    const res = await fetchImpl(
+      `https://api.github.com/repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`,
       { headers: ghHeaders(token, 'application/vnd.github.raw') },
     )
-    if (res.status === 404) return { known: true, version: null, name: null, raw: null }
-    if (!res.ok) return { known: false, version: null, name: null, raw: null }
+    if (res.status === 404) {
+      return { state: 'broken', known: false, absent: false, version: null, name: null, raw: null, reason: `mirror branch ${ref} exists but has no root package.json (broken mirror — not "unpublished")` }
+    }
+    if (!res.ok) {
+      return { state: 'unknown', known: false, absent: false, version: null, name: null, raw: null, reason: `mirror root manifest read failed (HTTP ${res.status})` }
+    }
     const raw = await res.text()
-    const pkg = JSON.parse(raw)
-    return { known: true, version: typeof pkg.version === 'string' ? pkg.version : null, name: pkg.name ?? null, raw }
-  } catch {
-    return { known: false, version: null, name: null, raw: null }
+    let pkg
+    try {
+      pkg = JSON.parse(raw)
+    } catch (e) {
+      return { state: 'broken', known: false, absent: false, version: null, name: null, raw, reason: `mirror root package.json is not valid JSON (${e?.message ?? e})` }
+    }
+    const version = typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : null
+    if (!version) {
+      return { state: 'broken', known: false, absent: false, version: null, name: null, raw, reason: 'mirror root package.json has no readable version' }
+    }
+    return { state: 'published', known: true, absent: false, version, name: typeof pkg.name === 'string' ? pkg.name : null, raw, reason: 'mirror root manifest read' }
+  } catch (e) {
+    return { state: 'unknown', known: false, absent: false, version: null, name: null, raw: null, reason: `mirror root manifest read failed (${e?.message ?? e})` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 侧车与公开读回汇总
+// ---------------------------------------------------------------------------
+
+/**
+ * 校验 sha256sum 侧车（`<hash>  <name>`）：名字必须是不含路径的预期 basename，
+ * hash 必须逐字节等于预期。写错目录/带路径/hash 不符都拒绝。
+ * @param {string} text
+ * @param {{expectedSha: string, expectedName: string}} p
+ */
+export function verifySha256Sidecar(text, p) {
+  const reasons = []
+  const expectedSha = String(p.expectedSha ?? '').toLowerCase()
+  if (!expectedSha) reasons.push('sidecar: expected digest unknown')
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+  if (lines.length === 0) {
+    reasons.push('sidecar: empty file')
+    return { ok: false, reasons, parsed: null }
+  }
+  if (lines.length > 1) reasons.push(`sidecar: expected exactly one checksum line, got ${lines.length}`)
+  const m = /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/.exec(lines[0])
+  if (!m) {
+    reasons.push(`sidecar: line does not parse as a sha256 checksum record: ${JSON.stringify(lines[0]).slice(0, 120)}`)
+    return { ok: reasons.length === 0, reasons, parsed: null }
+  }
+  const hash = m[1].toLowerCase()
+  const name = m[2]
+  if (name !== p.expectedName) {
+    reasons.push(`sidecar: checksum names ${JSON.stringify(name)}, expected the bare file name ${JSON.stringify(p.expectedName)} (paths break sha256sum -c from the download directory)`)
+  }
+  if (expectedSha && hash !== expectedSha) {
+    reasons.push(`sidecar: checksum ${hash} != expected ${expectedSha}`)
+  }
+  return { ok: reasons.length === 0, reasons, parsed: { hash, name } }
+}
+
+/**
+ * 公开读回各项的汇总：任何一项未过都不能报全绿。
+ * @param {Array<{name: string, ok: boolean, detail: string}>} items
+ * @returns {{ok: boolean, green: string[], failed: string[], summary: string}}
+ */
+export function aggregateReadback(items) {
+  const list = Array.isArray(items) ? items : []
+  const green = list.filter((i) => i.ok).map((i) => i.name)
+  const failed = list.filter((i) => !i.ok)
+  const ok = list.length > 0 && failed.length === 0
+  return {
+    ok,
+    green,
+    failed: failed.map((i) => `${i.name}: ${i.detail}`),
+    summary: ok
+      ? `all ${list.length} read-back items green`
+      : `${failed.length}/${list.length} read-back item(s) failed — NOT all green`,
   }
 }
 
@@ -544,7 +660,15 @@ async function main() {
         const want = argValue(argKey)
         if (want && summary[sumKey] !== want) reasons.push(`reverify: summary ${label} ${JSON.stringify(summary[sumKey])} != expected ${JSON.stringify(want)}`)
       }
-      printAndExit({ ok: reasons.length === 0, reasons, npmSha, zipSha })
+      // 侧车（若有）：必须点名裸文件名且 hash 与 zip 一致，下载目录里 sha256sum -c 可直接用
+      const sidecarPath = argValue('--sidecar')
+      let sidecar = null
+      if (sidecarPath && existsSync(sidecarPath)) {
+        const zipName = String(summary.zipFile ?? 'ocrc.zip').split('/').pop()
+        sidecar = verifySha256Sidecar(readFileSync(sidecarPath, 'utf8'), { expectedSha: summary.zipSha256, expectedName: zipName })
+        if (!sidecar.ok) reasons.push(...sidecar.reasons.map((r) => `reverify: ${r}`))
+      }
+      printAndExit({ ok: reasons.length === 0, reasons, npmSha, zipSha, sidecar })
       break
     }
     case 'readback': {
@@ -555,10 +679,8 @@ async function main() {
       const wantZip = argValue('--zip-sha')
       const packageName = argValue('--package')
       const statuses = []
-      let allOk = true
       const item = (name, ok, detail) => {
         statuses.push({ name, ok, detail })
-        if (!ok) allOk = false
       }
       const npm = await npmRegistryState(version, packageName)
       item(
@@ -572,17 +694,35 @@ async function main() {
         fixed.present === true && fixed.digest != null && fixed.digest === wantZip,
         `release ${tag} digest ${fixed.digest ?? 'unknown'} want ${wantZip} (${fixed.reason})`,
       )
+      const fixedSidecar = await releaseAssetTextState(repo, tag, 'ocrc.zip.sha256', token)
+      const fixedSidecarCheck = fixedSidecar.text != null
+        ? verifySha256Sidecar(fixedSidecar.text, { expectedSha: wantZip, expectedName: 'ocrc.zip' })
+        : { ok: false, reasons: [`sidecar asset state: ${fixedSidecar.reason}`] }
+      item(
+        'fixed zip sidecar',
+        fixedSidecar.present === true && fixedSidecarCheck.ok,
+        `release ${tag} ocrc.zip.sha256 ${fixedSidecarCheck.ok ? 'verified' : `FAIL (${(fixedSidecarCheck.reasons ?? []).join('; ') || fixedSidecar.reason})`}`,
+      )
       const latest = await releaseAssetState(repo, 'ocrc-latest', 'ocrc.zip', token)
       item(
         'latest zip',
         latest.present === true && latest.digest != null && latest.digest === wantZip,
         `ocrc-latest digest ${latest.digest ?? 'unknown'} want ${wantZip} (${latest.reason})`,
       )
+      const latestSidecar = await releaseAssetTextState(repo, 'ocrc-latest', 'ocrc.zip.sha256', token)
+      const latestSidecarCheck = latestSidecar.text != null
+        ? verifySha256Sidecar(latestSidecar.text, { expectedSha: wantZip, expectedName: 'ocrc.zip' })
+        : { ok: false, reasons: [`sidecar asset state: ${latestSidecar.reason}`] }
+      item(
+        'latest zip sidecar',
+        latestSidecar.present === true && latestSidecarCheck.ok,
+        `ocrc-latest ocrc.zip.sha256 ${latestSidecarCheck.ok ? 'verified' : `FAIL (${(latestSidecarCheck.reasons ?? []).join('; ') || latestSidecar.reason})`}`,
+      )
       const mirror = await mirrorManifestState(repo, 'refs/heads/ocrc', token)
       item(
         'mirror root manifest',
-        mirror.known === true && mirror.version === version && mirror.name === (argValue('--expect-id') ?? 'ocrc'),
-        `refs/heads/ocrc root version ${mirror.version ?? 'unknown'} want ${version} (${mirror.known ? 'read' : 'unreadable'})`,
+        mirror.state === 'published' && mirror.version === version && mirror.name === (argValue('--expect-id') ?? 'ocrc'),
+        `refs/heads/ocrc root version ${mirror.version ?? 'unknown'} want ${version} (${mirror.reason})`,
       )
       const discovery = oldVersionUpdateDiscovery({
         installedVersion: argValue('--installed-version'),
@@ -590,12 +730,13 @@ async function main() {
         mirrorVersion: mirror.version,
       })
       item('old-version discovery', discovery.available, discovery.reason)
-      const summary = { ok: allOk, statuses }
+      const agg = aggregateReadback(statuses)
+      const summary = { ok: agg.ok, summary: agg.summary, statuses }
       const out = outPath()
       if (out) writeFileSync(out, `${JSON.stringify(summary, null, 2)}\n`)
       for (const s of statuses) process.stdout.write(`${s.ok ? 'PASS' : 'FAIL'} ${s.name}: ${s.detail}\n`)
-      process.stdout.write(`${allOk ? 'PUBLIC READBACK: all green' : 'PUBLIC READBACK: failed'}\n`)
-      if (!allOk) process.exit(1)
+      process.stdout.write(`PUBLIC READBACK: ${agg.summary}\n`)
+      if (!agg.ok) process.exit(1)
       break
     }
     default:

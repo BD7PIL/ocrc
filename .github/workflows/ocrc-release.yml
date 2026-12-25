@@ -69,20 +69,37 @@ jobs:
       actor_id: ${{ steps.export.outputs.actor_id }}
     steps:
       - id: d
-        name: Fix D — capture the default-branch SHA at trigger time
+        name: Fix D — the downstream run's frozen GITHUB_SHA (never the live main tip)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          FROZEN_SHA: ${{ github.sha }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          DB="$(gh api "repos/$GH_REPO" --jq .default_branch)"
-          D="$(gh api "repos/$GH_REPO/git/ref/heads/$DB" --jq .object.sha)"
-          test -n "$D"
-          {
-            echo "default_branch=$DB"
-            echo "d=$D"
-          } >> "$GITHUB_OUTPUT"
-          echo "fixed D=$D (default branch $DB)"
+          # 已审 provenance 约束：D = 下游 workflow_run 在触发时固化的 GITHUB_SHA。
+          # 这里不得查询实时 main ref（git/ref/heads）来"刷新"D——main 在触发之后移动
+          # 与 D 无关。服务端核对本 run：head_sha 逐字节等于固化值，且是本仓默认分支上
+          # 的 ocrc-release workflow_run；核对不过直接红，不降级、不改手动路径。
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP_DIR/this-run.json"
+          gh api "repos/$GH_REPO" > "$RUNNER_TEMP_DIR/repo.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const run = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/this-run.json`, 'utf8'))
+          const repo = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/repo.json`, 'utf8'))
+          const must = (c, w) => { if (!c) { console.error(`D: ${w}`); process.exit(1) } }
+          const frozen = process.env.FROZEN_SHA
+          must(typeof frozen === 'string' && /^[0-9a-f]{40}$/.test(frozen), `frozen GITHUB_SHA malformed: ${JSON.stringify(frozen)}`)
+          must(run.head_sha === frozen, `downstream run head_sha ${run.head_sha} != the frozen GITHUB_SHA ${frozen}`)
+          must(run.event === 'workflow_run', `downstream run event is ${JSON.stringify(run.event)}, not workflow_run`)
+          must(run.path === '.github/workflows/ocrc-release.yml', `downstream run path ${JSON.stringify(run.path)} is not ocrc-release.yml`)
+          must(run.repository?.full_name === process.env.GH_REPO, `downstream run repository ${JSON.stringify(run.repository?.full_name)} != ${process.env.GH_REPO}`)
+          must(run.head_branch === repo.default_branch, `downstream run head_branch ${JSON.stringify(run.head_branch)} is not the default branch`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `default_branch=${repo.default_branch}\n`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `d=${frozen}\n`)
+          console.log(`D=${frozen} (frozen at trigger; server-verified as this run's head_sha; live main tip deliberately not consulted)`)
+          NODE
 
       - name: Checkout D (trusted gate/scripts; explicit, no persisted credentials)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -95,11 +112,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EXPECTED_D: ${{ steps.d.outputs.d }}
+          THIS_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           node scripts/release/gate.mjs \
             --event-file "$GITHUB_EVENT_PATH" \
             --expect-d "$EXPECTED_D" \
+            --this-run-id "$THIS_RUN_ID" \
             --out "$RUNNER_TEMP/ocrc-gate-verdict.json"
 
       - id: export
@@ -210,7 +229,8 @@ jobs:
           echo "payload dirs: $(tr '\n' ' ' < "$RUNNER_TEMP/dirs.txt")"
           find "$STAGE" -exec touch -t 198001010000 {} +
           ( cd "$STAGE" && find ocrc -type f | LC_ALL=C sort | zip -qX "$RUNNER_TEMP/rel/ocrc.zip" -@ )
-          sha256sum "$RUNNER_TEMP/rel/ocrc.zip" > "$RUNNER_TEMP/rel/ocrc.zip.sha256"
+          # 侧车写裸文件名（不带 runner 绝对路径），下载目录里 `sha256sum -c ocrc.zip.sha256` 直接可用
+          ( cd "$RUNNER_TEMP/rel" && sha256sum ocrc.zip > ocrc.zip.sha256 )
           cat "$RUNNER_TEMP/rel/ocrc.zip.sha256"
 
       - name: Verify zip shape (single top-level ocrc/)
@@ -301,7 +321,8 @@ jobs:
             --expect-tag "${{ needs.gate.outputs.tag }}" \
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
-            --expect-d "${{ needs.gate.outputs.d }}"
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256
           echo "TGZ=rel/$TGZ" >> "$GITHUB_ENV"
 
       - name: Conflict gate — same version must be the same bytes
@@ -402,7 +423,8 @@ jobs:
             --expect-tag "${{ needs.gate.outputs.tag }}" \
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
-            --expect-d "${{ needs.gate.outputs.d }}"
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256
 
       - name: Release notes from the CHANGELOG section of the published version
         run: |
@@ -657,7 +679,8 @@ jobs:
             --expect-tag "${{ needs.gate.outputs.tag }}" \
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
-            --expect-d "${{ needs.gate.outputs.d }}"
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256
 
       - name: Ensure the ocrc-latest channel release exists
         env:
@@ -682,13 +705,19 @@ jobs:
 
   # ===========================================================================
   # 7. 公开读回（各项出状态；双端全绿才算完成）
+  #
+  #    关键：即使某个发布作业失败（部分完成），本作业仍然运行并把每个渠道的
+  #    实测状态汇总出来——缺的渠道记 FAIL，绝不报全绿；本作业只读，不产生任何写入。
   # ===========================================================================
   verify-public:
     needs: [gate, npm-publish, release-fixed, mirror, channel-latest]
     if: >-
+      always() &&
+      !cancelled() &&
       needs.gate.outputs.proceed == 'true' &&
       needs.gate.outputs.mode == 'production' &&
-      needs.mirror.outputs.mirror_ok == 'true'
+      needs.gate.outputs.result == 'success' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -707,6 +736,24 @@ jobs:
         with:
           name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
           path: rel
+
+      - name: Upstream write-job results (partial-failure context, no write)
+        run: |
+          {
+            echo "### Release pipeline results (candidate entered; read-back below)"
+            echo ""
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| npm-publish | ${{ needs.npm-publish.result }} |"
+            echo "| release-fixed | ${{ needs.release-fixed.result }} |"
+            echo "| mirror | ${{ needs.mirror.result }} (mirror_ok=${{ needs.mirror.outputs.mirror_ok }}) |"
+            echo "| channel-latest | ${{ needs.channel-latest.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "${{ needs.npm-publish.result }}" "${{ needs.release-fixed.result }}" "${{ needs.mirror.result }}" "${{ needs.channel-latest.result }}"; do
+            if [ "$r" != 'success' ]; then
+              echo "::warning::at least one write job did not succeed ($r) — the read-back below must NOT be all green unless every channel verifies"
+            fi
+          done
 
       - name: Public read-back (registry + releases + mirror, explicit statuses)
         env:

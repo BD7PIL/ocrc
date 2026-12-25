@@ -193,58 +193,299 @@ export function judgeEntryRun(run, expected) {
 }
 
 // ---------------------------------------------------------------------------
-// CI 来源事实：同一实际 main-push ci.yml run，两个检查都由 GitHub Actions App 上报成功
+// 下游 run 事实：D = ocrc-release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账
+// ---------------------------------------------------------------------------
+
+/**
+ * 固化 D 的核对：下游 run 必须是本仓默认分支上的 ocrc-release workflow_run，且其服务端
+ * head_sha 逐字节等于触发时固化的 GITHUB_SHA。实时 main tip 在这里没有任何地位——
+ * main 在触发之后移动不影响 D，也不允许用实时 main ref 顶替固化值。
+ * @param {object|null} run  gatherDownstreamRun 的结果
+ * @param {{expectedD: string|null, repoFullName: string|null, defaultBranch?: string|null}} expected
+ */
+export function judgeDownstreamRun(run, expected = {}) {
+  const reasons = []
+  const RELEASE_PATH = '.github/workflows/ocrc-release.yml'
+  if (!run || typeof run !== 'object' || run.known !== true) {
+    return {
+      ok: false,
+      reasons: [`D: downstream ocrc-release run not fetched from the server (${run?.reason ?? 'unknown'}) — the frozen D is unverified`],
+      run: null,
+    }
+  }
+  if (!expected.expectedD) reasons.push('D: the frozen GITHUB_SHA was not supplied')
+  if (typeof run.headSha !== 'string' || !/^[0-9a-f]{40}$/.test(run.headSha)) {
+    reasons.push('D: downstream run head_sha unknown')
+  } else if (expected.expectedD && run.headSha !== expected.expectedD) {
+    reasons.push(`D: downstream run head_sha ${run.headSha} != the frozen GITHUB_SHA ${expected.expectedD}`)
+  }
+  if (run.event !== 'workflow_run') {
+    reasons.push(`D: downstream run event is ${JSON.stringify(run.event)}, not workflow_run`)
+  }
+  if (run.path !== RELEASE_PATH) {
+    reasons.push(`D: downstream run path ${JSON.stringify(run.path)} is not ${RELEASE_PATH}`)
+  }
+  if (expected.repoFullName && run.repositoryName !== expected.repoFullName) {
+    reasons.push(`D: downstream run repository ${JSON.stringify(run.repositoryName)} != ${JSON.stringify(expected.repoFullName)}`)
+  }
+  if (expected.defaultBranch && run.headBranch != null && run.headBranch !== expected.defaultBranch) {
+    reasons.push(`D: downstream run head_branch ${JSON.stringify(run.headBranch)} is not the default branch ${JSON.stringify(expected.defaultBranch)}`)
+  }
+  return { ok: reasons.length === 0, reasons, run }
+}
+
+/** 服务端取回下游 ocrc-release run 本体（失败 = unknown，由 judgeDownstreamRun 拒绝）。 */
+export async function gatherDownstreamRun({ repo, token, runId, fetchImpl = ghFetch }) {
+  try {
+    const r = await jsonOrThrow(await fetchImpl(`/repos/${repo}/actions/runs/${runId}`, { token }), 'downstream run')
+    return {
+      known: true,
+      runId: r.id ?? null,
+      headSha: r.head_sha ?? null,
+      event: r.event ?? null,
+      path: r.path ?? null,
+      headBranch: r.head_branch ?? null,
+      repositoryName: r.repository?.full_name ?? null,
+    }
+  } catch (e) {
+    return { known: false, headSha: null, event: null, path: null, headBranch: null, repositoryName: null, reason: `${e?.message ?? e}` }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CI 来源事实：绑定到同一个经服务端核实的具体 ci.yml push/main run 及其已完成 attempt。
+//
+// 真实 API 形状（2026-12-26 只读核对 run 51817534509）：
+//   · GET commits/<S>/check-runs 的 c.check_suite 只有 { id }——head_branch/head_sha 是
+//     幻影字段，不许读；
+//   · check-run 本体有顶层 head_sha，但 head_branch 为 null——同样不可依赖；
+//   · 同名检查（publish / mirror / bundle…）挂在其它 suite、其它 App 上，只有"经该 run 的
+//     jobs[].check_run_url 逐个取回并对账"才能排除。
+// 绑定链：run（path=ci.yml、event=push、head_branch=默认分支、head_sha=S、completed/success）
+//   → 该 run 最新已完成 attempt 的 jobs（filter=latest）
+//   → 每个 test (20)/(24) job 的 check_run_url 取回 check-run（name/head_sha/app.id/status/
+//      conclusion 对账）
+//   → 两检查同一 check_suite.id，且 suite 详情（head_sha=S、head_branch=默认分支、app.id）
+//      服务端核实。任一环缺失/失败/错位都不能通过。
 // ---------------------------------------------------------------------------
 
 /**
  * @param {{
- *   checkRuns: Array<{name: string, conclusion: string|null, appId: number|null,
- *                     suiteId: number|null, suiteHeadBranch: string|null, suiteHeadSha: string|null}>,
- *   ciRuns: Array<{id: number, event: string, headBranch: string|null, headSha: string|null,
- *                  path: string|null, conclusion: string|null}>,
- *   ciPath: string,
- *   defaultBranch: string,
- *   appId: number,
- *   checkNames: string[],
- *   s: string|null,
- * }} f
+ *   runs: {known: boolean, truncated?: boolean, runs?: Array<{id: number, path: string|null,
+ *          event: string|null, headBranch: string|null, headSha: string|null, status: string|null,
+ *          conclusion: string|null}>},
+ *   jobs: {known: boolean, truncated?: boolean, reason?: string,
+ *          jobs?: Array<{id: number, name: string, status: string|null, conclusion: string|null,
+ *                        checkRunUrl: string|null}>},
+ *   checks: {known: boolean, reason?: string,
+ *            byUrl?: Record<string, {id: number|null, name: string|null, headSha: string|null,
+ *                                    status: string|null, conclusion: string|null,
+ *                                    appId: number|null, suiteId: number|null}>},
+ *   suite: {known: boolean, reason?: string,
+ *           id?: number|null, headSha?: string|null, headBranch?: string|null,
+ *           appId?: number|null, status?: string|null, conclusion?: string|null},
+ * }} evidence
+ * @param {{ciPath: string, defaultBranch: string, appId: number, checkNames: string[]}} p
+ * @param {string|null} s
  */
-export function judgeCiSource(f) {
+export function judgeCiSource(evidence, p, s) {
   const reasons = []
-  if (!f.s) reasons.push('ci: S unknown')
-  // ① 存在同一个实际 main-push 的 ci.yml run（event=push、head_branch=默认分支、head_sha=S）
-  const pushRuns = f.ciRuns.filter((r) => r.event === 'push' && r.headBranch === f.defaultBranch && r.headSha === f.s)
-  if (pushRuns.length === 0) {
-    reasons.push(`ci: no push-event ${f.ciPath} run on ${f.defaultBranch} at S (PR runs and same-name checks do not count)`)
-  } else if (!pushRuns.some((r) => r.conclusion === 'success')) {
-    reasons.push('ci: the main-push ci.yml run at S did not conclude success')
+  if (!s) reasons.push('ci: S unknown')
+  if (!evidence.runs?.known) {
+    reasons.push(`ci: workflow-run listing for S is unavailable (API error, permission, or rate limit) — refusing instead of assuming no run`)
+    return { ok: false, reasons, run: null, matched: [] }
   }
-  // ② 两个检查：精确名、GitHub Actions App、成功、且挂在 head_branch=默认分支/head_sha=S 的
-  //    同一个 check suite 下（借 check_suite 的归属排除同名 PR 检查）。
-  const wanted = f.checkNames.slice()
-  const matched = []
-  for (const name of wanted) {
-    const hits = f.checkRuns.filter((c) => c.name === name && c.appId === f.appId && c.conclusion === 'success')
-    const onMainAtS = hits.filter((c) => c.suiteHeadBranch === f.defaultBranch && c.suiteHeadSha === f.s)
-    if (onMainAtS.length === 0) {
-      if (hits.length > 0) {
-        reasons.push(`ci: check ${JSON.stringify(name)} succeeded but not on the default-branch suite at S (same-named PR check or stale suite)`)
-      } else {
-        reasons.push(`ci: check ${JSON.stringify(name)} not reported success by app ${f.appId} at S`)
+  if (evidence.runs.truncated) reasons.push('ci: run listing truncated at 100 — facts incomplete, refusing')
+  const runs = evidence.runs.runs ?? []
+  // ① 具体且唯一的 main-push ci.yml run：path 精确、event=push、head_branch=默认分支、
+  //    head_sha=S；已完成且成功——所有匹配都必须成功（不允许在多个 run 里挑好的那个）。
+  const matches = runs.filter(
+    (r) => r.event === 'push' && r.headBranch === p.defaultBranch && r.headSha === s && r.path === p.ciPath,
+  )
+  if (matches.length === 0) {
+    reasons.push(`ci: no completed push-event ${p.ciPath} run on ${p.defaultBranch} at S (PR runs and same-name checks do not count)`)
+    return { ok: false, reasons, run: null, matched: [] }
+  }
+  const notSuccess = matches.filter((r) => r.status !== 'completed' || r.conclusion !== 'success')
+  if (notSuccess.length > 0) {
+    reasons.push(`ci: ${notSuccess.length} of ${matches.length} main-push ci.yml run(s) at S is not completed/success (${notSuccess.map((r) => `#${r.id}:${r.status}/${r.conclusion}`).join(', ')})`)
+  }
+  const run = matches.reduce((a, b) => (a.id > b.id ? a : b))
+  // ② 该 run 最新已完成 attempt 的 jobs：两个精确名的 job 都成功且带 check_run_url。
+  if (!evidence.jobs?.known) {
+    reasons.push(`ci: jobs of run #${run.id} unavailable (API error: ${evidence.jobs?.reason ?? 'unknown'}) — refusing, not treating the attempt as passed`)
+  } else {
+    if (evidence.jobs.truncated) reasons.push('ci: job listing truncated at 100 — facts incomplete, refusing')
+    const jobs = evidence.jobs.jobs ?? []
+    const wanted = p.checkNames.slice()
+    for (const name of wanted) {
+      const hits = jobs.filter((j) => j.name === name)
+      if (hits.length === 0) {
+        reasons.push(`ci: run #${run.id} has no job ${JSON.stringify(name)} on its latest attempt`)
+        continue
       }
-      continue
+      if (hits.length > 1) {
+        reasons.push(`ci: run #${run.id} has ${hits.length} jobs named ${JSON.stringify(name)} — ambiguous attempt/job layout, refusing`)
+        continue
+      }
+      const job = hits[0]
+      if (job.status !== 'completed' || job.conclusion !== 'success') {
+        reasons.push(`ci: job ${JSON.stringify(name)} of run #${run.id} is ${job.status}/${job.conclusion}, not completed/success`)
+      }
+      if (!job.checkRunUrl) {
+        reasons.push(`ci: job ${JSON.stringify(name)} of run #${run.id} carries no check_run_url — cannot reconcile with a check-run`)
+      }
     }
-    matched.push({ name, suiteIds: [...new Set(onMainAtS.map((c) => c.suiteId))] })
-  }
-  // ③ "同一个 run"：两个检查落在同一个 suite
-  const suites = matched.map((m) => m.suiteIds)
-  if (matched.length === wanted.length && wanted.length > 0) {
-    const first = JSON.stringify(suites[0])
-    if (!suites.every((s) => JSON.stringify(s) === first)) {
-      reasons.push(`ci: checks came from different suites: ${suites.map((s) => JSON.stringify(s)).join(' vs ')}`)
+    // ③ 逐个 job 的 check_run_url 取回 check-run 对账：name / head_sha=S / app.id=15368 /
+    //    completed / success，且 url 与 job 的 checkRunUrl 严格对应。
+    if (!evidence.checks?.known) {
+      reasons.push(`ci: check-run reconciliation for run #${run.id} unavailable (API error: ${evidence.checks?.reason ?? 'unknown'}) — refusing`)
+    } else {
+      const byUrl = evidence.checks.byUrl ?? {}
+      const suiteIds = []
+      for (const name of wanted) {
+        const job = jobs.find((j) => j.name === name)
+        const cr = job?.checkRunUrl ? byUrl[job.checkRunUrl] : undefined
+        if (!cr) {
+          reasons.push(`ci: the check-run behind ${JSON.stringify(name)} (${job?.checkRunUrl ?? 'no url'}) could not be fetched and verified`)
+          continue
+        }
+        if (cr.name !== name) reasons.push(`ci: check-run ${cr.id} is named ${JSON.stringify(cr.name)}, expected ${JSON.stringify(name)}`)
+        if (cr.headSha !== s) reasons.push(`ci: check-run ${cr.id} is on head ${cr.headSha}, expected S`)
+        if (cr.appId !== p.appId) {
+          reasons.push(`ci: check-run ${cr.id} was reported by app ${cr.appId}, expected ${p.appId} (GitHub Actions)`)
+        }
+        if (cr.status !== 'completed' || cr.conclusion !== 'success') {
+          reasons.push(`ci: check-run ${cr.id} is ${cr.status}/${cr.conclusion}, not completed/success`)
+        }
+        if (cr.suiteId == null) reasons.push(`ci: check-run ${cr.id} carries no check_suite id — cannot bind to a suite`)
+        else suiteIds.push(cr.suiteId)
+      }
+      // ④ 两检查同一 suite，且 suite 详情经服务端核实（head_sha=S、默认分支、GitHub Actions App）。
+      const distinct = [...new Set(suiteIds.map((x) => JSON.stringify(x)))]
+      if (suiteIds.length === wanted.length && distinct.length > 1) {
+        reasons.push(`ci: the two checks came from different suites: ${distinct.join(' vs ')}`)
+      }
+      const suiteId = suiteIds[0] ?? null
+      if (suiteId != null) {
+        if (!evidence.suite?.known) {
+          reasons.push(`ci: check-suite ${suiteId} detail unavailable (API error: ${evidence.suite?.reason ?? 'unknown'}) — the suite itself is unverified`)
+        } else {
+          const su = evidence.suite
+          if (su.id !== suiteId) reasons.push(`ci: fetched suite ${su.id} does not match the checks' suite ${suiteId}`)
+          if (su.headSha !== s) reasons.push(`ci: check-suite ${suiteId} is on head ${su.headSha}, expected S`)
+          if (su.headBranch !== p.defaultBranch) {
+            reasons.push(`ci: check-suite ${suiteId} is on branch ${JSON.stringify(su.headBranch)}, expected ${JSON.stringify(p.defaultBranch)} (same-named PR/other-workflow checks do not count)`)
+          }
+          if (su.appId !== p.appId) reasons.push(`ci: check-suite ${suiteId} belongs to app ${su.appId}, expected ${p.appId}`)
+          if (su.status !== 'completed' || su.conclusion !== 'success') {
+            reasons.push(`ci: check-suite ${suiteId} is ${su.status}/${su.conclusion}, not completed/success`)
+          }
+        }
+      }
     }
   }
-  return { ok: reasons.length === 0, reasons, matched }
+  return { ok: reasons.length === 0, reasons, run, matched: [] }
+}
+
+/**
+ * 从服务端收集 CI 证据（对应 attempt 的 jobs、每个 job 的 check-run、suite 详情）。
+ * 任何取数失败都降级为 known:false + 原因，由 judgeCiSource 拒绝；绝不静默放行。
+ */
+export async function gatherCiEvidence({ repo, token, s, ciPath, defaultBranch, checkNames, fetchImpl = ghFetch }) {
+  const evidence = {
+    runs: { known: false, truncated: false, runs: [] },
+    jobs: { known: false, truncated: false, reason: 'not gathered', jobs: [] },
+    checks: { known: false, reason: 'not gathered', byUrl: {} },
+    suite: { known: false, reason: 'not gathered' },
+  }
+  if (!s) return evidence
+  try {
+    const page = await jsonOrThrow(await fetchImpl(`/repos/${repo}/actions/runs?head_sha=${s}&per_page=100`, { token }), 'workflow runs at S')
+    const runs = (page.workflow_runs ?? []).map((r) => ({
+      id: r.id,
+      event: r.event,
+      headBranch: r.head_branch,
+      headSha: r.head_sha,
+      path: r.path,
+      status: r.status,
+      conclusion: r.conclusion,
+    }))
+    evidence.runs = { known: true, truncated: (page.total_count ?? 0) > runs.length, runs }
+  } catch (e) {
+    evidence.runs = { known: false, truncated: false, runs: [], reason: `${e?.message ?? e}` }
+    return evidence
+  }
+  const matches = evidence.runs.runs.filter(
+    (r) => r.event === 'push' && r.headBranch === defaultBranch && r.headSha === s && r.path === ciPath,
+  )
+  if (matches.length === 0) return evidence
+  const run = matches.reduce((a, b) => (a.id > b.id ? a : b))
+  try {
+    const page = await jsonOrThrow(
+      await fetchImpl(`/repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, { token }),
+      `jobs of run ${run.id}`,
+    )
+    const jobs = (page.jobs ?? []).map((j) => ({
+      id: j.id,
+      name: j.name,
+      status: j.status,
+      conclusion: j.conclusion,
+      checkRunUrl: j.check_run_url ?? null,
+    }))
+    evidence.jobs = { known: true, truncated: (page.total_count ?? 0) > jobs.length, jobs }
+  } catch (e) {
+    evidence.jobs = { known: false, truncated: false, reason: `${e?.message ?? e}`, jobs: [] }
+    return evidence
+  }
+  // 逐个 wanted job 的 check_run_url 取回 check-run 本体（真实形状：check_suite 只有 id；
+  // 顶层有 head_sha；head_branch 为 null 不可依赖）。
+  const byUrl = {}
+  let checksOk = true
+  let checksReason = null
+  let firstSuiteId = null
+  for (const name of checkNames) {
+    const job = evidence.jobs.jobs.find((j) => j.name === name)
+    if (!job?.checkRunUrl) continue
+    try {
+      const res = await fetchImpl(job.checkRunUrl.replace('https://api.github.com', ''), { token })
+      const cr = await jsonOrThrow(res, `check-run of ${name}`)
+      const suiteId = cr.check_suite?.id ?? null
+      if (suiteId != null && firstSuiteId == null) firstSuiteId = suiteId
+      byUrl[job.checkRunUrl] = {
+        id: cr.id ?? null,
+        name: cr.name ?? null,
+        headSha: cr.head_sha ?? null,
+        status: cr.status ?? null,
+        conclusion: cr.conclusion ?? null,
+        appId: cr.app?.id ?? null,
+        suiteId,
+      }
+    } catch (e) {
+      checksOk = false
+      checksReason = `${name}: ${e?.message ?? e}`
+    }
+  }
+  evidence.checks = { known: checksOk, reason: checksReason, byUrl }
+  // suite 详情（真实形状：head_branch=main、head_sha=S、app.id、status/conclusion）
+  if (firstSuiteId != null) {
+    try {
+      const res = await fetchImpl(`/repos/${repo}/check-suites/${firstSuiteId}`, { token })
+      const su = await jsonOrThrow(res, `check-suite ${firstSuiteId}`)
+      evidence.suite = {
+        known: true,
+        id: su.id ?? null,
+        headSha: su.head_sha ?? null,
+        headBranch: su.head_branch ?? null,
+        appId: su.app?.id ?? null,
+        status: su.status ?? null,
+        conclusion: su.conclusion ?? null,
+      }
+    } catch (e) {
+      evidence.suite = { known: false, reason: `${e?.message ?? e}` }
+    }
+  }
+  return evidence
 }
 
 // ---------------------------------------------------------------------------
@@ -273,7 +514,7 @@ export function judgeGate(judgments) {
   const reasons = []
   const mode = judgments.mode
   if (mode === null) reasons.push('candidate: not a stable vX.Y.Z tag and not the literal smoke tag')
-  for (const key of ['entry', 'refs', 'tagPin', 'dPin', 'downgrade', 'versionSync']) {
+  for (const key of ['entry', 'refs', 'tagPin', 'dPin', 'downstream', 'downgrade', 'versionSync']) {
     const j = judgments[key]
     if (!j?.ok) reasons.push(...(j?.reasons ?? [`gate: ${key} unknown`]))
   }
@@ -375,24 +616,28 @@ async function jsonOrThrow(res, what) {
  * 收集一份完整事实对象。任何取数失败都会记成 { known: false } 并给出 reasons，
  * 由 judge 层 fail closed；这里不做任何本地豁免。
  */
-export async function gatherFacts({ repo, token, runId, expectD, fetchImpl = ghFetch }) {
+export async function gatherFacts({ repo, token, runId, thisRunId = null, fetchImpl = ghFetch }) {
   const facts = { repo, runId, defaults: null, entry: { known: false, run: null, reasons: [] } }
 
-  // ① 仓库与固化 D
+  // ① 仓库；实时默认分支头只作信息性记录（绝不顶替固化的 D）
   const repoRes = await fetchImpl(`/repos/${repo}`, { token })
   const repoJson = await jsonOrThrow(repoRes, 'repo')
   facts.defaults = { defaultBranch: repoJson.default_branch ?? null, fullName: repoJson.full_name ?? null }
 
-  const dRes = await fetchImpl(`/repos/${repo}/git/ref/heads/${encodeURIComponent(facts.defaults.defaultBranch ?? '')}`, { token })
-  const dJson = await jsonOrThrow(dRes, 'default branch ref')
-  facts.liveD = dJson?.object?.sha ?? null
-  if (expectD && facts.liveD !== expectD) {
-    facts.dDrift = { known: true, expected: expectD, live: facts.liveD }
-  } else {
-    facts.dDrift = { known: expectD != null, expected: expectD ?? null, live: facts.liveD }
+  try {
+    const dRes = await fetchImpl(`/repos/${repo}/git/ref/heads/${encodeURIComponent(facts.defaults.defaultBranch ?? '')}`, { token })
+    const dJson = await jsonOrThrow(dRes, 'default branch ref')
+    facts.liveDefaultHead = dJson?.object?.sha ?? null
+  } catch {
+    facts.liveDefaultHead = null
   }
 
-  // ② 入口 run 与入口 workflow id（按路径解析，拒绝路径伪造）
+  // ② 下游 ocrc-release run 本体：固化 D 的服务端对账依据（无 thisRunId = 未核对 → 拒绝）
+  facts.downstream = thisRunId
+    ? await gatherDownstreamRun({ repo, token, runId: thisRunId, fetchImpl })
+    : { known: false, headSha: null, event: null, path: null, headBranch: null, repositoryName: null, reason: 'no downstream run id supplied' }
+
+  // ③ 入口 run 与入口 workflow id（按路径解析，拒绝路径伪造）
   const runRes = await fetchImpl(`/repos/${repo}/actions/runs/${runId}`, { token })
   const runJson = await jsonOrThrow(runRes, 'entry run')
   facts.entry.run = runJson
@@ -477,12 +722,11 @@ export async function gatherFacts({ repo, token, runId, expectD, fetchImpl = ghF
   // ④ production 基线事实：可达性 + 接管基线之后 + CI 来源
   facts.compareMain = { known: false, status: null, aheadBy: null, behindBy: null }
   facts.compareBaseline = { known: false, status: null, aheadBy: null, behindBy: null }
-  facts.ciRuns = { known: false, runs: [] }
-  facts.checkRuns = { known: false, runs: [] }
+  facts.ci = null
   return facts
 }
 
-/** 补齐 production 模式的重事实（compare / CI / check-runs）。失败记 unknown，不抛。 */
+/** 补齐 production 模式的重事实（compare / CI 证据链）。失败记 unknown，不抛。 */
 export async function gatherProductionFacts(facts, { repo, token, policy, fetchImpl = ghFetch }) {
   const s = facts.tag?.peeledS
   const base = policy?.baseline?.default_branch ?? facts.defaults?.defaultBranch
@@ -503,34 +747,15 @@ export async function gatherProductionFacts(facts, { repo, token, policy, fetchI
   } else {
     facts.compareBaseline = { known: false, status: null, aheadBy: null, behindBy: null }
   }
-  try {
-    const page = await jsonOrThrow(await fetchImpl(`/repos/${repo}/actions/runs?head_sha=${s}&per_page=100`, { token }), 'workflow runs at S')
-    const runs = (page.workflow_runs ?? []).map((r) => ({
-      id: r.id,
-      event: r.event,
-      headBranch: r.head_branch,
-      headSha: r.head_sha,
-      path: r.path,
-      conclusion: r.conclusion,
-    }))
-    facts.ciRuns = { known: true, truncated: (page.total_count ?? 0) > runs.length, runs }
-  } catch (e) {
-    facts.ciRuns = { known: false, truncated: false, runs: [], error: `${e}` }
-  }
-  try {
-    const page = await jsonOrThrow(await fetchImpl(`/repos/${repo}/commits/${s}/check-runs?per_page=100`, { token }), 'check-runs at S')
-    const runs = (page.check_runs ?? []).map((c) => ({
-      name: c.name,
-      conclusion: c.conclusion,
-      appId: c.app?.id ?? null,
-      suiteId: c.check_suite?.id ?? null,
-      suiteHeadBranch: c.check_suite?.head_branch ?? null,
-      suiteHeadSha: c.check_suite?.head_sha ?? null,
-    }))
-    facts.checkRuns = { known: true, truncated: (page.total_count ?? 0) > runs.length, runs }
-  } catch (e) {
-    facts.checkRuns = { known: false, truncated: false, runs: [], error: `${e}` }
-  }
+  facts.ci = await gatherCiEvidence({
+    repo,
+    token,
+    s,
+    ciPath: '.github/workflows/ci.yml',
+    defaultBranch: base ?? 'main',
+    checkNames: policy?.baseline?.ci_check_names ?? ['test (20)', 'test (24)'],
+    fetchImpl,
+  })
 }
 
 /**
@@ -592,16 +817,51 @@ export async function gatherRegistryFacts({ packageName, registryFetchImpl = reg
   }
 }
 
-/** 镜像分支扩展 manifest 版本（降级参照）。分支不存在 = 无约束；取数失败 = unknown。 */
+/**
+ * 镜像分支根清单（降级参照）。子树根 = 安装根：现网 #ocrc 分支（如 88a148e…）的根
+ * package.json 就是 ocrc <version> / panel.id ocrc，嵌套路径 extensions/ocrc/… 是 404。
+ *
+ * 语义（绝不把"坏/查不到"当"未发布"）：
+ *   · 镜像 ref 本体 404 → 真未发布 → known:true, absent:true, version:null（无降级约束）
+ *   · ref 存在但根 package.json 404 / 坏清单 / 无版本 → known:false（拒绝，不可当作未发布）
+ *   · 其它 API 错误（权限/网络/限流）→ known:false（拒绝）
+ */
 export async function gatherMirrorVersion({ repo, token, ref, fetchImpl = ghFetch }) {
+  const branchName = String(ref ?? '').replace(/^refs\/heads\//, '')
+  let refExists = null
   try {
-    const res = await fetchImpl(`/repos/${repo}/contents/extensions/ocrc/package.json?ref=${encodeURIComponent(ref)}`, { token, raw: true })
-    if (res.status === 404) return { known: true, version: null }
-    const text = await res.text()
-    const pkg = JSON.parse(text)
-    return { known: true, version: typeof pkg.version === 'string' ? pkg.version : null }
+    const r = await fetchImpl(`/repos/${repo}/git/ref/heads/${encodeURIComponent(branchName)}`, { token })
+    if (r.status === 404) {
+      refExists = false
+    } else {
+      await jsonOrThrow(r, `mirror ref ${ref}`)
+      refExists = true
+    }
   } catch (e) {
-    return { known: false, version: null, error: `${e}` }
+    return { known: false, absent: false, version: null, name: null, reason: `mirror ref ${ref} lookup failed (${e?.message ?? e})` }
+  }
+  if (!refExists) return { known: true, absent: true, version: null, name: null, reason: `mirror branch ${ref} does not exist yet` }
+  try {
+    const res = await fetchImpl(`/repos/${repo}/contents/package.json?ref=${encodeURIComponent(ref)}`, { token, raw: true })
+    if (res.status === 404) {
+      return { known: false, absent: false, version: null, name: null, reason: `mirror branch ${ref} exists but has no root package.json — a broken or misconfigured mirror is not "unpublished"` }
+    }
+    if (!res.ok) {
+      return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json read failed (HTTP ${res.status})` }
+    }
+    let pkg
+    try {
+      pkg = JSON.parse(await res.text())
+    } catch (e) {
+      return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json is not valid JSON (${e?.message ?? e})` }
+    }
+    const version = typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : null
+    if (!version) {
+      return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json has no readable version` }
+    }
+    return { known: true, absent: false, version, name: typeof pkg.name === 'string' ? pkg.name : null, reason: 'mirror root manifest read' }
+  } catch (e) {
+    return { known: false, absent: false, version: null, name: null, reason: `mirror root package.json read failed (${e?.message ?? e})` }
   }
 }
 
@@ -652,7 +912,13 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     tagRefSha: facts.tag?.tagRefSha ?? null,
     tagObjectType: facts.tag?.tagObjectType ?? null,
   })
-  const dPin = judgeDPinned({ expectedD: expectD ?? null, actualD: facts.liveD ?? null })
+  // D = 下游 ocrc-release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账；
+  // 实时 main tip（facts.liveDefaultHead）只是信息性记录，绝不顶替 D。
+  const downstream = judgeDownstreamRun(facts.downstream, {
+    expectedD: expectD ?? null,
+    repoFullName: facts.defaults?.fullName ?? null,
+  })
+  const dPin = judgeDPinned({ expectedD: expectD ?? null, actualD: facts.downstream?.headSha ?? null })
   if (facts.commitS?.known !== true) {
     refs.ok = false
     refs.reasons.push(
@@ -670,6 +936,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
           npmLatest: facts.registry?.latest ?? null,
           extMirrorKnown: facts.extMirror?.known === true,
           extMirrorVersion: facts.extMirror?.version ?? null,
+          extMirrorReason: facts.extMirror?.reason ?? null,
         })
       : { ok: true, reasons: [] } // 冒烟车道没有公开发布，无降级语义
 
@@ -689,33 +956,14 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     }
     const bp = policyResult.policy?.baseline
     if (!bp) {
-      ci = { ok: false, reasons: ['ci: policy baseline missing'], matched: [] }
-    } else if (facts.ciRuns?.known !== true) {
-      ci = {
-        ok: false,
-        reasons: ['ci: workflow-run listing for S is unavailable (API error, permission, or rate limit) — refusing instead of assuming no run'],
-        matched: [],
-      }
-    } else if (facts.checkRuns?.known !== true) {
-      ci = {
-        ok: false,
-        reasons: ['ci: check-run listing for S is unavailable (API error, permission, or rate limit) — refusing instead of assuming no checks'],
-        matched: [],
-      }
+      ci = { ok: false, reasons: ['ci: policy baseline missing'], run: null, matched: [] }
     } else {
-      ci = judgeCiSource({
-        checkRuns: facts.checkRuns?.runs ?? [],
-        ciRuns: facts.ciRuns?.runs ?? [],
+      ci = judgeCiSource(facts.ci ?? { runs: { known: false }, jobs: { known: false }, checks: { known: false }, suite: { known: false } }, {
         ciPath: '.github/workflows/ci.yml',
         defaultBranch: bp.default_branch,
         appId: bp.ci_app_id,
         checkNames: bp.ci_check_names,
-        s: facts.tag?.peeledS ?? null,
-      })
-      if (facts.ciRuns?.truncated || facts.checkRuns?.truncated) {
-        ci.ok = false
-        ci.reasons.push('ci: listing truncated at 100 — facts incomplete, refusing')
-      }
+      }, facts.tag?.peeledS ?? null)
     }
   }
 
@@ -730,6 +978,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     refs,
     tagPin,
     dPin,
+    downstream,
     reachability,
     baseline,
     ci,
@@ -737,7 +986,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     versionSync,
     policy: policyResult,
   })
-  return { verdict, entry, refs, tagPin, dPin, reachability, baseline, ci, downgrade, versionSync, policyResult }
+  return { verdict, entry, refs, tagPin, dPin, downstream, reachability, baseline, ci, downgrade, versionSync, policyResult }
 }
 
 // ---------------------------------------------------------------------------
@@ -864,18 +1113,19 @@ async function main() {
   }
 
   if (!eventFile) {
-    console.error('usage: gate.mjs --event-file <path> [--out <path>] [--expect-d <sha>] [--repo owner/name]')
+    console.error('usage: gate.mjs --event-file <path> [--out <path>] [--expect-d <sha>] [--this-run-id <id>] [--repo owner/name]')
     process.exit(2)
   }
   const event = JSON.parse(readFileSync(eventFile, 'utf8'))
   const runId = event?.workflow_run?.id
   const repo = argValue('--repo') ?? event?.repository?.full_name
+  const thisRunId = Number(argValue('--this-run-id') ?? process.env.GITHUB_RUN_ID ?? '')
   if (!Number.isInteger(runId) || !repo) {
     console.error('gate: event payload has no workflow_run.id / repository.full_name')
     process.exit(2)
   }
 
-  const facts = await gatherFacts({ repo, token, runId, expectD })
+  const facts = await gatherFacts({ repo, token, runId, thisRunId: Number.isInteger(thisRunId) ? thisRunId : null })
   facts.mode = modeForCandidate(facts.candidate)
   if (facts.mode === 'production') {
     const policyParsed = parsePolicy(policyText)
@@ -899,7 +1149,8 @@ async function main() {
     tag: facts.candidate,
     version: judged.entry.run ? (v.mode === 'production' ? parseStableVersion(facts.candidate ?? '') : null) : null,
     s: facts.tag?.peeledS ?? null,
-    d: expectD ?? facts.liveD ?? null,
+    d: expectD ?? null,
+    defaultBranchHead: facts.liveDefaultHead ?? null,
     actorId: judged.entry.run?.triggering_actor?.id ?? null,
     entryWorkflowId: facts.entryWorkflow?.known ? facts.entryWorkflow.id : null,
     reasons: v.reasons,
@@ -911,7 +1162,7 @@ async function main() {
     for (const r of v.reasons) console.error(`DENY: ${r}`)
     process.exit(1)
   }
-  console.log(`ALLOW mode=${v.mode} tag=${facts.candidate} S=${facts.tag?.peeledS} D=${expectD ?? facts.liveD}`)
+  console.log(`ALLOW mode=${v.mode} tag=${facts.candidate} S=${facts.tag?.peeledS} D=${expectD}`)
 }
 
 function writeVerdict(outPath, verdict) {

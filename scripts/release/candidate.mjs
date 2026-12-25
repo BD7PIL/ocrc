@@ -239,6 +239,7 @@ export function checkVersionSync(versions) {
  *   candidateVersion: string|null,
  *   npmLatest: string|null, npmKnown: boolean,     // npmKnown=false = registry 取数失败
  *   extMirrorVersion: string|null, extMirrorKnown: boolean,
+ *   extMirrorReason?: string|null,                 // 镜像侧精确原因（坏清单/404/API 错误）
  * }} f
  */
 export function judgeNoDowngrade(f) {
@@ -249,8 +250,9 @@ export function judgeNoDowngrade(f) {
   else if (f.npmLatest && c && compareVersions(c, f.npmLatest) <= 0) {
     reasons.push(`downgrade: candidate ${c} is not newer than npm latest ${f.npmLatest}`)
   }
-  if (!f.extMirrorKnown) reasons.push('downgrade: extension mirror state unknown (cannot prove non-downgrade)')
-  else if (f.extMirrorVersion && c && compareVersions(c, f.extMirrorVersion) <= 0) {
+  if (!f.extMirrorKnown) {
+    reasons.push(`downgrade: mirror state unknown or unusable — cannot prove non-downgrade${f.extMirrorReason ? ` (${f.extMirrorReason})` : ''}`)
+  } else if (f.extMirrorVersion && c && compareVersions(c, f.extMirrorVersion) <= 0) {
     reasons.push(`downgrade: candidate ${c} is not newer than the published extension ${f.extMirrorVersion}`)
   }
   return verdict(reasons)

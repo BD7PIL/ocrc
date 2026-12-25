@@ -317,8 +317,19 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   完整路径、本仓与头仓一致、原始 actor 数字 ID、入口 run 必须是 **push 事件**（手动事件一律
   拒绝）与成功终态；精确 tag、同名 ref 无歧义、解引用至唯一完整 S 且 S == 入口 head_sha
   （annotated tag 对象绑定等价成立）；production 另验 S 可从受保护 main 达到、在接管基线
-  之后、**同一个实际 main-push `ci.yml` run** 的 `test (20)` / `test (24)` 均由 GitHub Actions
-  App 15368 上报成功（不借同名 PR 检查）。拒绝一切不明事实。
+  之后、**同一实际 main-push `ci.yml` run**（精确 workflow id/path、event=push、main、同 S、
+  completed/success）**及其当前已完成 attempt**：经 `actions/runs/<id>/jobs?filter=latest` 的
+  `test (20)` / `test (24)` job 各自的 `check_run_url` 取回 check-run 对账（head_sha=S、
+  `app.id=15368`、completed/success、同一 check_suite），再取 suite 详情核实
+  （head_branch=main、head_sha=S）——真实响应里 `check_suite` 只有 `{id}`、check-run 的
+  `head_branch` 为 null，两处幻影字段一律不读；其它工作流的同名检查、错 suite/attempt 一律
+  不算。**D = 下游 ocrc-release run 触发时固化的 GITHUB_SHA**（以该 run 的服务端 head_sha
+  对账，实时 main tip 绝不顶替；main 触发后移动不影响 D）。拒绝一切不明事实；
+  **404 才算不存在**，权限/网络/限流错误原样点名。
+- **镜像预检与读回（子树根 = 安装根）**：`#ocrc` 分支的**根** `package.json` 就是安装清单
+  （真实 88a148e…：ocrc 0.13.0 / panel.id ocrc；嵌套 `extensions/ocrc/…` 是 404）——不降级
+  预检与公开读回都只读根清单。语义：分支本体 404 = 确凿未发布；分支存在但根清单 404 /
+  坏 JSON / 无版本 = **broken，绝不当作"未发布"**；其它 API 错误 = unknown 拒绝。
 - **策略**：`.github/ocrc-release-policy.json`（严格 schema）——`production` / `smoke` 两个
   开关，`allowed_actor_ids` 与 `takeover_commit`（接管基线）任一未配置都保持关闭；
   **上游输入打不开它**，只有主干上的受审提交能改。
@@ -339,9 +350,11 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
 - **幂等与不覆盖**：npm / 固定 ZIP 已存在则**实际下载**校验同 S 同字节才准跳过，冲突即停；
   部分完成按同一可信 run/tag/S 与原摘要对账补缺；不移动标签、不降级；写前再验（策略仍允许 +
   可信检出 == 固化 D + tag 仍钉 S + 不降级）；镜像推后**先读回根树**再推进 `ocrc-latest`；
-  最终公开读回 npm tarball、固定与 latest ZIP、镜像、旧版发现新版，各项出状态、双端全绿才算
-  完成。生产与冒烟共用镜像实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；
-  隔离路径结构性挡在真实 OIDC / Release / npm / #ocrc 之外。
+  最终公开读回 npm tarball、固定与 latest ZIP（**含 `ocrc.zip.sha256` 侧车**，侧车写裸文件名、
+  下载目录 `sha256sum -c` 直接可用）、镜像（根清单）、旧版发现新版，各项出状态、双端全绿才算
+  完成；**部分完成时读回照跑**，缺的渠道记 FAIL、绝不报全绿。生产与冒烟共用镜像实现，严格
+  映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；隔离路径结构性挡在真实
+  OIDC / Release / npm / #ocrc 之外。
 - **退役**：`publish.yml`（ID 368725350，tag push 发 npm）与 `ocrc-extension.yml`
   （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
   按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。

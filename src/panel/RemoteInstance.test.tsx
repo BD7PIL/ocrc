@@ -1411,6 +1411,14 @@ describe('H7 U1 状态对账与安全', () => {
     expect(css).toMatch(/\.oc-stage-row:not\(:last-child\)::before\s*\{[^}]*left:\s*calc\(8rem \/ 14\)/)
   })
 
+  it('窄宽守卫（19 号「详…」回归）：SubCard 摘要 flex-basis 0——行溢出时超额全记摘要、标题不缩；摘要保持 truncate 兜底', () => {
+    const hereUrl = import.meta.url
+    const here = hereUrl.startsWith('file:') ? dirname(fileURLToPath(hereUrl)) : join(process.cwd(), 'src', 'panel')
+    const css = readFileSync(join(here, '..', 'shared', 'guest.css'), 'utf-8')
+    expect(css).toMatch(/\.oc-subcard-summary\s*\{[^}]*flex:\s*1 1 0/)
+    expect(css).toMatch(/\.oc-subcard-summary\s*\{[^}]*min-width:\s*0/)
+  })
+
   it('#14 同卡互斥只封写操作：down 跑着时菜单里的升级项/保存禁用，日志/详情/打开界面豁免', { timeout: 10_000 }, async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined

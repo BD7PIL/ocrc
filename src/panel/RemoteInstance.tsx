@@ -2299,13 +2299,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 defaultOpen={false}
                 onOpenChange={(open) => { if (!open) patchCard(row.id, { secretShown: false }) }}
               >
-                {/* 行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。 */}
+                {/* 行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。
+                    D8：遮罩统一走 maskSecret（{ scheme: false } = 纯点串、无后缀句
+                    ——后缀句与「显示」切换钮功能重复）。 */}
                 <Row lead="地址" mono title={c.secret.url} />
                 <div className="oc-sdk-row">
                   <span className="oc-sdk-row-lead">密码</span>
                   <span className="oc-sdk-row-main">
                     <span className="oc-sdk-row-title oc-sdk-mono" data-testid={`secret-value-${row.id}`}>
-                      {c.secretShown ? c.secret.uiPassword : '••••••••••••••••'}
+                      {c.secretShown ? c.secret.uiPassword : maskSecret(c.secret.uiPassword, { scheme: false })}
                     </span>
                   </span>
                   <KitButton

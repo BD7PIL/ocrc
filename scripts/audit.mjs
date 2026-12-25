@@ -65,24 +65,24 @@ const PLAN = [
   { id: '01-panel-empty', page: 'panel', scenario: 'empty', note: '空态（kit 自带 action 按钮）' },
   { id: '02-panel-loading', page: 'panel', scenario: 'slow', note: '首屏骨架卡（读取中 · 三张同构骨架 + shimmer，不是空态）' },
   { id: '03-panel-error', page: 'panel', scenario: 'error', note: '连不上 OCRC 的后台服务：横幅 + **不**显示空态' },
-  { id: '04-panel-list-one', page: 'panel', scenario: 'one', note: '1 台（在线）：卡头字阶/徽章/动作行层次' },
-  { id: '05-panel-list-mixed', page: 'panel', scenario: 'mixed', note: '3 台（在线 / 已停止 / 未检查）' },
+  { id: '04-panel-list-one', page: 'panel', scenario: 'one', note: '1 台（在线）：卡头徽章层次 / 字段区 Row 一行一事实（D3）/ 动作行层次' },
+  { id: '05-panel-list-mixed', page: 'panel', scenario: 'mixed', note: '3 台（在线 / 已停止 / 未检查）；主动作随状态推进；字段区一行一事实（D3）' },
   { id: '06-panel-list-dark', page: 'panel', scenario: 'mixed', theme: 'dark', note: '3 台 · 深色（令牌自动跟随）' },
-  { id: '07-form-add', page: 'panel', scenario: 'empty', note: '表单第一屏（H7 U3b⑥：必填 3 + 登录方式；SSH 密码槽空置；高级收起）', steps: [click('添加服务器')] },
-  { id: '08-form-edit-password', page: 'panel', scenario: 'pw', note: '表单：编辑 + 密码档（预留行位）+ 高级展开（复用安装/联网/访问范围/端口）', steps: [click('更多'), click('编辑'), click('高级（可选）')] },
-  { id: '09-card-details', page: 'panel', scenario: 'mixed', note: '详情展开（事实 + 两个开关）', steps: [click('详情 ▾')] },
+  { id: '07-form-add', page: 'panel', scenario: 'empty', note: '表单第一屏（H7 U3b⑥ + D7 分节：「连接」3 字段 + 「登录」；密钥档无密码格；高级收起）', steps: [click('添加服务器')] },
+  { id: '08-form-edit-password', page: 'panel', scenario: 'pw', note: '表单：编辑 + 密码档（D7 登录节两列：登录方式 + SSH 密码）+ 高级展开（复用安装/联网/访问范围/端口）', steps: [click('更多'), click('编辑'), click('高级（可选）')] },
+  { id: '09-card-details', page: 'panel', scenario: 'mixed', note: '详情 SubCard 展开（D1：默认折叠，标题行开合；事实行 + 两个开关 + 升级信息行）', steps: [click('详情', 0, 0, HAS_TEXT('仅绑定远程 127.0.0.1'))] },
   { id: '10-card-menu', page: 'panel', scenario: 'mixed', note: '「···」菜单展开（H7 U3b⑤：停止/升级到 X/检查更新 状态项 + 低频项 + destructive；触发器 ··· 图标）', steps: [click('更多')], popup: true },
   { id: '11-card-remove-confirm', page: 'panel', scenario: 'mixed', note: '移除二次确认（独立一块）', steps: [click('更多'), click('移除服务器')] },
-  { id: '12-plan', page: 'panel', scenario: 'fresh', note: '检查结果（只读）· reuse 档未通过闸：复用行 + 第二分支未通过行 + 复用检查键（「检查（复用已安装：不写远程机器）」）禁用同屏；不显示 liveApp（记录未启动）；嵌套卡入场 oc-in', steps: [click('检查并安装', 0, 0, HAS_TEXT('检查结果（只读'))] },
+  { id: '12-plan', page: 'panel', scenario: 'fresh', note: '检查结果（只读）· reuse 档未通过闸：复用行 + 第二分支未通过行 + 复用检查键（「检查（复用已安装：不写远程机器）」）禁用同屏；不显示 liveApp（记录未启动）；嵌套卡入场 oc-in；D1 后为检查结果 SubCard（默认展开，摘要行=N 项未通过）', steps: [click('检查并安装', 0, 0, HAS_TEXT('检查结果（只读'))] },
   { id: '13-plan-confirm', page: 'panel', scenario: 'planok', note: '检查结果 + 安装确认（planok 为 push 干净档无未通过行——12 的 reuse 档带未通过行闸住复用检查键，第二步曾点在禁用键上与 12 同图）', steps: [click('检查并安装', 0, 0, HAS_TEXT('检查结果（只读')), click('安装到远程机器', 0, 0, HAS_TEXT('确认安装'))] },
   { id: '14-pairlink', page: 'panel', scenario: 'one', note: '配对链接卡（默认遮罩，只露协议前缀；点「显示」才见长链接）', steps: [click('创建配对链接', 0, 0, HAS_TEXT('配对链接已生成'))] },
-  { id: '15-config-diff', page: 'panel', scenario: 'one', note: '配置差异卡（0.11 树状化：三区目录树 + 结论行）', steps: [click('更多'), click('配置差异与同步', 0, 0, HAS_TEXT('这次同步将执行'))] },
-  { id: '16-ui-password', page: 'panel', scenario: 'one', note: '界面密码卡（默认遮罩）', steps: [click('更多'), click('界面密码', 0, 0, HAS_TEXT('界面密码（只在控制端本地）'))] },
-  { id: '17-logs-live', page: 'panel', scenario: 'one', note: '日志卡（三段分隔 + 实时刷新标注）', steps: [click('日志', 0, 0, HAS_TEXT('实时刷新中'))], settle: 1400 },
+  { id: '15-config-diff', page: 'panel', scenario: 'one', note: '配置差异 SubCard（D1：动作拉起默认展开，折叠摘要=推送/拉回/凭据计数；0.11 树状三区 + 同步预览）', steps: [click('更多'), click('配置差异与同步', 0, 0, HAS_TEXT('这次同步将执行'))] },
+  { id: '16-ui-password', page: 'panel', scenario: 'one', note: '界面密码 SubCard（D1 默认折叠 + D8 默认遮罩纯点串）', steps: [click('更多'), click('界面密码', 0, 0, HAS_TEXT('界面密码（只在控制端本地）')), click('界面密码（只在控制端本地）', 0, 0, HAS_TEXT('在浏览器里打开远程界面时用'))] },
+  { id: '17-logs-live', page: 'panel', scenario: 'one', note: '日志 SubCard（D1 默认折叠 + D6 tabs 三段分层 + 实时刷新标注）', steps: [click('日志', 0, 0, HAS_TEXT('日志（三处')), click('日志（三处', 0, 0, HAS_TEXT('控制端转发'))], settle: 1400 },
   { id: '18-card-error-inline', page: 'panel', scenario: 'upfail', note: '卡片级错误：动作失败贴在**那张卡**里（出口提示指向「···」菜单的检查更新）', steps: [click('启动', 0, 0, HAS_TEXT('远程机器上没有可用的运行时'))] },
-  { id: '19-panel-narrow', page: 'panel', scenario: 'mixed', width: 354, note: '窄宽 354px（H7 U3b 验收宽）：动作行（主动作/配对/日志/···/详情）不溢出' },
+  { id: '19-panel-narrow', page: 'panel', scenario: 'mixed', width: 354, note: '窄宽 354px（H7 U3b 验收宽）：动作行（主动作/配对/日志/···）不溢出（详情切换钮已并入详情 SubCard，D1）' },
   // 0.10.0 新增：升级链路与操作台（0.10.1：徽章与确认文案含引擎渠道跟随）
-  { id: '20-upgrade-offer', page: 'panel', scenario: 'upgrade', note: '升级发现：徽章两粒；主动作仍是「启动」（H7 U3b⑤/H6-20：不占主按钮位），升级入口进「···」菜单' },
+  { id: '20-upgrade-offer', page: 'panel', scenario: 'upgrade', note: '升级发现：详情区两枚「可升级到」信息行（D2 徽章收敛，卡头≤2 徽章）；主动作仍是「启动」（H7 U3b⑤/H6-20：不占主按钮位），升级入口进「···」菜单' },
   { id: '21-upgrade-confirm', page: 'panel', scenario: 'upgrade', note: '升级确认块（写盘 + 自动重启 + 引擎跟随渠道到 2.1.4 的告知；「保留旧版本槽位」开关默认关 = 自动清理旧版本槽位）', steps: [click('更多'), click('升级到 2.5.0')] },
   // 操作台三态（H5§6.2#17：phase/chip waitFor 替代盲等——23/25 竞态的修法）
   { id: '22-console-running', page: 'panel', scenario: 'job', note: '操作台运行中：阶段轨道 + 折叠的连接日志（N 行）', steps: [click('启动', 0, 0, STAGE_TRACK)] },
@@ -96,11 +96,11 @@ const PLAN = [
   { id: '29-rail-down', page: 'status', scenario: 'error', note: '状态区：连不上 OCRC 的后台服务（重启 OpenChamber 桌面端可拉起）' },
   { id: '30-rail-dark', page: 'status', scenario: 'two', theme: 'dark', note: '状态区：深色' },
   // 0.10.2/0.10.3：凭据漂移可见化（引擎 DB 凭据为准）
-  { id: '31-auth-drift', page: 'panel', scenario: 'authdrift', note: '凭据不一致：warning 徽章 + 修法 hint（引擎运行时立即生效）' },
+  { id: '31-auth-drift', page: 'panel', scenario: 'authdrift', note: '凭据漂移：凭据行（直达按钮）+ 「需要处理」行动徽章 + 修法 hint（D2 徽章收敛）' },
   // 0.11：树状差异卡 + 双向拉取 + 冷状态识别
   { id: '32-config-tree', page: 'panel', scenario: 'one', note: '差异树（0.11）：目录级勾选 + 计数徽章 + 行内推/拉方向 + 忽略表 + 拉回按钮',
     steps: [click('更多'), click('配置差异与同步', 0, 0, HAS_TEXT('这次同步将执行'))], settleAfterWait: 600 },
-  { id: '33-cold-online', page: 'panel', scenario: 'cold', note: '冷状态识别（0.11）：未检查但实测过在线 → 「此前在线——启动会复用不重启」' },
+  { id: '33-cold-online', page: 'panel', scenario: 'cold', note: '冷状态识别（0.11）：下一步 Row「启动会复用不重启」+ sub「此前在线（2.3.3）」（D3 结构化）' },
   // 0.11.1：访问范围（bind）
   { id: '34-bind-lan', page: 'panel', scenario: 'bindlan', note: '访问范围（0.11.1）：编辑表单回填「局域网直连」+ 暴露面提示（终审R7#7：展开高级才拍得到访问范围与警示）',
     steps: [click('更多'), click('编辑'), click('高级（可选）', 0, 0, HAS_TEXT('局域网直连'))] },
@@ -108,7 +108,7 @@ const PLAN = [
   { id: '35-lan-pairing', page: 'panel', scenario: 'lanpair', note: 'LAN 配对（0.11.2）：每地址一行（可达徽章 + 生成按钮，不自动选）+ needsSudo 密码框（即用即弃）',
     steps: [click('创建配对链接', 0, 0, HAS_TEXT('生成此地址的配对链接')), click('生成此地址的配对链接', 1, 0, HAS_TEXT('放行并生成链接'))] },
   // H7 U3b：动作行/表单结构改动的验收金图（§3.2：动作行/表单金图 + 窄宽 354px）
-  { id: '36-action-row-354', page: 'panel', scenario: 'upgrade', width: 354, note: '动作行窄宽 354px（U3b⑤）：354px 下 ···/详情折第二行，折行干净不溢出' },
+  { id: '36-action-row-354', page: 'panel', scenario: 'upgrade', width: 354, note: '动作行窄宽 354px（U3b⑤）：折行干净不溢出（详情切换钮已并入详情 SubCard，D1）' },
   { id: '37-form-advanced', page: 'panel', scenario: 'mixed', note: '表单「高级（可选）」展开态（U3b⑥）：端口/安装/联网/访问范围/连接行为/自动决定', steps: [click('添加服务器', 0, 800), click('高级（可选）')] },
   // ── H7 U4③：H5§6.2 缺口场景（38-50）──────────────────────────────────────────
   // #1 lanClose 整卡（0.11.3）：bind=lan 记录编辑改回 loopback → 收尾卡（此前无任何场景）
@@ -129,8 +129,8 @@ const PLAN = [
   { id: '43-plan-unreachable', page: 'panel', scenario: 'plandegraded', note: '检查结果 · 连不上远程机器（H5§6.2#5）：与 core 契约同形——✗ 系统行 + 空 actions（未通过行只在 reuse 档，见 12）；安装键被 reachable 闸禁用',
     steps: [click('检查并安装', 0, 0, HAS_TEXT('连不上远程机器'))] },
   // #4 日志卡远程机器失败横幅 + 「（空）」占位
-  { id: '44-logs-peer-fail', page: 'panel', scenario: 'logpeerfail', note: '日志卡 · 远程机器失败（H5§6.2#4）：取远程日志失败横幅 + 三段空占位（第二段「（空——实例可能没起过）」）',
-    steps: [click('日志', 0, 0, HAS_TEXT('取远程日志失败'))] },
+  { id: '44-logs-peer-fail', page: 'panel', scenario: 'logpeerfail', note: '日志 SubCard · 远程机器失败（H5§6.2#4）：取远程日志失败横幅 + tabs 三段空占位（实例页「（空——实例可能没起过）」）',
+    steps: [click('日志', 0, 0, HAS_TEXT('日志（三处')), click('日志（三处', 0, 0, HAS_TEXT('取远程日志失败'))] },
   // #10 表单校验错误（空主机）
   { id: '45-form-validation', page: 'panel', scenario: 'empty', note: '表单校验错误（H5§6.2#10）：空主机点「添加」→ 页级「出错了：需要主机地址」，表单留在屏上',
     steps: [click('添加服务器'), click('添加', 0, 0, HAS_TEXT('需要主机地址'))] },

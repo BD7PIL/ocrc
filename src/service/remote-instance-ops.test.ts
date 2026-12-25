@@ -515,6 +515,41 @@ describe('remote-instance ops', () => {
     expect(manager.lanInfo).toHaveBeenCalledWith('user@h')
   })
 
+  it('sshidentities（密钥快选）：返回注入的枚举候选 + 合并档案里的最近使用路径（密钥内容零过境）', async () => {
+    const store = makeStore([
+      instance({ id: 'demo@26', host: '192.168.26.101', user: 'demo', sshKeyPath: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519' }),
+      instance({ id: 'demo@26-old', host: '192.168.26.101', user: 'demo', sshKeyPath: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519' }),
+    ])
+    const ops = createRemoteInstanceOps({
+      store, manager: makeManager(),
+      sshIdentities: () => ({
+        candidates: [
+          { kind: 'key', value: 'C:/keys/demo_key', label: 'demo_key（有 .pub）', hasPub: true },
+          { kind: 'alias', value: 'V93000VM', label: 'V93000VM（别名·自带 IdentityFile）', hostName: '192.168.26.101', user: 'demo', identityFile: 'D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519', identitiesOnly: true },
+        ],
+      }),
+    })
+    const reply = await ops.handle({ op: 'sshidentities' })
+    expect(reply.status).toBe(200)
+    const body = reply.body as { candidates: Array<{ kind: string; value: string; label: string }> }
+    expect(body.candidates.some((c) => c.kind === 'alias' && c.value === 'V93000VM')).toBe(true)
+    // 最近使用：两条档案同路径去重成一条；与枚举候选不重复
+    const recent = body.candidates.filter((c) => c.label.includes('最近使用'))
+    expect(recent).toHaveLength(1)
+    expect(recent[0].value).toBe('D:/develop/OCWF/ops/ocwf_v93000vm_demo_ed25519')
+    expect(body.candidates.filter((c) => c.value === recent[0].value)).toHaveLength(1)
+  })
+
+  it('sshidentities 枚举失败降级如实透传（error 字段原样给面板的手输提示）', async () => {
+    const ops = createRemoteInstanceOps({
+      store: makeStore(), manager: makeManager(),
+      sshIdentities: () => ({ candidates: [], error: '读不了 <home>/.ssh（不存在或不可读）' }),
+    })
+    const reply = await ops.handle({ op: 'sshidentities' })
+    expect(reply.status).toBe(200)
+    expect((reply.body as { error?: string }).error).toContain('读不了')
+  })
+
   it('lanclose passes the sudo password through and rejects non-strings', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
@@ -541,13 +576,16 @@ describe('remote-instance ops', () => {
       list: true, add: true, patch: true, plan: true, apply: true, upgrade: true, up: true, down: true, probe: true,
       status: true, logs: true, peerlog: true, url: true, defaults: true, uipassword: true,
       configdiff: true, syncconfig: true, pullfiles: true, ignoreadd: true, ignoreremove: true, syncauth: true, pairlink: true,
-      laninfo: true, lanclose: true,
+      laninfo: true, lanclose: true, sshidentities: true,
       delete: true, job: true,
     }
     const ops = createRemoteInstanceOps({
       store: makeStore([instance()]), manager: makeManager(),
       latestPack: async () => ({ ok: false, error: 'tests do not touch the network' }),
       latestEngine: async () => ({ ok: false, error: 'tests do not touch the network' }),
+      // 密钥快选枚举注入桩：这条遍历会真调每个 op——默认实现会读本机真 ~/.ssh，
+      // 测试绝不碰（与 latestPack/latestEngine 同一注入纪律）。
+      sshIdentities: () => ({ candidates: [] }),
     })
     for (const name of Object.keys(everyOp) as Array<RemoteInstanceOp['op']>) {
       const reply = await ops.handle({ op: name } as never)

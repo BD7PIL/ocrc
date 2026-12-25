@@ -9,11 +9,14 @@
  */
 import { randomUUID } from 'node:crypto'
 import net from 'node:net'
+import { basename } from 'node:path'
 import {
   DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
-  latestEngineVersion, latestPublishedPack, redactInstance, resolveEnginePin, sanitizeIgnorePaths,
+  enumerateSshIdentities, latestEngineVersion, latestPublishedPack, redactInstance, resolveEnginePin, sanitizeIgnorePaths,
   type InstanceStatus, type RemoteInstance, type RemoteInstanceManager, type RemoteInstancesStore,
+  type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
+import { ocrcHome } from '../../../../src/utils/paths.js'
 
 /**
  * The first control-side port nothing is listening on, starting at the default.
@@ -99,6 +102,9 @@ export type RemoteInstanceOp =
   /** 0.11.3：收回此前为实例端口开的防火墙规则（bind 拨回 loopback 的收尾）。
    *  A job（探测 + sudo + 复测）；缺 sudo 回 needsSudo，同 pairlink 握手。 */
   | { op: 'lanclose'; id: string; payload?: { sudoPassword?: string } }
+  /** 密钥快选（2026-12-25）：本机 ssh 身份材料元数据（私钥候选 + ~/.ssh/config
+   *  别名块）。只读、零密钥内容——返回的是路径/别名/字段名，不是材料本身。 */
+  | { op: 'sshidentities' }
   | { op: 'delete'; id: string }
   | { op: 'job'; jobId: string }
 
@@ -130,6 +136,16 @@ export function validateInstancePayload(payload: Partial<RemoteInstance> | undef
   const bind = payload?.bind
   if (bind !== undefined && bind !== null && bind !== 'loopback' && bind !== 'lan') {
     return `访问范围不合法：${String(bind)}（只接受 loopback / lan）`
+  }
+  // 密钥快选两字段：只核型（字符串或空 = 恢复默认身份）；路径内容/别名存在性
+  // 由 ssh/枚举层如实报错，这里不越权杜撰。
+  const keyPath = payload?.sshKeyPath
+  if (keyPath !== undefined && keyPath !== null && typeof keyPath !== 'string') {
+    return '密钥路径不合法：需要字符串（空串 = 恢复默认身份）'
+  }
+  const alias = payload?.sshAlias
+  if (alias !== undefined && alias !== null && typeof alias !== 'string') {
+    return 'ssh 别名不合法：需要字符串（空串 = 恢复默认身份）'
   }
   return undefined
 }
@@ -186,6 +202,7 @@ export function createRemoteInstanceOps({
   jobTtlMs = 10 * 60_000,
   latestPack = () => latestPublishedPack(),
   latestEngine = () => latestEngineVersion(),
+  sshIdentities = () => enumerateSshIdentities(ocrcHome()),
 }: {
   store: RemoteInstancesStore
   manager: RemoteInstanceManager
@@ -193,6 +210,9 @@ export function createRemoteInstanceOps({
   /** Injectable so tests never touch the network; production uses the registry. */
   latestPack?: () => Promise<{ ok: true; pack: { version: string; tag: string } } | { ok: false; error: string }>
   latestEngine?: () => Promise<{ ok: true; version: string } | { ok: false; error: string }>
+  /** 密钥快选的枚举注入点：默认读本机 HOME（ocrcHome 不改写环境）；测试给假
+   *  HOME 夹具或纯桩，绝不碰真 ~/.ssh。 */
+  sshIdentities?: () => SshIdentityList
 }): RemoteInstanceOps {
   const jobs = new Map<string, Job>()
 
@@ -525,6 +545,16 @@ export function createRemoteInstanceOps({
               logTail: job.instanceId ? manager.logs(job.instanceId).slice(-120) : undefined,
             },
           }
+        }
+
+        case 'sshidentities': {
+          const list = sshIdentities()
+          // 最近使用路径（手输一等公民的辅助记忆）：既有实例档案里的 sshKeyPath
+          // 去重后附在候选尾部——从档案读，零新增存储，密钥内容照旧不出进程。
+          const recent = [...new Set(store.list().map((i) => (i.sshKeyPath ?? '').trim()).filter(Boolean))]
+            .filter((p) => !list.candidates.some((c) => c.value === p))
+            .map((p) => ({ kind: 'key' as const, value: p, label: `${basename(p)}（最近使用）` }))
+          return { status: 200, body: { ...list, candidates: [...list.candidates, ...recent] } }
         }
 
         default: {

@@ -17,9 +17,14 @@
  *        info #2c6ebd，出自宿主 THEME/themes/openchamber-light.json）。fallback
  *        是单值、双主题无法兼顾——正常路径令牌由宿主注入实值，fallback 只在
  *        脱离宿主时生效（H7 U2③ 定死取 light）。
- *   字号  rem 相对值（1rem = guest 根字号 = 宿主界面字号，随宿主缩放）或 len()
- *        几何（calc(Nrem / 14)，SDK style.js 的 len() 同式：默认根 14px 时
- *        = Npx）。guest.css 自用最小字号 len(12)=12px；SDK kit 自身另有 11px（.oc-sdk-badge 的 len(11)）——只是 guest 不自造更小字阶。
+ *   字号  字阶基准 = Resource Monitor 密度档（2026-12-25 用户拍板密度基准，lead
+ *        授权 px 白名单）。RM 实测源 = 本机维护者面板插件
+ *        C:\Users\BD7PI\.config\openchamber\extensions\resource-monitor\src\shared\style.ts：
+ *        html,body 12px/1.4 绝对 px 定死（不吃宿主字号令牌）；卡题/区头 13px/600；
+ *        说明·标签·脚注·quiet 11px；行 12px；成员详情 mono 11px；chip/按钮 11-12px。
+ *        px 字面量只许取该档（门禁字号白名单，scripts/check-style-tokens.mjs）；
+ *        间距/盒尺寸仍走 rem/len() 随宿主缩放。修订详情 =
+ *        plans/panel-style-spec-2026-12-25.md「字阶基准修订（RM 密度档）」。
  *   间距  同走 len()/rem，盒随宿主字号整体缩放（防"字涨盒不涨"溢出）；
  *        hairline（1px 边线）不缩放，与宿主/kit 同。
  *   面层  卡 = --surface-elevated 面层 + 低透明 hairline + --radius；嵌套层
@@ -30,6 +35,13 @@ html, body {
   min-height: 100%;
   /* The shell paints behind the frame; the frame must not paint its own plane. */
   background: transparent;
+  /* 字阶基准 = RM 密度档 12px/1.4（RM style.ts:4 `font: 12px/1.4 var(--oc-font)`）。
+     绝对 px、不吃宿主字号令牌。宿主 applyHostReady 在 html 落**内联**
+     font-size/line-height（theme.js:78-79），内联赢不了 body 级规则——与 RM 同构：
+     body 全量内容从这里继承 12px/1.4；html 内联只余 rem 基准与 html 直下节点。 */
+  font-family: var(--oc-font, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 #root { min-height: 100%; }
@@ -82,24 +94,25 @@ html, body {
   white-space: nowrap;
 }
 
-/* 字阶：guest.css 自用最小字号 len(12)=12px（kit 自身另有 11px 的 badge 字号，见 docs/design/panel-tokens）。 */
-/* 字阶（官方对齐）：.oc-xs = 官方 meta 档 12.5（次要/说明/树行文字）；计数/
-   时间戳等 micro 档走 .oc-group-count 的 12px。 */
-.oc-xs { font-size: calc(12.5rem / 14); }
-.oc-sm { font-size: 1rem; }
+/* 字阶（RM 密度档，2026-12-25；替代此前「官方核心页字阶」批的 12.5/14 档）：
+   基准 12px/1.4（见 html,body）；卡题/区头 13px/600（RM host-name/group-head）；
+   行/正文 12px；说明·标签·脚注·quiet·计数 11px（RM .sub/.label/.footnote/.cols）；
+   mono 详情/日志 11px/1.35（RM .pdetail）。逐元素对照表见
+   plans/panel-style-spec-2026-12-25.md「字阶基准修订（RM 密度档）」。 */
+.oc-xs { font-size: 11px; }
+.oc-sm { font-size: 12px; }
 .oc-card-title {
-  font-size: 1rem;
+  font-size: 13px;
   font-weight: 600;
-  line-height: 1.35;
 }
 .oc-group-head {
   display: flex;
   align-items: baseline;
   gap: calc(6rem / 14);
-  font-size: 1rem;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 600;
 }
-.oc-group-count { font-size: calc(12rem / 14); font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
+.oc-group-count { font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
 
 /* 卡片 = 宿主 Card 的面层语言：--surface-elevated 面 + 低透明 hairline +
    --radius；圆角偏移与 kit 的 controlRadius 同式（calc(radius - 2px)）。 */
@@ -121,7 +134,8 @@ html, body {
 /* 卡内分区（动作行 / 详情 / 操作台之间）：hairline，不用组件卡套卡。 */
 .oc-card-rule { border: 0; border-top: 1px solid var(--interactive-border, transparent); margin: calc(2rem / 14) 0; }
 
-/* 嵌套层（日志块）= --surface-muted（H7 U2④：嵌套层退一档，不用 elevated）。 */
+/* 嵌套层（日志块）= --surface-muted（H7 U2④：嵌套层退一档，不用 elevated）。
+   mono 档 = RM 成员详情 .pdetail 11px/1.35（RM mono 全档即 11px）。 */
 .oc-pre {
   margin: 0;
   max-height: calc(220rem / 14);
@@ -130,8 +144,8 @@ html, body {
   border-radius: calc(var(--radius, 9px) - 2px);
   background: var(--surface-muted, transparent);
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: calc(12rem / 14);
-  line-height: 1.5;
+  font-size: 11px;
+  line-height: 1.35;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -159,7 +173,7 @@ html, body {
   min-width: 0;
 }
 .oc-preview-head {
-  font-size: calc(12rem / 14);
+  font-size: 11px;
   font-weight: 600;
   color: var(--surface-muted-foreground, inherit);
 }
@@ -186,14 +200,15 @@ html, body {
 .oc-subcard-summary { flex: 1 1 auto; min-width: 0; }
 .oc-subcard-body { padding-top: calc(2rem / 14); }
 
-/* 配置差异卡区头（方向 A）：区名（14px=1rem/600，规格钉死）+ kit 计数徽章
-   （推/拉 info、删 warning——色由 kit 徽章令牌注入，此处零自绘颜色/字号）。
-   几何 len() 同式（gap 6 与树行/预览块同距，不引入新间距档）。 */
+/* 配置差异卡区头：区名（13px/600 = RM 区头档 host-name/group-head）+ kit 计数
+   徽章（推/拉 info、删 warning——色由 kit 徽章令牌注入，字号随下方 SDK 覆盖块的
+   11px chip 档）。几何 len() 同式（gap 6 与树行/预览块同距，不引入新间距档）。 */
 .oc-region-head {
   display: flex;
   align-items: center;
   gap: calc(6rem / 14);
   min-width: 0;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -204,7 +219,7 @@ html, body {
    圆角 = --interactive-border/--radius（radius 偏移 calc(radius-2px) 同 kit
    controlRadius）。即时切换、无过渡（动效表外零条目）。 */
 .oc-seg { display: flex; flex-direction: column; gap: calc(4rem / 14); min-width: 0; }
-.oc-seg-label { font-size: calc(12rem / 14); color: var(--surface-muted-foreground, inherit); }
+.oc-seg-label { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
 .oc-seg-track {
   display: inline-flex;
   align-self: flex-start;
@@ -218,7 +233,7 @@ html, body {
   align-items: center;
   font: inherit;
   cursor: pointer;
-  font-size: calc(13rem / 14);
+  font-size: 12px;
   padding: calc(4rem / 14) calc(12rem / 14);
   color: var(--surface-muted-foreground, inherit);
   white-space: nowrap;
@@ -230,22 +245,19 @@ html, body {
 }
 .oc-seg-btn:has(.oc-seg-input:not(:checked)):hover { background: var(--interactive-hover, transparent); }
 /* 键盘焦点：不重置 outline——浏览器默认焦点环在 label:focus-within 上原样可见。 */
-.oc-seg-hint { font-size: calc(12rem / 14); color: var(--surface-muted-foreground, inherit); }
+.oc-seg-hint { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
 /* 行内紧凑档（差异表格控制列）。input 视觉隐藏（仍可聚焦/进读屏），段钮文本由
    label 承载；不落任何偏移——absolute 悬停在原位即可（点击走 label）。 */
-.oc-seg-xs .oc-seg-btn { font-size: calc(12rem / 14); padding: calc(2rem / 14) calc(8rem / 14); }
+.oc-seg-xs .oc-seg-btn { font-size: 11px; padding: calc(2rem / 14) calc(8rem / 14); }
 .oc-seg-input { position: absolute; opacity: 0; pointer-events: none; margin: 0; }
 
-/* ── 差异表格（方向 A，官方对齐批）────────────────────────────────────────────
+/* ── 差异表格（方向 A；字阶 2026-12-25 切 RM 密度档）──────────────────────────
    官方先例 = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx
-   （Git 跟踪树行）：行文字 typography-meta（--text-meta = 0.78125rem ≈ 12.5px）
-   sans、目录行 text-muted-foreground（不加粗不 mono）、文件名 text-foreground、
-   行高 1.45（SDK 根注入）、行内动作钮 muted 幽灵化、同组相邻行 hairline 分隔、
-   树行不用等宽（mono = --text-code 0.75rem=12px，只给代码/键名）。无独立表头行
-   （官方无此形态，类型列由行内"目录/文件"自明）；操作说明为表下脚注
-   （typography-settings-description 惯例：meta 档 400/1.5）。
-   处理列分段开关无官方先例（Git 行无段选）——按 SDK 令牌处理（selection/边框/
-   圆角），已在 .oc-seg* 注明。 */
+   （Git 跟踪树行）：行文字 sans、目录行 muted（不加粗不 mono）、行内动作钮 muted
+   幽灵化、同组相邻行 hairline 分隔、无独立表头行。字号原走官方 meta 12.5——
+   2026-12-25 全面板切 RM 密度档：树行 = RM 行档 12px、类型列 = 说明档 11px、
+   键名 mono = RM .pdetail 档 11px、脚注 = RM .footnote 档 11px/1.4。
+   RM 源与决策见 plans/panel-style-spec-2026-12-25.md「字阶基准修订」。 */
 .oc-diff-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) calc(56rem / 14) auto;
@@ -261,17 +273,17 @@ html, body {
    --interactive-border 处理并如实注明）。 */
 .oc-diff-row { padding: calc(4rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
 .oc-diff-path { display: inline-flex; align-items: center; gap: calc(6rem / 14); min-width: 0; }
-/* 行文字 = 官方 meta 档 12.5 sans；目录行整体弱化（官方目录行 muted，不加粗）；
+/* 树行文字 = RM 行档 12px sans；目录行整体弱化（官方目录行 muted，不加粗）；
    label 省略号防长路径把行撑高。 */
 .oc-diff-row .oc-sdk-check { flex: none; width: auto; min-width: 0; }
-.oc-diff-row .oc-sdk-check-label { font-size: calc(12.5rem / 14); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-diff-row .oc-sdk-check-label { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oc-diff-row[data-dir='true'] .oc-sdk-check-label { color: var(--surface-muted-foreground, inherit); }
-/* 键名（配置项删除区）= 官方代码档 --text-code 12px mono（代码/键名语境才用等宽）。 */
+/* 键名（配置项删除区）= RM mono 详情档 .pdetail 11px mono（代码/键名语境才用等宽）。 */
 .oc-diff-row[data-code='true'] .oc-sdk-check-label {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: calc(12rem / 14);
+  font-size: 11px;
 }
-.oc-diff-type { font-size: calc(12.5rem / 14); color: var(--surface-muted-foreground, inherit); }
+.oc-diff-type { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
 /* 处理列 = 官方 ActionLane 位形：行尾右对齐；「忽略」走官方动作钮幽灵化惯例
    （muted、hover/focus 显形，150ms ease-out 在动效表内）。 */
 .oc-diff-ctl { display: inline-flex; align-items: center; justify-content: flex-end; gap: calc(6rem / 14); }
@@ -279,14 +291,14 @@ html, body {
 .oc-diff-ignore { opacity: 0; transition: opacity 150ms ease-out; }
 .oc-diff-row:hover .oc-diff-ignore, .oc-diff-row:focus-within .oc-diff-ignore { opacity: 1; }
 .oc-diff-row[data-danger='true'] { color: var(--status-warning, #886914); }
-/* 差异区脚注（操作说明）= 官方 settings-description 惯例：meta 12.5/400/1.5。 */
-.oc-diff-note { font-size: calc(12.5rem / 14); color: var(--surface-muted-foreground, inherit); line-height: 1.5; }
+/* 差异区脚注（操作说明）= RM .footnote 档：11px/400/1.4（行高随 RM 基准 1.4）。 */
+.oc-diff-note { font-size: 11px; color: var(--surface-muted-foreground, inherit); line-height: 1.4; }
 
 /* 汇总条（方向 A 胶囊）：面 = --surface-muted（嵌套层档，同 .oc-result-chip），
    语义色复用 .oc-ok/.oc-info/.oc-warn（--status-* 令牌，LIGHT fallback 白名单内）；
    数字 tabular-nums 对齐（kit .oc-stage-time 同款惯例）。官方 chip 的 10% tint
    底（agent-badge 用相对色函数 rgb(from …)）在 guest 门禁属禁用颜色函数——
-   降级为 muted 面 + 语义色字，形状/字号对齐官方 chip。 */
+   降级为 muted 面 + 语义色字。字号 = RM chip 档 11px（RM .port/.stop）。 */
 .oc-diff-pill {
   display: inline-flex;
   align-items: center;
@@ -294,7 +306,7 @@ html, body {
   padding: calc(2rem / 14) calc(8rem / 14);
   border-radius: calc(var(--radius, 9px) - 2px);
   background: var(--surface-muted, transparent);
-  font-size: calc(12rem / 14);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -437,7 +449,7 @@ html, body {
   align-items: flex-start;
   gap: calc(8rem / 14);
   padding: calc(3rem / 14) 0;
-  font-size: 1rem;
+  font-size: 12px;
   min-width: 0;
 }
 .oc-stage-row:not(:last-child)::before {
@@ -492,13 +504,13 @@ html, body {
   margin-left: auto;
   flex: 0 0 auto;
   padding-left: calc(8rem / 14);
-  font-size: calc(12rem / 14);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--surface-muted-foreground, inherit);
 }
 
 /* 结果 chip：操作台成功 3 秒后收起成这一行；点开可回看全程。
-   嵌套层 = --surface-muted；圆角与 kit 的 controlRadius 同式。 */
+   嵌套层 = --surface-muted；圆角与 kit 的 controlRadius 同式；字号 = RM chip 档 11px。 */
 .oc-result-chip {
   display: inline-flex;
   align-items: center;
@@ -509,7 +521,7 @@ html, body {
   border-radius: calc(var(--radius, 9px) - 2px);
   background: var(--surface-muted, transparent);
   color: var(--surface-foreground, inherit);
-  font-size: calc(12rem / 14);
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
 }
@@ -570,6 +582,37 @@ html, body {
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
+
+/* ── SDK 行内文本的 RM 档覆盖（body 前缀提特异性）────────────────────────────
+   kit 首次挂载时把 SDK 样式表（oc-sdk-ui-style）追加到 head **guest.css 之后**，
+   同特异性时后者赢——SDK 文本类在面板可见处一律以 `body ` 前缀（0,1,1 > .oc-sdk
+   容器类的 0,1,0）压到 RM 档（RM style.ts 实测：基准 12px/1.4、按钮/chip 11-12px、
+   说明 11px、mono 详情 11px）：
+     容器/横幅/空态/字段标签/触发器/选项/页签/勾选行 = 12px（RM 行档）；
+     sm/xs 按钮、字段说明、选项 hint、页签计数、行 lead(mono)/sub/meta、
+     分隔标签 = 11px（RM 说明·quiet·mono 详情档）；
+     徽章不动——kit .oc-sdk-badge 本就是 len(11)=11px = RM chip 档；
+     行 lead 的 mono 与 muted 色仍由 SDK 自带规则管，这里只压字号。 */
+body .oc-sdk { font-size: 12px; line-height: 1.4; }
+body .oc-sdk-btn { font-size: 12px; }
+body .oc-sdk-btn[data-size='sm'], body .oc-sdk-btn[data-size='xs'] { font-size: 11px; }
+/* 徽章/转圈要与上面 body .oc-sdk 同元素竞争（SDK 原语根都双挂 oc-sdk + 自类），
+   不重钉会被容器 12px 盖掉 SDK 自带的 11px。 */
+body .oc-sdk-badge, body .oc-sdk-spinner { font-size: 11px; }
+body .oc-sdk-field-label { font-size: 12px; }
+body .oc-sdk-field-note { font-size: 11px; }
+body .oc-sdk-trigger { font-size: 12px; }
+body .oc-sdk-option { font-size: 12px; }
+body .oc-sdk-option-hint { font-size: 11px; }
+body .oc-sdk-check-label { font-size: 12px; }
+body .oc-sdk-tab { font-size: 12px; }
+body .oc-sdk-tab-count { font-size: 11px; }
+body .oc-sdk-row-lead { font-size: 11px; }
+body .oc-sdk-row-sub { font-size: 11px; }
+body .oc-sdk-row-meta { font-size: 11px; }
+body .oc-sdk-banner-title, body .oc-sdk-banner-body { font-size: 12px; }
+body .oc-sdk-empty-title, body .oc-sdk-empty-body { font-size: 12px; }
+body .oc-sdk-separator { font-size: 11px; }
 
 /* ── reduced-motion：guest 版全局 kill switch（H7 U4①，motion-design v2 规则 6）─
    宿主弹层自带的降级（DS/:918-922，只剩 opacity）管不到 guest 自己的 CSS。

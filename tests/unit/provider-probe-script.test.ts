@@ -818,6 +818,9 @@ describe('脚本形态', () => {
         const body = locatorScriptBody({ appVersion: '2.11.0', instancePort, enginePath: ENGINE_PIN })
         const prog = join(dir, `locator-exec-${instancePort}.sh`)
         writeFileSync(prog, body.replaceAll('/proc/', '"$PROCROOT"/'))
+        // Linux 执行位：下方 sh -c 按路径 exec 本脚本，无 +x 即退出码 126
+        // （CI ubuntu 的失败根因；Windows/Git Bash 无执行位概念所以本地一直绿）。
+        chmodSync(prog, 0o755)
         const fdSetup = `rm -f '${fdDir}'/socket:\\[*; : > '${fdDir}/socket:[${inode}]';`
         return runSh(`${fdSetup} '${prog.replaceAll('\\', '/')}'`, '', {
           PROCROOT: procRoot.replaceAll('\\', '/'),

@@ -125,15 +125,16 @@ const HAS_POSIX_SH = POSIX_SH !== null
 
 /** 真实 sh 管线：command 作为**单 argv 元素**交给 `sh -c`（与 spawn('ssh', args)
  *  把远端命令作为一个元素同构），payload 走 stdin——F1 传输的本机等价回放。 */
-function runSh(command: string, payload: string, extraEnv: Record<string, string>): Promise<{ stdout: string; code: number | null }> {
+function runSh(command: string, payload: string, extraEnv: Record<string, string>): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
     const child = spawn(POSIX_SH!, ['-c', command], { env: { ...process.env, ...extraEnv } })
     let stdout = ''
+    let stderr = ''
     const timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
     child.stdout.on('data', (d: Buffer) => { stdout += d.toString() })
-    child.stderr.on('data', () => { /* 噪音：stderr 不进断言 */ })
-    child.on('error', () => { clearTimeout(timer); resolve({ stdout, code: null }) })
-    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, code }) })
+    child.stderr.on('data', (d: Buffer) => { stderr += d.toString() })
+    child.on('error', () => { clearTimeout(timer); resolve({ stdout, stderr, code: null }) })
+    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, stderr, code }) })
     child.stdin.on('error', () => { /* 早退 = EPIPE；exit code 才是真话 */ })
     child.stdin.end(payload)
   })
@@ -715,6 +716,91 @@ describe('脚本形态', () => {
     }
   })
 
+  it('D-1..D-4 解析级钉死：≥2 位 inode/starttime 原值过解析器与判定器（${10}/${20} 语义）', () => {
+    // 合成转录直接用多位数值（真机实证形状：inode 9 位、starttime 9–10 位）
+    const text = makeTranscript({
+      appPort: 26100,
+      socks: [{ inode: '123456789', port: 26100 }, { inode: '42424242', port: 40960 }],
+      app: { pid: 2000, start: 987654321, listen: ['123456789'] },
+      serve: { start: 12345678 },
+      engines: [{ pid: 3000, start: 9876543210, listen: ['42424242'] }],
+    })
+    const t = parseLocatorTranscript(text)
+    expect(t).toBeDefined()
+    expect(t!.socks.map((s) => s.inode)).toEqual(['123456789', '42424242'])
+    expect(t!.appPort).toBe(26100)
+    expect(t!.candidates.find((c) => c.kind === 'app')).toMatchObject({ pid: 2000, start: 987654321, ppid: 1500, listen: ['123456789'] })
+    expect(t!.candidates.find((c) => c.kind === 'engine')).toMatchObject({ pid: 3000, start: 9876543210 })
+    // CHAIN 行的 start 是 CAND/祖先 stat 的多位原值；fixture 对 init(1) 的
+    // 起始时刻本来就可以是小数值（末行 [1400,1,5] 是夹具自己的硬编码）——
+    // 钉我们合成的受管链两行 + 夹具末行
+    const appChain = t!.chains.find((r) => r.of === 2000)
+    expect(appChain).toBeDefined()
+    expect(t!.chains.filter((r) => r.of === 2000).map((r) => r.start)).toEqual([987654321, 12345678, 5])
+    // 判定器在多位数 start 上同样给出受管链全绿裁决
+    expect(judgeInstanceBinding(t!, MANAGED)).toMatchObject({ ok: true })
+  })
+
+  it('D-1..D-4 真执行回归（真实 sh 跑发射器）：≥10/≥20 字段仿真 /proc → SOCK/APPINODES/CAND start 全发射真实多位数值（无 sh 环境跳过）', { skip: !HAS_POSIX_SH }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ocrc-locator-exec-'))
+    try {
+      const home = join(dir, 'home')
+      const procRoot = join(dir, 'proc')
+      // /proc/net/tcp 仿真。字段：sl local rem st tx:rx tr:tm retrnsmt uid timeout inode …
+      // 行 1/2：应用端口（0x65F4=26100，4 位十六进制与真实 /proc 的补零一致）LISTEN，
+      // inode 9 位；行 3：其他端口 LISTEN；行 4：非监听（st=01）——不得发射。
+      mkdirSync(join(procRoot, 'net'), { recursive: true })
+      writeFileSync(join(procRoot, 'net', 'tcp'), [
+        '  0: 0100007F:65F4 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 123456789 1 0000000000000000',
+        '  1: 0100007F:65F4 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 234567890 1 0000000000000000',
+        '  2: 0100007F:A000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 424242 1 0000000000000000',
+        '  3: 0100007F:65F4 0100007F:BEEF 01 00000000:00000000 00:00000000 00000000 1000 0 555555 1 0000000000000000',
+        '',
+      ].join('\n'))
+      writeFileSync(join(procRoot, 'net', 'tcp6'), '')
+      // 假进程树：app pid=2000（fd 名含 socket:[123456789] 命中应用端口 inode；
+      // stat 第 20 字段 starttime=987654321 多位）+ 祖先链 1500→1400→1 供 CHAIN 走通
+      const procStat = (pid: number, ppid: number, start: number): string =>
+        `${pid} (proc) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 10 5 0 0 20 0 1 0 0 ${start} 12345678 18446744073709551615 1 0\n`
+      for (const [pid, ppid, start] of [[2000, 1500, 987654321], [1500, 1400, 111111111], [1400, 1, 222222222], [1, 0, 333333333]] as const) {
+        mkdirSync(join(procRoot, String(pid), 'fd'), { recursive: true })
+        writeFileSync(join(procRoot, String(pid), 'stat'), procStat(pid, ppid, start))
+      }
+      writeFileSync(join(procRoot, '2000', 'cmdline'), 'node\0/app/lib/cli.js\0')
+      writeFileSync(join(procRoot, '2000', 'environ'), 'OPENCODE_BINARY=/engine/bin\0HOME=/home/u\0')
+      writeFileSync(join(procRoot, '2000', 'fd', '3'), '')
+      // 真发射器原样执行：仅把 /proc 根指到仿真目录（其余字节不动——病在 $10/$20，
+      // 不在喂什么），instancePort=26100 与行 1/2 的 0x65F4 对齐才走 APPINODES 门。
+      // 注意：fd 的 socket:[…] 条目必须经 sh 重定向创建——Windows 侧 writeFileSync
+      // 写不进带冒号的文件名（会退化成 NTFS ADS，ls 只见 `socket`）。
+      const body = locatorScriptBody({ appVersion: '2.11.0', instancePort: 26100, enginePath: ENGINE_PIN })
+      const prog = join(dir, 'locator-exec.sh')
+      writeFileSync(prog, body.replaceAll('/proc/', '"$PROCROOT"/'))
+      const fdDir = join(procRoot, '2000', 'fd').replaceAll('\\', '/')
+      const out = await runSh(`: > '${fdDir}/socket:[123456789]'; '${prog.replaceAll('\\', '/')}'`, '', {
+        PROCROOT: procRoot.replaceAll('\\', '/'),
+        HOME: home.replaceAll('\\', '/'),
+      })
+      expect(out.code).toBe(0)
+      // D-1：SOCK 行第 10 字段（inode）多位原值——$10 之病会发射 "SOCK 0:0 <addr>"
+      expect(out.stdout).toMatch(/^SOCK 123456789 0100007F:65F4$/m)
+      expect(out.stdout).toMatch(/^SOCK 234567890 0100007F:65F4$/m)
+      // 其他端口监听也发射（全量白名单吐），但非监听行（st≠0A）绝不发射
+      expect(out.stdout).toMatch(/^SOCK 424242 0100007F:A000$/m)
+      expect(out.stdout).not.toContain('SOCK 555555')
+      // D-3/D-4：CAND start = stat 第 20 字段原值（$20 之病 = ppid 拼 0，如 15000）
+      expect(out.stdout).toMatch(/^CAND app pid=2000 start=987654321 uid=\d+ ppid=1500 listen=123456789 args=[A-Za-z0-9+/=]+ exe=- bin=[A-Za-z0-9+/=]+$/m)
+      expect(out.stdout).toContain('CHAIN of=2000 pid=2000 ppid=1500 start=987654321')
+      // 管道尽头是解析器：发射→解析全链路成（病态 $10 下此值为 undefined）
+      const t = parseLocatorTranscript(out.stdout)
+      expect(t).toBeDefined()
+      expect(t!.socks.map((s) => s.inode)).toContain('123456789')
+      expect(t!.candidates.find((c) => c.kind === 'app')?.start).toBe(987654321)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('F3 env 配对审计（防再犯）：脚本设置的每个变量程序都读；程序读的每个非缝变量脚本都设', () => {
     const t = buildAuthSyncRunScript('24.22.0', {
       mode: 'verify',
@@ -807,6 +893,10 @@ describe('脚本形态', () => {
     expect(out).toContain(`APPPORT 59999 ${Number(59999).toString(16).toUpperCase()}`)
     expect(out).toContain('SELFUID')
     expect(out).toContain('LOCEND')
+    // D-1..D-4 回归（POSIX CI 上的防线）：真实 /proc/net/tcp 在读的机器上，
+    // SOCK 行必须合法形状（inode 多位十进制）——$10 之病发射 "SOCK 0:0 <addr>"，
+    // 下面的形状断言与解析断言当场红。
+    expect(out).toMatch(/^SOCK [0-9]+ [0-9A-F]+:[0-9A-F]+$/m)
     // 转录在本机（无受管实例）可解析；判定如实报 no-app-listener
     const t = parseLocatorTranscript(out)
     expect(t).toBeDefined()

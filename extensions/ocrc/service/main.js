@@ -3646,6 +3646,9 @@ function locatorScriptBody(o) {
     'echo "SELFUID $(id -u 2>/dev/null || echo ?)"',
     'echo "APPPORT $PORT $PHEX"',
     // 监听套接字（仅 LISTEN）：先全量吐（封顶 200），应用端口 inode 另集。
+    // ⚠️ 第 10 字段必须写 ${10}：POSIX sh 里 $10 解析成 ${1}0（26.101 实证
+    // "SOCK 0:0" → 转录解析失败 → 一切核验恒 probe-fail）。同理 /proc stat
+    // 的 starttime 是第 20 字段，必须 ${20}。
     'APPINODES=" "',
     "SOCKN=0",
     "for _f in /proc/net/tcp /proc/net/tcp6; do",
@@ -3655,8 +3658,8 @@ function locatorScriptBody(o) {
     '    [ "$#" -ge 10 ] || continue',
     '    [ "$4" = "0A" ] || continue',
     "    SOCKN=$((SOCKN + 1))",
-    '    [ "$SOCKN" -le 200 ] && echo "SOCK $10 $2"',
-    '    [ "${2#*:}" = "$PHEX" ] && APPINODES="$APPINODES$10 "',
+    '    [ "$SOCKN" -le 200 ] && echo "SOCK ${10} $2"',
+    '    [ "${2#*:}" = "$PHEX" ] && APPINODES="$APPINODES${10} "',
     '  done < "$_f"',
     "done",
     // 应用端口监听者：inode ↔ /proc/<pid>/fd
@@ -3686,7 +3689,7 @@ function locatorScriptBody(o) {
     `  _sline=$(sed 's/.*) //' "/proc/$_pid/stat" 2>/dev/null) || return 0`,
     "  set -f; _OIFS=$IFS; IFS=' '; set -- $_sline; IFS=$_OIFS; set +f",
     '  [ "$#" -ge 20 ] || return 0',
-    "  _ppid=$2; _start=$20",
+    "  _ppid=$2; _start=${20}",
     '  echo "CAND $_kind pid=$_pid start=$_start uid=$_uid ppid=$_ppid listen=$_listen args=$_args exe=$_exe bin=$_bin"',
     "  _c=$_pid; _depth=0",
     '  while [ "$_depth" -lt 48 ]; do',
@@ -3696,7 +3699,7 @@ function locatorScriptBody(o) {
     `    _sline=$(sed 's/.*) //' "/proc/$_c/stat" 2>/dev/null) || break`,
     "    set -f; IFS=' '; set -- $_sline; IFS=$_OIFS; set +f",
     '    [ "$#" -ge 20 ] || break',
-    "    _ppid=$2; _start=$20",
+    "    _ppid=$2; _start=${20}",
     "    _depth=$((_depth + 1))",
     "  done",
     "}",

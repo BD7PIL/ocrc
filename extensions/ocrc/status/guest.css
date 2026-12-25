@@ -138,11 +138,6 @@ html, body {
    DiffTree 按深度给 padding-left。折叠/移除按钮是裸按钮，颜色跟 currentColor。
    H7 U3a② 行网格：名称列弹性行内截断，方向/忽略/删列定宽（按钮自身 nowrap，
    不许缩）——长文件名（relay.md）不再把按钮字挤成竖排/换行（H6-15）。 */
-.oc-tree-row { display: flex; align-items: center; gap: calc(6rem / 14); min-height: calc(24rem / 14); flex-wrap: nowrap; }
-.oc-tree-row .oc-sdk-check { flex: 0 1 auto; width: auto; min-width: 0; }
-.oc-tree-row .oc-sdk-check-text { min-width: 0; }
-.oc-tree-row .oc-sdk-check-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.oc-tree-row .oc-sdk-btn { flex: none; }
 .oc-tree-caret {
   display: inline-flex; align-items: center; justify-content: center;
   width: calc(18rem / 14); height: calc(18rem / 14); padding: 0; border: 0; background: none;
@@ -239,51 +234,57 @@ html, body {
 .oc-seg-xs .oc-seg-btn { font-size: calc(12rem / 14); padding: calc(2rem / 14) calc(8rem / 14); }
 .oc-seg-input { position: absolute; opacity: 0; pointer-events: none; margin: 0; }
 
-/* ── 差异表格（方向 A）────────────────────────────────────────────────────────
-   列 = ☑+路径 | 类型 | 处理（☑ 与路径合为可点击单元——无障碍名/既有测试保留）。
-   表头 12.5 灰、行正文 13、ASCII 路径 12.5 等宽（CJK 路径保持正文 sans——不进
-   等宽回退栈，font-stack 契约见 .oc-sdk-mono）；行分隔 hairline（1px 不缩放豁免）。
-   缩进由 DiffTree 按深度写在 .oc-diff-path 上（rem 缩放）；处理列宽按区钉死
-   （.oc-diff-cols-*），保证表头与各行同列对齐。 */
-.oc-diff-head, .oc-diff-row {
+/* ── 差异表格（方向 A，官方对齐批）────────────────────────────────────────────
+   官方先例 = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx
+   （Git 跟踪树行）：行文字 typography-meta（--text-meta = 0.78125rem ≈ 12.5px）
+   sans、目录行 text-muted-foreground（不加粗不 mono）、文件名 text-foreground、
+   行高 1.45（SDK 根注入）、行内动作钮 muted 幽灵化、同组相邻行 hairline 分隔、
+   树行不用等宽（mono = --text-code 0.75rem=12px，只给代码/键名）。无独立表头行
+   （官方无此形态，类型列由行内"目录/文件"自明）；操作说明为表下脚注
+   （typography-settings-description 惯例：meta 档 400/1.5）。
+   处理列分段开关无官方先例（Git 行无段选）——按 SDK 令牌处理（selection/边框/
+   圆角），已在 .oc-seg* 注明。 */
+.oc-diff-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) calc(56rem / 14) auto;
   gap: calc(8rem / 14);
   align-items: center;
   min-width: 0;
 }
-.oc-diff-row.oc-diff-cols-add, .oc-diff-head.oc-diff-cols-add { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(72rem / 14); }
-.oc-diff-row.oc-diff-cols-change, .oc-diff-head.oc-diff-cols-change { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(184rem / 14); }
-.oc-diff-row.oc-diff-cols-peer, .oc-diff-head.oc-diff-cols-peer { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(168rem / 14); }
-.oc-diff-head {
-  padding-bottom: calc(2rem / 14);
-  font-size: calc(12.5rem / 14);
-  color: var(--surface-muted-foreground, inherit);
-}
-.oc-diff-row { padding: calc(3rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
+.oc-diff-row.oc-diff-cols-add { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(72rem / 14); }
+.oc-diff-row.oc-diff-cols-change { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(184rem / 14); }
+.oc-diff-row.oc-diff-cols-peer { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(168rem / 14); }
+/* 行 = 1.45 行高 + 4px 上下（官方 blockSize max(1lh,1rem)+0.5rem 的 padding 等价）；
+   分隔 hairline 同组相邻行（官方 border-edge 弱化档在 guest 无对应令牌，按
+   --interactive-border 处理并如实注明）。 */
+.oc-diff-row { padding: calc(4rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
 .oc-diff-path { display: inline-flex; align-items: center; gap: calc(6rem / 14); min-width: 0; }
-/* SDK 勾选壳默认 width:100%（弹层/表单语境），会把同单元的灰注挤到折行——
-   表格行内恢复 auto（旧 .oc-tree-row 同款中和）；label 省略号防长路径把行撑高。 */
+/* 行文字 = 官方 meta 档 12.5 sans；目录行整体弱化（官方目录行 muted，不加粗）；
+   label 省略号防长路径把行撑高。 */
 .oc-diff-row .oc-sdk-check { flex: none; width: auto; min-width: 0; }
-.oc-diff-row .oc-sdk-check-label {
-  font-size: calc(13rem / 14);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.oc-diff-row[data-mono='true'] .oc-sdk-check-label {
+.oc-diff-row .oc-sdk-check-label { font-size: calc(12.5rem / 14); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-diff-row[data-dir='true'] .oc-sdk-check-label { color: var(--surface-muted-foreground, inherit); }
+/* 键名（配置项删除区）= 官方代码档 --text-code 12px mono（代码/键名语境才用等宽）。 */
+.oc-diff-row[data-code='true'] .oc-sdk-check-label {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: calc(12.5rem / 14);
+  font-size: calc(12rem / 14);
 }
-.oc-diff-row[data-dir='true'] .oc-sdk-check-label { font-weight: 600; }
 .oc-diff-type { font-size: calc(12.5rem / 14); color: var(--surface-muted-foreground, inherit); }
-.oc-diff-ctl { display: inline-flex; align-items: center; gap: calc(6rem / 14); }
+/* 处理列 = 官方 ActionLane 位形：行尾右对齐；「忽略」走官方动作钮幽灵化惯例
+   （muted、hover/focus 显形，150ms ease-out 在动效表内）。 */
+.oc-diff-ctl { display: inline-flex; align-items: center; justify-content: flex-end; gap: calc(6rem / 14); }
 .oc-diff-ctl > * { flex: none; }
+.oc-diff-ignore { opacity: 0; transition: opacity 150ms ease-out; }
+.oc-diff-row:hover .oc-diff-ignore, .oc-diff-row:focus-within .oc-diff-ignore { opacity: 1; }
 .oc-diff-row[data-danger='true'] { color: var(--status-warning, #886914); }
+/* 差异区脚注（操作说明）= 官方 settings-description 惯例：meta 12.5/400/1.5。 */
+.oc-diff-note { font-size: calc(12.5rem / 14); color: var(--surface-muted-foreground, inherit); line-height: 1.5; }
 
 /* 汇总条（方向 A 胶囊）：面 = --surface-muted（嵌套层档，同 .oc-result-chip），
    语义色复用 .oc-ok/.oc-info/.oc-warn（--status-* 令牌，LIGHT fallback 白名单内）；
-   数字 tabular-nums 对齐（kit .oc-stage-time 同款惯例）。 */
+   数字 tabular-nums 对齐（kit .oc-stage-time 同款惯例）。官方 chip 的 10% tint
+   底（agent-badge 用相对色函数 rgb(from …)）在 guest 门禁属禁用颜色函数——
+   降级为 muted 面 + 语义色字，形状/字号对齐官方 chip。 */
 .oc-diff-pill {
   display: inline-flex;
   align-items: center;

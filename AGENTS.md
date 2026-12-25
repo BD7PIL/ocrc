@@ -3,7 +3,7 @@
 **一句话**：这个仓库只做一件事——**把一整套 openchamber 装到远程 Linux 机器上，起它，配对进桌面 app，并保持它的配置与凭据同步**。别的都不要了（见下"已删除"）。
 
 - **命名**：品牌 **OCRC**，机器标识一律 **`ocrc`**——CLI 命令 `ocrc`、npm 包 `@bd7pil/ocrc`、扩展目录 `extensions/ocrc`、`panel.id = ocrc`、发布资产 `ocrc.zip`、tag `ocrc-<ver>` / `ocrc-latest`、镜像分支 `ocrc`。**不再有 `-remote` / `ext-` 这类限定词**。扩展 `panel.id` 变更过 → **旧安装（id `ocrc-remote`）要卸载重装**。`ocrc-omo-view` 扩展已删除（2026-10-29：omo 引擎侧退役后数据源已死）→ **旧安装要卸载**。
-- **工件命名**：平铺目录寻址的带版本（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz`，因为 `OCRC_PACK_DIR` 是平铺镜像目录）；tag 寻址的靠 tag（`ocrc.zip`，钉在同名 `vX.Y.Z` Release / `ocrc-latest` 通道；历史 `ocrc-<ver>` 钉保留不动）。扩展**粘 URL 安装**：git 装法（`https://github.com/BD7PIL/ocrc#ocrc`）能自更新，zip 装法不能。发布走**统一线**：`.github/workflows/ocrc-release-request.yml`（唯一入口，dispatch 在 vX.Y.Z 标签 ref 上）→ `ocrc-release.yml`——npm `@bd7pil/ocrc` 与扩展 `ocrc` 同版本、一次流水线一起发；生产默认关闭（`.github/ocrc-release-policy.json`，见 OPS「统一发布」）。
+- **工件命名**：平铺目录寻址的带版本（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz`，因为 `OCRC_PACK_DIR` 是平铺镜像目录）；tag 寻址的靠 tag（`ocrc.zip`，钉在同名 `vX.Y.Z` Release / `ocrc-latest` 通道；历史 `ocrc-<ver>` 钉保留不动）。扩展**粘 URL 安装**：git 装法（`https://github.com/BD7PIL/ocrc#ocrc`）能自更新，zip 装法不能。发布走**统一线**：`.github/workflows/ocrc-release-request.yml`（唯一入口，**推一枚稳定 `vX.Y.Z` 标签即启动只读入口**，无手动 dispatch）→ `ocrc-release.yml`——npm `@bd7pil/ocrc` 与扩展 `ocrc` 同版本、一次流水线一起发；镜像写入走专用发布 App 的短期令牌（默认令牌只读）；生产默认关闭（`.github/ocrc-release-policy.json`，见 OPS「统一发布」）。
 
 ## 仓库里有什么
 

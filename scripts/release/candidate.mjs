@@ -18,8 +18,15 @@ import { pathToFileURL } from 'node:url'
 /** 稳定版标签语法：严格 vX.Y.Z，不允许 prerelease / metadata / 前导零。 */
 export const STABLE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
-/** 冒烟车道唯一接受的字面量标签（受约束，不接受自由文本）。 */
-export const SMOKE_TAG = 'ocrc-guard-smoke'
+/**
+ * 冒烟车道标签语法：独立命名空间 `ocrc-guard-smoke-<后缀>`，受约束（小写字母数字与连字符，
+ * 必须带后缀）。因此冒烟标签**永远不等于**冒烟分支名 `ocrc-guard-smoke`——同名歧义在两种
+ * 模式下都不允许。
+ */
+export const SMOKE_TAG_RE = /^ocrc-guard-smoke-[a-z0-9][a-z0-9-]*$/
+
+/** 冒烟镜像分支的名字（与冒烟标签不同名，这是契约）。 */
+export const SMOKE_BRANCH_NAME = 'ocrc-guard-smoke'
 
 /** 模式 → 镜像分支的字面映射。不收自由目标。 */
 export const PRODUCTION_MIRROR_REF = 'refs/heads/ocrc'
@@ -29,7 +36,8 @@ export const MIRROR_REF_ALLOWLIST = [PRODUCTION_MIRROR_REF, SMOKE_MIRROR_REF]
 
 /**
  * 候选标签名 → 发布模式。
- * production = 稳定 vX.Y.Z；smoke = 字面量 ocrc-guard-smoke；其余一律 null（拒绝不明候选）。
+ * production = 稳定 vX.Y.Z；smoke = ocrc-guard-smoke-<后缀>；其余一律 null（拒绝不明候选，
+ * 包括与分支同名的裸 `ocrc-guard-smoke`）。
  * @param {string} tagName
  * @returns {'production'|'smoke'|null}
  */
@@ -38,8 +46,6 @@ export function modeForCandidate(tagName) {
   if (SMOKE_TAG_RE.test(tagName)) return 'smoke'
   return STABLE_TAG_RE.test(tagName) ? 'production' : null
 }
-
-const SMOKE_TAG_RE = /^ocrc-guard-smoke$/
 
 /**
  * 候选标签 → 去掉 v 前缀的稳定版本号（manifest 用）；非稳定语法返回 null。
@@ -94,47 +100,68 @@ function verdict(reasons) {
   return { ok: reasons.length === 0, reasons }
 }
 
+/** ref 状态：'found'（命中）/ 'absent'（确凿 404）/ 'unknown'（权限、网络、限流等 API 错误）。 */
+export const REF_FOUND = 'found'
+export const REF_ABSENT = 'absent'
+export const REF_UNKNOWN = 'unknown'
+
 /**
  * 同名 ref 歧义 + 精确 tag + 解引用，全部基于服务端取回的事实。
  *
  * @param {{
  *   candidate: string,
  *   mode: 'production'|'smoke',
- *   tagKnown: boolean,             // GET git/ref/tags/<c> 是否命中
- *   tagRefSha: string|null,        // 命中时的 object sha
+ *   tagState: 'found'|'absent'|'unknown',   // GET git/ref/tags/<c> 的结果
+ *   tagRefSha: string|null,                 // 命中时的 object sha
  *   tagObjectType: 'commit'|'tag'|null,
- *   peeledS: string|null,          // tag 对象解出的 commit（轻量 tag = tagRefSha）
- *   sameNameBranchKnown: boolean,  // GET git/ref/heads/<c> 是否命中
+ *   peeledS: string|null,                   // tag 解出的 commit（轻量 tag = tagRefSha）
+ *   branchState: 'found'|'absent'|'unknown',// GET git/ref/heads/<c> 的结果
  *   branchHeadSha: string|null,
+ *   notes?: string[],                       // API 错误原文（进拒绝理由，不冒充 404）
  * }} f
- * production：同名 branch 一律歧义；smoke：只允许恰好存在镜像分支 ocrc-guard-smoke
- * （那是冒烟车道自己的输出分支，属于设计内共存，其余 branch 同名仍拒绝）。
+ * 两种模式都拒绝同名 branch 歧义（冒烟标签 `ocrc-guard-smoke-<后缀>` 与冒烟分支
+ * `ocrc-guard-smoke` 按契约不同名，因此不再有任何设计内共存）。API 权限/网络/限流错误记为
+ * unknown，不得当 404 处理。
  */
 export function judgeRefState(f) {
   const reasons = []
   if (!f.candidate) reasons.push('ref: candidate tag name missing')
-  if (!f.tagKnown) reasons.push(`ref: exact tag ${JSON.stringify(f.candidate)} does not exist`)
-  if (!f.peeledS) reasons.push('ref: tag did not dereference to a commit (unknown S)')
+  if (f.tagState === REF_UNKNOWN) {
+    reasons.push('ref: tag existence is unknown (API error — permission, network, or rate limit); refusing instead of treating it as absent')
+    for (const n of f.notes ?? []) reasons.push(`ref: ${n}`)
+  } else if (f.tagState === REF_ABSENT) {
+    reasons.push(`ref: exact tag ${JSON.stringify(f.candidate)} does not exist`)
+  } else if (f.tagState !== REF_FOUND) {
+    reasons.push('ref: tag state not established')
+  }
+  if (f.tagState === REF_FOUND && !f.peeledS) reasons.push('ref: tag did not dereference to a commit (unknown S)')
   if (f.tagObjectType === 'tag' && !f.peeledS) reasons.push('ref: annotated tag object unreadable')
-  if (f.sameNameBranchKnown) {
-    if (f.mode === 'production') {
-      reasons.push(`ref: a branch named ${JSON.stringify(f.candidate)} exists — ambiguous with the tag`)
-    }
-    // smoke：冒烟标签与冒烟镜像分支（refs/heads/ocrc-guard-smoke）按设计同名共存，不算歧义。
+  if (f.branchState === REF_UNKNOWN) {
+    reasons.push('ref: same-name branch check failed with an API error (permission, network, or rate limit); refusing instead of assuming absence')
+    for (const n of f.notes ?? []) reasons.push(`ref: ${n}`)
+  } else if (f.branchState === REF_FOUND) {
+    reasons.push(`ref: a branch named ${JSON.stringify(f.candidate)} exists — ambiguous with the tag`)
   }
   return verdict(reasons)
 }
 
 /**
- * 候选标签与入口 run 的身份绑定：tag 解出的 S 必须等于入口 run 的 head_sha。
- * @param {{s: string|null, runHeadSha: string|null}} f
+ * 候选标签与入口 run 的身份绑定。
+ *
+ * 常规：tag 解出的 S 必须等于入口 run 的 head_sha。唯一例外：push 一枚 annotated tag 时
+ * Actions 报的 head_sha 是 tag 对象自身（GitHub 已知行为）——服务端解出的 S 恰来自这个
+ * 不可变对象，绑定仍然成立（runHeadSha == tag 对象 sha 即认可）；其余任何偏差一律拒绝。
+ * @param {{s: string|null, runHeadSha: string|null, tagRefSha?: string|null, tagObjectType?: string|null}} f
  */
 export function judgeTagPin(f) {
   const reasons = []
   if (!f.s) reasons.push('pin: S unknown')
   if (!f.runHeadSha) reasons.push('pin: upstream run head_sha unknown')
   if (f.s && f.runHeadSha && f.s !== f.runHeadSha) {
-    reasons.push(`pin: tag peels to ${f.s} but the upstream run ran at ${f.runHeadSha}`)
+    const viaTagObject = f.tagRefSha != null && f.runHeadSha === f.tagRefSha
+    if (!viaTagObject) {
+      reasons.push(`pin: tag peels to ${f.s} but the upstream run ran at ${f.runHeadSha}`)
+    }
   }
   return verdict(reasons)
 }

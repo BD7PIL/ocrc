@@ -7,18 +7,23 @@
   （0.27.0 承接 npm latest 0.26.16 与扩展 0.13.0），无每版手动 dispatch。新固定 ZIP 附在
   同名 vX.Y.Z Release 下，不再另发扩展标签；`#ocrc`、`ocrc-latest`、历史固定 ZIP/Release/tag
   全部保留。
-- **入口与门禁**：`.github/workflows/ocrc-release-request.yml`（唯一入口，dispatch 在标签 ref
-  上，粗筛 + 只读严格校验，无 checkout/凭据/工件/远端写入）→ `.github/workflows/ocrc-release.yml`
-  （workflow_run 接续：只读 gate 用服务端元数据核对入口身份/精确 tag/同名 ref 歧义/S==入口
-  head_sha；production 另验 S 可从受保护 main 达到、在接管基线之后、同一实际 main-push
-  ci.yml run 的 test (20)/(24) 由 GitHub Actions App 15368 上报成功，不借同名 PR 检查）。
+- **入口与门禁**：`.github/workflows/ocrc-release-request.yml`（唯一入口，**推一枚稳定
+  `vX.Y.Z` 标签即启动**——`on.push.tags` 触发，无手动 dispatch；粗筛 + 只读严格校验，
+  无 checkout/凭据/工件/远端写入；冒烟推 `ocrc-guard-smoke-<后缀>`，与冒烟分支不同名）→
+  `.github/workflows/ocrc-release.yml`（workflow_run 接续：只读 gate 用服务端元数据核对入口
+  身份/精确 tag/同名 ref 歧义/S==入口 head_sha，push 事件之外一律拒绝；production 另验 S
+  可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的 test (20)/(24) 由
+  GitHub Actions App 15368 上报成功，不借同名 PR 检查）。**push → workflow_run 全链路接续
+  尚待隔离实测**。
 - **策略文件**：`.github/ocrc-release-policy.json`（严格 schema）——`production=false`、
   `smoke=false`：身份/基线未配置前发布线保持关闭，上游输入打不开它。
 - **同源工件**：构建作业无发布凭据，从显式 S 重建、一次 npm pack（核验 dist/index.js、
   dist/index.d.ts、dist/cli/index.js、NOTICE），扩展 zip 按安装形状打包（唯一顶层 `ocrc/`），
   OpenChamber SDK 验根清单（`panel.id=ocrc`、版号、panel/status/service 三入口）；npm 作业只发
   核验过的 .tgz（`npm publish <verified.tgz> --ignore-scripts --provenance --access public
-  --tag latest`，全流水线唯一 `id-token: write`）。npm `next` 继续指向 2.0.0-alpha.26，不受影响。
+  --tag latest`，全流水线唯一 `id-token: write`）；镜像写入只用专用发布 App 换的短期令牌
+  （main 限定发布环境 + 固定完整 SHA 官方 action，默认令牌只读、无写入兜底；App/环境/密钥为
+  待配置项，本阶段只引用名称）。npm `next` 继续指向 2.0.0-alpha.26，不受影响。
 - **固定资产幂等**：npm/固定 ZIP 已存在则实际下载校验同 S 同字节才准跳过，冲突即停不覆盖；
   部分完成按同一可信 run/tag/S 与原摘要对账补缺；不移动标签、不降级；fail closed 时留证据。
 - **测试与文档**：`tests/release/ocrc-release.test.mjs`（node --test，导入真 gate/candidate/

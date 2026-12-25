@@ -2,15 +2,17 @@
 # 交付 npm @bd7pil/ocrc 与 OpenChamber 扩展 ocrc，两者同版本、一起发布）。
 #
 # 接续 ocrc-release-request（受保护默认分支上的本文件凭 workflow_run completed 接续；
-# 刻意不用 branches 过滤——上游入口跑在 vX.Y.Z 标签 ref 上，标签没有 branch）。
+# 刻意不用 branches 过滤——上游入口跑在被推的标签 ref 上，标签没有 branch）。入口由
+# 推标签触发（唯一用户动作），手动事件一律被 gate 拒绝。
 #
 # 结构：
 #   gate      只读门禁（scripts/release/gate.mjs）：入口 ID/完整路径/本仓与头仓/原始 actor
 #             数字 ID/push 事件/成功终态，精确 tag、无同名 branch 歧义、解引用唯一 S 且
-#             S == 入口 run head_sha；production 另验 S 可从受保护 main 达到、在接管基线
-#             之后、同一实际 main-push ci.yml run 的 test (20)/(24) 由 App 15368 上报成功
-#             （不借同名 PR 检查）。策略文件 .github/ocrc-release-policy.json 关闭即拒绝，
-#             上游输入打不开它。失败关死：DENY 直接红，后续作业全部不跑。
+#             S == 入口 run head_sha（annotated tag 的 head_sha 是不可变 tag 对象本身，绑定
+#             等价成立）；production 另验 S 可从受保护 main 达到、在接管基线之后、同一实际
+#             main-push ci.yml run 的 test (20)/(24) 由 App 15368 上报成功（不借同名 PR 检查）。
+#             策略文件 .github/ocrc-release-policy.json 关闭即拒绝，上游输入打不开它。
+#             失败关死：DENY 直接红，后续作业全部不跑。
 #   build     无发布凭据：从显式 S 重建（禁裸 checkout），构建 + 一次 npm pack，核验
 #             tarball 入口与清单；扩展 zip 按安装形状打包，OpenChamber SDK 验根清单；
 #             工件 + 校验摘要由同一次可信 run 传递。
@@ -18,16 +20,20 @@
 #   release-fixed  仅 production：vX.Y.Z Release（CHANGELOG 被发布版本段 notes）+ 固定 zip。
 #   mirror         生产/冒烟共用实现：扩展子树镜像到字面 refs/heads/ocrc 或
 #                  refs/heads/ocrc-guard-smoke（不收自由目标），推后先读回根树。
+#                  默认令牌只读，写入只用专用发布 App 换的短期令牌（main 限定发布环境 +
+#                  固定 SHA 官方 action；凭据为待配置项，本阶段不创建 App/环境/密钥/规则）。
 #   channel-latest 仅 production：镜像读回通过后才推进 ocrc-latest ZIP。
 #   verify-public  仅 production：公开读回 npm tarball/固定 zip/latest zip/镜像/旧版发现，
 #                  各项出状态，双端全绿才算完成。
 #
 # 凭据纪律：写前 reauthorize（策略仍允许 + 可信检出 == 固化 D + tag 仍钉 S + 不降级）；
-# 镜像用 App token（gh 凭据助手，token 不进 URL）；npm 用 OIDC（唯一 id-token 作业）；
-# 所有第三方 action 固定 SHA；checkout 一律 persist-credentials: false；令牌只走 env。
+# 镜像 push 只用 App 短期令牌（gh 凭据助手，env 传值，token 不进 URL、不打印），默认令牌
+# 无写入兜底；npm 用 OIDC（唯一 id-token 作业）；所有第三方 action 固定完整 SHA；checkout
+# 一律 persist-credentials: false。
 #
 # 当前默认关闭：policy production=false 且 smoke=false → gate DENY，本流水线不会产生任何
-# 公开写入。打开生产的逐项前置条件见 PR/OPS 文档，不在本文件里代做。
+# 公开写入。打开生产的逐项前置条件（含发布 App/环境/密钥配置与 push→workflow_run 全链路
+# 隔离实测）见 PR/OPS 文档，不在本文件里代做。
 
 name: ocrc-release
 
@@ -447,14 +453,24 @@ jobs:
 
   # ===========================================================================
   # 5. 镜像（生产/冒烟共用实现；推后先读回正确根树）
+  #
+  #    写入凭据：默认令牌只读（contents: read，检出/查询够用），镜像 push 只用专用发布
+  #    App 换来的短期令牌——所有门禁通过、目标 ref 与模式核验之后，才在 main 限定的发布
+  #    环境里由固定完整 SHA 的官方 actions/create-github-app-token 换取仅本仓 Contents 写的
+  #    installation token（job 结束自动撤销）。凭据助手用 env 传值，token 不进 URL、不打印；
+  #    默认令牌没有写入兜底。App 的 client-id / 私钥是待配置的环境变量/环境密钥名称，
+  #    本阶段不创建 App、环境、密钥或规则（见 OPS「统一发布」）。
   # ===========================================================================
   mirror:
     needs: [gate, build]
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # main 限定的发布环境（lead 待配置：main-only 保护规则；App 凭据按环境作用域提供）。
+    # 当前策略关闭 → 本作业从不运行 → 环境不会被隐式创建。
+    environment: ocrc-release
     permissions:
-      contents: write # 仅镜像分支的 subtree push（App token 只用于这里）
+      contents: read # 默认令牌只读：检出/查询够用，写入没有兜底
     outputs:
       mirror_ok: ${{ steps.readback.outputs.mirror_ok }}
       mirror_ref: ${{ steps.ref.outputs.ref }}
@@ -476,7 +492,7 @@ jobs:
           fetch-depth: 1
           path: src-d
 
-      - name: Authorize before any write capability exists
+      - name: Authorize before any write capability exists (default token, read-only)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -488,6 +504,12 @@ jobs:
             --expect-d "${{ needs.gate.outputs.d }}" \
             --checkout-dir src-d \
             --repo "${{ github.repository }}"
+
+      - id: repo
+        name: Resolve the repository name (App token is scoped to this repo only)
+        run: |
+          set -euo pipefail
+          echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
       - id: ref
         name: Map the mode to the literal mirror ref (allowlist asserted twice)
@@ -527,16 +549,35 @@ jobs:
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Push the extension subtree to the literal mirror ref
+      # 门禁通过、目标与模式核验之后，才换取 App 短期令牌。凭据名称是待配置项：
+      # vars.OCRC_RELEASE_APP_CLIENT_ID + secrets.OCRC_RELEASE_APP_PRIVATE_KEY（按环境
+      # ocrc-release 作用域提供）；未配置时本步骤失败 → 无 push（默认令牌无写入兜底）。
+      - id: app-token
+        name: Mint the short-lived mirror-write token (dedicated release App — pending configuration)
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.OCRC_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OCRC_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-contents: write # 仅本仓 Contents 写；token 在 job 结束时自动撤销
+
+      - name: Push the extension subtree (App token only — no default-token fallback)
         working-directory: src-s
         env:
-          GH_TOKEN: ${{ github.token }} # 凭据助手用 env；token 不进 URL
+          # 唯一的写入凭据来源：上面的 App token 步骤输出（env 传值，token 不进 URL、不打印）。
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           REF="${{ steps.ref.outputs.ref }}"
+          case "$REF" in
+            refs/heads/ocrc | refs/heads/ocrc-guard-smoke) ;;
+            *) echo "::error::refusing to push: $REF is not in the allowlist"; exit 1 ;;
+          esac
+          test -n "$GH_TOKEN"
           git config user.name "ocrc-release"
           git config user.email "ocrc-release@users.noreply.github.com"
-          gh auth setup-git
+          gh auth setup-git # 用上面的 App token 注册凭据助手（env 传值）
           git subtree split --prefix="extensions/ocrc" -b split-ocrc "${{ needs.gate.outputs.s }}" >/dev/null
           git push --force origin "split-ocrc:$REF"
           echo "pushed subtree to $REF"

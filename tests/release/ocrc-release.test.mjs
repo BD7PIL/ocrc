@@ -30,8 +30,12 @@ import {
   MIRROR_REF_ALLOWLIST,
   parseStableVersion,
   PRODUCTION_MIRROR_REF,
+  REF_ABSENT,
+  REF_FOUND,
+  REF_UNKNOWN,
+  SMOKE_BRANCH_NAME,
   SMOKE_MIRROR_REF,
-  SMOKE_TAG,
+  SMOKE_TAG_RE,
 } from '../../scripts/release/candidate.mjs'
 import {
   assertSmokeIsolation,
@@ -92,13 +96,13 @@ const OPEN_SMOKE_POLICY = JSON.stringify({
 
 const sha40 = (seed) => `${seed.repeat(10)}0123456789abcdef`.slice(0, 40)
 
-/** 入口 run 事实（生产 happy path）。 */
+/** 入口 run 事实（生产 happy path）：入口只由推标签触发，事件必须是 push。 */
 function entryRun(over = {}) {
   return {
     id: 42,
     workflow_id: 1001,
     path: ENTRY_PATH,
-    event: 'workflow_dispatch',
+    event: 'push',
     conclusion: 'success',
     head_branch: 'v0.27.0',
     head_sha: S,
@@ -129,8 +133,9 @@ function prodFacts(over = {}) {
     liveD: D,
     entryWorkflow: { known: true, id: 1001, path: ENTRY_PATH, state: 'active' },
     entry: { known: true, run: entryRun(), reasons: [] },
-    tag: { known: true, tagKnown: true, tagRefSha: sha40('1'), tagObjectType: 'commit', peeledS: S },
-    sameNameBranch: { known: true, branchKnown: false, branchHeadSha: null },
+    tag: { state: REF_FOUND, tagRefSha: sha40('1'), tagObjectType: 'commit', peeledS: S },
+    sameNameBranch: { state: REF_ABSENT, branchHeadSha: null },
+    refNotes: [],
     commitS: { known: true, sha: S, treeSha: sha40('2') },
     compareMain: { known: true, status: 'behind', aheadBy: 0, behindBy: 3 },
     compareBaseline: { known: true, status: 'ahead', aheadBy: 2, behindBy: 0 },
@@ -151,12 +156,13 @@ function prodFacts(over = {}) {
 /** smoke happy-path 事实（冒烟车道不需要 main 可达性 / CI 事实）。 */
 function smokeFacts(over = {}) {
   const base = prodFacts(over)
+  const smokeTag = 'ocrc-guard-smoke-r1'
   return {
     ...base,
-    candidate: SMOKE_TAG,
-    entry: { known: true, run: entryRun({ head_branch: SMOKE_TAG, head_sha: S }), reasons: [] },
-    tag: { known: true, tagKnown: true, tagRefSha: sha40('3'), tagObjectType: 'commit', peeledS: S },
-    sameNameBranch: { known: true, branchKnown: true, branchHeadSha: sha40('4') }, // 镜像分支按设计共存
+    candidate: smokeTag,
+    entry: { known: true, run: entryRun({ head_branch: smokeTag, head_sha: S }), reasons: [] },
+    tag: { state: REF_FOUND, tagRefSha: sha40('3'), tagObjectType: 'commit', peeledS: S },
+    sameNameBranch: { state: REF_ABSENT, branchHeadSha: null }, // 冒烟标签与冒烟分支不同名
     ciRuns: { known: true, truncated: false, runs: [] },
     checkRuns: { known: true, truncated: false, runs: [] },
     versionSync: { ok: true, version: '0.27.0', drift: [], reasons: [] },
@@ -184,14 +190,28 @@ test('candidate syntax: stable vX.Y.Z accepted, everything else refused', () => 
   assert.equal(parseStableVersion('v0.27.0+meta'), null, 'build metadata is not stable syntax')
 })
 
-test('candidate mode mapping: vX.Y.Z → production, literal smoke tag → smoke, else null', () => {
+test('candidate mode mapping: vX.Y.Z → production, ocrc-guard-smoke-<suffix> → smoke, else null', () => {
   assert.equal(modeForCandidate('v0.27.0'), 'production')
   assert.equal(modeForCandidate('v1.2.3'), 'production')
-  assert.equal(modeForCandidate(SMOKE_TAG), 'smoke')
+  assert.equal(modeForCandidate('ocrc-guard-smoke-r1'), 'smoke')
+  assert.equal(modeForCandidate('ocrc-guard-smoke-20261226'), 'smoke')
+  assert.equal(modeForCandidate('ocrc-guard-smoke'), null, 'the bare name belongs to the smoke branch — never a tag')
+  assert.equal(modeForCandidate('ocrc-guard-smoke-'), null, 'suffix required')
+  assert.equal(modeForCandidate('ocrc-guard-smoke-R1'), null, 'lowercase only')
   assert.equal(modeForCandidate('ocrc-guard-smoke '), null)
   assert.equal(modeForCandidate('main'), null)
   assert.equal(modeForCandidate('v0.27.0-beta'), null)
   assert.equal(modeForCandidate(''), null)
+})
+
+test('smoke tag namespace can never collide with the smoke branch name', () => {
+  // 每一个能通过 SMOKE_TAG_RE 的冒烟标签都必然带后缀，因此 != 冒烟分支名。
+  for (const t of ['ocrc-guard-smoke-a', 'ocrc-guard-smoke-20261226', 'ocrc-guard-smoke-x-y-z']) {
+    assert.ok(SMOKE_TAG_RE.test(t), `${t} must be a valid smoke tag`)
+    assert.notEqual(t, SMOKE_BRANCH_NAME, `${t} must differ from the smoke branch name`)
+    assert.equal(mirrorRefFor('smoke'), `refs/heads/${SMOKE_BRANCH_NAME}`)
+  }
+  assert.equal(SMOKE_BRANCH_NAME, 'ocrc-guard-smoke')
 })
 
 test('mirror refs: literal mapping only, unknown mode throws', () => {
@@ -295,51 +315,74 @@ test('no-downgrade: candidate must be newer than npm latest and the mirror versi
 // 同名 ref / tag 钉 S / D 钉
 // ---------------------------------------------------------------------------
 
-test('ref state: exact tag required, same-name branch is ambiguity in production', () => {
+test('ref state: exact tag required, same-name branch is ambiguity in both modes', () => {
   const base = {
     candidate: 'v0.27.0',
     mode: 'production',
-    tagKnown: true,
+    tagState: REF_FOUND,
     tagRefSha: sha40('1'),
     tagObjectType: 'commit',
     peeledS: S,
-    sameNameBranchKnown: false,
+    branchState: REF_ABSENT,
     branchHeadSha: null,
   }
   assert.equal(judgeRefState(base).ok, true)
-  assert.equal(
-    judgeRefState({ ...base, tagKnown: false }).ok,
-    false,
-    'missing tag refuses',
-  )
-  const branch = judgeRefState({ ...base, sameNameBranchKnown: true, branchHeadSha: OTHER })
+  const missing = judgeRefState({ ...base, tagState: REF_ABSENT })
+  assert.equal(missing.ok, false, 'missing tag refuses')
+  assert.ok(deniedWith(missing, 'does not exist'), 'a true 404 is reported as absence')
+
+  const branch = judgeRefState({ ...base, branchState: REF_FOUND, branchHeadSha: OTHER })
   assert.equal(branch.ok, false)
   assert.ok(deniedWith(branch, 'ambiguous with the tag'), 'production same-name branch must be called out')
+
+  const smokeBranch = judgeRefState({
+    ...base,
+    candidate: 'ocrc-guard-smoke-r1',
+    mode: 'smoke',
+    branchState: REF_FOUND,
+    branchHeadSha: OTHER,
+  })
+  assert.equal(smokeBranch.ok, false, 'smoke tags differ from the smoke branch by contract — a same-name branch is ambiguity too')
+
   assert.equal(judgeRefState({ ...base, peeledS: null }).ok, false, 'no peel — no S')
+  assert.equal(judgeRefState({ ...base, tagState: undefined }).ok, false, 'unset tag state refuses')
 })
 
-test('ref state: smoke tag may coexist with its own mirror branch, nothing else', () => {
+test('ref state: API errors are unknown, never dressed up as 404', () => {
   const base = {
-    candidate: SMOKE_TAG,
-    mode: 'smoke',
-    tagKnown: true,
-    tagRefSha: sha40('3'),
+    candidate: 'v0.27.0',
+    mode: 'production',
+    tagState: REF_FOUND,
+    tagRefSha: sha40('1'),
     tagObjectType: 'commit',
     peeledS: S,
-    sameNameBranchKnown: true,
-    branchHeadSha: OTHER,
+    branchState: REF_ABSENT,
+    branchHeadSha: null,
   }
-  assert.equal(judgeRefState(base).ok, true, 'smoke mirror branch is designed to exist alongside the tag')
-  assert.equal(judgeRefState({ ...base, tagKnown: false }).ok, false)
+  const tagUnknown = judgeRefState({ ...base, tagState: REF_UNKNOWN, notes: ['tag ref lookup error: HTTP 502'] })
+  assert.equal(tagUnknown.ok, false)
+  assert.ok(deniedWith(tagUnknown, 'unknown (API error'), 'rate limit / network errors must not read as absence')
+  assert.ok(deniedWith(tagUnknown, 'HTTP 502'), 'the underlying error is named in the report')
+  assert.equal(deniedWith(tagUnknown, 'does not exist'), false, 'must not pretend the tag does not exist')
+
+  const branchUnknown = judgeRefState({ ...base, branchState: REF_UNKNOWN, notes: ['same-name branch lookup error: HTTP 403'] })
+  assert.equal(branchUnknown.ok, false)
+  assert.ok(deniedWith(branchUnknown, 'same-name branch check failed'), 'branch check failure must refuse, not assume absence')
+  assert.equal(deniedWith(branchUnknown, 'ambiguous'), false, 'must not claim ambiguity it did not observe')
 })
 
-test('tag pin: S must equal the upstream run head_sha', () => {
+test('tag pin: S must equal the upstream run head_sha (annotated tag object accepted)', () => {
   assert.equal(judgeTagPin({ s: S, runHeadSha: S }).ok, true)
   const wrong = judgeTagPin({ s: S, runHeadSha: OTHER })
   assert.equal(wrong.ok, false)
   assert.ok(deniedWith(wrong, 'tag peels to'))
   assert.equal(judgeTagPin({ s: null, runHeadSha: S }).ok, false)
   assert.equal(judgeTagPin({ s: S, runHeadSha: null }).ok, false)
+  // annotated tag：Actions 报的 head_sha 是不可变 tag 对象自身，绑定等价成立
+  const annotated = judgeTagPin({ s: S, runHeadSha: sha40('7'), tagRefSha: sha40('7') })
+  assert.equal(annotated.ok, true, 'annotated tag object sha binds to S')
+  // 跑在别处就是别处：tag 对象 sha 对不上也不行
+  assert.equal(judgeTagPin({ s: S, runHeadSha: OTHER, tagRefSha: sha40('7') }).ok, false)
 })
 
 test('D pin: expected D must match the live default branch and the checkout', () => {
@@ -408,18 +451,23 @@ test('policy judge: closed lanes deny even with perfect facts; identity/baseline
 // 入口 run 事实：事件 / actor / 本仓与头仓 / 终态
 // ---------------------------------------------------------------------------
 
-test('entry run: dispatch event, success conclusion, same repo, known actor', () => {
+test('entry run: push event only — manual events refused', () => {
   const expected = { workflowId: 1001, path: ENTRY_PATH, repoFullName: 'BD7PIL/ocrc' }
   assert.equal(judgeEntryRun(entryRun(), expected).ok, true)
   const cases = [
-    [{ event: 'push' }, 'event'],
-    [{ event: 'workflow_run' }, 'event'],
+    [{ event: 'workflow_dispatch' }, 'not a push event'],
+    [{ event: 'workflow_run' }, 'not a push event'],
+    [{ event: 'schedule' }, 'not a push event'],
+    [{ event: undefined }, 'not a push event'],
     [{ conclusion: 'failure' }, 'conclusion'],
     [{ conclusion: null }, 'conclusion'],
     [{ workflow_id: 999 }, 'workflow_id'],
     [{ path: '.github/workflows/other.yml' }, 'path'],
     [{ head_repository: { full_name: 'someone/else' } }, 'head repository'],
     [{ triggering_actor: undefined }, 'actor'],
+    [{ head_branch: '' }, 'candidate tag name'],
+    [{ head_branch: null }, 'candidate tag name'],
+    [{ head_sha: 'nope' }, 'head_sha'],
   ]
   for (const [over, fragment] of cases) {
     const r = judgeEntryRun(entryRun(over), expected)
@@ -520,7 +568,7 @@ test('gate: production closed (the shipped policy) denies everything', () => {
 })
 
 test('gate: wrong S (tag peels elsewhere) refuses', () => {
-  const facts = prodFacts({ tag: { known: true, tagKnown: true, tagRefSha: sha40('9'), tagObjectType: 'commit', peeledS: OTHER } })
+  const facts = prodFacts({ tag: { state: REF_FOUND, tagRefSha: sha40('9'), tagObjectType: 'commit', peeledS: OTHER } })
   const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(verdict.allowed, false)
   assert.ok(deniedWith(verdict, 'tag peels to'))
@@ -572,6 +620,45 @@ test('gate: ci-listing truncation refuses (facts incomplete)', () => {
   const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(verdict.allowed, false)
   assert.ok(deniedWith(verdict, 'truncated'))
+})
+
+test('gate: CI listing API errors refuse without pretending there was no run', () => {
+  const noRuns = judgeFacts({
+    facts: prodFacts({ ciRuns: { known: false, truncated: false, runs: [] } }),
+    policyText: OPEN_PROD_POLICY,
+    expectD: D,
+  })
+  assert.equal(noRuns.verdict.allowed, false)
+  assert.ok(deniedWith(noRuns.verdict, 'workflow-run listing for S is unavailable'), 'API error is named')
+  assert.equal(deniedWith(noRuns.verdict, 'no push-event'), false, 'must not read as "no run exists"')
+
+  const noChecks = judgeFacts({
+    facts: prodFacts({ checkRuns: { known: false, truncated: false, runs: [] } }),
+    policyText: OPEN_PROD_POLICY,
+    expectD: D,
+  })
+  assert.equal(noChecks.verdict.allowed, false)
+  assert.ok(deniedWith(noChecks.verdict, 'check-run listing for S is unavailable'))
+})
+
+test('gate: unknown ref facts refuse without pretending absence', () => {
+  const tagUnknown = judgeFacts({
+    facts: prodFacts({ tag: { state: REF_UNKNOWN, tagRefSha: null, tagObjectType: null, peeledS: null }, refNotes: ['tag ref lookup error: HTTP 502'] }),
+    policyText: OPEN_PROD_POLICY,
+    expectD: D,
+  })
+  assert.equal(tagUnknown.verdict.allowed, false)
+  assert.ok(deniedWith(tagUnknown.verdict, 'unknown (API error'))
+  assert.ok(deniedWith(tagUnknown.verdict, 'HTTP 502'), 'the report names the underlying error')
+
+  const branchUnknown = judgeFacts({
+    facts: prodFacts({ sameNameBranch: { state: REF_UNKNOWN, branchHeadSha: null }, refNotes: ['same-name branch lookup error: HTTP 403'] }),
+    policyText: OPEN_PROD_POLICY,
+    expectD: D,
+  })
+  assert.equal(branchUnknown.verdict.allowed, false)
+  assert.ok(deniedWith(branchUnknown.verdict, 'same-name branch check failed'))
+  assert.equal(deniedWith(branchUnknown.verdict, 'ambiguous with the tag'), false, 'no ambiguity claim without an observation')
 })
 
 test('gate: smoke lane stays isolated from every production target', () => {
@@ -881,4 +968,116 @@ test('write plan: unknown states refuse (fail closed, never skip on unknown)', (
   )
   assert.equal(unknownState.ok, false)
   assert.ok(unknownState.aborts.some((a) => a.includes('registry state unknown')))
+})
+
+// ---------------------------------------------------------------------------
+// workflow 接线回归：测试直接读工作流文件本身，断言"入口=推标签"、"门禁拒绝手动事件"、
+// "镜像只绑 App 输出、默认令牌无写兜底"。这些是对 YAML 文本的接断言，防止以后有人把
+// 触发器或凭据改回去而门禁逻辑测试发现不了。
+// ---------------------------------------------------------------------------
+
+/** 取工作流 YAML 里某个顶层 job 的文本块（按两空格缩进界定）。 */
+function jobBlock(yaml, name) {
+  const lines = yaml.split(/\r?\n/)
+  const start = lines.indexOf(`  ${name}:`)
+  if (start < 0) return null
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^ {2}[A-Za-z][A-Za-z0-9_-]*:$/.test(lines[i])) {
+      end = i
+      break
+    }
+  }
+  return lines.slice(start, end).join('\n')
+}
+
+const WF_REQUEST = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release-request.yml'), 'utf8')
+const WF_RELEASE = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release.yml'), 'utf8')
+const APP_TOKEN_SHA = 'acaece7d8da19e4b5d04e168913c70a76932682e' // actions/create-github-app-token v3.5.0
+
+test('entry workflow: stable tags enter via push, never workflow_dispatch', () => {
+  const wf = WF_REQUEST()
+  assert.ok(/tags:\s*\n\s*-\s+'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'/.test(wf), 'push.tags must list the stable vX.Y.Z glob')
+  assert.ok(/-\s+'ocrc-guard-smoke-\*'/.test(wf), 'push.tags must list the smoke glob ocrc-guard-smoke-*')
+  assert.doesNotMatch(wf, /^\s*workflow_dispatch\s*:/m, 'no manual dispatch entry — pushing a tag is the single user action')
+  assert.ok(/name: ocrc-release-request/.test(wf), 'entry name is stable (downstream workflow_run binds to it)')
+})
+
+test('entry workflow: smoke glob cannot produce the smoke branch name', () => {
+  const wf = WF_REQUEST()
+  assert.ok(/-\s+'ocrc-guard-smoke-\*'/.test(wf))
+  // glob 要求后缀，字面 `ocrc-guard-smoke`（冒烟分支名）不是合法冒烟标签
+  assert.equal(modeForCandidate('ocrc-guard-smoke'), null)
+  assert.equal(mirrorRefFor('smoke'), 'refs/heads/ocrc-guard-smoke')
+})
+
+test('entry workflow: no checkout, no artifact upload, no release writes', () => {
+  const wf = WF_REQUEST()
+  assert.ok(!wf.includes('actions/checkout'), 'entry must not check out any ref')
+  assert.ok(!/upload-artifact|download-artifact/.test(wf), 'entry must not carry artifacts')
+  assert.ok(!/gh release|git push|create-github-app-token/.test(wf), 'entry must not write anywhere')
+  assert.ok(/permissions:\s*\n\s*contents:\s*read/.test(wf), 'default token is read-only')
+})
+
+test('gate: manual events are refused (entry is tag-push only)', () => {
+  const expected = { workflowId: 1001, path: ENTRY_PATH, repoFullName: 'BD7PIL/ocrc' }
+  for (const ev of ['workflow_dispatch', 'workflow_run', 'schedule', undefined]) {
+    const r = judgeEntryRun(entryRun({ event: ev }), expected)
+    assert.equal(r.ok, false, `event ${JSON.stringify(ev)} must be refused`)
+    assert.ok(deniedWith(r, 'not a push event'), 'the refusal names the event contract')
+  }
+  // 头 ref 数据不足：逐项点名未知，不悄悄放行也不悄悄回落手动入口
+  const missing = judgeEntryRun(entryRun({ head_branch: null, head_sha: undefined, triggering_actor: undefined }), expected)
+  assert.equal(missing.ok, false)
+  for (const fragment of ['candidate tag name', 'head_sha', 'actor']) {
+    assert.ok(deniedWith(missing, fragment), `unknown item must be named: ${fragment}`)
+  }
+})
+
+test('mirror job: default token has no write, mirror binds only to the App token output', () => {
+  const m = jobBlock(WF_RELEASE(), 'mirror')
+  assert.ok(m, 'mirror job exists')
+  assert.match(m, /^ {4}permissions:\s*\n\s*contents:[ \t]*read(?:[ \t]*#.*)?[ \t]*$/m, 'default token is read-only for checkout/queries')
+  assert.doesNotMatch(m, /^ {6}contents:[ \t]*write(?:[ \t]*#.*)?[ \t]*$/m, 'mirror must not grant contents:write to the default token')
+  // 官方 action 固定完整 SHA
+  assert.match(m, new RegExp(`uses: actions/create-github-app-token@${APP_TOKEN_SHA}`), 'mint step pins the full SHA')
+  // 凭据只来自 App 步骤输出（env 传值），没有默认令牌兜底、没有 URL 内嵌
+  assert.match(m, /GH_TOKEN:\s*\$\{\{ steps\.app-token\.outputs\.token \}\}/, 'push step uses only the minted App token')
+  assert.doesNotMatch(m, /GH_TOKEN:\s*\$\{\{ github\.token \}\}/, 'no default-token GH_TOKEN in the mirror job')
+  assert.doesNotMatch(m, /x-access-token:/, 'no token-in-URL push')
+  // main 限定的发布环境引用 + 待配置凭据名称（只引用，不创建）
+  assert.match(m, /^\s+environment:\s+ocrc-release\s*$/m, 'mirror runs in the release environment')
+  assert.match(m, /vars\.OCRC_RELEASE_APP_CLIENT_ID/, 'App client-id comes from a to-be-configured var')
+  assert.match(m, /secrets\.OCRC_RELEASE_APP_PRIVATE_KEY/, 'App key comes from a to-be-configured environment secret')
+  assert.match(m, /permission-contents:\s*write/, 'the minted token is Contents-write scoped')
+  // 换取动作在门禁与目标核验之后（步骤顺序：authorize → ref → … → app-token → push）
+  const atAuthorize = m.indexOf('Authorize before any write capability exists')
+  const atRef = m.indexOf('- id: ref')
+  const atMint = m.indexOf('- id: app-token')
+  const atPush = m.indexOf('- name: Push the extension subtree')
+  assert.ok(atAuthorize > 0 && atRef > atAuthorize && atMint > atRef && atPush > atMint, 'mint happens after gates and target verification')
+})
+
+test('release workflow: other write jobs unchanged in shape, smoke never reaches them', () => {
+  const wf = WF_RELEASE()
+  // mirror 之外的正式写入作业保持 production-only（冒烟不进 npm OIDC/Release/#ocrc 写入）
+  for (const job of ['npm-publish', 'release-fixed', 'channel-latest', 'verify-public']) {
+    const block = jobBlock(wf, job)
+    assert.ok(block, `${job} exists`)
+    assert.match(block, /needs\.gate\.outputs\.mode == 'production'/, `${job} is production-only`)
+  }
+  // 冒烟只能镜像到冒烟分支
+  assert.equal(mirrorRefFor('smoke'), 'refs/heads/ocrc-guard-smoke')
+  const iso = assertSmokeIsolation({ npm: false, releaseFixed: false, latestChannel: false, mirror: mirrorRefFor('smoke') })
+  assert.equal(iso.ok, true)
+  // 全工作流没有 token 内嵌 URL
+  assert.doesNotMatch(wf, /x-access-token:/)
+})
+
+test('policy stays closed (production=false, smoke=false) with the same schema', () => {
+  const p = parsePolicy(REAL_POLICY)
+  assert.equal(p.production, false)
+  assert.equal(p.smoke, false)
+  assert.equal(identityConfigured(p), false)
+  assert.equal(baselineConfigured(p), false)
 })

@@ -298,19 +298,27 @@ npm `next` 通道不受影响（继续指向 2.0.0-alpha.26）；发布只打 `l
 
 ```bash
 # 发一个稳定版（生产打开之后；当前默认关闭，见下面"未打开前的前置"）
+# 单一用户动作 = 推标签：推稳定 vX.Y.Z 标签即启动只读入口，之后全自动
 git tag vX.Y.Z <已验证的 main 头> && git push origin vX.Y.Z
-gh workflow run ocrc-release-request --ref vX.Y.Z -f version=vX.Y.Z
+# 冒烟推独立命名空间的标签：ocrc-guard-smoke-<后缀>（与冒烟分支 ocrc-guard-smoke 不同名）
+git push origin refs/tags/ocrc-guard-smoke-<后缀>
 ```
 
-- **入口**（`ocrc-release-request.yml`）：dispatch 必须在 vX.Y.Z 标签 ref 上做；粗筛（语法 +
-  ref 一致性）→ 只读严格校验（精确 tag 存在、无同名 branch 歧义、解引用 commit == 本次 run
-  head_sha）；无 checkout、凭据、工件、远端写入。冒烟请求 dispatch 在 `ocrc-guard-smoke`
-  标签 ref 上、`-f smoke_tag=ocrc-guard-smoke`（choice 约束，不收自由目标）。
+- **入口**（`ocrc-release-request.yml`，唯一 `name: ocrc-release-request`）：只由 **push 标签**
+  触发（`on.push.tags` = `v[0-9]+.[0-9]+.[0-9]+` / `ocrc-guard-smoke-*`）；**没有
+  workflow_dispatch、没有手动回退**。粗筛（完整标签名 + ref 类型必须是 tag + 稳定版无前导零/
+  无 prerelease + 冒烟后缀受约束且与冒烟分支不同名）→ 只读严格校验（精确 tag 存在、同名
+  branch 歧义两种模式都拒绝、解引用 commit 绑定本次 run head_sha——annotated tag 的
+  Actions sha 是不可变 tag 对象本身，绑定等价成立、标签树两份清单版本一致）；无 checkout、
+  凭据、工件、远端写入。**404 才算不存在**：权限/网络/限流等 API 错误原样失败、绝不冒充
+  404；头 ref 数据不足即拒绝并逐项点名未知。真实的 push → workflow_run → 写入全链路接续
+  **尚待隔离实测**（见下面"未打开前的前置"）。
 - **门禁**（`ocrc-release.yml` 的 gate）：只读，用 GitHub 服务端元数据核对——入口工作流 ID 与
-  完整路径、本仓与头仓一致、原始 actor 数字 ID、入口 run 事件与成功终态；精确 tag、同名 ref
-  无歧义、解引用至唯一完整 S 且 S == 入口 head_sha；production 另验 S 可从受保护 main 达到、
-  在接管基线之后、**同一个实际 main-push `ci.yml` run** 的 `test (20)` / `test (24)` 均由
-  GitHub Actions App 15368 上报成功（不借同名 PR 检查）。拒绝一切不明事实。
+  完整路径、本仓与头仓一致、原始 actor 数字 ID、入口 run 必须是 **push 事件**（手动事件一律
+  拒绝）与成功终态；精确 tag、同名 ref 无歧义、解引用至唯一完整 S 且 S == 入口 head_sha
+  （annotated tag 对象绑定等价成立）；production 另验 S 可从受保护 main 达到、在接管基线
+  之后、**同一个实际 main-push `ci.yml` run** 的 `test (20)` / `test (24)` 均由 GitHub Actions
+  App 15368 上报成功（不借同名 PR 检查）。拒绝一切不明事实。
 - **策略**：`.github/ocrc-release-policy.json`（严格 schema）——`production` / `smoke` 两个
   开关，`allowed_actor_ids` 与 `takeover_commit`（接管基线）任一未配置都保持关闭；
   **上游输入打不开它**，只有主干上的受审提交能改。
@@ -319,7 +327,15 @@ gh workflow run ocrc-release-request --ref vX.Y.Z -f version=vX.Y.Z
   打包（唯一顶层 `ocrc/`）并用 OpenChamber SDK 验根清单（`panel.id=ocrc`、版号、
   panel/status/service 三入口）；npm 作业只发核验过的 .tgz（`npm publish <verified.tgz>
   --ignore-scripts --provenance --access public --tag latest`，全流水线唯一 `id-token: write`），
-  不在源码目录二次构建。镜像用 App token（gh 凭据助手，token 不进 URL）。
+  不在源码目录二次构建。
+- **镜像凭据**：默认令牌只读（`contents: read`，检出/查询），镜像 push 只用**专用发布 App**
+  换来的短期令牌——门禁通过、目标 ref 与模式核验之后，才在 main 限定的发布环境
+  `ocrc-release` 里由固定完整 SHA 的官方 `actions/create-github-app-token`（v3.5.0，
+  `acaece7d8da19e4b5d04e168913c70a76932682e`）换取仅本仓 Contents 写的 installation token
+  （job 结束自动撤销）。凭据助手用 env 传值，token 不进 URL、不打印；**默认令牌没有写入
+  兜底**。App client-id / 私钥是待配置项（`vars.OCRC_RELEASE_APP_CLIENT_ID` +
+  `secrets.OCRC_RELEASE_APP_PRIVATE_KEY`，按 `ocrc-release` 环境作用域），本阶段不创建
+  App、环境、密钥或规则。
 - **幂等与不覆盖**：npm / 固定 ZIP 已存在则**实际下载**校验同 S 同字节才准跳过，冲突即停；
   部分完成按同一可信 run/tag/S 与原摘要对账补缺；不移动标签、不降级；写前再验（策略仍允许 +
   可信检出 == 固化 D + tag 仍钉 S + 不降级）；镜像推后**先读回根树**再推进 `ocrc-latest`；
@@ -330,7 +346,10 @@ gh workflow run ocrc-release-request --ref vX.Y.Z -f version=vX.Y.Z
   （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
   按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。
   `ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动。
-- **未打开前的前置（此 PR 不代做）**：隔离车道实测（含冒烟镜像分支 `ocrc-guard-smoke`）、
+- **未打开前的前置（此 PR 不代做）**：隔离车道实测——**含真实的"推标签 → workflow_run →
+  写入"全链路演练**（入口已改为 push 触发，真实事件接续未经平台实测，不可凭推断放行）；
+  发布 App 建好并装到本仓、`ocrc-release` 环境建好（main-only 保护规则）、
+  `OCRC_RELEASE_APP_CLIENT_ID` / `OCRC_RELEASE_APP_PRIVATE_KEY` 按环境作用域配置；
   npm Trusted Publisher 迁移、精确 `#ocrc` 保护读回、关闭冒烟与发布标签创建放行——全部完成
   并由 lead 把策略改为 `production: true`（配好 `allowed_actor_ids` 与 `takeover_commit`）
   之前，这条流水线不会产生任何公开写入。

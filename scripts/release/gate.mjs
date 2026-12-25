@@ -7,13 +7,18 @@
  * 只读（GET），不 checkout、不写远端、不产出工件。
  *
  * 事实清单（全部经 API 实时取回，不信事件载荷与 run-name）：
- *   入口    workflow id + 完整路径、事件类型、成功终态、本仓与头仓、原始 actor 数字 ID
+ *   入口    workflow id + 完整路径、push 事件（手动事件一律拒绝）、成功终态、本仓与头仓、
+ *           原始 actor 数字 ID
  *   候选    精确 tag、无同名 branch 歧义、解引用至唯一 S 且 S == 入口 run head_sha
+ *           （唯一例外：annotated tag 的 head_sha 是不可变 tag 对象本身）
  *   基线    S 可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的
  *           test (20)/(24) 均由 GitHub Actions App 15368 上报成功（不借同名 PR 检查）
  *   策略    .github/ocrc-release-policy.json（严格 schema；production/smoke 关闭即拒绝，
  *           身份/基线未配置即关闭，不能由上游输入打开）
  *   降级    npm latest 与镜像分支扩展版都必须小于候选
+ *
+ * 错误语义：404 = 确凿不存在；权限/网络/限流等其它 API 错误 = unknown，拒绝并点名，
+ * 绝不冒充 404，也绝不悄悄回落到手动入口。
  *
  * 用法：
  *   node scripts/release/gate.mjs --event-file "$GITHUB_EVENT_PATH" --out verdict.json
@@ -26,6 +31,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { REF_ABSENT, REF_FOUND, REF_UNKNOWN } from './candidate.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   judgeDPinned,
@@ -150,6 +156,7 @@ export function judgePolicy(text, mode) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 入口 run 事实。契约：入口只由推标签触发——手动事件（workflow_dispatch 等）一律拒绝。
  * @param {object} run  GET /repos/{o}/{r}/actions/runs/{id} 的返回
  * @param {{workflowId: number|null, path: string, repoFullName: string}} expected
  */
@@ -163,8 +170,8 @@ export function judgeEntryRun(run, expected) {
   if (run.path !== expected.path) {
     reasons.push(`entry: run path ${JSON.stringify(run.path)} != ${JSON.stringify(expected.path)}`)
   }
-  if (run.event !== 'workflow_dispatch') {
-    reasons.push(`entry: run event ${JSON.stringify(run.event)} is not workflow_dispatch`)
+  if (run.event !== 'push') {
+    reasons.push(`entry: run event ${JSON.stringify(run.event)} is not a push event (the entry is tag-push only; manual events are refused)`)
   }
   if (run.conclusion !== 'success') {
     reasons.push(`entry: run conclusion ${JSON.stringify(run.conclusion)} is not success`)
@@ -176,9 +183,11 @@ export function judgeEntryRun(run, expected) {
   }
   const actorId = run.triggering_actor?.id
   if (!Number.isInteger(actorId)) reasons.push('entry: original actor numeric id unknown')
-  if (run.head_branch == null || run.head_branch === '') reasons.push('entry: candidate tag name (run head_branch) missing')
+  if (run.head_branch == null || run.head_branch === '') {
+    reasons.push('entry: candidate tag name (run head_branch) missing — head ref data insufficient')
+  }
   if (typeof run.head_sha !== 'string' || !/^[0-9a-f]{40}$/.test(run.head_sha)) {
-    reasons.push('entry: upstream run head_sha unknown')
+    reasons.push('entry: upstream run head_sha unknown — head ref data insufficient')
   }
   return { ok: reasons.length === 0, reasons, run }
 }
@@ -394,62 +403,75 @@ export async function gatherFacts({ repo, token, runId, expectD, fetchImpl = ghF
   const wf = (wfJson.workflows ?? []).find((w) => w.path === entryPath)
   facts.entryWorkflow = wf ? { known: true, id: wf.id, path: wf.path, state: wf.state } : { known: false, id: null, path: entryPath, state: null }
 
-  // ③ 候选 ref 三件套
+  // ③ 候选 ref 三件套。404 是确凿的"不存在"；权限/网络/限流等其它错误一律记 unknown，
+  //    绝不冒充 404（宁可拒绝也不把"查不到"说成"不存在"）。
   const candidate = runJson.head_branch ?? null
   facts.candidate = candidate
-  let tagKnown = false
+  let tagState = REF_UNKNOWN
   let tagRefSha = null
   let tagObjectType = null
   let peeledS = null
+  const refNotes = []
   try {
     const tagRes = await fetchImpl(`/repos/${repo}/git/ref/tags/${encodeURIComponent(candidate ?? '')}`, { token })
-    const tagJson = await jsonOrThrow(tagRes, 'tag ref')
-    tagKnown = true
-    tagRefSha = tagJson?.object?.sha ?? null
-    if (tagRefSha) {
-      const objRes = await fetchImpl(`/repos/${repo}/git/tags/${tagRefSha}`, { token })
-      if (objRes.status === 404) {
-        // 轻量 tag：ref 直接指 commit
-        tagObjectType = 'commit'
-        peeledS = tagRefSha
-      } else {
-        const objJson = await jsonOrThrow(objRes, 'tag object')
-        tagObjectType = objJson?.object?.type ?? null
-        peeledS = objJson?.object?.type === 'commit' ? objJson.object.sha : objJson?.object?.sha ?? null
-        if (objJson?.object?.type === 'tag') {
-          // 嵌套 annotated tag：继续解一层
-          const innerRes = await fetchImpl(`/repos/${repo}/git/tags/${objJson.object.sha}`, { token })
-          const innerJson = await jsonOrThrow(innerRes, 'nested tag object')
-          if (innerJson?.object?.type === 'commit') peeledS = innerJson.object.sha
+    if (tagRes.status === 404) {
+      tagState = REF_ABSENT
+    } else {
+      const tagJson = await jsonOrThrow(tagRes, 'tag ref')
+      tagState = REF_FOUND
+      tagRefSha = tagJson?.object?.sha ?? null
+      if (tagRefSha) {
+        const objRes = await fetchImpl(`/repos/${repo}/git/tags/${tagRefSha}`, { token })
+        if (objRes.status === 404) {
+          // 轻量 tag：ref 直接指 commit
+          tagObjectType = 'commit'
+          peeledS = tagRefSha
+        } else {
+          const objJson = await jsonOrThrow(objRes, 'tag object')
+          tagObjectType = objJson?.object?.type ?? null
+          peeledS = objJson?.object?.type === 'commit' ? objJson.object.sha : objJson?.object?.sha ?? null
+          if (objJson?.object?.type === 'tag') {
+            // 嵌套 annotated tag：继续解一层
+            const innerRes = await fetchImpl(`/repos/${repo}/git/tags/${objJson.object.sha}`, { token })
+            const innerJson = await jsonOrThrow(innerRes, 'nested tag object')
+            if (innerJson?.object?.type === 'commit') peeledS = innerJson.object.sha
+          }
         }
       }
     }
-    facts.tag = { known: true, tagKnown, tagRefSha, tagObjectType, peeledS }
   } catch (e) {
-    facts.tag = { known: e?.status === 404, tagKnown: false, tagRefSha: null, tagObjectType: null, peeledS: null, error: `${e}` }
+    tagState = REF_UNKNOWN
+    refNotes.push(`tag ref lookup error: ${e?.message ?? e}`)
   }
-  let branchKnown = false
+  facts.tag = { state: tagState, tagRefSha, tagObjectType, peeledS }
+  let branchState = REF_UNKNOWN
   let branchHeadSha = null
   try {
     const bRes = await fetchImpl(`/repos/${repo}/git/ref/heads/${encodeURIComponent(candidate ?? '')}`, { token })
-    const bJson = await jsonOrThrow(bRes, 'same-name branch ref')
-    branchKnown = true
-    branchHeadSha = bJson?.object?.sha ?? null
-    facts.sameNameBranch = { known: true, branchKnown, branchHeadSha }
+    if (bRes.status === 404) {
+      branchState = REF_ABSENT
+    } else {
+      const bJson = await jsonOrThrow(bRes, 'same-name branch ref')
+      branchState = REF_FOUND
+      branchHeadSha = bJson?.object?.sha ?? null
+    }
   } catch (e) {
-    facts.sameNameBranch = { known: e?.status === 404, branchKnown: false, branchHeadSha: null, error: `${e}` }
+    branchState = REF_UNKNOWN
+    refNotes.push(`same-name branch lookup error: ${e?.message ?? e}`)
   }
-  // S 的 commit 本体存在且完整（唯一完整源码）
+  facts.sameNameBranch = { state: branchState, branchHeadSha }
+  facts.refNotes = refNotes
+  // S 的 commit 本体存在且完整（唯一完整源码）；取不到就如实说取不到，不假装它不存在
   if (facts.tag?.peeledS) {
     try {
       const cRes = await fetchImpl(`/repos/${repo}/commits/${facts.tag.peeledS}`, { token })
       const cJson = await jsonOrThrow(cRes, 'commit S')
       facts.commitS = { known: true, sha: cJson.sha, treeSha: cJson.commit?.tree?.sha ?? null }
     } catch (e) {
-      facts.commitS = { known: false, sha: null, treeSha: null, error: `${e}` }
+      facts.commitS = { known: false, sha: null, treeSha: null, error: `${e?.message ?? e}` }
     }
   } else {
-    facts.commitS = { known: false, sha: null, treeSha: null }
+    facts.commitS = { known: false, sha: null, treeSha: null, error: null }
   }
 
   // ④ production 基线事实：可达性 + 接管基线之后 + CI 来源
@@ -616,18 +638,28 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
   const refs = judgeRefState({
     candidate,
     mode,
-    tagKnown: facts.tag?.tagKnown === true,
+    tagState: facts.tag?.state ?? REF_UNKNOWN,
     tagRefSha: facts.tag?.tagRefSha ?? null,
     tagObjectType: facts.tag?.tagObjectType ?? null,
     peeledS: facts.tag?.peeledS ?? null,
-    sameNameBranchKnown: facts.sameNameBranch?.branchKnown === true,
+    branchState: facts.sameNameBranch?.state ?? REF_UNKNOWN,
     branchHeadSha: facts.sameNameBranch?.branchHeadSha ?? null,
+    notes: facts.refNotes ?? [],
   })
-  const tagPin = judgeTagPin({ s: facts.tag?.peeledS ?? null, runHeadSha: facts.entry.run?.head_sha ?? null })
+  const tagPin = judgeTagPin({
+    s: facts.tag?.peeledS ?? null,
+    runHeadSha: facts.entry.run?.head_sha ?? null,
+    tagRefSha: facts.tag?.tagRefSha ?? null,
+    tagObjectType: facts.tag?.tagObjectType ?? null,
+  })
   const dPin = judgeDPinned({ expectedD: expectD ?? null, actualD: facts.liveD ?? null })
   if (facts.commitS?.known !== true) {
     refs.ok = false
-    refs.reasons.push('ref: commit S could not be fetched as a complete source tree')
+    refs.reasons.push(
+      facts.commitS?.error
+        ? `ref: commit S could not be fetched as a complete source tree (API error: ${facts.commitS.error})`
+        : 'ref: commit S could not be fetched as a complete source tree',
+    )
   }
 
   const downgrade =
@@ -656,20 +688,34 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
       baseline.reasons.push(`baseline: S is ${facts.compareBaseline.status} of the takeover baseline — must be strictly after it`)
     }
     const bp = policyResult.policy?.baseline
-    ci = bp
-      ? judgeCiSource({
-          checkRuns: facts.checkRuns?.runs ?? [],
-          ciRuns: facts.ciRuns?.runs ?? [],
-          ciPath: '.github/workflows/ci.yml',
-          defaultBranch: bp.default_branch,
-          appId: bp.ci_app_id,
-          checkNames: bp.ci_check_names,
-          s: facts.tag?.peeledS ?? null,
-        })
-      : { ok: false, reasons: ['ci: policy baseline missing'], matched: [] }
-    if (facts.ciRuns?.truncated || facts.checkRuns?.truncated) {
-      ci.ok = false
-      ci.reasons.push('ci: listing truncated at 100 — facts incomplete, refusing')
+    if (!bp) {
+      ci = { ok: false, reasons: ['ci: policy baseline missing'], matched: [] }
+    } else if (facts.ciRuns?.known !== true) {
+      ci = {
+        ok: false,
+        reasons: ['ci: workflow-run listing for S is unavailable (API error, permission, or rate limit) — refusing instead of assuming no run'],
+        matched: [],
+      }
+    } else if (facts.checkRuns?.known !== true) {
+      ci = {
+        ok: false,
+        reasons: ['ci: check-run listing for S is unavailable (API error, permission, or rate limit) — refusing instead of assuming no checks'],
+        matched: [],
+      }
+    } else {
+      ci = judgeCiSource({
+        checkRuns: facts.checkRuns?.runs ?? [],
+        ciRuns: facts.ciRuns?.runs ?? [],
+        ciPath: '.github/workflows/ci.yml',
+        defaultBranch: bp.default_branch,
+        appId: bp.ci_app_id,
+        checkNames: bp.ci_check_names,
+        s: facts.tag?.peeledS ?? null,
+      })
+      if (facts.ciRuns?.truncated || facts.checkRuns?.truncated) {
+        ci.ok = false
+        ci.reasons.push('ci: listing truncated at 100 — facts incomplete, refusing')
+      }
     }
   }
 
@@ -742,17 +788,31 @@ async function main() {
 
     // 服务端复核：tag 仍解引用到 S（不可变 tag 在写前再验一次）；live 默认分支头也取回记录
     let serverS = null
+    let serverTagRefSha = null
+    let serverTagObjectType = null
     let liveD = null
     if (repo) {
       try {
         const ref = await jsonOrThrow(await ghFetch(`/repos/${repo}/git/ref/tags/${encodeURIComponent(tag ?? '')}`, { token }), 'tag ref')
         const tagSha = ref?.object?.sha ?? null
+        serverTagRefSha = tagSha
         serverS = tagSha
         if (tagSha) {
           const obj = await ghFetch(`/repos/${repo}/git/tags/${tagSha}`, { token })
-          if (obj.status === 200) {
+          if (obj.status === 404) {
+            serverTagObjectType = 'commit'
+          } else {
             const objJson = await jsonOrThrow(obj, 'tag object')
-            if (objJson?.object?.type === 'commit') serverS = objJson.object.sha
+            serverTagObjectType = objJson?.object?.type ?? null
+            // 与 gatherFacts 完全一致的解引用：commit → 对象 sha；嵌套 tag → 再解一层
+            serverS = objJson?.object?.type === 'commit' ? objJson.object.sha : objJson?.object?.sha ?? null
+            if (objJson?.object?.type === 'tag') {
+              const inner = await ghFetch(`/repos/${repo}/git/tags/${objJson.object.sha}`, { token })
+              if (inner.status === 200) {
+                const innerJson = await jsonOrThrow(inner, 'nested tag object')
+                if (innerJson?.object?.type === 'commit') serverS = innerJson.object.sha
+              }
+            }
           }
         }
       } catch (e) {
@@ -768,7 +828,7 @@ async function main() {
         reasons.push(`reauthorize: default branch head unreadable (${e?.message ?? e})`)
       }
     }
-    const tagPin = judgeTagPin({ s: serverS, runHeadSha: s })
+    const tagPin = judgeTagPin({ s, runHeadSha: serverS, tagRefSha: serverTagRefSha, tagObjectType: serverTagObjectType })
     if (!tagPin.ok) reasons.push(...tagPin.reasons.map((r) => `reauthorize: ${r}`))
     const modeOfTag = modeForCandidate(tag ?? '')
     if (modeOfTag !== mode) reasons.push(`reauthorize: tag ${JSON.stringify(tag)} does not match mode ${JSON.stringify(mode)}`)

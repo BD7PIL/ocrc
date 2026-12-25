@@ -103,8 +103,8 @@ logs / peerlog / url / pairlink / defaults / uipassword / configdiff / syncconfi
 | 工作流 | 作用 |
 | --- | --- |
 | `ci.yml` | typecheck（CLI + 测试树）· CLI 测试 · 发布门禁逻辑（node --test）· 两个扩展的 typecheck/test/build · 扩展产物一致性 · guest bundle 不变量 |
-| `ocrc-release-request.yml` | 发布唯一入口（dispatch 在 vX.Y.Z 标签 ref 上）：粗筛输入语法 → 只读严格校验（精确 tag / 同名 branch 歧义 / 解引用 S == run head_sha）；无 checkout、凭据、工件、远端写入 |
-| `ocrc-release.yml` | workflow_run 接续的统一发布：只读 gate（服务端元数据 + 策略文件，默认关）→ 无凭据从 S 重建（一次 npm pack + 扩展 zip，SDK 验根清单）→ 写前再验 → npm provenance / vX.Y.Z Release 固定 zip / 镜像分支（生产 `ocrc`、冒烟 `ocrc-guard-smoke` 字面映射）/ `ocrc-latest` 通道 → 公开读回全绿才算完成 |
+| `ocrc-release-request.yml` | 发布唯一入口（**推标签即触发**：`on.push.tags` = `v[0-9]+.[0-9]+.[0-9]+` / `ocrc-guard-smoke-*`，无手动 dispatch）：粗筛（完整标签名 + ref 类型）→ 只读严格校验（精确 tag / 同名 branch 歧义 / 解引用 S == run head_sha，404 才算不存在）；无 checkout/凭据/工件/写入 |
+| `ocrc-release.yml` | workflow_run 接续的统一发布：只读 gate（服务端元数据 + 策略文件，push 事件之外一律拒绝，默认关）→ 无凭据从 S 重建（一次 npm pack + 扩展 zip，SDK 验根清单）→ 写前再验 → npm provenance / vX.Y.Z Release 固定 zip / 镜像（生产 `ocrc`、冒烟 `ocrc-guard-smoke` 字面映射；默认令牌只读，写入走专用发布 App 短期令牌）/ `ocrc-latest` 通道 → 公开读回全绿才算完成 |
 | `ocrc-follow.yml` | CI 线跟上游 openchamber：引擎 pin 只存 GitHub Actions repo 变量 `OCRC_V2_PIN`，上游 MIN 越限时 bump-pin 直接改写该变量（无 PR、无仓内文件）；不越限则产出离线 bundle |
 | `ocrc-pack.yml` | 构建两档兼容包（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` + `.sha512` + manifest） |
 

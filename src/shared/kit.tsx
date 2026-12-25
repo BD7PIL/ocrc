@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import {
   mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountList, mountMenu, mountSelect,
-  mountSeparator, mountSpinner, mountSwitch, mountTextField,
+  mountSeparator, mountSpinner, mountSwitch, mountTabs, mountTextField,
   type BadgeProps, type BannerProps, type ButtonProps, type CheckboxProps, type EmptyProps,
   type Handle, type ListProps, type MenuProps, type SelectProps, type SeparatorProps, type SpinnerProps,
-  type TextFieldProps,
+  type TabItem, type TextFieldProps, type TabsProps,
 } from '@openchamber/sdk/ui'
 
 /** Every kit mount has this shape: `update` merges props, `dispose` unpaints. */
@@ -92,6 +93,95 @@ export function KitSeparator(props: SeparatorProps) {
 
 export function KitList(props: ListProps) {
   return <span ref={useKit(mountList, props)} className="oc-kit" />
+}
+
+/**
+ * D1 SubCard 原语：卡内折叠区 = 标题行（chevron 150ms 旋转，aria-expanded）+
+ * **折叠态摘要行** + 展开态 children。语义 = 官方「折叠后留一行状态」——替换
+ * 旧的「收起 = 整卡消失」习语（面板 6 处子卡收起钮 + 详情文本钮）。
+ *
+ * children **条件挂载**：折叠即离场（与被替换的旧实现同形，测试的「收起后
+ * 不可见」断言、audit 的 HAS_TEXT 等待语义都不变）；展开挂载播 `.oc-in`
+ * 150ms fade+rise（motion v2 既有档，非新时长）。
+ *
+ * 折叠不再清卡 ⇒ 会话态的复位（如配对链接/界面密码的遮罩复位，R3#4/#7）由
+ * `onOpenChange(false)` 承接——面板在收起时清「已显示」标志。
+ */
+export function SubCard(props: {
+  title: string
+  /** 折叠态摘要行——折叠时唯一可见的状态（一句话）。 */
+  summary?: ReactNode
+  defaultOpen?: boolean
+  onOpenChange?: (open: boolean) => void
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(props.defaultOpen ?? false)
+  const toggle = () => {
+    const next = !open
+    setOpen(next)
+    props.onOpenChange?.(next)
+  }
+  return (
+    <div className="oc-subcard">
+      <button type="button" className="oc-subcard-head" aria-expanded={open} onClick={toggle}>
+        <KitIcon name="chevron" size={12} />
+        <span className="oc-card-title oc-truncate">{props.title}</span>
+        {open ? null : (
+          <span className="oc-subcard-summary oc-xs oc-muted oc-truncate">{props.summary}</span>
+        )}
+      </button>
+      {open ? <div className="oc-subcard-body oc-col oc-in">{props.children}</div> : null}
+    </div>
+  )
+}
+
+/**
+ * D6：SDK tabs 的 React 绑定，带**浅比较守卫**（守卫在绑定层，不碰 SDK）。
+ * tabs.js 的 update() 是全量重建（clearNode 后重挂全部 tab 按钮），而 useKit
+ * 的 update 每渲染都跑——面板里 5 秒 peerlog 轮询这类高频重渲染会反复打掉
+ * tab 轨道的键盘焦点。所以视觉 props（items 的 id/label/count、activeId、
+ * trackBackground）均等时跳过 update。
+ *
+ * 跳过时旧监听捕获的还是上一次 paint 的 props ⇒ **onChange 闭包不得依赖会变
+ * 的渲染值**（面板侧走函数式 patchCard，天然满足；本组件契约之一）。
+ */
+export function KitTabs(props: TabsProps) {
+  const ref = useRef<HTMLSpanElement | null>(null)
+  const handle = useRef<Handle<TabsProps> | null>(null)
+  const painted = useRef<{ items: TabItem[]; activeId: string; trackBackground: boolean } | null>(null)
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mount once; later renders go through the guarded update
+  useEffect(() => {
+    const root = ref.current
+    if (!root) return
+    const mounted = mountTabs(root, props)
+    handle.current = mounted
+    painted.current = { items: props.items, activeId: props.activeId, trackBackground: props.trackBackground === true }
+    return () => {
+      handle.current = null
+      painted.current = null
+      mounted.dispose()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- first props only; later renders use the guarded update
+  }, [])
+
+  useEffect(() => {
+    const prev = painted.current
+    const next = { items: props.items, activeId: props.activeId, trackBackground: props.trackBackground === true }
+    const same = prev !== null
+      && prev.activeId === next.activeId
+      && prev.trackBackground === next.trackBackground
+      && prev.items.length === next.items.length
+      && prev.items.every((it, i) => {
+        const cur = next.items[i]
+        return cur.id === it.id && cur.label === it.label && cur.count === it.count
+      })
+    if (same) return
+    painted.current = next
+    handle.current?.update(props)
+  })
+
+  return <span ref={ref} className="oc-kit" />
 }
 
 /** `title`（H3 规则 21，评审⑪二轮修正）：挂到 mountMenu 造出的**触发按钮本体**上。

@@ -417,6 +417,13 @@ describe('远程服务器卡片', () => {
     expect(screen.queryByText('联网方式')).toBeNull()
     expect(screen.queryByText('访问范围')).toBeNull()
     expect(screen.queryByText(/兼容档：按远程机器 glibc 判定/)).toBeNull()
+    // 默认密钥档：不显示密码框——D7 三段式后密码格不渲染（不再空 cell 占位）
+    expect(screen.queryByText('SSH 密码')).toBeNull()
+    // 第一屏两节（D7）：「连接」3 字段 + 「登录」1 字段（密钥档无密码格）
+    const formGrids = container.querySelectorAll('.oc-form')
+    expect(formGrids).toHaveLength(2)
+    expect(formGrids[0]!.querySelectorAll('.oc-form-cell')).toHaveLength(3)
+    expect(formGrids[1]!.querySelectorAll('.oc-form-cell')).toHaveLength(1)
     const toggle = screen.getByTestId('form-advanced-toggle') as HTMLButtonElement
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
     await act(async () => { toggle.click() })
@@ -428,10 +435,6 @@ describe('远程服务器卡片', () => {
     expect(screen.getByText(/兼容档：按远程机器 glibc 判定/)).toBeTruthy()
     expect(screen.getByText(/OpenCode：新增装 2\.0\.27/)).toBeTruthy()
     expect((screen.getByDisplayValue('4612') as HTMLInputElement).value).toBe('4612')
-    // 默认密钥档：不显示密码框——但它的网格槽常驻（预留行位，5 格）
-    expect(screen.queryByText('SSH 密码')).toBeNull()
-    const firstScreen = container.querySelectorAll('.oc-form')[0] as HTMLElement
-    expect(firstScreen.querySelectorAll('.oc-form-cell')).toHaveLength(5)
   })
 
   // ── op 补齐：18 个 op 里前两组测试只点过 8 个，这里把剩余的可点面钉住 ──────────
@@ -1823,7 +1826,7 @@ describe('H7 U3b 动作行与表单结构', () => {
     expect(screen.queryByText('检查更新')).toBeNull()
   })
 
-  it('条件字段预留行位：密码档的字段落进第一屏常驻第 5 格，不把网格挤错位（H6-08）', async () => {
+  it('条件字段随登录方式渲染：密码档才出现 SSH 密码格（D7 两节网格，连接节零位移）', async () => {
     const PW_ROW = { ...ROW, sshAuth: 'password' as const, hasSshPassword: true }
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
@@ -1835,12 +1838,14 @@ describe('H7 U3b 动作行与表单结构', () => {
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('编辑').click() })
     await waitFor(() => expect(screen.getByText('SSH 密码')).toBeTruthy())
-    // 第一屏网格恒 5 格：名称/主机/用户/登录方式 + 密码槽——切登录方式时
-    // 前四格的位置不动（H6-08：旧实现条件 cell 插队引起整体错位）
-    const firstScreen = container.querySelectorAll('.oc-form')[0] as HTMLElement
-    const cells = firstScreen.querySelectorAll('.oc-form-cell')
-    expect(cells).toHaveLength(5)
-    expect(cells[4]!.textContent).toContain('SSH 密码')
+    // D7：登录节两列——登录方式 + SSH 密码；「连接」节 3 格不受影响（不再有
+    // 空 cell 占位引起的跨节重排，H6-08 的目标由分节达成）
+    const formGrids = container.querySelectorAll('.oc-form')
+    expect(formGrids).toHaveLength(2)
+    expect(formGrids[0]!.querySelectorAll('.oc-form-cell')).toHaveLength(3)
+    const cells = formGrids[1]!.querySelectorAll('.oc-form-cell')
+    expect(cells).toHaveLength(2)
+    expect(cells[1]!.textContent).toContain('SSH 密码')
   })
 })
 

@@ -1459,7 +1459,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           ) : null}
           {/* H7 U3b⑥：第一屏 = 必填 3 字段（H6-07 口径：名称/主机/用户）+ 登录方式；
               其余 6 个有可用默认值的字段与 2 个连接开关收在「高级（可选）」。字段全住在
-              form 状态对象里，第一屏只是渲染子集：保存始终携带全部字段。 */}
+              form 状态对象里，第一屏只是渲染子集：保存始终携带全部字段。
+              D7 三段式：第一屏分「连接」（名称/主机/用户）与「登录」（登录方式/SSH
+              密码）两节；SSH 密码不再用空 cell 占位（H6-08 的旧口径）——登录节自己
+              两列，密码档出现只填本节右列，上方「连接」节与下方布局零位移。 */}
+          <KitSeparator label="连接" />
           <div className="oc-form">
             <div className="oc-form-cell">
               <KitField label="服务器名称" value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder="EL7 box（留空则用 用户@主机）" />
@@ -1470,6 +1474,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             <div className="oc-form-cell">
               <KitField label="登录用户" value={form.user} mono onChange={(v) => setForm({ ...form, user: v })} placeholder="demo（留空=本机当前用户）" />
             </div>
+          </div>
+          <KitSeparator label="登录" />
+          <div className="oc-form">
             <div className="oc-form-cell">
               <KitSelect
                 label="登录方式"
@@ -1481,12 +1488,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 onChange={(id) => setForm({ ...form, sshAuth: id === 'password' ? 'password' : 'key' })}
               />
             </div>
-            {/* H7 U3b⑥（H6-08）：条件字段预留行位——这个格子永远占住网格第 3 行
-                左列：密钥档空置（0 高），密码档填入 SSH 密码。切换登录方式不再把
-                下方字段整体错位（H6-08：新增/编辑两态「本机端口」从第 5 行右列跳
-                到第 7 行左列，就是条件 cell 插进两列网格引起重排）。 */}
-            <div className="oc-form-cell">
-              {form.sshAuth === 'password' ? (
+            {form.sshAuth === 'password' ? (
+              <div className="oc-form-cell">
                 <KitField
                   label="SSH 密码"
                   value={form.sshPassword}
@@ -1495,8 +1498,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   placeholder={form.id ? '留空 = 不改' : '远程账户密码'}
                   helper="密码档会禁用公钥：否则带口令的私钥会先被试，报的错与密码无关。"
                 />
-              ) : null}
-            </div>
+              </div>
+            ) : null}
           </div>
 
           {/* H7 U3b⑥：其余 6 个有可用默认值的字段 + 2 个连接行为开关 + 自动决定说明，收进

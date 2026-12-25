@@ -4,7 +4,7 @@ import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
 import { egressModeLabel, networkLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
 import { buildFileTree, checkState, leafPaths, minCover, setSubtree, type TreeNode } from '../shared/file-tree.js'
-import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch } from '../shared/kit.js'
+import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch, SubCard } from '../shared/kit.js'
 import { post, type RequestFn } from '../shared/service-client.js'
 
 /**
@@ -321,20 +321,24 @@ function busyReason(key: string | undefined): string {
  * 子状态（树勾选/pullArmed/sudoPw 滞留）。归属模型一次治三个：键随服务器生灭。
  */
 interface ServerCards {
-  plan?: { reply: PlanDetail }
-  /** 安装/升级/移除二次确认与详情展开（原 string-id 单例 → 本机 boolean）。 */
+  /** 检查结果（只读）——`gen` = 动作代际（D1）：动作再拉起时 SubCard 以 key 重挂，
+   *  折叠态不会吞掉重新进入的锚文本；内容刷新（configdiff 复读/日志轮询）沿用旧 gen，
+   *  不重挂、不重置折叠态。 */
+  plan?: { reply: PlanDetail; gen: number }
+  /** 安装/升级/移除二次确认（原 string-id 单例 → 本机 boolean）。 */
   confirmInstall?: boolean
   confirmUpgrade?: boolean
   remove?: boolean
-  details?: boolean
-  pair?: { reply: PairLink }
+  pair?: { reply: PairLink; gen: number }
   lan?: { info: LanInfo }
-  lanClose?: { reply?: LanCloseReply }
-  secret?: { url: string; uiPassword: string }
-  /** H7 U3a④：界面密码/配对链接默认遮罩，点「显示」才亮全量（本机键下，不落盘）。 */
+  lanClose?: { reply?: LanCloseReply; gen: number }
+  secret?: { url: string; uiPassword: string; gen: number }
+  /** 遮罩默认态（H7 U3a④）：界面密码/配对链接默认遮罩，点「显示」才亮全量。
+   *  D1 后「收起 = 折叠留摘要」不再清卡——遮罩复位改由 SubCard onOpenChange(false)
+   *  承接（见各 SubCard 的回调），动作重开（gen 重挂）时照旧复位。 */
   secretShown?: boolean
   linkShown?: boolean
-  config?: { diff: ConfigDiff }
+  config?: { diff: ConfigDiff; gen: number }
   syncResult?: string
   /** H7 U1②: 本卡最近一次「启动」失败（直败或 job 失败）。C6 提示与主动作的
    *  禁用原因读这同一份事实，失败后不再滞留旧的 observed 口径。成功的启动/
@@ -357,7 +361,9 @@ interface ServerCards {
     cfgExpanded: Record<string, boolean>
     pullArmed: boolean
   }
-  logs?: { lines: string[]; peer?: PeerLogs }
+  /** 日志卡：`open` = SubCard 展开态（D1 折叠不清卡）。5 秒 peerlog 轮询是对端
+   *  真实 ssh——只在展开时跑（保留「折叠即停」的既有经济性）。 */
+  logs?: { lines: string[]; peer?: PeerLogs; gen: number; open: boolean }
   /** sudo 密码只活在内存（本机键下），请求即用即弃。 */
   sudoPw?: string
   sudoRetryAddr?: string
@@ -744,6 +750,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   }, [])
   /** 读某台服务器的卡状态；没有就是 EMPTY（稳定引用，渲染 gate 用 `c.pair` 即可）。 */
   const card = (id: string): ServerCards => cards[id] ?? EMPTY_CARDS
+  /** D1 动作代际：动作（开卡/重开卡）各自取新一代号，SubCard 以它为 key——动作再
+   *  拉起时子卡重挂、`defaultOpen` 重新生效（折叠态不会吞掉重新进入的锚文本）；
+   *  内容刷新（diff 复读/日志轮询）沿用旧代号，不重挂、不重置用户折叠态。 */
+  const cardGen = useRef(0)
+  const nextGen = () => ++cardGen.current
 
   const fetchRows = useCallback(async (): Promise<InstanceRow[]> => {
     const reply = await post<{ instances: InstanceRow[] }>(request, '/remote-instance', { op: 'list' })
@@ -930,9 +941,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [consoleSig, patchCard])
 
-  // 「日志」打开期间 5 秒一轮询（实时快照）；收起即停。归属模型下多台可同时开着
-  // 日志卡——逐台拉，互不干扰。
-  const logSig = Object.entries(cards).filter(([, c]) => c.logs).map(([id]) => id).join('|')
+  // 「日志」打开期间 5 秒一轮询（实时快照）；折叠即停（open 标志，归属模型下
+  // 多台可同时开着日志卡——逐台拉，互不干扰）。
+  const logSig = Object.entries(cards).filter(([, c]) => c.logs?.open === true).map(([id]) => id).join('|')
   useEffect(() => {
     const ids = logSig ? logSig.split('|') : []
     if (!ids.length) return
@@ -942,7 +953,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           try {
             const lines = await op<{ lines: string[] }>({ op: 'logs', id, tail: 80 })
             const peer = await op<PeerLogs>({ op: 'peerlog', id, lines: 60 })
-            patchCard(id, (cur) => (cur.logs ? { logs: { lines: lines.lines ?? [], peer } } : {}))
+            patchCard(id, (cur) => (cur.logs ? { logs: { lines: lines.lines ?? [], peer, gen: cur.logs.gen, open: cur.logs.open } } : {}))
           } catch { /* 一次轮询失败保持上次内容，下一轮再试 */ }
         }
       })()
@@ -1076,14 +1087,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     else await op({ op: 'add', payload })
     // 0.11.3：lan → loopback 时防火墙规则不会自己消失——摆出收尾卡（含关闭按钮）。
     const prev = form.id ? rows.find((r) => r.id === form.id) : undefined
-    if (form.id && prev?.bind === 'lan' && form.bind !== 'lan') patchCard(form.id, { lanClose: {} })
+    if (form.id && prev?.bind === 'lan' && form.bind !== 'lan') patchCard(form.id, { lanClose: { gen: nextGen() } })
     setForm(null)
   }, form?.id ?? 'page')
 
   /** 收回此前为实例端口开的防火墙规则（needsSudo 时带一次密码重试，即用即弃）。 */
   const closeLanPort = (id: string, sudoPassword?: string) => run(`lanclose:${id}`, async (actx) => {
     const reply = await op<LanCloseReply>({ op: 'lanclose', id, payload: sudoPassword ? { sudoPassword } : undefined }, { id, label: '关闭 LAN 端口' }, actx)
-    patchCard(id, { sudoPw: '', lanClose: { reply } })
+    patchCard(id, { sudoPw: '', lanClose: { reply, gen: card(id).lanClose?.gen ?? nextGen() } })
   }, id)
 
   const plan = (id: string) => run(`plan:${id}`, async (actx) => {
@@ -1092,7 +1103,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // 终审R3#6：ssh 不可达的 plan 也会正常 resolve（bridge 返回 reachable:false）——
     // 那不是"弄清原因"，启动失败闸不许被一次没达成的对账放掉；只有可达的对账才清。
     patchCard(id, {
-      plan: { reply }, confirmInstall: false, confirmUpgrade: false,
+      plan: { reply, gen: nextGen() }, confirmInstall: false, confirmUpgrade: false,
       // 检查是对账出口：可达的对账让「上次启动失败」与缺备件同意卡一并向最新
       // 事实让位（同意卡的清单来自上一次 up 的实测，检查后可能已过期）。
       ...(reply.reachable ? { lastFail: undefined, upConsent: undefined } : {}),
@@ -1185,30 +1196,34 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   }, row.id)
 
   /** 打开配对卡：bind=lan 先取地址菜单（每地址一行），loopback 直接生成控制端
-   *  转发链接——那是它唯一的正确候选。开卡顺手清本机的 sudo 残留与旧地址菜单。 */
+   *  转发链接——那是它唯一的正确候选。开卡顺手清本机的 sudo 残留与旧地址菜单。
+   *  整个开卡动作共用一个 gen：占位与终态两次落卡不重挂（占位时 SubCard 已按
+   *  defaultOpen 展开）。 */
   const openPairing = (row: InstanceRow) => run(`paircard:${row.id}`, async (actx) => {
     // 终审R3#4/#7：每次开卡/重新生成都把「已显示」复位——新 token 默认遮罩，
     // 不许沿用上一会话点过「显示」的状态（截屏泄露面）。
-    patchCard(row.id, { sudoPw: '', sudoRetryAddr: '', lan: undefined, linkShown: false, pair: { reply: { ok: true, detail: '正在读地址与防火墙状态…' } } })
+    const gen = nextGen()
+    patchCard(row.id, { sudoPw: '', sudoRetryAddr: '', lan: undefined, linkShown: false, pair: { reply: { ok: true, detail: '正在读地址与防火墙状态…' }, gen } })
     if (row.bind !== 'lan') {
       const reply = await op<PairLink>({ op: 'pairlink', id: row.id }, { id: row.id, label: '创建配对链接' }, actx)
-      patchCard(row.id, { pair: { reply }, linkShown: false })
+      patchCard(row.id, { pair: { reply, gen }, linkShown: false })
       return
     }
     const info = await op<LanInfo>({ op: 'laninfo', id: row.id }, { id: row.id, label: '读地址' }, actx)
     patchCard(row.id, {
       lan: { info },
       linkShown: false,
-      pair: { reply: { ok: true, detail: info.ok && (info.addresses?.length ?? 0) > 0 ? '点哪个地址，链接的直连候选就是哪个；生成前会先实测并放行该地址的端口。' : (info.detail ?? '没拿到地址列表——仍可用控制端转发。') } },
+      pair: { reply: { ok: true, detail: info.ok && (info.addresses?.length ?? 0) > 0 ? '点哪个地址，链接的直连候选就是哪个；生成前会先实测并放行该地址的端口。' : (info.detail ?? '没拿到地址列表——仍可用控制端转发。') }, gen },
     })
   }, row.id)
 
-  /** address 点名 LAN 直连候选（sudoPassword 需要时才带——即用即弃）。 */
+  /** address 点名 LAN 直连候选（sudoPassword 需要时才带——即用即弃）。卡已开
+   *  时沿用旧 gen（不重挂、不重置用户折叠态）。 */
   const makePairLink = (id: string, opts?: { address?: string; sudoPassword?: string }) => run(
     opts?.address ? `pairlink:${id}:${opts.address}` : `pairlink:${id}`,
     async (actx) => {
       const reply = await op<PairLink>({ op: 'pairlink', id, payload: opts }, { id, label: '创建配对链接' }, actx)
-      patchCard(id, { sudoPw: '', sudoRetryAddr: reply.needsSudo && opts?.address ? opts.address : '', pair: { reply }, linkShown: false })
+      patchCard(id, { sudoPw: '', sudoRetryAddr: reply.needsSudo && opts?.address ? opts.address : '', pair: { reply, gen: card(id).pair?.gen ?? nextGen() }, linkShown: false })
       if (reply.needsSudo || reply.link) {
         // 徽章要跟上刚发生的事（端口放行了/还差密码）。
         void op<LanInfo>({ op: 'laninfo', id }).then((info) => patchCard(id, { lan: { info } })).catch(() => { /* 菜单留着旧数据也能用 */ })
@@ -1223,20 +1238,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // 记成「列表已被轮询带到最新」（H7 U1①）——收尾刷新照跑。
     const reply = await op<{ lines: string[] }>({ op: 'logs', id, tail: 80 })
     const peer = await op<PeerLogs>({ op: 'peerlog', id, lines: 60 })
-    patchCard(id, { logs: { lines: reply.lines ?? [], peer } })
+    patchCard(id, { logs: { lines: reply.lines ?? [], peer, gen: nextGen(), open: false } })
   }, id)
 
   const showSecret = (id: string) => run(`secret:${id}`, async () => {
     const reply = await op<{ uiPassword: string; url: string }>({ op: 'uipassword', id })
     // 终审R3#4/#7：每次打开界面密码卡都回到遮罩态（不沿用上次的「显示」）。
-    patchCard(id, { secret: { url: reply.url, uiPassword: reply.uiPassword }, secretShown: false })
+    patchCard(id, { secret: { url: reply.url, uiPassword: reply.uiPassword, gen: nextGen() }, secretShown: false })
   }, id)
 
   const showConfigDiff = (id: string) => run(`configdiff:${id}`, async () => {
     const diff = await op<ConfigDiff>({ op: 'configdiff', id })
     // 打开即重置本机树状态（勾选/方向/折叠/拉回武装）——收起时它们已经随卡清掉了，
-    // 这里是「同一张卡重开」的兜底。
-    patchCard(id, { config: { diff }, syncResult: '', tree: { ...EMPTY_TREE } })
+    // 这里是「同一张卡重开」的兜底。新 gen = 动作重开，SubCard 重挂重新展开。
+    patchCard(id, { config: { diff, gen: nextGen() }, syncResult: '', tree: { ...EMPTY_TREE } })
   }, id)
 
   /** 三棵区域树 + 推/拉最小覆盖 + 覆盖数：全部从**本机**的 config 卡状态派生。
@@ -1286,7 +1301,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     try {
       const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only, dryRun } }, { id, label: dryRun ? '同步配置（试运行）' : '同步配置' }, actx)
       const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff } })
+      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff, gen: card(id).config?.gen ?? nextGen() } })
     } catch (err) {
       clearSyncResult(id)
       throw err
@@ -1299,7 +1314,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     try {
       const r = await op<{ ok: boolean; detail: string }>({ op: 'pullfiles', id, payload: { paths, dryRun } }, { id, label: dryRun ? '拉回（试运行）' : '拉回所选' }, actx)
       const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff }, tree: { ...card(id).tree, pullArmed: false } })
+      patchCard(id, { syncResult: `${r.ok ? '成功' : '失败'}：${r.detail}`, config: { diff, gen: card(id).config?.gen ?? nextGen() }, tree: { ...card(id).tree, pullArmed: false } })
     } catch (err) {
       clearSyncResult(id)
       throw err
@@ -1311,13 +1326,13 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // 收尾刷新不许被记成已由轮询代劳（H7 U1① 回归修复的判定口径）。
     await op({ op: 'ignoreadd', id, payload: { pattern } })
     const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-    patchCard(id, { config: { diff } })
+    patchCard(id, { config: { diff, gen: card(id).config?.gen ?? nextGen() } })
   }, id)
 
   const unignorePattern = (id: string, pattern: string) => run(`unignore:${id}`, async () => {
     await op({ op: 'ignoreremove', id, payload: { pattern } })
     const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-    patchCard(id, { config: { diff } })
+    patchCard(id, { config: { diff, gen: card(id).config?.gen ?? nextGen() } })
   }, id)
 
   const syncAuthNow = (id: string) => run(`syncauth:${id}`, async (actx) => {
@@ -1898,12 +1913,6 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   }}
                 />
               </span>
-              <KitButton
-                size="xs"
-                variant="ghost"
-                label={c.details ? '收起详情' : '详情 ▾'}
-                onClick={() => patchCard(row.id, { details: !c.details })}
-              />
             </div>
 
             {/* 升级确认（写盘 + 重启实例，PRODUCT 零点四的一次显式确认）。
@@ -1968,12 +1977,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </div>
             ) : null}
 
-            {/* ⑥ 详情：事实 + 两个开关（配置项，不是动作）。行语法 = .oc-sdk-row
-                （H7 U3a①，H6-09：值不再随标签长短漂移，全部对齐在同一条线上）。
-                D2：升级事实从卡头徽章移到这里（tone=info 的结构化 Row）；凭据
-                机制说明从凭据行 sub 移到这里（D3）。 */}
-            {c.details ? (
-              <div className="oc-col">
+            {/* ⑥ 详情（D1 SubCard）：事实 + 两个开关（配置项，不是动作）。行语法 =
+                .oc-sdk-row（H7 U3a①，H6-09：值不再随标签长短漂移，全部对齐在同一
+                条线上）。D2：升级事实从卡头徽章移到这里（tone=info 的结构化 Row）；
+                凭据机制说明从凭据行 sub 移到这里（D3）。默认折叠，标题行即开合。 */}
+            <SubCard
+              title="详情"
+              summary="端口 · OpenCode · 运行时 · 联网 · 上次结果（含两个连接开关）"
+            >
                 {upgradeTo ? (
                   <Row tone="info" lead="OpenChamber" title={`可升级到 ${upgradeTo}`} sub="渠道最新——入口在「···」菜单的「升级到」" />
                 ) : null}
@@ -2037,21 +2048,25 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     }, row.id)}
                   />
                 </div>
-              </div>
-            ) : null}
+            </SubCard>
 
             {/* H7 U1⑧（H5§3.7#15）：syncResult 只落在配置卡的动作区一处——此前卡下
-                与卡内各一份，同一句话说两遍。配置卡收起时结果随卡清（showConfigDiff
-                重开时也会置空）；配置卡**未开**时（凭据漂移行直达「同步凭据」）不写
-                syncResult——成功以刷新后漂移徽章消失为准，失败走本卡错误横幅。 */}
+                与卡内各一份，同一句话说两遍。配置卡折叠时结果随内容不可见（D1：
+                折叠留摘要不清卡；showConfigDiff 重开时也会置空）；配置卡**未开**
+                时（凭据漂移行直达「同步凭据」）不写 syncResult——成功以刷新后凭据行
+                消失为准，失败走本卡错误横幅。 */}
 
-            {/* 0.11.3 bind 拨回 loopback 的端口收尾：规则不会自己消失，摆出关闭通道。 */}
+            {/* 0.11.3 bind 拨回 loopback 的端口收尾：规则不会自己消失，摆出关闭通道。
+                D1 SubCard：动作（保存）拉起 → defaultOpen 展开；折叠留摘要不清卡。 */}
             {c.lanClose ? (
-              <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">LAN 端口收尾</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { lanClose: undefined })} />
-                </div>
+              <SubCard
+                key={c.lanClose.gen}
+                title="LAN 端口收尾"
+                summary={c.lanClose.reply
+                  ? (c.lanClose.reply.ok ? (c.lanClose.reply.changed ? '端口规则已收回' : '无事可做') : '未收回——需要 sudo 或另查明原因')
+                  : '防火墙放行规则待收回'}
+                defaultOpen
+              >
                 {!c.lanClose.reply ? (
                   <>
                     <div className="oc-muted oc-sm">
@@ -2093,15 +2108,24 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     ) : null}
                   </>
                 )}
-              </div>
+              </SubCard>
             ) : null}
 
+            {/* 配对链接（D1 SubCard）：动作拉起 → defaultOpen 展开；折叠留摘要，
+                遮罩态复位由 onOpenChange(false) 承接（折叠不清卡了，R3#4/#7 纪律
+                改挂在收起回调上）。gen = 动作代际：重新点「创建配对链接」重挂重开。 */}
             {c.pair ? (
-              <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">配对链接</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { pair: undefined, lan: undefined, sudoPw: '', sudoRetryAddr: '', linkShown: false })} />
-                </div>
+              <SubCard
+                key={c.pair.gen}
+                title="配对链接"
+                summary={c.pair.reply.link
+                  ? '链接已生成（默认遮罩）'
+                  : c.pair.reply.needsSudo
+                    ? '需要 sudo 放行端口'
+                    : '选地址或用控制端转发'}
+                defaultOpen
+                onOpenChange={(open) => { if (!open) patchCard(row.id, { linkShown: false, sudoPw: '', sudoRetryAddr: '' }) }}
+              >
                 {/* 0.11.2 LAN 地址菜单：有多少个地址就给多少行，可达徽章是控制端实测。
                     选哪个地址永远是用户的按钮——0.11.1 的“取 hostname -I 第一段”已废弃。 */}
                 {row.bind === 'lan' && !c.pair.reply.link ? (
@@ -2254,17 +2278,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 ) : !c.pair.reply.ok && !c.pair.reply.needsSudo ? (
                   <div className="oc-in"><KitBanner tone="warning" title="没拿到链接" body={c.pair.reply.detail} /></div>
                 ) : null}
-              </div>
+              </SubCard>
             ) : null}
 
+            {/* 界面密码（D1 SubCard）：默认折叠 + 默认遮罩（H7 U3a④，H6-16）——
+                明文常驻等于截屏即泄露。遮罩态复位由 onOpenChange(false) 承接；
+                gen = 动作代际，菜单里再点「界面密码」即重开回遮罩。 */}
             {c.secret ? (
-              <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">界面密码（只在控制端本地）</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { secret: undefined, secretShown: false })} />
-                </div>
-                {/* H7 U3a④（H6-16）：密码默认遮罩 + 显示切换——明文常驻等于截屏即泄露。
-                    行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。 */}
+              <SubCard
+                key={c.secret.gen}
+                title="界面密码（只在控制端本地）"
+                summary="遮罩态——展开后「显示」亮全量"
+                defaultOpen={false}
+                onOpenChange={(open) => { if (!open) patchCard(row.id, { secretShown: false }) }}
+              >
+                {/* 行语法与全卡一致；复制仍是「地址+密码」两行（浏览器里粘的就是它）。 */}
                 <Row lead="地址" mono title={c.secret.url} />
                 <div className="oc-sdk-row">
                   <span className="oc-sdk-row-lead">密码</span>
@@ -2289,15 +2317,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   />
                   <span className="oc-xs oc-muted">在浏览器里打开远程界面时用；复制 = 地址 + 密码两行。</span>
                 </div>
-              </div>
+              </SubCard>
             ) : null}
 
+            {/* 配置差异（D1 SubCard）：动作拉起 → defaultOpen 展开；折叠留摘要行
+                （推送/拉回/凭据三计数），gen = 动作代际（菜单重开重挂重展开），
+                diff 复读沿用旧 gen 不重挂。 */}
             {c.config && cfg ? (
-              <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">配置差异（控制端 ↔ 远程机器的 ~/.config/opencode）</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { config: undefined, syncResult: undefined, tree: { ...EMPTY_TREE } })} />
-                </div>
+              <SubCard
+                key={c.config.gen}
+                title="配置差异（控制端 ↔ 远程机器的 ~/.config/opencode）"
+                summary={`推送 ${cfg.push.length}${c.config.diff.plan.configChanged ? ' + 配置文档' : ''} · 拉回 ${cfg.pull.length} · 凭据 ${c.config.diff.auth.local && c.config.diff.auth.peer ? '两边都有（以控制端为准）' : c.config.diff.auth.local ? '仅控制端有' : c.config.diff.auth.peer ? '仅远程机器有' : '两边都没有'}`}
+                defaultOpen
+              >
                 {c.config.diff.peerError ? <KitBanner tone="error" title="读远程机器失败" body={c.config.diff.peerError} /> : null}
                 {/* 同步预览块（H7 U3a②，H6-15）：「同步会做什么」从一条分隔线 + 散行
                     收进一个嵌套层盒子，开门见山给三行事实（推送/拉回/凭据）；机制话
@@ -2550,16 +2582,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     对齐）——其中「commit 后才是正式声明、git clean 前先 commit」
                     是方案 A 之前的旧语义（本机配置目录已不是 git 工作树，退路是
                     ~/.ocrc/pull-backup-<时间> 快照），顺手修正。 */}
-              </div>
+              </SubCard>
             ) : null}
 
+            {/* 日志（D1 SubCard）：默认折叠，折叠态摘要行带控制端日志最新一行（截断）。
+                gen = 动作代际（再点「日志」重挂），5 秒轮询只在展开时跑（折叠即停，
+                open 标志喂 logSig）。三段日志的 tabs 分层在 Stage 4（D6）。 */}
             {c.logs ? (
-              <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">日志（三处：控制端转发 / 远程实例 / 远程机器的 OpenChamber）</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { logs: undefined })} />
-                </div>
-                <div className="oc-xs oc-muted">实时刷新中 · 每 5 秒自动重取；收起即停。</div>
+              <SubCard
+                key={c.logs.gen}
+                title="日志（三处：控制端转发 / 远程实例 / 远程机器的 OpenChamber）"
+                summary={c.logs.lines.length ? `控制端转发最新：${c.logs.lines[c.logs.lines.length - 1]}` : '三段日志——展开查看'}
+                defaultOpen={false}
+                onOpenChange={(open) => patchCard(row.id, (cur) => (cur.logs ? { logs: { ...cur.logs, open } } : {}))}
+              >
+                <div className="oc-xs oc-muted">实时刷新中 · 每 5 秒自动重取；折叠即停。</div>
                 {c.logs.peer && !c.logs.peer.ok ? (
                   <div className="oc-in"><KitBanner tone="warning" title="取远程日志失败" body={c.logs.peer.error ?? '原因未知'} /></div>
                 ) : null}
@@ -2573,7 +2610,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     <pre className="oc-pre">{c.logs.peer.app.length ? c.logs.peer.app.join('\n') : '（空）'}</pre>
                   </>
                 ) : null}
-              </div>
+              </SubCard>
             ) : null}
 
             {/* ⑦ 检查结果：plan 只读检查的结论 + 安装/升级入口（确认门槛在下面）。
@@ -2599,11 +2636,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               const engineErrorInFail = Boolean(engineError) && planFails.some((a) => a.includes(engineError ?? ''))
               const pushWillWrite = plan.provision !== 'reuse' && plan.actions.some((a) => a.startsWith('推送 ') || a.startsWith('安装锁定版本的 OpenCode '))
               return (
-                <div className="oc-card oc-in">
-                <div className="oc-row oc-row-between">
-                  <span className="oc-card-title">检查结果（只读，不写远程机器）</span>
-                  <KitButton size="xs" variant="ghost" label="收起" onClick={() => patchCard(row.id, { plan: undefined })} />
-                </div>
+                <SubCard
+                  key={c.plan.gen}
+                  title="检查结果（只读，不写远程机器）"
+                  summary={!plan.reachable
+                    ? '连不上远程机器——没探测到它'
+                    : planFails.length > 0
+                      ? `${planFails.length} 项未通过——安装键已锁`
+                      : '检查通过'}
+                  defaultOpen
+                >
                 {plan.reachable ? (
                   <Row
                     tone="ok"
@@ -2722,7 +2764,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     />
                   </div>
                 )}
-                </div>
+                </SubCard>
               )
             })() : null}
           </div>

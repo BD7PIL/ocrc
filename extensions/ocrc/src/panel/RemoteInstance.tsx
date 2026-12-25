@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
-import { egressModeLabel, networkLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
+import { egressModeLabel, networkLabel, phaseLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
 import { buildFileTree, checkState, leafPaths, minCover, setSubtree, type TreeNode } from '../shared/file-tree.js'
-import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch, SubCard } from '../shared/kit.js'
+import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSelect, KitSeparator, KitSpinner, KitSwitch, KitTabs, SubCard } from '../shared/kit.js'
 import { post, type RequestFn } from '../shared/service-client.js'
 
 /**
@@ -340,6 +340,8 @@ interface ServerCards {
   linkShown?: boolean
   config?: { diff: ConfigDiff; gen: number }
   syncResult?: string
+  /** 日志卡 tabs 的活跃页（D6）：归属在卡名下，收起随卡消亡（重开回默认页）。 */
+  logsTab?: string
   /** H7 U1②: 本卡最近一次「启动」失败（直败或 job 失败）。C6 提示与主动作的
    *  禁用原因读这同一份事实，失败后不再滞留旧的 observed 口径。成功的启动/
    *  停止/检查/安装/升级都会清掉它。 */
@@ -832,7 +834,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               if (actx) actx.pollFresh = true
               const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
               if (st && !disposedRef.current) {
-                const label = stateLabel(st).label
+                // D5①：观察到的状态词 → 语义化阶段标签（检查中/安装中/启动中/完成/失败）。
+                // 观察法的丢步局限见 instance-labels.phaseLabel 的注释——如实陈述，不假装完整。
+                const label = phaseLabel(st)
                 if (label !== lastState) {
                   lastState = label
                   const at = Date.now()
@@ -2585,14 +2589,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </SubCard>
             ) : null}
 
-            {/* 日志（D1 SubCard）：默认折叠，折叠态摘要行带控制端日志最新一行（截断）。
-                gen = 动作代际（再点「日志」重挂），5 秒轮询只在展开时跑（折叠即停，
-                open 标志喂 logSig）。三段日志的 tabs 分层在 Stage 4（D6）。 */}
+            {/* 日志（D1 SubCard + D6 tabs）：默认折叠，折叠态摘要行带三组各自的最新
+                一行（截断）。gen = 动作代际（再点「日志」重挂，回到控制端转发页），
+                5 秒轮询只在展开时跑（open 标志喂 logSig，折叠即停）。tabs 只渲染
+                tablist 轨道，内容 React 侧按 activeId 条件渲染；onChange 走函数式
+                patchCard（KitTabs 浅比较守卫的闭包稳定性契约）。 */}
             {c.logs ? (
               <SubCard
                 key={c.logs.gen}
-                title="日志（三处：控制端转发 / 远程实例 / 远程机器的 OpenChamber）"
-                summary={c.logs.lines.length ? `控制端转发最新：${c.logs.lines[c.logs.lines.length - 1]}` : '三段日志——展开查看'}
+                title="日志（三处）"
+                summary={[
+                  `控制端：${c.logs.lines[c.logs.lines.length - 1] ?? '（空）'}`,
+                  `实例：${c.logs.peer?.instance[c.logs.peer.instance.length - 1] ?? '（空）'}`,
+                  `OpenChamber：${c.logs.peer?.app[c.logs.peer.app.length - 1] ?? '（空）'}`,
+                ].join(' · ')}
                 defaultOpen={false}
                 onOpenChange={(open) => patchCard(row.id, (cur) => (cur.logs ? { logs: { ...cur.logs, open } } : {}))}
               >
@@ -2600,15 +2610,23 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 {c.logs.peer && !c.logs.peer.ok ? (
                   <div className="oc-in"><KitBanner tone="warning" title="取远程日志失败" body={c.logs.peer.error ?? '原因未知'} /></div>
                 ) : null}
-                <KitSeparator label="控制端转发（本进程，尾 80 行）" />
-                <pre className="oc-pre">{c.logs.lines.length ? c.logs.lines.join('\n') : '（空）'}</pre>
-                {c.logs.peer ? (
-                  <>
-                    <KitSeparator label={`远程实例日志 · ${c.logs.peer.paths.instance || '路径未知'}`} />
-                    <pre className="oc-pre">{c.logs.peer.instance.length ? c.logs.peer.instance.join('\n') : '（空——实例可能没起过）'}</pre>
-                    <KitSeparator label={`远程机器的 OpenChamber 日志 · ${c.logs.peer.paths.app || '路径未知'}`} />
-                    <pre className="oc-pre">{c.logs.peer.app.length ? c.logs.peer.app.join('\n') : '（空）'}</pre>
-                  </>
+                <KitTabs
+                  items={[
+                    { id: 'forward', label: '控制端转发', count: c.logs.lines.length },
+                    ...(c.logs.peer ? [
+                      { id: 'instance', label: '远程实例', count: c.logs.peer.instance.length },
+                      { id: 'app', label: '远程 OpenChamber', count: c.logs.peer.app.length },
+                    ] : []),
+                  ]}
+                  activeId={c.logsTab ?? 'forward'}
+                  onChange={(id) => patchCard(row.id, () => ({ logsTab: id }))}
+                />
+                {(c.logsTab ?? 'forward') === 'forward' ? (
+                  <pre className="oc-pre">{c.logs.lines.length ? c.logs.lines.join('\n') : '（空）'}</pre>
+                ) : c.logs.peer && (c.logsTab ?? 'forward') === 'instance' ? (
+                  <pre className="oc-pre">{c.logs.peer.instance.length ? c.logs.peer.instance.join('\n') : '（空——实例可能没起过）'}</pre>
+                ) : c.logs.peer ? (
+                  <pre className="oc-pre">{c.logs.peer.app.length ? c.logs.peer.app.join('\n') : '（空）'}</pre>
                 ) : null}
               </SubCard>
             ) : null}

@@ -28,6 +28,29 @@ export function stateLabel(state: string | undefined): StateLabel {
   return STATE[state ?? 'unknown'] ?? { label: state ?? '未知', tone: 'neutral' }
 }
 
+/**
+ * 操作台阶段轨道用的语义化阶段标签（D5①）：把轮询间隙**观察**到的 rows 状态词
+ * 升级为带语义的阶段标签（检查中 / 安装中 / 启动中 / 完成 / 失败）。
+ *
+ * 已知局限（如实陈述，不是缺陷隐瞒）：阶段序列是客户端在 job 轮询间隙读
+ * `status.state` 变化拼出来的**观察法**——1 秒采样间隙内的中间态可能丢步
+ * （如 provisioning 直跳 online 时「安装中」不会被记录）；service 的 job 轮询
+ * 契约只有 running/done/error，无阶段枚举可上报（改 service 不在本案边界内），
+ * 观察法是唯一数据源。
+ */
+export function phaseLabel(state: string | undefined): string {
+  switch (state) {
+    case 'checking': return '检查中'
+    case 'provisioning': return '安装中'
+    case 'starting': return '启动中'
+    case 'online': return '完成'
+    case 'error': return '失败'
+    case 'offline': return '已停止'
+    case 'disabled': return '已停用'
+    default: return stateLabel(state).label
+  }
+}
+
 export function networkLabel(egress: { relay: boolean } | undefined | null): string {
   if (!egress) return '未探测'
   return egress.relay ? '经本机转发' : '直连'

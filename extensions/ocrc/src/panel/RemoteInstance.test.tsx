@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { GuestRequestMethod, GuestRequestResult } from '@openchamber/sdk'
+import { phaseLabel } from '../shared/instance-labels.js'
 import { RemoteInstance } from './RemoteInstance.js'
 
 /**
@@ -533,7 +534,7 @@ describe('远程服务器卡片', () => {
     await waitFor(() => expect(opened).toEqual(['http://127.0.0.1:4610']))
   })
 
-  it('日志：logs 与 peerlog 两连发，三段都进同一张卡', async () => {
+  it('日志：logs 与 peerlog 两连发，三段以 tabs 分层在同一张卡（D6）', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -551,13 +552,16 @@ describe('远程服务器卡片', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await act(async () => { screen.getByText('日志').click() })
-    // D1：日志卡默认折叠——标题行在，内容要展开才看（折叠也不跑 5 秒轮询）
     await waitFor(() => expect(screen.getByText(/日志（三处/)).toBeTruthy())
     await act(async () => { (screen.getByRole('button', { name: /^日志（三处/ }) as HTMLButtonElement).click() })
     expect(screen.getByText(/实时刷新中 · 每 5 秒/)).toBeTruthy()
-    // 日志行都在同一个 <pre> 文本节点里（join('\n')），按整段断言。
+    // D6 tabs：默认「控制端转发」页；内容按 activeId 条件渲染（一次只有一段 pre）
     expect(screen.getByText(/forward line 1[\s\S]*forward line 2/)).toBeTruthy()
+    expect(screen.queryByText(/instance line/)).toBeNull()
+    await act(async () => { screen.getByText('远程实例').click() })
     expect(screen.getByText(/instance line/)).toBeTruthy()
+    expect(screen.queryByText(/forward line 1/)).toBeNull()
+    await act(async () => { screen.getByText('远程 OpenChamber').click() })
     expect(screen.getByText(/app line/)).toBeTruthy()
     expect(calls.find((c) => (c.body as { op?: string })?.op === 'logs')?.body).toMatchObject({ id: ROW.id })
     expect(calls.find((c) => (c.body as { op?: string })?.op === 'peerlog')?.body).toMatchObject({ id: ROW.id })
@@ -720,6 +724,18 @@ describe('远程服务器卡片', () => {
   })
 
   // ── 0.11.4 归属模型：每台服务器自己的卡自己的状态 ──────────────────────────
+
+  it('操作台阶段标签（D5①）：状态词 → 语义化阶段标签；未知状态原样回退，不编造', async () => {
+    expect(phaseLabel('checking')).toBe('检查中')
+    expect(phaseLabel('provisioning')).toBe('安装中')
+    expect(phaseLabel('starting')).toBe('启动中')
+    expect(phaseLabel('online')).toBe('完成')
+    expect(phaseLabel('error')).toBe('失败')
+    expect(phaseLabel('offline')).toBe('已停止')
+    expect(phaseLabel('disabled')).toBe('已停用')
+    expect(phaseLabel('mystery')).toBe('mystery')
+    expect(phaseLabel(undefined)).toBe('未检查')
+  })
 
   it('归属：两台机器各开日志卡互不顶掉（旧模型同类卡会静默搬家）', async () => {
     const { request } = fakeRequest((call) => {

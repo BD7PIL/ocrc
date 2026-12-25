@@ -59,7 +59,8 @@ html, body {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: calc(10rem / 14);
+  /* RM 间距密度档：#root gap 14px（RM style.ts:31）。 */
+  gap: calc(14rem / 14);
   min-height: 100%;
   padding: calc(12rem / 14);
 }
@@ -115,21 +116,34 @@ html, body {
 .oc-group-count { font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
 
 /* 卡片 = 宿主 Card 的面层语言：--surface-elevated 面 + 低透明 hairline +
-   --radius；圆角偏移与 kit 的 controlRadius 同式（calc(radius - 2px)）。 */
+   --radius；圆角偏移与 kit 的 controlRadius 同式（calc(radius - 2px)）。
+   RM 间距密度档：card padding 12px、卡内 gap 8px（RM style.ts:41）。 */
 .oc-card {
   display: flex;
   flex-direction: column;
   gap: calc(8rem / 14);
   min-width: 0;
-  padding: calc(10rem / 14);
+  padding: calc(12rem / 14);
   background: var(--surface-elevated, transparent);
   border: 1px solid var(--interactive-border, transparent);
   border-radius: var(--radius, 9px);
 }
 
+/* 行家族零间隙栈（RM .list 同构，style.ts:62 `.list { display:flex; flex-direction:
+   column }` 无 gap）：行与行之间只靠行自身的垂直 padding（SDK 行覆盖块的
+   4px 2px），容器不再叠 gap——此前字段/详情/检查结果行直接住 .oc-card/.oc-col，
+   行 padding 之外再吃容器 gap，单行行距 36.8px、两行行距 50.2px（CDP 实测，
+   fix/rm-spacing 批前），是「行间距特别大」的主因。 */
+
 /* 卡头允许换行：窄宽下徽章多（可升级 + 引擎可升级）会把主机名挤到 0 宽
    （354px 验收金图 36 实测）——名字永远要在，徽章折到下一行。 */
 .oc-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: calc(8rem / 14); min-width: 0; }
+
+/* 行家族零间隙栈（RM .list）：见 .oc-card 上方注释。 */
+.oc-rows { display: flex; flex-direction: column; min-width: 0; }
+
+/* 胶囊/chip 行：RM .ports gap 4px（style.ts:150）——汇总胶囊行、忽略表 chip 行。 */
+.oc-chip-row { gap: calc(4rem / 14); }
 
 /* 卡内分区（动作行 / 详情 / 操作台之间）：hairline，不用组件卡套卡。 */
 .oc-card-rule { border: 0; border-top: 1px solid var(--interactive-border, transparent); margin: calc(2rem / 14) 0; }
@@ -381,7 +395,8 @@ html, body {
 .oc-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: calc(8rem / 14) calc(10rem / 14);
+  /* RM 密度档：字段行距适度收（8/10 → 6/8），两列网格不挤。 */
+  gap: calc(6rem / 14) calc(8rem / 14);
   align-items: start;
 }
 
@@ -543,7 +558,8 @@ html, body {
 .oc-rail {
   display: flex;
   flex-direction: column;
-  gap: calc(8rem / 14);
+  /* RM 间距密度档：状态区 #root gap 6px（RM STATUS_STYLE style.ts:144）。 */
+  gap: calc(6rem / 14);
   min-width: 0;
   padding: calc(8rem / 14) calc(12rem / 14);
 }
@@ -614,6 +630,11 @@ body .oc-sdk-tab-count { font-size: 11px; }
 body .oc-sdk-row-lead { font-size: 11px; }
 body .oc-sdk-row-sub { font-size: 11px; }
 body .oc-sdk-row-meta { font-size: 11px; }
+/* RM 间距密度档（节奏）：行家族垂直 padding = RM 组内行 5px 的下一档 4px（顶级行
+   RM 是 7px，面板行住卡内、按组内档再收——12px 字号单行行距 24.8px ≈ 2×字号），
+   水平 2px = RM .row 惯例；行与行之间不叠容器 gap（.oc-rows 零间隙栈）。
+   行内 title/sub 层次不动（SDK row-main 无额外 gap，行高自然分隔）。 */
+body .oc-sdk-row { padding: calc(4rem / 14) calc(2rem / 14); }
 body .oc-sdk-banner-title, body .oc-sdk-banner-body { font-size: 12px; }
 body .oc-sdk-empty-title, body .oc-sdk-empty-body { font-size: 12px; }
 body .oc-sdk-separator { font-size: 11px; }

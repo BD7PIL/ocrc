@@ -50,6 +50,7 @@ import {
   judgeDownstreamRun,
   judgeEntryRun,
   judgeFacts,
+  judgeLivePolicy,
   judgePolicy,
   parsePolicy,
   POLICY_SCHEMA_ID,
@@ -57,11 +58,14 @@ import {
 import {
   aggregateReadback,
   extractChangelogSection,
+  judgeMirrorProductionState,
+  judgeReconcileApproval,
   judgeReleaseSource,
   mirrorManifestState,
   mirrorTreeState,
   oldVersionUpdateDiscovery,
   pickPreviousVersion,
+  planArtifactReuse,
   planWriteSteps,
   previousReleaseVersion,
   readMirrorRootManifest,
@@ -486,6 +490,35 @@ test('policy schema: unknown keys, wrong types, wrong schema id all rejected', (
   assert.throws(() => parsePolicy(mutate((p) => { p.baseline.ci_check_names = 'test (20)' })), /array/)
   assert.throws(() => parsePolicy(mutate((p) => { p.baseline.npm_package = '' })), /non-empty string/)
   assert.throws(() => parsePolicy('not json at all'), /not valid JSON/)
+})
+
+test('live policy: the current default-branch policy must still allow the mode and identity', () => {
+  // 现行策略 = 关闭 → 停（关开关的旧 run 拒绝）
+  const closed = judgeLivePolicy({ liveText: REAL_POLICY, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  assert.equal(closed.ok, false)
+  assert.ok(deniedWith(closed, 'lane is closed'))
+  // 授权被移除（allowed_actor_ids 清空）→ 停
+  const noAuth = JSON.stringify({ ...JSON.parse(OPEN_PROD_POLICY), identity: { repository: 'BD7PIL/ocrc', entry_workflow_path: ENTRY_PATH, allowed_actor_ids: [] } })
+  const r1 = judgeLivePolicy({ liveText: noAuth, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  assert.equal(r1.ok, false)
+  assert.ok(deniedWith(r1, 'identity not configured'))
+  // 策略不可读 → 停
+  const r2 = judgeLivePolicy({ liveText: null, liveReason: 'HTTP 502', dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  assert.equal(r2.ok, false)
+  assert.ok(deniedWith(r2, 'unreadable'))
+  // 发布身份变更 → 停
+  const movedIdentity = JSON.stringify({ ...JSON.parse(OPEN_PROD_POLICY), identity: { repository: 'other/ocrc', entry_workflow_path: ENTRY_PATH, allowed_actor_ids: [777] } })
+  const r3 = judgeLivePolicy({ liveText: movedIdentity, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  assert.equal(r3.ok, false)
+  assert.ok(deniedWith(r3, 'release identity changed'))
+  // 相同身份 + 模式仍允许 → 通过
+  const r4 = judgeLivePolicy({ liveText: OPEN_PROD_POLICY, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  assert.equal(r4.ok, true)
+  // 冒烟模式对现行策略同样核对
+  const r5 = judgeLivePolicy({ liveText: OPEN_SMOKE_POLICY, dPolicy: JSON.parse(OPEN_SMOKE_POLICY), mode: 'smoke' })
+  assert.equal(r5.ok, true)
+  const r6 = judgeLivePolicy({ liveText: OPEN_PROD_POLICY, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'smoke' })
+  assert.equal(r6.ok, false)
 })
 
 test('policy judge: closed lanes deny even with perfect facts; identity/baseline gaps keep it closed', () => {
@@ -1222,7 +1255,7 @@ test('write plan: fresh target publishes everything', () => {
       npm: { present: false, digest: null },
       fixedZip: { present: false, digest: null },
       fixedSidecar: { present: false, verified: null },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1240,7 +1273,7 @@ test('write plan: existing fixed assets verified byte-identical are skipped, gap
       npm: { present: false, digest: null },
       fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: true, verified: true },
-      latestZip: { present: true, digest: 'sha-zip' },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1255,7 +1288,7 @@ test('write plan: same version different artifact refuses (fixed zip)', () => {
     {
       npm: { present: false, digest: null },
       fixedZip: { present: true, digest: 'different-bytes' },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1270,7 +1303,7 @@ test('write plan: npm same version different bytes fails the plan globally', () 
       npm: { present: true, digest: 'registry-other-bytes' },
       fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: true, verified: true },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1316,7 +1349,7 @@ test('resume: npm published first — gate allows the equal version, plan skips 
       npm: { present: true, digest: 'sha-npm' },
       fixedZip: { present: false, digest: null },
       fixedSidecar: { present: false, verified: null },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1334,7 +1367,7 @@ test('resume: npm same version different bytes = global failure, all production 
       npm: { present: true, digest: 'published-by-run-1' },
       fixedZip: { present: false, digest: null },
       fixedSidecar: { present: false, verified: null },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
   )
@@ -1346,7 +1379,7 @@ test('resume: npm same version different bytes = global failure, all production 
       npm: { present: true, digest: 'published-by-run-1' },
       fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: true, verified: true },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
   )
@@ -1357,7 +1390,7 @@ test('resume: npm same version different bytes = global failure, all production 
       npm: { present: true, digest: 'sha-npm' },
       fixedZip: { present: true, digest: 'different-zip-bytes' },
       fixedSidecar: { present: true, verified: true },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1384,7 +1417,7 @@ test('resume: fixed zip present without its sidecar repairs only the sidecar', (
       npm: { present: true, digest: 'sha-npm' },
       fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: false, verified: null },
-      latestZip: { present: true, digest: 'sha-zip' },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1400,7 +1433,7 @@ test('resume: a conflicting sidecar stops the whole plan (never overwritten)', (
       npm: { present: false, digest: null },
       fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: true, verified: false },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1414,7 +1447,7 @@ test('resume: matching sidecar but missing zip repairs only the zip', () => {
       npm: { present: false, digest: null },
       fixedZip: { present: false, digest: null },
       fixedSidecar: { present: true, verified: true },
-      latestZip: { present: false, digest: null },
+            mirror: { state: 'absent', version: null, treeKnown: null, treeEqual: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
@@ -1548,6 +1581,89 @@ test('releaseSourceState: real ref/tag shapes peel correctly and degrade on API 
 })
 
 // ---------------------------------------------------------------------------
+// 本轮新增：工件复用决策四格 / 对账凭据绑定 / 镜像生产状态 / 现行策略核对
+// ---------------------------------------------------------------------------
+
+test('artifact reuse decision: the four cells plus expired/duplicate/API-unknown', () => {
+  const A = (id, expired = false) => ({ id, expired })
+  // (1,0) → build（唯一允许构建的一次）
+  assert.deepEqual(planArtifactReuse({ attempt: 1, artifacts: [] }), { action: 'build', reuse: false, reasons: [], artifact: null })
+  // (1,>0) → 歧义失败
+  assert.equal(planArtifactReuse({ attempt: 1, artifacts: [A(1)] }).action, 'fail')
+  // (2,0) → 原包缺失/过期：失败，绝不回落 pack
+  const noArtifact = planArtifactReuse({ attempt: 2, artifacts: [] })
+  assert.equal(noArtifact.action, 'fail')
+  assert.match(noArtifact.reasons.join(' '), /re-packing is not allowed/)
+  // (2, 全过期) → 失败
+  const expiredOnly = planArtifactReuse({ attempt: 2, artifacts: [A(1, true), A(2, true)] })
+  assert.equal(expiredOnly.action, 'fail')
+  assert.match(expiredOnly.reasons.join(' '), /are expired/)
+  // (2, 重复) → 失败（不做选择性取回）
+  const duplicate = planArtifactReuse({ attempt: 2, artifacts: [A(1), A(2)] })
+  assert.equal(duplicate.action, 'fail')
+  assert.match(duplicate.reasons.join(' '), /duplicate\/ambiguous/)
+  // (2, 混合) → 失败
+  const mixed = planArtifactReuse({ attempt: 2, artifacts: [A(1, true), A(2)] })
+  assert.equal(mixed.action, 'fail')
+  // (2,1) → reuse
+  const reuse2 = planArtifactReuse({ attempt: 2, artifacts: [A(42)] })
+  assert.equal(reuse2.action, 'reuse')
+  assert.equal(reuse2.artifact.id, 42)
+  // (3,1) → reuse（attempt≥2 都是取回语义）
+  assert.equal(planArtifactReuse({ attempt: 3, artifacts: [A(42)] }).action, 'reuse')
+  // attempt 不明 → fail（API 不明由 CLI 层转为同样的 fail）
+  assert.equal(planArtifactReuse({ attempt: undefined, artifacts: [] }).action, 'fail')
+})
+
+test('reconcile approval: bound to the current attempt/run/candidate — stale approvals refuse', () => {
+  const approval = { attempt: '1', runId: '9001', tag: 'v0.27.0', s: S, d: D, npmSha256: 'sha-npm', zipSha256: 'sha-zip' }
+  const expected = { attempt: '2', runId: '9001', tag: 'v0.27.0', s: S, d: D, npmSha256: 'sha-npm', zipSha256: 'sha-zip' }
+  const stale = judgeReconcileApproval(approval, expected)
+  assert.equal(stale.ok, false, 'a re-run failed-jobs stale approval refuses')
+  assert.match(stale.reasons.join(' '), /Re-run all jobs/)
+  const fresh = judgeReconcileApproval({ ...approval, attempt: '2' }, expected)
+  assert.equal(fresh.ok, true)
+  const wrongCandidate = judgeReconcileApproval({ ...approval, attempt: '2', npmSha256: 'other' }, expected)
+  assert.equal(wrongCandidate.ok, false)
+  assert.match(wrongCandidate.reasons.join(' '), /npm digest mismatch/)
+  const crossRun = judgeReconcileApproval({ ...approval, attempt: '2', runId: '9999' }, expected)
+  assert.equal(crossRun.ok, false)
+  assert.match(crossRun.reasons.join(' '), /different run cannot resume/)
+  const missing = judgeReconcileApproval(null, expected)
+  assert.equal(missing.ok, false)
+  // 镜像（摘要绑定交由树恒等）：expected 摘要为 null 时不比摘要，但 attempt/run 仍必须绑定
+  const mirrorOk = judgeReconcileApproval({ ...approval, attempt: '2' }, { attempt: '2', runId: '9001', tag: 'v0.27.0', s: S, d: D, npmSha256: null, zipSha256: null })
+  assert.equal(mirrorOk.ok, true)
+})
+
+test('mirror production state: same-version different tree aborts; same tree skips; newer/broken/unknown refuse', () => {
+  const manifest = (state, version) => ({ state, version, reason: state })
+  const tree = (known, equal) => ({ known, equal, reason: known ? 'tree compared' : 'unreadable' })
+  // absent → 推镜像
+  assert.equal(judgeMirrorProductionState(manifest('absent', null), tree(true, null), '0.27.0').action, 'push-mirror')
+  // older → 推镜像（更新）
+  assert.equal(judgeMirrorProductionState(manifest('published', '0.13.0'), tree(true, false), '0.27.0').action, 'push-mirror')
+  // 同版同树 → 跳过镜像写
+  const sameTree = judgeMirrorProductionState(manifest('published', '0.27.0'), tree(true, true), '0.27.0')
+  assert.equal(sameTree.ok, true)
+  assert.equal(sameTree.action, 'skip-mirror')
+  // 同版异树 → 公共失败
+  const diffTree = judgeMirrorProductionState(manifest('published', '0.27.0'), tree(true, false), '0.27.0')
+  assert.equal(diffTree.ok, false)
+  assert.match(diffTree.reasons.join(' '), /same-version-different-tree/)
+  // 同版树不明 → 公共失败
+  const unknownTree = judgeMirrorProductionState(manifest('published', '0.27.0'), tree(false, null), '0.27.0')
+  assert.equal(unknownTree.ok, false)
+  // 更新版 → 拒绝
+  const newer = judgeMirrorProductionState(manifest('published', '0.28.0'), tree(true, false), '0.27.0')
+  assert.equal(newer.ok, false)
+  assert.match(newer.reasons.join(' '), /refusing a downgrade/)
+  // broken / unknown → 拒绝（不得当作未发布）
+  assert.equal(judgeMirrorProductionState(manifest('broken', null), tree(true, null), '0.27.0').ok, false)
+  assert.equal(judgeMirrorProductionState(manifest('unknown', null), tree(true, null), '0.27.0').ok, false)
+})
+
+// ---------------------------------------------------------------------------
 // workflow 接线回归：测试直接读工作流文件本身，断言"入口=推标签"、"门禁拒绝手动事件"、
 // "镜像只绑 App 输出、默认令牌无写兜底"。这些是对 YAML 文本的接断言，防止以后有人把
 // 触发器或凭据改回去而门禁逻辑测试发现不了。
@@ -1649,9 +1765,12 @@ test('common reconcile job: every production write depends on it; it is read-onl
 test('build job: same-run rerun reuses the original candidate — never re-packs or uploads replacements', () => {
   const b = jobBlock(WF_RELEASE(), 'build')
   assert.ok(b, 'build job exists')
-  // 探测本 run 内的原工件（run 内作用域——不同 run 无法冒充同 run 续跑）
-  assert.match(b, /actions\/runs\/\$GITHUB_RUN_ID\/artifacts\?name=\$NAME/, 'artifact existence is scoped to this run')
-  assert.match(b, /reuse=true/, 'reuse branch exists')
+  // 可执行决策（attempt × 工件矩阵）：attempt=1 且无工件 → build；attempt≥2 必须恰有一份
+  // 未过期原工件 → reuse；无工件/重复/全过期/API 不明 → 失败（run 作用域查询，跨 run 不可冒充；
+  // fail-closed 的具体文案由 planArtifactReuse 单元测试覆盖，CLI 非 0 退出让整 job 红）
+  assert.match(b, /artifacts\.mjs artifact-decision/, 'the decision runs via the executable artifact-decision CLI')
+  assert.match(b, /--attempt "\$RUN_ATTEMPT"/, 'the attempt is an explicit decision input')
+  assert.match(b, /--run-id "\$RUN_ID"/, 'the artifact listing is scoped to this run (run id passed to the decision)')
   // 复用路径：下载原工件 + 新鲜核对（tag/版本/S/D/run id/字节/侧车），缺原包如实失败、无回退重 pack
   assert.match(b, /Rerun reuse — read back the original candidate artifacts of this run/, 'reuse download step exists')
   assert.match(b, /original verify-summary missing — cannot resume without the original candidate/, 'missing original candidate fails the resume honestly')
@@ -1772,11 +1891,13 @@ test('CLI summarize: provenance (run id / original attempt) persists into the su
   }
 })
 
-test('channel-latest: the moving channel waits for npm + fixed zip + verified mirror', () => {
+test('channel-latest: the moving channel waits for npm + fixed zip + verified mirror + current reconcile', () => {
   const c = jobBlock(WF_RELEASE(), 'channel-latest')
   assert.ok(c, 'channel-latest exists')
-  assert.match(c, /needs:\s*\[gate, build, npm-publish, release-fixed, mirror\]/, 'waits for npm, fixed zip and the verified mirror')
+  assert.match(c, /needs:\s*\[gate, build, reconcile, npm-publish, release-fixed, mirror\]/, 'waits for reconcile, npm, fixed zip and the verified mirror')
+  assert.match(c, /needs\.reconcile\.result == 'success'/, 'the current-attempt reconciliation gates the channel')
   assert.match(c, /needs\.mirror\.outputs\.mirror_ok == 'true'/, 'proceeds only after the mirror read-back')
+  assert.match(c, /Verify the current-attempt reconciliation approval/, 'stale attempts stop before the channel writes')
 })
 
 test('mirror readback: workspace-root script path, --root layout, tree identity assertions', () => {
@@ -1787,11 +1908,28 @@ test('mirror readback: workspace-root script path, --root layout, tree identity 
   assert.match(step, /node "\$\{\{ github\.workspace \}\}\/src-d\/scripts\/release\/artifacts\.mjs" verify-mirror-root/, 'the trusted script is invoked by its absolute workspace path')
   assert.match(step, /--root "\$RUNNER_TEMP\/mirror-root"/, 'the root-dir parameter replaces the per-file flags')
   assert.doesNotMatch(step, /--panel-index-html|--status-index-html|--service-main-js|--package-json/, 'no mismatched per-file flags')
+  assert.doesNotMatch(step, /--sdk-base/, 'no candidate lifecycle scripts in the mirror job — SDK stays in build')
   assert.match(step, /rev-parse 'FETCH_HEAD\^\{tree\}'/, 'the mirror root tree is read from the pushed commit')
   assert.match(step, /rev-parse '\$\{\{ needs\.gate\.outputs\.s \}\}:extensions\/ocrc'/, 'the source subtree tree is read from S')
   assert.match(step, /MIRROR_TREE" != "\$SOURCE_TREE/, 'tree inequality fails the job')
-  assert.match(step, /--sdk-base src-s\/extensions\/ocrc/, 'the OpenChamber SDK validates the root manifest')
   assert.match(step, /mirror_tree=/, 'the mirror tree is exported for the final public reconciliation')
+})
+
+test('mirror job: no candidate lifecycle scripts; tree binding happens before the App token is minted', () => {
+  const m = jobBlock(WF_RELEASE(), 'mirror')
+  assert.ok(m, 'mirror job exists')
+  assert.ok(!m.includes('npm ci'), 'the mirror job must not run candidate lifecycle scripts (npm ci)')
+  assert.ok(!m.includes('--sdk-base'), 'no SDK dependency in the mirror job')
+  // 顺序：凭据核对 → split+树恒等绑定 → App 签发 → push → 读回
+  const atApproval = m.indexOf('Verify the current-attempt reconciliation approval')
+  const atSplit = m.indexOf('- id: split')
+  const atMint = m.indexOf('- id: app-token')
+  const atPush = m.indexOf('- name: Push the extension subtree')
+  const atReadback = m.indexOf('- id: readback')
+  assert.ok(atApproval > 0 && atSplit > atApproval && atMint > atSplit && atPush > atMint && atReadback > atPush,
+    'order must be approval → split/bind → mint → push → read-back')
+  assert.match(m.slice(atSplit, atMint), /MIRROR_TREE" != "\$SOURCE_TREE/, 'the tree binding is enforced before the App token exists')
+  assert.match(m.slice(atApproval, atSplit), /judgeReconcileApproval/, 'the stale-attempt check runs before anything else')
 })
 
 test('build + write jobs: sidecar is a bare-name record and every reverify checks it', () => {

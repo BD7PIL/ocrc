@@ -223,13 +223,15 @@ export function oldVersionUpdateDiscovery(p) {
  *   fixedZip: {present: boolean|null, digest: string|null}, // vX.Y.Z Release 上 ocrc.zip 实测
  *   fixedSidecar: {present: boolean|null, verified: boolean|null}, // ocrc.zip.sha256 实测并对账
  *   latestZip: {present: boolean|null, digest: string|null},// ocrc-latest 通道实测（指针，允许 clobber）
+ *   mirror: { state: 'absent'|'published'|'broken'|'unknown', version: string|null,
+ *             treeKnown: boolean|null, treeEqual: boolean|null }, // 正式 #ocrc 实测（同版异树 = 全局失败）
  * }} existing
- * @param {{npmDigest: string|null, zipDigest: string|null}} ours
+ * @param {{npmDigest: string|null, zipDigest: string|null, candidateVersion: string|null}} ours
  * @returns {{ok: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
- *  action ∈ publish | skip | upload | repair-sidecar | repair-zip | refresh | push-mirror
+ *  action ∈ publish | skip | upload | repair-sidecar | repair-zip | refresh | push-mirror | skip-mirror
  *
- * 任何公开产物**同版异字节、状态未知或无法对账** → aborts → plan.ok=false → 真实 CLI 非零
- * 退出 → 公共对账红 → 全部正式写作业停止；已完成项只有确证同源同字节才 skip。
+ * 任何公开产物**同版异字节/异树、状态未知或无法对账** → aborts → plan.ok=false → 真实 CLI
+ * 非零退出 → 公共对账红 → 全部正式写作业停止；已完成项只有确证同源同字节/同树才 skip。
  */
 export function planWriteSteps(existing, ours) {
   const steps = []
@@ -284,9 +286,131 @@ export function planWriteSteps(existing, ours) {
   }
   // latest 通道：指针，始终刷新为我们核验过的字节（读回仍要求逐字节一致）
   steps.push({ target: 'latestZip', action: 'refresh', reason: 'channel pointer follows the release' })
-  // 镜像：force-push 后必须读回核验（调用方负责）
-  steps.push({ target: 'mirror', action: 'push-mirror', reason: 'subtree split follows S' })
+  // 镜像：正式 #ocrc 的同版异树/坏树/更新版都是全局失败；同版同树跳过写；其余推树更新
+  const mirror = existing?.mirror ?? { state: 'unknown', version: null, treeKnown: null, treeEqual: null }
+  const mirrorJudge = judgeMirrorProductionState(
+    mirror,
+    {
+      known: mirror.treeKnown === true,
+      equal: mirror.treeEqual,
+      reason: mirror.treeKnown === true ? 'tree compared' : 'tree identity unknown',
+    },
+    ours.candidateVersion ?? null,
+  )
+  if (!mirrorJudge.ok) {
+    aborts.push(...mirrorJudge.reasons)
+  }
+  steps.push({ target: 'mirror', action: mirrorJudge.action, reason: mirrorJudge.reasons[0] ?? 'subtree split follows S' })
   return { ok: aborts.length === 0, steps, aborts }
+}
+
+// ---------------------------------------------------------------------------
+// 工件复用决策（工作流 artifact-decision 实际调用的可执行逻辑）
+// ---------------------------------------------------------------------------
+
+/**
+ * 决策矩阵（lead 实测四格 + 异常格）：
+ *   attempt=1, count=0        → build（唯一允许构建的一次）
+ *   attempt=1, count>0        → fail（歧义：构建前不应有工件）
+ *   attempt≥2, count=0        → fail（原工件缺失/过期/被删——绝不回落 pack/upload）
+ *   attempt≥2, 全部过期        → fail（过期）
+ *   attempt≥2, count>1        → fail（重复/歧义，不做选择性取回）
+ *   attempt≥2, 恰好 1 份未过期  → reuse（仅取回，写前仍逐项核对）
+ *   API 不明                  → fail
+ * @param {{attempt: number, artifacts: Array<{id: number|null, expired: boolean, name?: string|null}>}} p
+ * @returns {{action: 'build'|'reuse'|'fail', reuse: boolean, reasons: string[], artifact: object|null}}
+ */
+export function planArtifactReuse({ attempt, artifacts }) {
+  const list = (artifacts ?? []).map((a) => ({ id: a?.id ?? null, expired: a?.expired === true, name: a?.name ?? null }))
+  const unexpired = list.filter((a) => !a.expired)
+  const attemptNum = Number(attempt)
+  if (!Number.isInteger(attemptNum) || attemptNum < 1) {
+    return { action: 'fail', reuse: false, reasons: [`attempt ${JSON.stringify(attempt)} is not a positive integer — refusing to build or reuse`], artifact: null }
+  }
+  if (attemptNum === 1) {
+    if (list.length === 0) return { action: 'build', reuse: false, reasons: [], artifact: null }
+    return { action: 'fail', reuse: false, reasons: [`attempt 1 already has ${list.length} candidate artifact(s) — ambiguous state, refusing to build or reuse`], artifact: null }
+  }
+  if (list.length === 0) {
+    return { action: 'fail', reuse: false, reasons: [`attempt ${attemptNum} has no original candidate artifact — the original package is missing, expired or deleted; re-packing is not allowed (start a fresh tag run instead)`], artifact: null }
+  }
+  if (unexpired.length === 0) {
+    return { action: 'fail', reuse: false, reasons: [`all ${list.length} original candidate artifact(s) are expired — re-packing is not allowed (start a fresh tag run instead)`], artifact: null }
+  }
+  if (list.length > 1) {
+    return { action: 'fail', reuse: false, reasons: [`${list.length} candidate artifacts share the same name — duplicate/ambiguous, refusing to pick one`], artifact: null }
+  }
+  return { action: 'reuse', reuse: true, reasons: [], artifact: unexpired[0] }
+}
+
+/**
+ * 对账放行凭据判定：npm/固定/镜像/latest 的公开操作前，核对公共只读对账的放行凭据
+ * 绑定在**本次 attempt、同一 run、同一核准 tag/S/D 与同一候选摘要**上。
+ * 旧 attempt 的成功状态（re-run failed jobs 会留存）在这里被拒绝——最小支持路径是
+ * Re-run all jobs（reconcile 随之重跑出本 attempt 的新凭据）。
+ * @param {{attempt: unknown, runId: unknown, tag: unknown, s: unknown, d: unknown,
+ *          npmSha256: unknown, zipSha256: unknown}} approval  reconcile 作业留存的放行凭据
+ * @param {{attempt: unknown, runId: unknown, tag: unknown, s: unknown, d: unknown,
+ *          npmSha256: unknown, zipSha256: unknown}} expected  当前 attempt 的期望值
+ */
+export function judgeReconcileApproval(approval, expected) {
+  if (!approval || typeof approval !== 'object') {
+    return { ok: false, reasons: ['reconcile approval missing — no read-only reconciliation record for this run'] }
+  }
+  const reasons = []
+  if (String(approval.attempt ?? '') !== String(expected.attempt ?? '')) {
+    reasons.push(`stale reconciliation: approval is from attempt ${JSON.stringify(approval.attempt)}, but the current attempt is ${JSON.stringify(expected.attempt)} — re-running only failed jobs keeps the stale approval; use "Re-run all jobs" to refresh`)
+  }
+  if (String(approval.runId ?? '') !== String(expected.runId ?? '')) {
+    reasons.push(`reconcile approval run id ${JSON.stringify(approval.runId)} != this run ${JSON.stringify(expected.runId)} — a different run cannot resume here`)
+  }
+  if (approval.tag !== expected.tag) reasons.push('reconcile approval tag mismatch')
+  if (approval.s !== expected.s) reasons.push('reconcile approval S mismatch')
+  if (approval.d !== expected.d) reasons.push('reconcile approval D mismatch')
+  if (approval.npmSha256 !== expected.npmSha256 && expected.npmSha256 != null) reasons.push('reconcile approval npm digest mismatch (different candidate than this run)')
+  if (approval.zipSha256 !== expected.zipSha256 && expected.zipSha256 != null) reasons.push('reconcile approval zip digest mismatch (different candidate than this run)')
+  return { ok: reasons.length === 0, reasons }
+}
+
+/**
+ * 正式 #ocrc 镜像状态的公共失败判定：已存在坏树/身份或不明状态不得当作未发布；
+ * 同版同树才可跳过镜像写；同版异树、镜像更新、broken/unknown 都是全局失败。
+ * @param {{state: string, version: string|null, reason?: string}} manifestState mirrorManifestState 的结果
+ * @param {{known: boolean, equal: boolean|null, sourceTree: string|null, mirrorTree: string|null, reason?: string}} treeState mirrorTreeState 的结果
+ * @param {string|null} candidateVersion
+ * @returns {{ok: boolean, action: 'push-mirror'|'skip-mirror', reasons: string[]}}
+ */
+export function judgeMirrorProductionState(manifestState, treeState, candidateVersion) {
+  const reasons = []
+  const push = { ok: true, action: 'push-mirror', reasons }
+  if (!manifestState || typeof manifestState !== 'object') {
+    return { ok: false, action: 'push-mirror', reasons: ['mirror: state unknown'] }
+  }
+  if (manifestState.state === 'absent') return push
+  if (manifestState.state === 'broken') {
+    return { ok: false, action: 'push-mirror', reasons: [`mirror: ${manifestState.reason ?? 'broken mirror root'} — not treated as unpublished`] }
+  }
+  if (manifestState.state === 'unknown') {
+    return { ok: false, action: 'push-mirror', reasons: [`mirror: ${manifestState.reason ?? 'state unknown'} — refusing`] }
+  }
+  // published：按版本与树判定
+  const v = manifestState.version
+  if (!v) return { ok: false, action: 'push-mirror', reasons: ['mirror: published root manifest has no readable version'] }
+  const cmp = candidateVersion ? compareVersions(v, candidateVersion) : null
+  if (cmp === null) return { ok: false, action: 'push-mirror', reasons: ['mirror: candidate version unknown'] }
+  if (cmp > 0) {
+    return { ok: false, action: 'push-mirror', reasons: [`mirror: published extension ${v} is newer than candidate ${candidateVersion} — refusing a downgrade`] }
+  }
+  if (cmp === 0) {
+    if (!treeState?.known) {
+      return { ok: false, action: 'push-mirror', reasons: [`mirror: same version ${v} but the tree identity is unknown (${treeState?.reason ?? 'unreadable'}) — refusing`] }
+    }
+    if (treeState.equal === true) {
+      return { ok: true, action: 'skip-mirror', reasons: [`mirror: same version ${v} and identical tree ${treeState.mirrorTree} — mirror write skipped`] }
+    }
+    return { ok: false, action: 'push-mirror', reasons: [`mirror: same version ${v} but a different tree (${treeState.reason}) — same-version-different-tree refuses`] }
+  }
+  return push
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +882,8 @@ async function main() {
       const packageName = argValue('--package')
       const repo = argValue('--repo')
       const tag = argValue('--tag')
-      const ours = { npmDigest: argValue('--npm-digest'), zipDigest: argValue('--zip-digest') }
+      const expectS = argValue('--expect-s')
+      const ours = { npmDigest: argValue('--npm-digest'), zipDigest: argValue('--zip-digest'), candidateVersion: version }
       const npm = await npmRegistryState(version, packageName)
       const fixed = await releaseAssetState(repo, tag, 'ocrc.zip', token)
       // 侧车单独对账：存在则必须是点名裸 ocrc.zip 且 hash 等于我们已验候选的记录
@@ -768,13 +893,23 @@ async function main() {
         sidecar.verified = verifySha256Sidecar(sidecarAsset.text, { expectedSha: ours.zipDigest, expectedName: 'ocrc.zip' }).ok
       }
       // Release 来源核验：候选 tag 必须存在且解引用到核准的 S（已存在 Release 对上标签/S）
-      const source = await releaseSourceState(repo, tag, argValue('--expect-s'), token)
+      const source = await releaseSourceState(repo, tag, expectS, token)
       const sourceJudge = judgeReleaseSource(source)
+      // 正式 #ocrc 镜像状态：同版异树/坏树/更新版是公共失败；同版同树才可跳过镜像写
+      const mirrorManifest = await mirrorManifestState(repo, 'refs/heads/ocrc', token)
+      const mirrorTree = await mirrorTreeState(repo, expectS, 'refs/heads/ocrc', token)
+      const mirror = {
+        state: mirrorManifest.state,
+        version: mirrorManifest.version,
+        treeKnown: mirrorTree.known === true,
+        treeEqual: mirrorTree.equal ?? null,
+      }
       const plan = planWriteSteps(
         {
           npm: { present: npm.present, digest: npm.digest },
           fixedZip: { present: fixed.present, digest: fixed.digest },
           fixedSidecar: sidecar,
+          mirror,
         },
         ours,
       )
@@ -787,7 +922,33 @@ async function main() {
         fixedZip: fixed,
         fixedSidecar: { ...sidecar, asset: sidecarAsset },
         releaseSource: source,
+        mirror: { ...mirror, tree: mirrorTree, manifestReason: mirrorManifest.reason },
       })
+      break
+    }
+    case 'artifact-decision': {
+      const repo = argValue('--repo')
+      const runId = argValue('--run-id')
+      const attempt = argValue('--attempt')
+      const name = argValue('--name')
+      try {
+        const doc = await fetchJson(
+          `https://api.github.com/repos/${repo}/actions/runs/${runId}/artifacts?name=${encodeURIComponent(name ?? '')}&per_page=100`,
+          { headers: ghHeaders(token, 'application/vnd.github+json') },
+          'run artifacts',
+        )
+        const artifacts = (doc?.artifacts ?? []).map((a) => ({ id: a.id ?? null, expired: a.expired === true, name: a.name ?? null }))
+        const decision = planArtifactReuse({ attempt: Number(attempt), artifacts })
+        printAndExit({ ok: decision.action !== 'fail', reuse: decision.reuse, action: decision.action, reasons: decision.reasons, artifact: decision.artifact })
+      } catch (e) {
+        printAndExit({
+          ok: false,
+          reuse: false,
+          action: 'fail',
+          reasons: [`artifact listing unavailable (API error: ${e?.message ?? e}) — refusing to build or reuse`],
+          artifact: null,
+        })
+      }
       break
     }
     case 'verify-mirror-root': {

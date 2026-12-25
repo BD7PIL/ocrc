@@ -352,34 +352,43 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
 - **幂等与不覆盖（公共写前对账 + 续跑）**：**公共写前对账**（`reconcile` 作业，只读）先行——
   npm-publish、release-fixed、mirror 三个正式写作业都依赖其成功结论；它用同次 run 已验候选
   与实际公开状态分别对账：npm registry、候选 tag 来源（**解引用必须等于核准 S**，已存在
-  Release 对不上标签/S、标签消失或 API 异常即拒）、固定 ZIP 与侧车；**任何同版异字节、
+  Release 对不上标签/S、标签消失或 API 异常即拒）、固定 ZIP 与侧车、**正式 `#ocrc` 镜像状态**
+  （同版异树/坏树/更新版/不明都是公共失败；同版同树才跳过镜像写）；**任何同版异字节、
   未知或无法对账的公开产物 → 本作业红 → 全部正式写入不放行**（npm 冲突不定向放行其它
   目标）。npm / 固定 ZIP / 侧车**分别对账、分别补缺**——已存在则**实际下载**校验同 S 同
   字节（侧车还须点名裸 `ocrc.zip` 且 hash 等于已验候选）才准跳过；缺哪半补哪半
   （repair-zip / repair-sidecar），任意已存在的固定资产冲突即停、绝不覆盖；等版（候选 ==
   已发布版）且字节/来源对得上 = 已完成项跳过；严格更低或状态未知才拒。不移动标签、
-  不重造官方版本；写前再验（策略仍允许 + 可信检出 == 固化 D + tag 仍钉 S + 不降级）；
-  镜像推后**先读回根树**（含**树恒等**：镜像头根树必须等于
-  `S:extensions/ocrc` 子树树对象）再推进 `ocrc-latest`；`ocrc-latest`（移动通道）等 npm、
-  固定 ZIP 与验证过的镜像三个结果齐全才推进；最终公开读回 npm tarball、固定与 latest ZIP
-  （**含 `ocrc.zip.sha256` 侧车**）、镜像根清单、**镜像树恒等**、旧版发现（基线=**携带扩展
-  资产 `ocrc.zip` 的已发布 Release** 中严格低于候选的最高版——CLI-only、草稿、pack、通道
-  指针、候选本身一律不算；无可靠旧扩展证据或读失败则该项如实失败），各项出状态；**部分
-  完成时读回照跑**（`always() && !cancelled()`，reconcile/gate/build 须成功），作业结果与
-  渠道结果分别上报，缺的渠道记 FAIL、绝不报全绿。生产与冒烟共用镜像
-  实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；隔离路径结构性
-  挡在真实 OIDC / Release / npm / #ocrc 之外。
+  不重造官方版本；写前再验（策略仍允许 + 可信检出 == 固化 D + tag 仍钉 S + 不降级 +
+  **现行受保护默认分支策略仍允许相同身份与模式**——关开关、移除授权、策略不可读即停；
+  D 仍是可信代码与 provenance 基准，不改成 live main SHA）；镜像推后**先读回根树**（含
+  **树恒等**：镜像头根树必须等于 `S:extensions/ocrc` 子树树对象）再推进 `ocrc-latest`；
+  `ocrc-latest`（移动通道）等 npm、固定 ZIP 与验证过的镜像三个结果齐全才推进；最终公开
+  读回 npm tarball、固定与 latest ZIP（**含 `ocrc.zip.sha256` 侧车**）、镜像根清单、
+  **镜像树恒等**、旧版发现（基线=**携带扩展资产 `ocrc.zip` 的已发布 Release** 中严格低于
+  候选的最高版——CLI-only、草稿、pack、通道指针、候选本身一律不算；无可靠旧扩展证据或
+  读失败则该项如实失败），各项出状态；**部分完成时读回照跑**（`always() && !cancelled()`，
+  reconcile/gate/build 须成功），作业结果与渠道结果分别上报，缺的渠道记 FAIL、绝不报全绿。
+  生产与冒烟共用镜像实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；
+  隔离路径结构性挡在真实 OIDC / Release / npm / #ocrc 之外。
+- **放行凭据绑定本次 attempt**：reconcile 留存 attempt/run/tag/S/D/候选摘要，四个写入口
+  （npm、固定 Release、正式镜像、latest）公开操作前逐项核对——旧 attempt 的凭据（re-run
+  failed jobs 留存）在写入口被拒，最小支持路径是 **Re-run all jobs**（reconcile 随之重跑出
+  本 attempt 新凭据）。镜像作业**不运行候选生命周期脚本**（npm ci/SDK 核验都在无发布权限
+  的 build），只做树恒等绑定（split 后、App 签发前核 `split^{tree}` == `S:extensions/ocrc`）
+  与发布后真实读回。
 - **续跑（同一可信 run/tag/S/D，只复用原工件）**：支持的 GitHub 重跑方式——① **Re-run
-  failed jobs**：build 未失败的 attempt 不再执行，原候选工件（含 verify-summary：run ID、
-  原 attempt、tag/版本/S/D、包与 ZIP 摘要、侧车）按 run 内唯一名字留存，写前 reverify 逐项
-  核对（tag/版本/S/D/run id/字节/侧车）；② **Re-run all jobs**：build 探测到本 run 已有
-  同名原工件即进入**复用路径**——下载原工件 → 新鲜 reverify（tag/版本/S/D/run id/字节/
-  侧车，通过才继续），任何缺失/歧义/摘要或来源不符 = 原包不可用 → 全部正式写入失败，
-  **绝不重新 npm pack 或上传替换品**（upload-artifact v4 本身不可覆盖，是第二道保险）；
-  ③ 公共 reconcile 自身被重跑时用原包做新鲜只读对账。不同 run 有不同 run ID，无法冒充
-  同 run 续跑；**跨 run 重建不是续跑**——npm pack 保留 mtime、字节非确定，同版异字节一律
-  公共对账失败、全部正式写入停止（部分失败只补缺项 = 同 run 原工件在 + 公共 plan 判
-  skip/repair）。
+  failed jobs**：原候选工件按 run 内唯一名字留存（verify-summary 含 run ID、原 attempt、
+  tag/版本/S/D、包与 ZIP 摘要、侧车），写前 reverify 逐项核对；注意 reconcile 未随重跑时
+  其放行凭据属旧 attempt，会在写入口被拒——此时走 ②；② **Re-run all jobs**：build 用
+  **可执行决策**（attempt × 工件矩阵，`artifacts.mjs artifact-decision`）判定——attempt=1
+  且无工件才构建一次；attempt≥2 必须恰有一份**未过期**原工件才复用（下载原工件 → 新鲜
+  reverify：tag/版本/S/D/run id/字节/侧车，通过才继续）；无工件/重复/全过期/API 不明 →
+  在构建与任何写入前失败，**绝不重新 npm pack 或上传替换品**（upload-artifact v4 本身
+  不可覆盖，是第二道保险）；公共 reconcile 随重跑用原包做新鲜只读对账。不同 run 有不同
+  run ID，无法冒充同 run 续跑；**跨 run 重建不是续跑**——npm pack 保留 mtime、字节非
+  确定，同版异字节一律公共对账失败、全部正式写入停止（部分失败只补缺项 = 同 run 原工件
+  在 + 公共 plan 判 skip/repair）。
 - **退役**：`publish.yml`（ID 368725350，tag push 发 npm）与 `ocrc-extension.yml`
   （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
   按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。

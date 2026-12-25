@@ -192,6 +192,39 @@ export function judgeEntryRun(run, expected) {
   return { ok: reasons.length === 0, reasons, run }
 }
 
+/**
+ * 写前对现行策略的核对：从受保护默认分支**当前**内容读取策略（不是冻结 D 里的旧副本），
+ * 确认相同发布身份与模式下该车道仍被允许；关开关、移除授权、策略不可读/身份变更即停。
+ * D 仍是可信代码与 provenance 基准，这里只取现行策略文本，不改成 live main SHA。
+ * @param {{liveText: string|null, liveReason?: string, dPolicy: object|null, mode: string}} p
+ * @returns {{ok: boolean, reasons: string[], live: object|null}}
+ */
+export function judgeLivePolicy({ liveText, liveReason, dPolicy, mode }) {
+  if (typeof liveText !== 'string' || liveText.length === 0) {
+    return { ok: false, reasons: [`live policy: unreadable from the protected default branch (${liveReason ?? 'unknown'}) — refusing`], live: null }
+  }
+  let live
+  try {
+    live = parsePolicy(liveText)
+  } catch (e) {
+    return { ok: false, reasons: [`live policy: not valid strict-schema policy (${e?.message ?? e}) — refusing`], live: null }
+  }
+  const reasons = []
+  const flag = mode === 'smoke' ? live.smoke : live.production
+  if (flag !== true) reasons.push(`live policy: ${JSON.stringify(mode)} lane is closed — writes stopped`)
+  if (!identityConfigured(live)) reasons.push('live policy: identity not configured (authorization removed?) — refusing')
+  if (!baselineConfigured(live)) reasons.push('live policy: baseline not configured — refusing')
+  if (dPolicy) {
+    if (live.identity.repository !== dPolicy.identity.repository || live.identity.entry_workflow_path !== dPolicy.identity.entry_workflow_path) {
+      reasons.push('live policy: release identity changed vs the frozen-D policy — refusing')
+    }
+    if (live.baseline.default_branch !== dPolicy.baseline.default_branch) {
+      reasons.push('live policy: baseline default branch changed — refusing')
+    }
+  }
+  return { ok: reasons.length === 0, reasons, live }
+}
+
 // ---------------------------------------------------------------------------
 // 下游 run 事实：D = ocrc-release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账
 // ---------------------------------------------------------------------------
@@ -1088,6 +1121,28 @@ async function main() {
     if (modeOfTag !== mode) reasons.push(`reauthorize: tag ${JSON.stringify(tag)} does not match mode ${JSON.stringify(mode)}`)
     if (mode === 'production' && s !== d) reasons.push(`reauthorize: production writes require D == S (D=${d}, S=${s})`)
 
+    // 写前核对**现行**策略：从受保护默认分支当前内容读取（非冻结 D 的旧副本）。
+    // 关开关、移除授权、策略不可读/身份变更即停；D 仍是可信代码与 provenance 基准。
+    const liveBranch = argValue('--live-default-branch')
+    if (!liveBranch) {
+      reasons.push('reauthorize: --live-default-branch missing — the CURRENT policy on the protected default branch was not verified')
+    } else if (repo) {
+      try {
+        const liveRes = await ghFetch(
+          `/repos/${repo}/contents/.github/ocrc-release-policy.json?ref=${encodeURIComponent(liveBranch)}`,
+          { token, raw: true },
+        )
+        if (!liveRes.ok) {
+          reasons.push(`reauthorize: live policy unreadable from ${liveBranch} (HTTP ${liveRes.status}) — refusing`)
+        } else {
+          const liveText = await liveRes.text()
+          const lj = judgeLivePolicy({ liveText, dPolicy: policy.policy, mode })
+          if (!lj.ok) reasons.push(...lj.reasons.map((r) => `reauthorize: ${r}`))
+        }
+      } catch (e) {
+        reasons.push(`reauthorize: live policy fetch failed (${e?.message ?? e}) — refusing`)
+      }
+    }
     // 不降级：npm latest 与镜像分支扩展版由本命令自己实测（失败=unknown=拒绝）。
     // 仅 production 有公开发布，才有降级语义；冒烟只写隔离分支。
     const bp = policy.policy?.baseline

@@ -40,6 +40,11 @@ const STUB_HOST = { openUrl: async () => {}, writeClipboard: async () => {} } as
 const rowText = (lead: string): string =>
   screen.getAllByText(lead, { exact: true }).map((el) => el.closest('.oc-sdk-row')?.textContent ?? '').join('\n')
 
+/** D1：详情改为 SubCard——标题行即开合（aria-expanded 在头行按钮上）。 */
+const openDetails = async () => {
+  await act(async () => { (screen.getByRole('button', { name: /^详情/ }) as HTMLButtonElement).click() })
+}
+
 const ROW = {
   id: 'user@192.0.2.10', host: '192.0.2.10', user: 'user', port: 22,
   instancePort: 2610, localPort: 4610, appVersion: '2.3.3', enabled: true, name: 'EL7 box',
@@ -219,7 +224,7 @@ describe('远程服务器卡片', () => {
     const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText('远程 2610 → 本机 4610')).toBeTruthy())
     expect(screen.getByText('仅绑定远程 127.0.0.1')).toBeTruthy()
     expect(screen.getByText('/home/user/.ocrc/remote/engine/opencode')).toBeTruthy()
@@ -479,7 +484,7 @@ describe('远程服务器卡片', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     // 详情卡端口行随 bind 变（lan = 明说暴露）
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText(/对局域网暴露/)).toBeTruthy())
 
     // 编辑表单回填 lan，保存发 patch 带 bind
@@ -546,7 +551,9 @@ describe('远程服务器卡片', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await act(async () => { screen.getByText('日志').click() })
+    // D1：日志卡默认折叠——标题行在，内容要展开才看（折叠也不跑 5 秒轮询）
     await waitFor(() => expect(screen.getByText(/日志（三处/)).toBeTruthy())
+    await act(async () => { (screen.getByRole('button', { name: /^日志（三处/ }) as HTMLButtonElement).click() })
     expect(screen.getByText(/实时刷新中 · 每 5 秒/)).toBeTruthy()
     // 日志行都在同一个 <pre> 文本节点里（join('\n')），按整段断言。
     expect(screen.getByText(/forward line 1[\s\S]*forward line 2/)).toBeTruthy()
@@ -563,7 +570,7 @@ describe('远程服务器卡片', () => {
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getAllByText('自动重连').length).toBeGreaterThan(0))
 
     const reconnectSwitch = screen.getByRole('switch', { name: '自动重连' }) as HTMLInputElement
@@ -594,6 +601,9 @@ describe('远程服务器卡片', () => {
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('界面密码').click() })
     await waitFor(() => expect(screen.getByText(/界面密码（只在控制端本地）/)).toBeTruthy())
+    // D1：密码卡默认折叠——展开后才见地址/密码行
+    await act(async () => { (screen.getByRole('button', { name: /^界面密码/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId(`secret-value-user@192.0.2.10`)).toBeTruthy())
     // 默认遮罩：明文不上屏（截屏/投屏不再直接泄露）
     expect(screen.queryByText(/s3cret-pass/)).toBeNull()
     expect(screen.getByTestId('secret-value-user@192.0.2.10').textContent).toContain('••')
@@ -725,8 +735,11 @@ describe('远程服务器卡片', () => {
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
 
     await act(async () => { screen.getAllByText('日志')[0]!.click() })
+    // D1：日志卡默认折叠——开卡后展开才见日志行
+    await act(async () => { (screen.getAllByRole('button', { name: /^日志（三处/ })[0] as HTMLButtonElement).click() })
     await waitFor(() => expect(screen.getByText(/ALPHA-CONTROL-LOG/)).toBeTruthy())
     await act(async () => { screen.getAllByText('日志')[1]!.click() })
+    await act(async () => { (screen.getAllByRole('button', { name: /^日志（三处/ })[1] as HTMLButtonElement).click() })
     await waitFor(() => expect(screen.getByText(/BETA-CONTROL-LOG/)).toBeTruthy())
     // 关键断言：B 开了自己的卡，A 的卡还在（旧模型 A 的会被覆盖消失）。
     expect(screen.getByText(/ALPHA-CONTROL-LOG/)).toBeTruthy()
@@ -745,6 +758,7 @@ describe('远程服务器卡片', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     await act(async () => { screen.getByText('日志').click() })
+    await act(async () => { (screen.getByRole('button', { name: /^日志（三处/ }) as HTMLButtonElement).click() })
     await waitFor(() => expect(screen.getByText(/STALE-LOG-BEFORE-REMOVE/)).toBeTruthy())
 
     await act(async () => { screen.getByText('更多').click() })
@@ -794,7 +808,7 @@ describe('升级链路与操作台（0.10.0）', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
     // D2：升级事实从卡头徽章移入详情区（tone=info Row）——卡头不再有「可升级」徽章
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     // H7 U3b⑤/H6-20：升级不再占主按钮位——动作行没有「升级到 2.5.0」「检查更新」，
     // 主动作仍是「启动」，且启动单入口（销账 H5§3.7#1：旧实现 primary 升级 +
@@ -830,7 +844,7 @@ describe('升级链路与操作台（0.10.0）', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
     // D2：两枚升级信息行都在详情区（可升级到 2.5.0 / 可升级到 2.1.4）
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     await waitFor(() => expect(screen.getByText('可升级到 2.1.4')).toBeTruthy())
     // H7 U1⑨（H5§3.7#9）：UI 比对端实测版、服务端决策比 store pin——基准不同，Row 的
@@ -858,7 +872,7 @@ describe('升级链路与操作台（0.10.0）', () => {
       const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
       lastUnmount = view.unmount
       await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
-      await act(async () => { screen.getByText('详情 ▾').click() })
+      await openDetails()
     }
     await renderWith({ version: '2.0.27' }) // 相等：不提示
     expect(screen.queryByText('可升级到 2.1.4')).toBeNull()
@@ -890,7 +904,7 @@ describe('升级链路与操作台（0.10.0）', () => {
     expect(screen.getByText(/OpenCode 运行时立即生效/)).toBeTruthy()
     expect(screen.getByText(/远程机器是旧凭据/)).toBeTruthy()
     // D3：100+ 字符机制说明（取材时效）移入详情区对应 Row 的 sub
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText(/列表不重新连远程机器，可能已过时/)).toBeTruthy())
     expect(screen.getByText(/停着时在菜单「检查更新」里现测/)).toBeTruthy()
     await renderWith({ sync: 'match', at: Date.now() }) // 一致是好事，不吵
@@ -1233,15 +1247,17 @@ describe('H7 U1 状态对账与安全', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('日志')).toBeTruthy())
-    // 开日志卡（首轮 logs+peerlog），等 5 秒定时器再发一轮 peerlog（≥2 次）
+    // 开日志卡（首轮 logs+peerlog），展开（D1：折叠态不跑 5 秒轮询），等 5 秒
+    // 定时器再发一轮 peerlog（≥2 次）
     await act(async () => { screen.getByText('日志').click() })
     await waitFor(() => expect(screen.getByText(/日志（三处/)).toBeTruthy(), { timeout: 8000 })
+    await act(async () => { (screen.getByRole('button', { name: /^日志（三处/ }) as HTMLButtonElement).click() })
     await waitFor(() => expect(peerlogPosts).toBeGreaterThanOrEqual(2), { timeout: 12_000 })
     // 新口径下 showLogs 自身的收尾刷新也照跑（peerlog 不带 actx，不算「轮询已对账」）
     const listBeforeToggle = listCalls
 
     // 轮询进行中做一次开关动作（详情里的「自动重连」）
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     const reconnectSwitch = await waitFor(() => {
       const el = screen.getByRole('switch', { name: '自动重连' }) as HTMLInputElement
       expect(el.disabled).toBe(false)
@@ -1335,10 +1351,10 @@ describe('H7 U1 状态对账与安全', () => {
     expect(upgradeItem.disabled).toBe(true)
     expect(screen.getByText('更多').closest('button')?.getAttribute('title')).toMatch(/「停止」/)
 
-    // 豁免：日志 / 打开界面 / 详情不被锁（job 最长 10 分钟，故障期恰需要它们）
+    // 豁免：日志 / 打开界面 / 详情（SubCard 标题行）不被锁（job 最长 10 分钟，故障期恰需要它们）
     expect((screen.getByRole('button', { name: '日志' }) as HTMLButtonElement).disabled).toBe(false)
     expect((screen.getByRole('button', { name: '打开界面' }) as HTMLButtonElement).disabled).toBe(false)
-    expect((screen.getByRole('button', { name: '详情 ▾' }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole('button', { name: /^详情/ }) as HTMLButtonElement).disabled).toBe(false)
 
     // save 显式纳入：编辑表单的保存也被这把锁封住（busy 键不同，此前逃出互斥）
     await act(async () => { screen.getByText('编辑').click() })
@@ -1516,7 +1532,7 @@ describe('H7 U1 状态对账与安全', () => {
     expect(screen.getByRole('checkbox', { name: 'skill' })).toBeTruthy()
     expect(screen.getByRole('checkbox', { name: '配置项 provider:acc-provider' })).toBeTruthy()
     // 详情里的设置开关不受影响——设置不是选择
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     expect(screen.getByRole('switch', { name: '自动重连' })).toBeTruthy()
   })
 
@@ -1867,12 +1883,13 @@ describe('终审R3 回归', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('创建配对链接')).toBeTruthy())
 
-    // 配对链接：首次默认遮罩 → 显示全量 → 收起 → 重新打开 → 又是遮罩
+    // 配对链接：首次默认遮罩 → 显示全量 → 折叠（D1：折叠留摘要，内容离场）→
+    // 重新打开（动作代际重挂重开）→ 又是遮罩（R3#4 复位改由动作与收起回调承接）
     await act(async () => { screen.getByText('创建配对链接').click() })
     await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('已遮罩'))
     await act(async () => { screen.getByText('显示').click() })
     await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain(LINK))
-    await act(async () => { screen.getByText('收起').click() })
+    await act(async () => { (screen.getByRole('button', { name: /^配对链接/ }) as HTMLButtonElement).click() })
     await waitFor(() => expect(screen.queryByTestId(`pair-link-${ROW.id}`)).toBeNull())
     await act(async () => { screen.getByText('创建配对链接').click() })
     await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('已遮罩'))
@@ -1883,21 +1900,23 @@ describe('终审R3 回归', () => {
     await act(async () => { screen.getByText('重新创建').click() })
     await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('已遮罩'))
     expect(screen.queryByText(LINK)).toBeNull()
-    await act(async () => { screen.getByText('收起').click() })
+    await act(async () => { (screen.getByRole('button', { name: /^配对链接/ }) as HTMLButtonElement).click() })
 
-    // 界面密码：显示 → 收起 → 重开 → 又是遮罩
+    // 界面密码：展开 → 显示 → 折叠（收起回调复位遮罩态）→ 菜单重开再展开 → 仍是遮罩
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('界面密码').click() })
     await waitFor(() => expect(screen.getByText(/界面密码（只在控制端本地）/)).toBeTruthy())
-    expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••')
+    await act(async () => { (screen.getByRole('button', { name: /^界面密码/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••'))
     await act(async () => { screen.getByText('显示').click() })
     await waitFor(() => expect(screen.getByText('s3cret-pass')).toBeTruthy())
-    await act(async () => { screen.getByText('收起').click() })
+    await act(async () => { (screen.getByRole('button', { name: /^界面密码/ }) as HTMLButtonElement).click() })
     await waitFor(() => expect(screen.queryByText('s3cret-pass')).toBeNull())
     await act(async () => { screen.getByText('更多').click() })
     await act(async () => { screen.getByText('界面密码').click() })
     await waitFor(() => expect(screen.getByText(/界面密码（只在控制端本地）/)).toBeTruthy())
-    expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••')
+    await act(async () => { (screen.getByRole('button', { name: /^界面密码/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••'))
     expect(screen.queryByText('s3cret-pass')).toBeNull()
   })
 
@@ -2742,7 +2761,7 @@ describe('启动缺备件同意卡与升级保留旧版（0ec0540c 面板补齐�
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     // D2：升级事实在详情区（信息行）——先展开详情
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('更多').click() })
     await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())
@@ -2774,7 +2793,7 @@ describe('启动缺备件同意卡与升级保留旧版（0ec0540c 面板补齐�
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     // D2：升级事实在详情区（信息行）——先展开详情
-    await act(async () => { screen.getByText('详情 ▾').click() })
+    await openDetails()
     await waitFor(() => expect(screen.getByText('可升级到 2.5.0')).toBeTruthy())
     await act(async () => { screen.getByText('更多').click() })
     await waitFor(() => expect(screen.getByText('升级到 2.5.0')).toBeTruthy())

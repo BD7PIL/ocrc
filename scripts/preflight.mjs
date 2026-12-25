@@ -46,6 +46,7 @@ const steps = [
   ['typecheck（测试树）', 'npm run typecheck:tests'],
   ['typecheck（ocrc 扩展）', 'npm --prefix extensions/ocrc run typecheck'],
   ['测试（cli）', 'npm test'],
+  ['发布门禁逻辑（node --test）', 'node --test tests/release/ocrc-release.test.mjs'],
   ['覆盖率门槛（cli）', 'npm run test:coverage && npm run check:coverage'],
   ['测试（ocrc 扩展）', 'npm --prefix extensions/ocrc test'],
   ['guest bundle 不变量', 'node scripts/check-guest-bundles.mjs'],

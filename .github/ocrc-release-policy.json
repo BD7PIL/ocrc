@@ -1,0 +1,18 @@
+{
+  "schema": "ocrc-release-policy/1",
+  "production": false,
+  "smoke": false,
+  "identity": {
+    "repository": "BD7PIL/ocrc",
+    "entry_workflow_path": ".github/workflows/ocrc-release-request.yml",
+    "allowed_actor_ids": []
+  },
+  "baseline": {
+    "default_branch": "main",
+    "takeover_commit": "",
+    "ci_app_id": 15368,
+    "ci_check_names": ["test (20)", "test (24)"],
+    "npm_package": "@bd7pil/ocrc",
+    "extension_id": "ocrc"
+  }
+}

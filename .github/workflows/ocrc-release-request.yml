@@ -1,0 +1,165 @@
+# ocrc-release-request — 发布入口（唯一的 request 门）。
+#
+# 设计（与 ocrc-release.yml 成对，见仓库内 AGENTS/OPS 文档）：
+#   · 人在 vX.Y.Z 标签 ref 上 dispatch 本工作流：`gh workflow run ocrc-release-request
+#     --ref v0.27.0 -f version=v0.27.0`。head_branch 因此成为"候选标签名"，
+#     下游门禁据此核对精确 tag、同名 branch 歧义、解引用 S。
+#   · 粗筛（输入语法与 dispatch-ref 一致性）→ 严格校验（服务端只读元数据）：
+#     精确 tag 存在、无同名 branch、解引用 commit == 本次 run head_sha。
+#   · 本工作流只读：无 checkout、无凭据（默认 token 只做 GET）、无工件、无远端写入。
+#     请求被拒 = run 失败 → 下游 workflow_run 门禁看到失败终态，同样拒绝。
+#   · 是否真能进入写入由受保护默认分支上的 .github/ocrc-release-policy.json 决定
+#     （production/smoke 两个开关，当前都是 false；上游输入打不开它）。
+#
+# 冒烟车道：smoke_tag 只接受字面量 ocrc-guard-smoke（choice 约束），dispatch 必须在
+# 同名标签 ref 上做；隔离路径在下游被结构性挡在正式目标之外（本批不跑真实冒烟）。
+
+name: ocrc-release-request
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable tag to release, vX.Y.Z only — dispatch with --ref <the same vX.Y.Z tag>'
+        required: true
+        type: string
+      smoke_tag:
+        description: 'Isolation smoke lane: only the literal tag ocrc-guard-smoke (empty = production request)'
+        required: false
+        type: choice
+        default: ''
+        options:
+          - ''
+          - ocrc-guard-smoke
+
+permissions:
+  contents: read
+
+run-name: ocrc-release-request ${{ inputs.version }}${{ inputs.smoke_tag == 'ocrc-guard-smoke' && ' (smoke)' || '' }}
+
+concurrency:
+  group: ocrc-release-request
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # --------------------------------------------------------------- 粗筛
+      - name: Coarse filter — input syntax and dispatch-ref identity
+        env:
+          VERSION: ${{ inputs.version }}
+          SMOKE_TAG: ${{ inputs.smoke_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          node --input-type=module <<'NODE'
+          const ok = (cond, why) => { if (!cond) { console.error(`coarse: ${why}`); process.exit(1) } }
+          const STABLE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          const version = process.env.VERSION ?? ''
+          const smoke = process.env.SMOKE_TAG ?? ''
+          const refName = process.env.REF_NAME ?? ''
+          const refType = process.env.REF_TYPE ?? ''
+          if (smoke === '') {
+            ok(STABLE.test(version), `version ${JSON.stringify(version)} is not stable vX.Y.Z syntax`)
+            ok(refType === 'tag', `dispatch ref must be the vX.Y.Z tag itself, got ref_type=${refType}`)
+            ok(refName === version, `dispatch ref ${JSON.stringify(refName)} != version ${JSON.stringify(version)}`)
+          } else {
+            ok(smoke === 'ocrc-guard-smoke', `smoke_tag must be the literal ocrc-guard-smoke, got ${JSON.stringify(smoke)}`)
+            ok(refType === 'tag', `smoke requests dispatch on the ocrc-guard-smoke tag, got ref_type=${refType}`)
+            ok(refName === smoke, `dispatch ref ${JSON.stringify(refName)} != smoke tag ${JSON.stringify(smoke)}`)
+            ok(STABLE.test(version), `version ${JSON.stringify(version)} must still be stable vX.Y.Z syntax`)
+          }
+          console.log(`coarse OK: version=${version} smoke=${smoke || '(production)'} ref=${refName}`)
+          NODE
+
+      # ----------------------------------------------------- 严格校验（只读）
+      - name: Strict validation — exact tag, no same-name branch, peel == run head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          SMOKE_TAG: ${{ inputs.smoke_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_HEAD_SHA: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { execFileSync } = await import('node:child_process')
+          const api = (path) => {
+            // 只读 GET；gh 用 GH_TOKEN env（凭据不进 URL、不进 argv）。
+            return JSON.parse(execFileSync('gh', ['api', path], { encoding: 'utf8' }))
+          }
+          const must = (cond, why) => { if (!cond) { console.error(`strict: ${why}`); process.exit(1) } }
+          const smoke = process.env.SMOKE_TAG === 'ocrc-guard-smoke'
+          const candidate = process.env.REF_NAME
+          const headSha = process.env.RUN_HEAD_SHA
+
+          // 精确 tag（GET 失败即不存在）
+          let tagSha = null
+          try {
+            const ref = api(`repos/${process.env.GH_REPO}/git/ref/tags/${encodeURIComponent(candidate)}`)
+            tagSha = ref?.object?.sha ?? null
+          } catch { tagSha = null }
+          must(tagSha, `exact tag ${candidate} does not exist`)
+
+          // 解引用到 commit（annotated tag 再取一层 tag 对象）
+          let peeled = tagSha
+          try {
+            const obj = api(`repos/${process.env.GH_REPO}/git/tags/${tagSha}`)
+            if (obj?.object?.type === 'commit') peeled = obj.object.sha
+          } catch { /* 轻量 tag：ref 即 commit */ }
+          must(peeled === headSha, `tag ${candidate} peels to ${peeled}, but this run ran at ${headSha}`)
+
+          // 同名 branch 歧义：production 一律拒绝；smoke 只允许设计内的镜像分支共存
+          let branchSha = null
+          try {
+            const ref = api(`repos/${process.env.GH_REPO}/git/ref/heads/${encodeURIComponent(candidate)}`)
+            branchSha = ref?.object?.sha ?? null
+          } catch { branchSha = null }
+          if (branchSha && !smoke) {
+            must(false, `a branch named ${candidate} exists — ambiguous with the release tag`)
+          }
+
+          // S 的 commit 本体可取（唯一完整源码）
+          const commit = api(`repos/${process.env.GH_REPO}/commits/${peeled}`)
+          must(commit?.sha === peeled, 'commit S could not be fetched back')
+
+          // smoke：版本输入必须与冒烟树上的两份 manifest 一致（只读 contents API）
+          if (smoke) {
+            const want = process.env.VERSION
+            const raw = (path) => String(execFileSync('gh', ['api', `-H=Accept: application/vnd.github.raw`, path], { encoding: 'utf8' }))
+            const v = (p) => { try { return JSON.parse(raw(p)).version } catch { return null } }
+            must(v(`repos/${process.env.GH_REPO}/contents/package.json?ref=${encodeURIComponent(candidate)}`) === want,
+              `smoke tree package.json version != ${want}`)
+            must(v(`repos/${process.env.GH_REPO}/contents/extensions/ocrc/package.json?ref=${encodeURIComponent(candidate)}`) === want,
+              `smoke tree extension manifest version != ${want}`)
+          }
+          console.log(`strict OK: tag=${candidate} S=${peeled}`)
+          NODE
+
+      # ------------------------------------------- 策略闭合状态（信息性，只读）
+      - name: Report policy state (informational — the downstream gate enforces it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { execFileSync } = await import('node:child_process')
+          let policyText = ''
+          try {
+            policyText = String(execFileSync('gh', ['api', '-H=Accept: application/vnd.github.raw',
+              `repos/${process.env.GH_REPO}/contents/.github/ocrc-release-policy.json`], { encoding: 'utf8' }))
+          } catch (e) {
+            console.log(`policy file unreadable from the default branch: ${e?.message ?? e}`)
+            process.exit(0)
+          }
+          try {
+            const p = JSON.parse(policyText)
+            console.log(`policy state: production=${p.production} smoke=${p.smoke}` +
+              (p.production || p.smoke ? '' : ' — the release pipeline stays closed; nothing will be written'))
+          } catch (e) {
+            console.log(`policy file on the default branch is not valid JSON: ${e?.message ?? e}`)
+          }
+          process.exit(0)
+          NODE

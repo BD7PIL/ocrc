@@ -22,8 +22,9 @@ npm `@bd7pil/ocrc@next` · CLI `ocrc` · state `~/.ocrc/` · extension `extensio
 
 | Artifact | Current |
 |---|---|
-| CLI / npm (`next`) | `2.0.0-alpha.26` |
-| OpenChamber extension | `0.12.1` |
+| CLI / npm (stable, unified release) | `0.27.0` — npm and the OpenChamber extension ship **together**, one `vX.Y.Z` tag, one pipeline (closed by default until the go-live preconditions in [docs/OPS.md](docs/OPS.md) are met) |
+| CLI / npm (`next`) | `2.0.0-alpha.26` — the 2.0 line stays on `next`, untouched by stable releases |
+| OpenChamber extension | `0.27.0` (same number as npm, released together) |
 | OpenChamber pack | `2.11.2` |
 | Components | whatever the control side's `opencode.json(c)` `plugins` lists (`--with-components`); entries with a `provision.json` ship as packages |
 
@@ -63,10 +64,14 @@ https://github.com/BD7PIL/ocrc/releases/download/ocrc-latest/ocrc.zip   # pinned
 ```
 
 The git form is the only shape openchamber self-updates: the extension lives at the root of the
-`ocrc` branch (`git subtree split` publishes it), which is what the app's update check needs.
-The version in `extensions/ocrc/package.json` **is** the update signal — a release that does not
-bump it is invisible to git-installed copies. Then approve the **service** capability once (the
-extension runs `ssh` on the host); an in-app update asks again.
+`ocrc` branch (`git subtree split` publishes it — now the mirror job of the unified release
+pipeline), which is what the app's update check needs. The version in `extensions/ocrc/package.json`
+**is** the update signal — a release that does not bump it is invisible to git-installed copies.
+Since the unified release, npm `@bd7pil/ocrc` and this extension always carry the **same version**,
+shipped together by one `vX.Y.Z` tag and one pipeline (`.github/workflows/ocrc-release.yml`); the
+fixed zip rides the same-name `vX.Y.Z` GitHub Release (the old per-extension `ocrc-<ver>` tags are
+history but stay in place). Then approve the **service** capability once (the extension runs `ssh`
+on the host); an in-app update asks again.
 
 > An older install with `panel.id = ocrc-remote` (≤ 0.8.2) is a *different* extension: remove it
 > before installing this one, or both stay in the list.
@@ -92,7 +97,9 @@ OpenChamber version, and `直连` / `经本机转发`.
 The same library's headless entry — for machines without a panel (Node.js >= 20):
 
 ```bash
-npm i -g @bd7pil/ocrc@next   # the 2.0 line is on the `next` tag (latest is the old 0.26 cockpit)
+```bash
+npm i -g @bd7pil/ocrc@next   # the 2.0 line is on the `next` tag (latest is the old 0.26 cockpit;
+                             # the unified 0.27.0 stable line ships via the release pipeline)
 ocrc remote add --host H [--user U] [--ssh-auth key|password] [--egress auto|relay|direct]
                         [--provision push|reuse] [--instance-port 2610] [--local-port 4610]
 ocrc remote list|status <id>
@@ -170,8 +177,12 @@ npm run test:coverage && npm run check:coverage
                                      # (global + src/cli/ + the bootstrap sequencer). Only raise a
                                      # floor together with the tests that raised it — never lower it.
 npm run typecheck && npm run typecheck:tests
+node --test tests/release/ocrc-release.test.mjs
+                                     # release-gate logic (zero-dep node --test; the same modules the
+                                     # release workflows call) — wired into ci.yml and preflight too
 npm run preflight                    # BEFORE COMMITTING: lint, doc links, rebuilds the ocrc extension,
-                                     # typechecks, tests, coverage gate, guest-bundle invariants, stages artifacts
+                                     # typechecks, tests, release-gate tests, coverage gate,
+                                     # guest-bundle invariants, stages artifacts
 ```
 
 The extension is the only thing installed from a URL, and its artifacts (`panel/ status/ service/

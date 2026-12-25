@@ -102,10 +102,18 @@ logs / peerlog / url / pairlink / defaults / uipassword / configdiff / syncconfi
 
 | 工作流 | 作用 |
 | --- | --- |
-| `ci.yml` | typecheck（CLI + 测试树）· CLI 测试 · 两个扩展的 typecheck/test/build · 扩展产物一致性 · guest bundle 不变量 |
-| `ocrc-extension.yml` | 手动 dispatch：发布扩展 zip（`ocrc-<ver>` 钉 / `ocrc-latest` 通道）+ 把扩展子树推成 `ocrc` 分支（git 装法才能自更新） |
+| `ci.yml` | typecheck（CLI + 测试树）· CLI 测试 · 发布门禁逻辑（node --test）· 两个扩展的 typecheck/test/build · 扩展产物一致性 · guest bundle 不变量 |
+| `ocrc-release-request.yml` | 发布唯一入口（dispatch 在 vX.Y.Z 标签 ref 上）：粗筛输入语法 → 只读严格校验（精确 tag / 同名 branch 歧义 / 解引用 S == run head_sha）；无 checkout、凭据、工件、远端写入 |
+| `ocrc-release.yml` | workflow_run 接续的统一发布：只读 gate（服务端元数据 + 策略文件，默认关）→ 无凭据从 S 重建（一次 npm pack + 扩展 zip，SDK 验根清单）→ 写前再验 → npm provenance / vX.Y.Z Release 固定 zip / 镜像分支（生产 `ocrc`、冒烟 `ocrc-guard-smoke` 字面映射）/ `ocrc-latest` 通道 → 公开读回全绿才算完成 |
 | `ocrc-follow.yml` | CI 线跟上游 openchamber：引擎 pin 只存 GitHub Actions repo 变量 `OCRC_V2_PIN`，上游 MIN 越限时 bump-pin 直接改写该变量（无 PR、无仓内文件）；不越限则产出离线 bundle |
 | `ocrc-pack.yml` | 构建两档兼容包（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` + `.sha512` + manifest） |
+
+统一发布的约束：一个稳定版 = 同一份通过主干 CI 的源码（S）+ 同一枚 vX.Y.Z 标签 + 同一次
+流水线交付 npm 与扩展（两者同版本）。可信脚本/策略来自触发生时固化的默认分支 SHA（D），
+产品内容一律从显式 S 取；真实 npm provenance 前要求 D==S；固定资产"同版本异字节"即停，
+同字节才准跳过，缺件按原摘要补齐。策略文件 `.github/ocrc-release-policy.json`
+（`production` / `smoke` 两开关）未配置身份与接管基线前保持关闭，上游输入打不开它。
+扩展不再另发 `ocrc-<ver>` 标签——新固定 ZIP 附在同名 vX.Y.Z Release 下（历史钉保留）。
 
 引擎 pin 是两条互不相通的线：**CI 线** = GitHub Actions repo 变量 `OCRC_V2_PIN`（只存在于
 Actions，`ocrc-follow.yml` 跟上游 MIN 读写它）；**运行时线** = 被控端

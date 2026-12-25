@@ -1284,6 +1284,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       push: [...minCover(trees.add, t.checkedPush, true), ...minCover(trees.changePush, t.checkedPush, true)],
       pull: [...minCover(trees.changePull, t.checkedPull, true), ...minCover(trees.peer, t.checkedPull, false)],
       overwrite: leafPaths(trees.changePull).filter((rel) => t.checkedPull[rel] ?? true).length,
+      // 差异区头徽章用（配置差异卡视觉返工批）：change 区按方向计数的推/拉；
+      // peer 区「删」的显式勾选数（0 不出徽章）。候选计数直接用 diff 数组长度。
+      pushCount: c.config.diff.change.filter((rel) => t.directions[rel] !== true).length,
+      pullCount: c.config.diff.change.filter((rel) => t.directions[rel] === true).length,
+      deleteCount: leafPaths(trees.peer).filter((rel) => t.checkedDeletes[rel] ?? false).length,
     }
   }
 
@@ -2379,13 +2384,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 </div>
 
                 <KitSeparator label="差异" />
+                {/* 差异清单总览（保留原串：信息完整——per-region 计数见各区头徽章）。 */}
                 <div className="oc-xs oc-muted">
                   {`只在控制端${c.config.diff.add.length}　·　两边不同${c.config.diff.change.length}　·　两边相同${c.config.diff.same.length}　·　只在远程机器${c.config.diff.peerOnly.length}　·　读不了内容${c.config.diff.unknown.length}${c.config.diff.unknown.length > 0 ? '（远程机器没算出文件指纹——这几项比不了，也不当作相同）' : ''}`}
                 </div>
-                <div className="oc-xs oc-muted">{`控制端配置目录：${c.config.diff.localDir}`}</div>
+                {/* 路径走体系内等宽（--font-mono，ASCII 安全）；前缀保持正文 sans。 */}
+                <div className="oc-xs oc-muted">控制端配置目录：<span className="oc-sdk-mono">{c.config.diff.localDir}</span></div>
 
                 {c.config.diff.ignore.patterns.length > 0 ? (
-                  <div className="oc-row oc-row-nowrap">
+                  <div className="oc-row">
                     <span className="oc-xs oc-muted">忽略表（已滤 {c.config.diff.ignore.filtered} 个）：</span>
                     {c.config.diff.ignore.patterns.map((p) => (
                       <span key={p} className="oc-row oc-row-nowrap">
@@ -2400,7 +2407,13 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.add.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">只在控制端——勾选 = 推过去（勾目录 = 整个目录都推）：</div>
+                    {/* 区头（视觉返工批）：区名 + kit 计数徽章（推 N）；操作说明降为
+                        注释行（.oc-xs oc-muted 既有弱化档，文本只去区名前缀与冒号）。 */}
+                    <div className="oc-region-head">
+                      <span className="oc-truncate">只在控制端</span>
+                      <KitBadge label={`推 ${c.config.diff.add.length}`} tone="info" />
+                    </div>
+                    <div className="oc-xs oc-muted">勾选 = 推过去（勾目录 = 整个目录都推）</div>
                     <DiffTree
                       tree={cfg.trees.add}
                       region="add"
@@ -2420,7 +2433,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.change.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">两边不同——先勾选要处理的文件，再用行内「推/拉」选哪边为准（推 = 以本机为准写过去，拉 = 以远程为准拉回来）：</div>
+                    <div className="oc-region-head">
+                      <span className="oc-truncate">两边不同</span>
+                      <KitBadge label={`推 ${cfg.pushCount}`} tone="info" />
+                      <KitBadge label={`拉 ${cfg.pullCount}`} tone="info" />
+                    </div>
+                    <div className="oc-xs oc-muted">先勾选要处理的文件，再用行内「推/拉」选哪边为准（推 = 以本机为准写过去，拉 = 以远程为准拉回来）</div>
                     <DiffTree
                       tree={cfg.trees.change}
                       region="change"
@@ -2465,7 +2483,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.peerOnly.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">只在远程机器——勾「拉回」= 拷贝回本机（远程独有的新文件，不会覆盖本机任何东西）；勾「删」= 同步时删掉远程这份（删前会先备份）：</div>
+                    <div className="oc-region-head">
+                      <span className="oc-truncate">只在远程机器</span>
+                      <KitBadge label={`拉 ${c.config.diff.peerOnly.length}`} tone="info" />
+                      {cfg.deleteCount > 0 ? <KitBadge label={`删 ${cfg.deleteCount}`} tone="warning" /> : null}
+                    </div>
+                    <div className="oc-xs oc-muted">勾「拉回」= 拷贝回本机（远程独有的新文件，不会覆盖本机任何东西）；勾「删」= 同步时删掉远程这份（删前会先备份）</div>
                     <DiffTree
                       tree={cfg.trees.peer}
                       region="peer"
@@ -2488,7 +2511,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
                 {c.config.diff.unknown.length > 0 ? (
                   <>
-                    <div className="oc-xs oc-muted">以下文件读不了远程机器内容（远程机器没算出文件指纹）——同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试：</div>
+                    <div className="oc-region-head">
+                      <span className="oc-truncate">读不了内容</span>
+                      <KitBadge label={`${c.config.diff.unknown.length}`} />
+                    </div>
+                    <div className="oc-xs oc-muted">同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试</div>
                     <pre className="oc-pre">{c.config.diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
                   </>
                 ) : null}
@@ -2524,7 +2551,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   </>
                 ) : null}
                 <KitSeparator label="动作" />
-                {c.syncResult ? <div className="oc-xs oc-sdk-mono">{c.syncResult}</div> : null}
+                {/* 结果行走正文 sans（视觉返工批）：syncResult 是中文句子（含 verify
+                    回显行），此前 oc-sdk-mono 把 CJK 推进等宽回退（Consolas→系统逐字
+                    回退）造成混排基线漂移——等宽只保留给路径/键名/代码。 */}
+                {c.syncResult ? <div className="oc-sm">{c.syncResult}</div> : null}
                 <div className="oc-row">
                   <KitButton
                     size="sm"

@@ -189,6 +189,18 @@ html, body {
 .oc-subcard-summary { flex: 1 1 auto; min-width: 0; }
 .oc-subcard-body { padding-top: calc(2rem / 14); }
 
+/* 配置差异卡区头（视觉返工批）：区名 + kit 计数徽章（推/拉 info、删 warning——
+   色由 kit 徽章令牌注入，此处零自绘颜色/字号）。字阶继承卡内 1rem，weight 500
+   与 .oc-group-head / .oc-preview-head 同一弱化标题惯例；几何 len() 同式
+   （gap 6 与树行/预览块同距，不引入新间距档）。 */
+.oc-region-head {
+  display: flex;
+  align-items: center;
+  gap: calc(6rem / 14);
+  min-width: 0;
+  font-weight: 500;
+}
+
 /* 首屏骨架（H7 U3a③，H3 规则 5/6）：占位块与真卡同构（标题/徽章/两行信息/
    分隔线/动作排布一致），到达即整块替换；扫光 = 伪元素 gradient 以 translateX
    左→右扫（慢而稳）。宿主自己的 Skeleton 无动画（KIT/skeleton.tsx），这里的

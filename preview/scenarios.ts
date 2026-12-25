@@ -263,13 +263,15 @@ export const opRoutes = () => ({
   'POST /remote-instance#configdiff': {
     body: {
       localDir: 'C:/Users/u/.config/opencode',
-      add: ['skill/new-skill/SKILL.md', 'skill/new-skill/scripts/run.sh', 'agents/reviewer.md'],
-      change: ['command/relay.md', 'agents/x/deep/a.md'],
+      add: ['skill/new-skill/SKILL.md', 'skill/new-skill/scripts/run.sh', 'agents/reviewer.md',
+        // 视觉返工批（双语验证）：超长 Latin 路径——树行/区头必须折行不截断不溢出。
+        'skills/a-very-long-directory-segment-for-wrap-check/another-deep-level/an-extremely-long-ascii-file-name-that-must-wrap.md'],
+      change: ['command/relay.md', 'agents/x/deep/a.md', 'agents/x/deep/a-quite-long-ascii-changed-file-name-for-wrap-check.md'],
       same: ['skill/existing.md', 'command/keep.md'],
       peerOnly: ['agent/old-agent/SKILL.md', 'command/tokenscope.md'],
-      unknown: [],
+      unknown: ['skill/中文目录名/「全角括号」文件名.md'],
       auth: { local: true, peer: false },
-      ignore: { patterns: ['**/__pycache__/'], filtered: 3 },
+      ignore: { patterns: ['**/__pycache__/', 'agents/a-very-long-ignored-directory-name-for-chip-wrap-check/'], filtered: 3 },
       plan: {
         basename: 'opencode.jsonc',
         configChanged: true,
@@ -291,7 +293,7 @@ export const opRoutes = () => ({
     },
   },
   'POST /remote-instance#syncconfig': {
-    body: { ok: true, detail: '同步 3 个文件；旧文件已先备份' },
+    body: { ok: true, detail: '同步 4 个文件；旧文件已先备份' },
   },
   'POST /remote-instance#pullfiles': {
     body: { ok: true, detail: '拉回 2 个文件（约 12KB），1 个本机旧件快照在 ~/.ocrc/pull-backup-2026-10-24/', pulled: ['command/relay.md'], backedUp: ['agents/x/deep/a.md'] },

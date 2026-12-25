@@ -14,8 +14,11 @@ import { post, type RequestFn } from '../shared/service-client.js'
  * 一条——添加服务器 → 检查并安装 → 启动 → 创建配对链接（在桌面 app 里确认后，这台
  * 机器出现在「其他 OpenChamber 服务器」）。
  *
- * 卡片按**固定字段顺序**画，缺的字段写「未知」。标题用令牌字阶（14px/600），不再
- * 是一堵 11px 灰字墙。动作行（H7 U3b⑤）：每卡**至多 3 枚实按钮**——主动作随状态
+ * 卡片按**固定字段顺序**画，缺的字段写「未知」。卡头 = 名称 + 状态徽章 + 至多
+ * 1 枚行动徽章（D2 收敛，≤2 徽章）；卡身开头是结构化字段区（地址/版本/网络/
+ * 状态/下一步，D3：一行一事实的 Row，不再有 60–100 字符的 prose 行）；标题用
+ * 令牌字阶（calc(16rem/14)≈16px/600，D4 升档；类名 `.oc-card-title` 不动）。
+ * 动作行（H7 U3b⑤）：每卡**至多 3 枚实按钮**——主动作随状态
  * 推进（未安装 → 检查并安装；已停止 → 启动；在线 → 打开界面）+ 创建配对链接 +
  * 日志（高频核心操作，保持直显不进菜单）；「停止」（产线安全向）与「升级到 X」
  * （产线机风险不对称，H6-20）收进「···」菜单；kebab 收 界面密码/配置差异/编辑/
@@ -261,7 +264,9 @@ function Row(props: {
   title: ReactNode
   sub?: ReactNode
   meta?: ReactNode
-  tone?: 'ok' | 'warn' | 'err'
+  /** `info` = 信息性提示行（如详情区的「可升级到 X」，D2）——无状态图标，不与
+   *  ok/warn/err 的判定语气混同。 */
+  tone?: 'ok' | 'warn' | 'err' | 'info'
   mono?: boolean
   titleAttr?: string
 }) {
@@ -269,7 +274,7 @@ function Row(props: {
   const icon = tone === 'ok' ? <KitIcon name="check" size={12} />
     : tone === 'warn' ? <KitIcon name="warn" size={12} />
       : tone === 'err' ? <KitIcon name="close" size={12} /> : null
-  const toneClass = tone === 'ok' ? 'oc-ok' : tone === 'warn' ? 'oc-warn' : 'oc-err'
+  const toneClass = tone === 'ok' ? 'oc-ok' : tone === 'warn' ? 'oc-warn' : tone === 'err' ? 'oc-err' : 'oc-info'
   return (
     <div className="oc-sdk-row oc-row-wrap">
       {icon ? <span className={`oc-icon ${toneClass}`}>{icon}</span> : null}
@@ -1651,6 +1656,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         const startLockTitle = startFail
           ? `上次启动失败——${startFailMessage}；先看「日志」或在「更多」菜单里「检查更新」弄清原因，别急着再点启动`
           : writeLockTitle
+        /** D2 行动徽章（卡头至多 1 枚，tone=warning）：聚合 lastFail / 凭据漂移 /
+         *  FAIL 闸 / 待确认——「需要处理」类事实从 prose 行与按钮 title 收敛到
+         *  一处（官方「顶部状态徽章」形态）。passive 徽章，title 说第一因。 */
+        const planFails = c.plan ? c.plan.reply.actions.filter((a) => a.startsWith('FAIL')) : []
+        const consentWaiting = Boolean(c.upConsent) && !isUp && !isDisabled
+        const needsAttention = Boolean(startFail) || consentWaiting || Boolean(authDrift) || planFails.length > 0
+        const attentionTitle = startFail
+          ? '上次启动失败——先查原因再启动'
+          : consentWaiting
+            ? '启动缺备件——等待确认'
+            : authDrift
+              ? '凭据与控制端不一致——卡内「同步凭据」可对齐'
+              : `检查有 ${planFails.length} 项未通过——见检查结果`
         /** H7 U3b⑤：kebab 只收 界面密码/配置差异/编辑/移除 四个低频项 + 两个状态
          *  推进项——「停止」（产线安全向：误触即停机的动作加一道菜单摩擦）与
          *  「升级到 X」（H6-20：产线机风险不对称，撤出主按钮位；入口合并为一处，
@@ -1672,67 +1690,70 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         ]
         return (
           <div className="oc-card" key={row.id}>
-            {/* ① 卡头：名称（令牌字阶）+ 状态徽章 + 可升级徽章 */}
+            {/* ① 卡头（D2）：名称 + 状态徽章 + 至多 1 枚行动徽章（「需要处理」）。
+                「可升级 X / OpenCode 可升级 X / 凭据不一致」不再占徽章层——
+                升级事实进详情区的结构化 Row（tone=info），凭据漂移由卡内凭据行
+                （直达按钮）与行动徽章表达。 */}
             <div className="oc-card-head">
               <span className="oc-card-title oc-truncate">{row.name ?? row.id}</span>
               <KitBadge label={state.label} tone={state.tone} />
-              {upgradeTo ? <KitBadge label={`可升级 ${upgradeTo}`} tone="info" /> : null}
-              {/* H7 U1⑨（H5§3.7#9）：UI 拿渠道最新比**对端实测引擎版**，服务端升级决策
-                  比 store pin——基准不同就明说，不装成同一个结论。 */}
-              {engineUpgradeTo ? (
-                <KitBadge
-                  label={`OpenCode 可升级 ${engineUpgradeTo}`}
-                  tone="info"
-                  title={`按远程机器实测 OpenCode 版本（${st?.engine?.version ?? '未知'}）判断可升级；控制端升级只升不降，不会自动降级`}
-                />
-              ) : null}
-              {/* H7 U1⑧（H5§3.7#8）+ 终审R4#5：徽章读的是**最近一次探测**的结论（rt
-                  缓存 / store.observed；列表不重新 ssh，可能已过时——没有固定 5 分钟
-                  上限）；检查结果里的凭据行由 manager.plan 以 bust 强制现测。 */}
-              {authDrift ? <KitBadge label="凭据不一致" tone="warning" title="凭据结论读最近一次探测（列表不重新连远程机器，可能已过时；停着时可在菜单「检查更新」现测）" /> : null}
+              {needsAttention ? <KitBadge label="需要处理" tone="warning" title={attentionTitle} /> : null}
             </div>
-            {/* ② 地址 + 登录方式（只出现一次） */}
-            <div className="oc-muted oc-sm oc-mono oc-truncate">{`${address} · ${row.sshAuth === 'password' ? '密码登录' : '密钥登录'}`}</div>
-            {/* ③ 版本 + 网络（缺的写「未知」，不省字段）；实测版与 pin 不一致时两个都说 */}
-            <div className="oc-muted oc-sm">
-              {`OpenChamber ${showVersion ?? '未知'}${st?.liveApp && st.liveApp !== row.appVersion ? `（锁定版本 ${row.appVersion}）` : ''} · OpenCode ${st?.engine?.version ?? '未知'} · ${networkLabel(st?.egress)}`}
-            </div>
+            {/* ② 结构化字段区（D3）：地址 / 版本 / 网络 / 状态 / 下一步——一行一事实
+                的 Row 语法，缺的字段写「未知」，不再是 60–100 字符的 prose 行。 */}
+            <Row lead="地址" mono title={address} sub={row.sshAuth === 'password' ? '密码登录' : '密钥登录'} />
+            {/* 实测版与 pin 不一致时两个都说（sub 带锁定版本）。 */}
+            <Row
+              lead="OpenChamber"
+              title={showVersion ?? '未知'}
+              sub={st?.liveApp && st.liveApp !== row.appVersion ? `锁定版本 ${row.appVersion}` : undefined}
+            />
+            <Row lead="OpenCode" mono title={st?.engine?.version ?? '未知'} />
+            <Row lead="网络" title={networkLabel(st?.egress)} />
             {/* 这台卡自己产生的错误贴在这里：长列表下用户看不到页面顶部的横幅。
                 新挂载播 150ms fade+rise（H7 U4②；下同，只标一处）。 */}
             {error?.scope === row.id ? (
               <div className="oc-in"><KitBanner tone="error" title="出错了" body={error.message} /></div>
             ) : null}
             {/* 需要人管的状态才解释；在线不需要解释（它的解释在详情里）。 */}
-            {st && st.state !== 'online' && st.detail ? <div className="oc-xs oc-muted">{st.detail}</div> : null}
+            {st && st.state !== 'online' && st.detail ? <Row lead="状态" title={st.detail} /> : null}
             {/* 首跑动线：装完但没启动时，把下一步说出来——「创建配对链接」在装完前是隐藏的。
                 有新版时主推升级，但启动当前版永远是一条路。实测过在线的（observed 有版本）
                 不说「下一步」——启动会复用不重启，别吓人。
                 H7 U1②: 提示取材加入失败——上次启动失败时改说失败与出口（日志/检查更新），
-                不再滞留「下一步：启动」的旧口径。 */}
+                不再滞留「下一步：启动」的旧口径。prose 压缩为 ≤40 字符摘要（D3）。 */}
             {provisioned && !isUp && !isDisabled && !busyHas(row.id, `up:${row.id}`) ? (
               startFail ? (
-                <div className="oc-xs oc-muted">
-                  {`上次启动失败${startFailMessage ? `——${startFailMessage}` : ''}。点「日志」看原因，或在「更多」菜单里「检查更新」再查一次；弄清前先别再点启动。`}
-                </div>
+                <Row
+                  tone="warn"
+                  lead="下一步"
+                  title="先看「日志」或「检查更新」弄清原因"
+                  sub={`上次启动失败${startFailMessage ? `——${startFailMessage}` : ''}`}
+                />
+              ) : row.observed?.app ? (
+                <Row
+                  lead="下一步"
+                  title="启动会复用不重启"
+                  sub={`此前在线（${row.observed.app}）${upgradeTo ? ` · 可升级到 ${upgradeTo}` : ''}`}
+                />
+              ) : upgradeTo ? (
+                <Row lead="下一步" title={`启动当前版，或升级到 ${upgradeTo}`} sub={`已装好（${row.appVersion}）`} />
               ) : (
-                <div className="oc-xs oc-muted">
-                  {row.observed?.app
-                    ? `此前在线（${row.observed.app}）——启动会复用不重启。${upgradeTo ? `可升级到 ${upgradeTo}。` : ''}`
-                    : upgradeTo ? `已装好（${row.appVersion}）。可升级到 ${upgradeTo}，也可以直接启动当前版。` : '已装好。下一步：启动 → 创建配对链接。'}
-                </div>
+                <Row lead="下一步" title="启动 → 创建配对链接" sub={`已装好（${row.appVersion}）`} />
               )
             ) : null}
             {/* 凭据漂移（H7 U3a①，H6-31）：行语法 + 状态图标 + **直达修法按钮**——
                 知道怎么修就给按钮，不再让用户自己绕「更多 → 配置差异 → 同步凭据」。
                 点完的结果不看 syncResult（那住在配置卡里）：成功 = 下一轮刷新后徽章
-                消失；失败 = 本卡错误横幅。嵌套括号改为破折号（H6-31 的套娃括号）。 */}
+                消失；失败 = 本卡错误横幅。机制说明（100+ 字符）已移入详情区对应
+                Row 的 sub（D3），本行 sub 压缩为一句修法摘要。 */}
             {authDrift ? (
               <div className="oc-sdk-row oc-row-wrap">
                 <span className="oc-icon oc-warn"><KitIcon name="warn" size={12} /></span>
                 <span className="oc-sdk-row-lead">凭据</span>
                 <span className="oc-sdk-row-main">
                   <span className="oc-sdk-row-title" title={`与控制端不一致${authDrift.reason ? `——${authDrift.reason}` : ''}`}>与控制端不一致{authDrift.reason ? `——${authDrift.reason}` : ''}</span>
-                  <span className="oc-sdk-row-sub" title="「同步凭据」拷贝本机 auth.json 到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效；徽章与本行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）。">「同步凭据」拷贝本机 auth.json 到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效；徽章与本行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）。</span>
+                  <span className="oc-sdk-row-sub" title="「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。">「同步凭据」拷贝本机 auth.json 到远程（仅属主可读 0600），OpenCode 运行时立即生效。</span>
                 </span>
                 <KitButton
                   size="xs"
@@ -1948,9 +1969,35 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             ) : null}
 
             {/* ⑥ 详情：事实 + 两个开关（配置项，不是动作）。行语法 = .oc-sdk-row
-                （H7 U3a①，H6-09：值不再随标签长短漂移，全部对齐在同一条线上）。 */}
+                （H7 U3a①，H6-09：值不再随标签长短漂移，全部对齐在同一条线上）。
+                D2：升级事实从卡头徽章移到这里（tone=info 的结构化 Row）；凭据
+                机制说明从凭据行 sub 移到这里（D3）。 */}
             {c.details ? (
               <div className="oc-col">
+                {upgradeTo ? (
+                  <Row tone="info" lead="OpenChamber" title={`可升级到 ${upgradeTo}`} sub="渠道最新——入口在「···」菜单的「升级到」" />
+                ) : null}
+                {/* H7 U1⑨（H5§3.7#9）：UI 拿渠道最新比**对端实测引擎版**，服务端升级决策
+                    比 store pin——基准不同就明说，不装成同一个结论。 */}
+                {engineUpgradeTo ? (
+                  <Row
+                    tone="info"
+                    lead="OpenCode"
+                    title={`可升级到 ${engineUpgradeTo}`}
+                    sub="按远程机器实测版本判断，只升不降"
+                    titleAttr={`按远程机器实测 OpenCode 版本（${st?.engine?.version ?? '未知'}）判断可升级；控制端升级只升不降，不会自动降级`}
+                  />
+                ) : null}
+                {/* H7 U1⑧（H5§3.7#8）+ 终审R4#5：凭据结论读**最近一次探测**（rt
+                    缓存 / store.observed；列表不重新 ssh，可能已过时）；检查结果里
+                    的凭据行由 manager.plan 以 bust 强制现测。 */}
+                {authDrift ? (
+                  <Row
+                    lead="凭据"
+                    title="结论的取材与时效"
+                    sub="凭据行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）；「同步凭据」把本机 auth.json 拷到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效。"
+                  />
+                ) : null}
                 <Row
                   lead="端口"
                   title={`远程 ${row.instancePort} → 本机 ${row.localPort}`}

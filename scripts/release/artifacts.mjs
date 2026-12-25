@@ -225,18 +225,17 @@ export function oldVersionUpdateDiscovery(p) {
  *   latestZip: {present: boolean|null, digest: string|null},// ocrc-latest 通道实测（指针，允许 clobber）
  * }} existing
  * @param {{npmDigest: string|null, zipDigest: string|null}} ours
- * @returns {{ok: boolean, npmBlocked: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
- *  action ∈ publish | skip | conflict | upload | repair-sidecar | repair-zip | refresh | push-mirror
+ * @returns {{ok: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
+ *  action ∈ publish | skip | upload | repair-sidecar | repair-zip | refresh | push-mirror
  *
- * npm 等版但字节不同（跨 run 重建 tarball 的已知非确定性）→ 定向阻断 npm 自己
- * （action=conflict，npmBlocked=true），绝不重发布；已证同源的固定资产缺项照常补
- * （zip 配方固定 mtime/排序，同 S 同字节）。npm 状态未知、固定资产冲突、未知状态 → 全局停。
+ * 任何公开产物**同版异字节、状态未知或无法对账** → aborts → plan.ok=false → 真实 CLI 非零
+ * 退出 → 公共对账红 → 全部正式写作业停止；已完成项只有确证同源同字节才 skip。
  */
 export function planWriteSteps(existing, ours) {
   const steps = []
   const aborts = []
-  let npmBlocked = false
-  // npm：固定件——已有则必须实测同字节才准跳过；等版不同字节 = 定向阻断 npm，不拦其它目标
+  // npm：固定件——已有则必须实测同字节才准跳过；等版不同字节 = 全局失败（已发布的
+  // tarball 不可变，重建字节绝不替换，也不放行其它目标）
   const npm = existing?.npm ?? { present: null, digest: null }
   if (npm.present === null) {
     aborts.push('npm: registry state unknown (cannot prove same-bytes skip)')
@@ -247,8 +246,7 @@ export function planWriteSteps(existing, ours) {
   } else if (ours.npmDigest != null && npm.digest === ours.npmDigest) {
     steps.push({ target: 'npm', action: 'skip', reason: 'registry tarball verified byte-identical' })
   } else {
-    npmBlocked = true
-    steps.push({ target: 'npm', action: 'conflict', reason: 'registry 0.27.0-style version exists with different bytes — the published tarball is immutable and rebuilt bytes are never republished; only the npm item is blocked' })
+    aborts.push('npm: version exists with different bytes — the published tarball is immutable and rebuilt bytes are never republished; all writes stop')
   }
   // 固定 ZIP + 侧车：两半分别核，缺哪半补哪半
   const fixed = existing?.fixedZip ?? { present: null, digest: null }
@@ -288,7 +286,7 @@ export function planWriteSteps(existing, ours) {
   steps.push({ target: 'latestZip', action: 'refresh', reason: 'channel pointer follows the release' })
   // 镜像：force-push 后必须读回核验（调用方负责）
   steps.push({ target: 'mirror', action: 'push-mirror', reason: 'subtree split follows S' })
-  return { ok: aborts.length === 0, npmBlocked, steps, aborts }
+  return { ok: aborts.length === 0, steps, aborts }
 }
 
 // ---------------------------------------------------------------------------
@@ -783,7 +781,6 @@ async function main() {
       const reasons = [...plan.aborts, ...sourceJudge.reasons]
       printAndExit({
         ok: plan.ok && sourceJudge.ok,
-        npmBlocked: plan.npmBlocked,
         steps: plan.steps,
         aborts: reasons,
         npm,
@@ -878,6 +875,8 @@ async function main() {
         version: argValue('--version'),
         s: argValue('--s'),
         d: argValue('--d'),
+        runId: argValue('--run-id'),
+        runAttempt: argValue('--run-attempt'),
         npmSha256: digest(`${dir}/${tgz}`),
         zipSha256: digest(`${dir}/${zip}`),
         npmFile: tgz,
@@ -905,17 +904,24 @@ async function main() {
         ['--expect-version', 'version', 'version'],
         ['--expect-s', 's', 'S'],
         ['--expect-d', 'd', 'D'],
+        ['--expect-run-id', 'runId', 'run id'],
       ]) {
         const want = argValue(argKey)
         if (want && summary[sumKey] !== want) reasons.push(`reverify: summary ${label} ${JSON.stringify(summary[sumKey])} != expected ${JSON.stringify(want)}`)
       }
-      // 侧车（若有）：必须点名裸文件名且 hash 与 zip 一致，下载目录里 sha256sum -c 可直接用
+      // 侧车：给了路径就必须存在且通过（裸文件名 + hash 与 zip 一致）；缺失即失败，
+      // 没有静默跳过——续跑时缺侧车 = 原记录不可核。
       const sidecarPath = argValue('--sidecar')
       let sidecar = null
-      if (sidecarPath && existsSync(sidecarPath)) {
-        const zipName = String(summary.zipFile ?? 'ocrc.zip').split('/').pop()
-        sidecar = verifySha256Sidecar(readFileSync(sidecarPath, 'utf8'), { expectedSha: summary.zipSha256, expectedName: zipName })
-        if (!sidecar.ok) reasons.push(...sidecar.reasons.map((r) => `reverify: ${r}`))
+      if (sidecarPath) {
+        if (!existsSync(sidecarPath)) {
+          sidecar = { ok: false, reasons: ['sidecar missing — the original checksum record cannot be verified'] }
+          reasons.push('reverify: sidecar missing — the original checksum record cannot be verified')
+        } else {
+          const zipName = String(summary.zipFile ?? 'ocrc.zip').split('/').pop()
+          sidecar = verifySha256Sidecar(readFileSync(sidecarPath, 'utf8'), { expectedSha: summary.zipSha256, expectedName: zipName })
+          if (!sidecar.ok) reasons.push(...sidecar.reasons.map((r) => `reverify: ${r}`))
+        }
       }
       printAndExit({ ok: reasons.length === 0, reasons, npmSha, zipSha, sidecar })
       break

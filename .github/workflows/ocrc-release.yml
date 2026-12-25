@@ -178,11 +178,68 @@ jobs:
           fetch-depth: 1
           path: src-d
 
+      # 同一可信 run/tag/S/D 的续跑：本 run 若已有原候选工件（早前 attempt 生成并校验过），
+      # 后续 attempt 只能读回并新鲜核对，绝不重新 npm pack 或上传替换品。工件名含 run_id，
+      # 不同 run 无法冒充同 run 续跑；upload-artifact v4 本身不可覆盖，是第二道保险。
+      - id: artifact-check
+        name: Detect original candidate artifacts of this run (same-run rerun reuse)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NAME="ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}"
+          COUNT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME" --jq '.total_count')"
+          echo "original candidate artifacts of this run named $NAME: $COUNT"
+          if [ "$COUNT" != '0' ]; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Rerun reuse — read back the original candidate artifacts of this run
+        if: steps.artifact-check.outputs.reuse == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          path: rel-original
+
+      - name: Rerun reuse — fresh byte/identity verification of the original candidate (no fallback to re-pack)
+        if: steps.artifact-check.outputs.reuse == 'true'
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel-original/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::original verify-summary missing — cannot resume without the original candidate"; exit 1; }
+          # 来历（同 run、原 attempt）、tag/版本/S/D、包与 ZIP 实际字节、侧车——逐项核对；
+          # 任何缺失、歧义或摘要/来源不符都失败，没有回退到重新 pack 的路径。
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary "$SUMMARY" \
+            --tgz "rel-original/$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")" \
+            --zip rel-original/ocrc.zip \
+            --sidecar rel-original/ocrc.zip.sha256 \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --expect-run-id "$RUN_ID"
+          mkdir -p "$RUNNER_TEMP/rel"
+          cp rel-original/* "$RUNNER_TEMP/rel/"
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")"
+          echo "TGZ=$TGZ" >> "$GITHUB_ENV"
+          echo "reused the original verified candidate of run $RUN_ID (original attempt recorded in verify-summary)"
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.artifact-check.outputs.reuse != 'true'
         with:
           node-version: 24
 
       - name: Install (from S lockfiles only — no publish credentials)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           npm ci --prefix src-s
@@ -196,9 +253,11 @@ jobs:
             --expect-version "${{ needs.gate.outputs.version }}"
 
       - name: Build the cli from S (dist the tarball ships)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: npm run build --prefix src-s
 
-      - name: Pack the npm tarball (exactly once)
+      - name: Pack the npm tarball (exactly once, first attempt only)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/rel"
@@ -208,11 +267,13 @@ jobs:
           echo "tarball: $TGZ"
 
       - name: Verify tarball entries
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           tar -tzf "$RUNNER_TEMP/rel/$TGZ" | node src-d/scripts/release/artifacts.mjs verify-tarball
 
       - name: Pack the extension zip (install shape, deterministic)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           EXT_DIR="src-s/extensions/ocrc"
@@ -234,11 +295,13 @@ jobs:
           cat "$RUNNER_TEMP/rel/ocrc.zip.sha256"
 
       - name: Verify zip shape (single top-level ocrc/)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           unzip -Z1 "$RUNNER_TEMP/rel/ocrc.zip" | node src-d/scripts/release/artifacts.mjs verify-zip --ext ocrc
 
       - name: Verify the extension root manifest with the OpenChamber SDK
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           TREE="$(cd "$RUNNER_TEMP/zipstage" && find ocrc -type f | LC_ALL=C sort | tr '\n' ',')"
@@ -250,7 +313,8 @@ jobs:
             --expect-version "${{ needs.gate.outputs.version }}" \
             --tree-files "$TREE"
 
-      - name: Verification summary (digests ride the same trusted run)
+      - name: Verification summary (digests + provenance ride the same trusted run)
+        if: steps.artifact-check.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           node src-d/scripts/release/artifacts.mjs summarize \
@@ -261,9 +325,12 @@ jobs:
             --version "${{ needs.gate.outputs.version }}" \
             --s "${{ needs.gate.outputs.s }}" \
             --d "${{ needs.gate.outputs.d }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
             --out "$RUNNER_TEMP/rel/verify-summary.json"
 
-      - name: Upload artifacts for the write jobs of this run
+      - name: Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)
+        if: steps.artifact-check.outputs.reuse != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
@@ -275,10 +342,9 @@ jobs:
   # 2b. 公共写前对账（只读）：npm-publish / release-fixed / mirror 都依赖它的成功结论。
   #
   #     用同次 run 已验候选与实际公开状态分别对账——npm registry、候选 tag 来源（解引用 ==
-  #     核准 S）、固定 ZIP 与侧车。任何未知/冲突（含已存在 Release 对不上标签/核准 S）
-  #     → 本作业红 → 三个正式写作业全部不放行。npm 等版但字节不同（跨 run 重建 tarball 的
-  #     已知非确定性）→ 定向阻断 npm 自己（npmBlocked=true 但不红），已证同源的固定资产
-  #     缺项照常补；npm 作业自己的 plan 步仍会拒绝发布。本作业无任何写路径。
+  #     核准 S）、固定 ZIP 与侧车。npm 等版异字节、任何未知/冲突（含已存在 Release 对不上
+  #     标签/核准 S）→ 本作业红 → 三个正式写作业全部不放行。已完成项只有确证同源同字节
+  #     才算 skip。本作业无任何写路径；被自身重跑时用原包做新鲜只读对账。
   # ===========================================================================
   reconcile:
     needs: [gate, build]
@@ -319,9 +385,6 @@ jobs:
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/reconcile.json"
-          if [ "$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/reconcile.json','utf8')).npmBlocked")" = 'true' ]; then
-            echo "::warning::npm item blocked (existing version has different bytes — rebuilt tarballs are never republished); the other targets may still proceed"
-          fi
 
   # ===========================================================================
   # 3. npm（唯一 id-token: write 的作业；只发核验过的 .tgz）
@@ -374,17 +437,17 @@ jobs:
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
-            --sidecar rel/ocrc.zip.sha256
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}"
           echo "TGZ=rel/$TGZ" >> "$GITHUB_ENV"
 
-      - name: Pre-write state gate — npm + fixed zip + sidecar (conflicts abort before any write)
+      - name: Pre-write state gate — npm + fixed zip + sidecar (publish only after the common plan passes)
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 公共 reconcile 已放行；本步再取 npm 的定向动作。等版不同字节（跨 run 重建
-          # tarball）→ action=conflict → 本作业红：已发布的 tarball 不可变，重建字节
-          # 永不重发布；固定资产与镜像不受影响。
+          # 公共 reconcile 已放行；本步取 npm 的定向动作（publish / skip）。npm 等版异字节
+          # 在公共对账即全局失败，走不到这里；此处任何非 publish/skip 仍拒绝。
           node src-d/scripts/release/artifacts.mjs plan \
             --version "${{ needs.gate.outputs.version }}" \
             --package @bd7pil/ocrc \
@@ -394,14 +457,8 @@ jobs:
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/plan.json"
-          PLAN_JSON="$(cat "$RUNNER_TEMP/plan.json")"
-          PUBLISH="$(node -p "JSON.parse(process.env.PLAN_JSON).steps.find(s=>s.target==='npm').action")"
+          PUBLISH="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan.json','utf8')).steps.find(s=>s.target==='npm').action")"
           echo "publish=$PUBLISH" >> "$GITHUB_ENV"
-          if [ "$PUBLISH" = 'conflict' ]; then
-            REASON="$(node -p "JSON.parse(process.env.PLAN_JSON).steps.find(s=>s.target==='npm').reason")"
-            echo "::error::npm item blocked: $REASON"
-            exit 1
-          fi
           if [ "$PUBLISH" != 'publish' ] && [ "$PUBLISH" != 'skip' ]; then
             echo "::error::npm plan produced $PUBLISH — refusing"
             exit 1
@@ -486,7 +543,8 @@ jobs:
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
-            --sidecar rel/ocrc.zip.sha256
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}"
 
       - name: Release notes from the CHANGELOG section of the published version
         run: |
@@ -775,7 +833,8 @@ jobs:
             --expect-version "${{ needs.gate.outputs.version }}" \
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
-            --sidecar rel/ocrc.zip.sha256
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}"
 
       - name: Ensure the ocrc-latest channel release exists
         env:

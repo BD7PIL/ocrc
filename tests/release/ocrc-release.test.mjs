@@ -15,8 +15,9 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -1262,22 +1263,19 @@ test('write plan: same version different artifact refuses (fixed zip)', () => {
   assert.ok(plan.aborts.some((a) => a.includes('same version, different artifact')))
 })
 
-test('write plan: npm version conflict blocks only the npm item (write jobs see it, fixed fills survive)', () => {
-  // npm 等版不同字节：定向阻断 npm（action=conflict + npmBlocked），固定资产照常核
+test('write plan: npm same version different bytes fails the plan globally', () => {
+  // npm 等版异字节：公共只读 plan 返回失败（真实 CLI 非零退出）→ 全部正式写作业停止
   const plan = planWriteSteps(
     {
       npm: { present: true, digest: 'registry-other-bytes' },
-      fixedZip: { present: false, digest: null },
-      fixedSidecar: { present: false, verified: null },
+      fixedZip: { present: true, digest: 'sha-zip' },
+      fixedSidecar: { present: true, verified: true },
       latestZip: { present: false, digest: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
-  assert.equal(plan.ok, true, 'npm byte-conflict is targeted, not a global abort')
-  assert.equal(plan.npmBlocked, true, 'the run reports the npm block explicitly')
-  const npmStep = plan.steps.find((s) => s.target === 'npm')
-  assert.equal(npmStep.action, 'conflict')
-  assert.ok(npmStep.reason.includes('never republished'))
+  assert.equal(plan.ok, false, 'the common plan fails even when fixed assets are proven same-source')
+  assert.ok(plan.aborts.some((a) => a.includes('different bytes') && a.includes('all writes stop')))
 })
 
 test('write plan: unknown states refuse (fail closed, never skip on unknown)', () => {
@@ -1312,7 +1310,7 @@ test('resume: npm published first — gate allows the equal version, plan skips 
   const facts = prodFacts({ registry: { known: true, latest: '0.27.0', versions: ['0.26.16', '0.27.0'] } })
   const { verdict } = judgeFacts({ facts, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(verdict.allowed, true, `equal-version re-run must be gated in, not denied: ${verdict.reasons.join('; ')}`)
-  // plan：registry tarball 与本次候选同字节 → npm skip，固定资产补缺
+  // plan：registry tarball 与本次候选同字节（同 run 原工件）→ npm skip，固定资产补缺
   const plan = planWriteSteps(
     {
       npm: { present: true, digest: 'sha-npm' },
@@ -1328,9 +1326,9 @@ test('resume: npm published first — gate allows the equal version, plan skips 
   assert.equal(actions.fixedZip, 'upload', 'missing fixed assets fill')
 })
 
-test('resume: rebuilt tarball bytes differ → npm item is blocked, never republished; proven-same-source gaps still fill', () => {
-  // 跨 run 重建的 tarball 字节不同（npm pack 保留 mtime，非确定）：已发布 tarball 不可变，
-  // 重建字节绝不替换 → npm 定向阻断；确定性配方的固定 zip（同 S 同字节）照常补缺。
+test('resume: npm same version different bytes = global failure, all production writes stop', () => {
+  // 任意同版异字节：公共只读 plan 直接失败（真实 CLI 非零退出）——npm/fixed/mirror/latest
+  // 全部不放行；已发布 tarball 不可变，重建字节绝不替换，也绝不定向放行其它目标。
   const plan = planWriteSteps(
     {
       npm: { present: true, digest: 'published-by-run-1' },
@@ -1340,25 +1338,31 @@ test('resume: rebuilt tarball bytes differ → npm item is blocked, never republ
     },
     { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
   )
-  assert.equal(plan.ok, true, 'npm byte-conflict does not abort the provable same-source fills')
-  assert.equal(plan.npmBlocked, true)
-  const npmStep = plan.steps.find((s) => s.target === 'npm')
-  assert.equal(npmStep.action, 'conflict')
-  assert.ok(npmStep.reason.includes('never republished'))
-  const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
-  assert.equal(actions.fixedZip, 'upload', 'fixed assets still fill')
-  // 同一状态的固定资产冲突仍全局停
-  const withZipConflict = planWriteSteps(
+  assert.equal(plan.ok, false, 'the common plan fails on the npm conflict')
+  assert.ok(plan.aborts.some((a) => a.includes('version exists with different bytes') && a.includes('all writes stop')))
+  // 即使固定资产可证同源，也不在 npm 冲突下放行
+  const withSameZip = planWriteSteps(
     {
       npm: { present: true, digest: 'published-by-run-1' },
-      fixedZip: { present: true, digest: 'different-zip-bytes' },
+      fixedZip: { present: true, digest: 'sha-zip' },
       fixedSidecar: { present: true, verified: true },
       latestZip: { present: false, digest: null },
     },
     { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
   )
-  assert.equal(withZipConflict.ok, false, 'fixed-asset conflict still stops everything')
-  assert.ok(withZipConflict.aborts.some((a) => a.includes('different artifact')))
+  assert.equal(withSameZip.ok, false, 'a proven-same-source fixed zip does not bypass the npm conflict')
+  // 固定资产自身冲突同样全局停
+  const zipConflict = planWriteSteps(
+    {
+      npm: { present: true, digest: 'sha-npm' },
+      fixedZip: { present: true, digest: 'different-zip-bytes' },
+      fixedSidecar: { present: true, verified: true },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
+  )
+  assert.equal(zipConflict.ok, false)
+  assert.ok(zipConflict.aborts.some((a) => a.includes('different artifact')))
 })
 
 test('resume: mirror advanced first — equal mirror version is not a downgrade', () => {
@@ -1567,6 +1571,7 @@ function jobBlock(yaml, name) {
 const WF_REQUEST = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release-request.yml'), 'utf8')
 const WF_RELEASE = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release.yml'), 'utf8')
 const APP_TOKEN_SHA = 'acaece7d8da19e4b5d04e168913c70a76932682e' // actions/create-github-app-token v3.5.0
+const ARTIFACTS_CLI = join(ROOT, 'scripts', 'release', 'artifacts.mjs')
 
 test('gate job: D is the frozen GITHUB_SHA verified against the downstream run — never the live main tip', () => {
   const gate = jobBlock(WF_RELEASE(), 'gate')
@@ -1635,6 +1640,136 @@ test('common reconcile job: every production write depends on it; it is read-onl
   assert.match(rc, /--expect-s/, 'reconcile plan pins the release source')
   planCalls++
   assert.equal(planCalls, 3, 'three plan call sites pin the release source')
+})
+
+// ---------------------------------------------------------------------------
+// 同一可信 run 的续跑：build 只复用原工件（不重 pack/不传替换品），写作业钉同 run 出处
+// ---------------------------------------------------------------------------
+
+test('build job: same-run rerun reuses the original candidate — never re-packs or uploads replacements', () => {
+  const b = jobBlock(WF_RELEASE(), 'build')
+  assert.ok(b, 'build job exists')
+  // 探测本 run 内的原工件（run 内作用域——不同 run 无法冒充同 run 续跑）
+  assert.match(b, /actions\/runs\/\$GITHUB_RUN_ID\/artifacts\?name=\$NAME/, 'artifact existence is scoped to this run')
+  assert.match(b, /reuse=true/, 'reuse branch exists')
+  // 复用路径：下载原工件 + 新鲜核对（tag/版本/S/D/run id/字节/侧车），缺原包如实失败、无回退重 pack
+  assert.match(b, /Rerun reuse — read back the original candidate artifacts of this run/, 'reuse download step exists')
+  assert.match(b, /original verify-summary missing — cannot resume without the original candidate/, 'missing original candidate fails the resume honestly')
+  assert.match(b, /--expect-run-id "\$RUN_ID"/, 'the reuse re-verify pins the same run id')
+  assert.match(b, /--sidecar rel-original\/ocrc\.zip\.sha256/, 'the reuse re-verify checks the original sidecar')
+  // 打包/上传全部带 reuse 守卫：重跑分支不会 pack/upload 新候选
+  const guarded = [
+    'Install (from S lockfiles only',
+    'Build the cli from S (dist the tarball ships)',
+    'Pack the npm tarball (exactly once, first attempt only)',
+    'Verify tarball entries',
+    'Pack the extension zip (install shape, deterministic)',
+    'Verify zip shape (single top-level ocrc/)',
+    'Verify the extension root manifest with the OpenChamber SDK',
+    'Verification summary (digests + provenance ride the same trusted run)',
+  ]
+  for (const name of guarded) {
+    const at = b.indexOf(name)
+    assert.ok(at > 0, `step exists: ${name}`)
+    const guardWindow = b.slice(at, at + 220)
+    assert.match(guardWindow, /if: steps\.artifact-check\.outputs\.reuse != 'true'/, `step is skipped on the reuse path: ${name}`)
+  }
+  const uploadAt = b.indexOf('Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)')
+  assert.ok(uploadAt > 0, 'the upload step declares non-overwrite/first-attempt')
+  assert.match(b.slice(uploadAt, uploadAt + 170), /if: steps\.artifact-check\.outputs\.reuse != 'true'/, 'no replacement upload on the reuse path')
+  // provenance 持久化：run ID + 原 attempt 进 verify-summary
+  assert.match(b, /--run-id "\$\{\{ github\.run_id \}\}"/, 'the summary records the run id')
+  assert.match(b, /--run-attempt "\$\{\{ github\.run_attempt \}\}"/, 'the summary records the original attempt')
+})
+
+test('write jobs: reverify pins the same-run provenance', () => {
+  const wf = WF_RELEASE()
+  let pins = 0
+  for (const job of ['npm-publish', 'release-fixed', 'channel-latest']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /--expect-run-id "\$\{\{ github\.run_id \}\}"/, `${job} re-verify pins the same run`)
+    pins++
+  }
+  assert.equal(pins, 3)
+})
+
+test('CLI reverify: real files pass, digest/provenance conflicts exit non-zero (摘要冲突全停)', () => {
+  const tmp = join(ROOT, '.tmp-reverify-fixture')
+  rmSync(tmp, { recursive: true, force: true })
+  mkdirSync(tmp, { recursive: true })
+  try {
+    const create = (name, content) => {
+      const p = join(tmp, name)
+      writeFileSync(p, content)
+      return createHash('sha256').update(readFileSync(p)).digest('hex')
+    }
+    const npmSha = create('bd7pil-ocrc-0.27.0.tgz', 'tarball-bytes')
+    const zipSha = create('ocrc.zip', 'zip-bytes')
+    writeFileSync(join(tmp, 'ocrc.zip.sha256'), `${zipSha}  ocrc.zip\n`)
+    writeFileSync(join(tmp, 'verify-summary.json'), JSON.stringify({
+      tag: 'v0.27.0', version: '0.27.0', s: S, d: D, runId: '9001', runAttempt: '2',
+      npmSha256: npmSha, zipSha256: zipSha, npmFile: 'bd7pil-ocrc-0.27.0.tgz', zipFile: 'ocrc.zip',
+    }))
+    const runCli = ({ expectRunId = '9001' } = {}) => {
+      try {
+        execFileSync(process.execPath, [ARTIFACTS_CLI, 'reverify',
+          '--summary', join(tmp, 'verify-summary.json'),
+          '--tgz', join(tmp, 'bd7pil-ocrc-0.27.0.tgz'),
+          '--zip', join(tmp, 'ocrc.zip'),
+          '--sidecar', join(tmp, 'ocrc.zip.sha256'),
+          '--expect-tag', 'v0.27.0',
+          '--expect-version', '0.27.0',
+          '--expect-s', S,
+          '--expect-d', D,
+          '--expect-run-id', expectRunId,
+        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+        return 0
+      } catch (e) {
+        return e.status ?? 1
+      }
+    }
+    assert.equal(runCli(), 0, 'matching bytes + provenance + sidecar pass')
+    // 摘要冲突：zip 字节被换掉 → 非零退出
+    writeFileSync(join(tmp, 'ocrc.zip'), 'tampered-zip-bytes')
+    assert.notEqual(runCli(), 0, 'a digest conflict stops the resume')
+    // 出处冲突：summary 的 runId 不是本 run → 非零退出（不同 run 不冒充同 run 续跑）
+    writeFileSync(join(tmp, 'ocrc.zip'), 'zip-bytes')
+    assert.notEqual(runCli({ expectRunId: '9999' }), 0, 'a cross-run artifact cannot impersonate this run')
+    // 侧车缺失 → 非零退出
+    rmSync(join(tmp, 'ocrc.zip.sha256'))
+    assert.notEqual(runCli(), 0, 'a missing sidecar fails the re-verify')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('CLI summarize: provenance (run id / original attempt) persists into the summary', () => {
+  const tmp = join(ROOT, '.tmp-summarize-fixture')
+  rmSync(tmp, { recursive: true, force: true })
+  mkdirSync(tmp, { recursive: true })
+  try {
+    writeFileSync(join(tmp, 'bd7pil-ocrc-0.27.0.tgz'), 'tarball')
+    writeFileSync(join(tmp, 'ocrc.zip'), 'zip')
+    execFileSync(process.execPath, [ARTIFACTS_CLI, 'summarize',
+      '--dir', tmp,
+      '--tgz', 'bd7pil-ocrc-0.27.0.tgz',
+      '--zip', 'ocrc.zip',
+      '--tag', 'v0.27.0',
+      '--version', '0.27.0',
+      '--s', S,
+      '--d', D,
+      '--run-id', '9001',
+      '--run-attempt', '1',
+      '--out', join(tmp, 'verify-summary.json'),
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    const summary = JSON.parse(readFileSync(join(tmp, 'verify-summary.json'), 'utf8'))
+    assert.equal(summary.runId, '9001', 'the run id is queryable from the persisted summary')
+    assert.equal(summary.runAttempt, '1', 'the original attempt is recorded')
+    assert.equal(summary.tag, 'v0.27.0')
+    assert.equal(summary.s, S)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('channel-latest: the moving channel waits for npm + fixed zip + verified mirror', () => {
@@ -1762,7 +1897,6 @@ test('policy stays closed (production=false, smoke=false) with the same schema',
 // 不是字符串锚定）——正确子树通过；错身份（整仓 CLI 清单）/缺入口/错版/坏清单失败。
 // ---------------------------------------------------------------------------
 
-const ARTIFACTS_CLI = join(ROOT, 'scripts', 'release', 'artifacts.mjs')
 const SDK_BASE = join(ROOT, 'extensions', 'ocrc')
 
 /** 在临时目录摆一个镜像根布局，跑真正的 verify-mirror-root CLI，返回 { code, json }。 */

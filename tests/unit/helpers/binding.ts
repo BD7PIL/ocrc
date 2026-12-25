@@ -42,8 +42,10 @@ export function makeTranscript(o: TranscriptOpts = {}): string {
   const appPort = o.appPort ?? INSTANCE_PORT
   const enginePort = o.enginePort ?? 40960
   const b64 = (v: unknown) => Buffer.from(String(v), 'utf8').toString('base64')
-  const lines: string[] = ['LOCBEGIN', `HOME ${home}`, `SELFUID ${o.selfUid ?? 1000}`, `APPPORT ${appPort} ${appPort.toString(16).toUpperCase()}`]
-  for (const s of o.socks ?? GOOD_SOCKS(appPort, enginePort)) lines.push(`SOCK ${s.inode} ${s.addr ?? '0100007F'}:${s.port.toString(16).toUpperCase()}`)
+  // 端口 hex 与真发射器同规则 4 位补零（/proc/net/tcp 地址列恒 %04X）。
+  const hex4 = (p: number): string => p.toString(16).toUpperCase().padStart(4, '0')
+  const lines: string[] = ['LOCBEGIN', `HOME ${home}`, `SELFUID ${o.selfUid ?? 1000}`, `APPPORT ${appPort} ${hex4(appPort)}`]
+  for (const s of o.socks ?? GOOD_SOCKS(appPort, enginePort)) lines.push(`SOCK ${s.inode} ${s.addr ?? '0100007F'}:${hex4(s.port)}`)
   const node = p.runtimeNode
   const cli = p.cliJs
   const appArgs = o.app === null ? [] : (o.app?.args ?? [node, `${p.appPrefix}/lib/node_modules/@openchamber/web/server/index.js`, '--port', String(appPort), '-'])

@@ -327,8 +327,10 @@ function makeTranscript(o: {
   const p = MANAGED
   const b64 = (v: unknown) => Buffer.from(String(v), 'utf8').toString('base64')
   const appPort = o.appPort ?? 2610
-  const lines: string[] = ['LOCBEGIN', `HOME ${o.home ?? HOME}`, `SELFUID ${o.selfUid ?? 1000}`, `APPPORT ${appPort} ${appPort.toString(16).toUpperCase()}`]
-  for (const s of o.socks ?? []) lines.push(`SOCK ${s.inode} ${s.addr ?? '0100007F'}:${s.port.toString(16).toUpperCase()}`)
+  // 端口 hex 与真发射器同规则 4 位补零（/proc/net/tcp 地址列恒 %04X）。
+  const hex4 = (p: number): string => p.toString(16).toUpperCase().padStart(4, '0')
+  const lines: string[] = ['LOCBEGIN', `HOME ${o.home ?? HOME}`, `SELFUID ${o.selfUid ?? 1000}`, `APPPORT ${appPort} ${hex4(appPort)}`]
+  for (const s of o.socks ?? []) lines.push(`SOCK ${s.inode} ${s.addr ?? '0100007F'}:${hex4(s.port)}`)
   const node = p.runtimeNode
   const cli = p.cliJs
   const appArgs = o.app === null ? [] : (o.app?.args ?? [node, `${p.appPrefix}/lib/node_modules/@openchamber/web/server/index.js`, '--port', String(appPort), '-'])
@@ -741,25 +743,26 @@ describe('脚本形态', () => {
     expect(judgeInstanceBinding(t!, MANAGED)).toMatchObject({ ok: true })
   })
 
-  it('D-1..D-4 真执行回归（真实 sh 跑发射器）：≥10/≥20 字段仿真 /proc → SOCK/APPINODES/CAND start 全发射真实多位数值（无 sh 环境跳过）', { skip: !HAS_POSIX_SH }, async () => {
+  it('D-1..D-4 真执行回归（真实 sh 跑发射器）：≥10/≥20 字段仿真 /proc → SOCK/APPINODES/CAND start 全发射真实多位数值；默认端口 2610（0A32）补零选门（D-5）；无 sh 环境跳过', { skip: !HAS_POSIX_SH }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ocrc-locator-exec-'))
     try {
       const home = join(dir, 'home')
       const procRoot = join(dir, 'proc')
       // /proc/net/tcp 仿真。字段：sl local rem st tx:rx tr:tm retrnsmt uid timeout inode …
-      // 行 1/2：应用端口（0x65F4=26100，4 位十六进制与真实 /proc 的补零一致）LISTEN，
-      // inode 9 位；行 3：其他端口 LISTEN；行 4：非监听（st=01）——不得发射。
+      // 行 1：默认端口 2610（地址列恒 4 位补零 → 0A32，不是 A32——D-5 之病即在此）
+      // LISTEN，inode 9 位；行 2：≥4096 端口 26100（65F4）LISTEN；行 3：其他端口
+      // LISTEN；行 4：非监听（st=01）——不得发射。
       mkdirSync(join(procRoot, 'net'), { recursive: true })
       writeFileSync(join(procRoot, 'net', 'tcp'), [
-        '  0: 0100007F:65F4 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 123456789 1 0000000000000000',
+        '  0: 0100007F:0A32 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 123456789 1 0000000000000000',
         '  1: 0100007F:65F4 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 234567890 1 0000000000000000',
         '  2: 0100007F:A000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 424242 1 0000000000000000',
-        '  3: 0100007F:65F4 0100007F:BEEF 01 00000000:00000000 00:00000000 00000000 1000 0 555555 1 0000000000000000',
+        '  3: 0100007F:0A32 0100007F:BEEF 01 00000000:00000000 00:00000000 00000000 1000 0 555555 1 0000000000000000',
         '',
       ].join('\n'))
       writeFileSync(join(procRoot, 'net', 'tcp6'), '')
-      // 假进程树：app pid=2000（fd 名含 socket:[123456789] 命中应用端口 inode；
-      // stat 第 20 字段 starttime=987654321 多位）+ 祖先链 1500→1400→1 供 CHAIN 走通
+      // 假进程树：app pid=2000（fd 同时挂两个应用端口各自的 socket inode；stat
+      // 第 20 字段 starttime=987654321 多位）+ 祖先链 1500→1400→1 供 CHAIN 走通
       const procStat = (pid: number, ppid: number, start: number): string =>
         `${pid} (proc) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 10 5 0 0 20 0 1 0 0 ${start} 12345678 18446744073709551615 1 0\n`
       for (const [pid, ppid, start] of [[2000, 1500, 987654321], [1500, 1400, 111111111], [1400, 1, 222222222], [1, 0, 333333333]] as const) {
@@ -769,33 +772,55 @@ describe('脚本形态', () => {
       writeFileSync(join(procRoot, '2000', 'cmdline'), 'node\0/app/lib/cli.js\0')
       writeFileSync(join(procRoot, '2000', 'environ'), 'OPENCODE_BINARY=/engine/bin\0HOME=/home/u\0')
       writeFileSync(join(procRoot, '2000', 'fd', '3'), '')
-      // 真发射器原样执行：仅把 /proc 根指到仿真目录（其余字节不动——病在 $10/$20，
-      // 不在喂什么），instancePort=26100 与行 1/2 的 0x65F4 对齐才走 APPINODES 门。
-      // 注意：fd 的 socket:[…] 条目必须经 sh 重定向创建——Windows 侧 writeFileSync
-      // 写不进带冒号的文件名（会退化成 NTFS ADS，ls 只见 `socket`）。
-      const body = locatorScriptBody({ appVersion: '2.11.0', instancePort: 26100, enginePath: ENGINE_PIN })
-      const prog = join(dir, 'locator-exec.sh')
-      writeFileSync(prog, body.replaceAll('/proc/', '"$PROCROOT"/'))
+      // 真发射器原样执行：仅把 /proc 根指到仿真目录（其余字节不动——病在
+      // $10/$20/端口补零，不在喂什么）。注意：fd 的 socket:[…] 条目必须经 sh
+      // 重定向创建——Windows 侧 writeFileSync 写不进带冒号的文件名（会退化成
+      // NTFS ADS，ls 只见 `socket`）。
       const fdDir = join(procRoot, '2000', 'fd').replaceAll('\\', '/')
-      const out = await runSh(`: > '${fdDir}/socket:[123456789]'; '${prog.replaceAll('\\', '/')}'`, '', {
-        PROCROOT: procRoot.replaceAll('\\', '/'),
-        HOME: home.replaceAll('\\', '/'),
-      })
-      expect(out.code).toBe(0)
+      // 每次运行只挂本端口选中 inode 的 fd 条目（先清上一个）：listen 字段
+      // 因此恰为「该端口门选中的 inode」——端口门选错当场可见。
+      const execLocator = async (instancePort: number, inode: string): Promise<{ stdout: string; stderr: string; code: number | null }> => {
+        const body = locatorScriptBody({ appVersion: '2.11.0', instancePort, enginePath: ENGINE_PIN })
+        const prog = join(dir, `locator-exec-${instancePort}.sh`)
+        writeFileSync(prog, body.replaceAll('/proc/', '"$PROCROOT"/'))
+        const fdSetup = `rm -f '${fdDir}'/socket:\\[*; : > '${fdDir}/socket:[${inode}]';`
+        return runSh(`${fdSetup} '${prog.replaceAll('\\', '/')}'`, '', {
+          PROCROOT: procRoot.replaceAll('\\', '/'),
+          HOME: home.replaceAll('\\', '/'),
+        })
+      }
+
+      // ── 场景一：默认端口 2610（地址列 0A32）——D-5 修复的主断言 ─────────
+      // 修复前 PHEX='A32'（无补零）与 '0A32' 恒不等 → APPINODES 空 → CAND 永缺。
+      const a = await execLocator(2610, '123456789')
+      expect(a.code).toBe(0)
+      // APPPORT hex 补零对齐 /proc 格式（不是 A32）
+      expect(a.stdout).toContain('APPPORT 2610 0A32')
+      expect(a.stdout).not.toContain('APPPORT 2610 A32')
       // D-1：SOCK 行第 10 字段（inode）多位原值——$10 之病会发射 "SOCK 0:0 <addr>"
-      expect(out.stdout).toMatch(/^SOCK 123456789 0100007F:65F4$/m)
-      expect(out.stdout).toMatch(/^SOCK 234567890 0100007F:65F4$/m)
+      expect(a.stdout).toMatch(/^SOCK 123456789 0100007F:0A32$/m)
+      expect(a.stdout).toMatch(/^SOCK 234567890 0100007F:65F4$/m)
       // 其他端口监听也发射（全量白名单吐），但非监听行（st≠0A）绝不发射
-      expect(out.stdout).toMatch(/^SOCK 424242 0100007F:A000$/m)
-      expect(out.stdout).not.toContain('SOCK 555555')
-      // D-3/D-4：CAND start = stat 第 20 字段原值（$20 之病 = ppid 拼 0，如 15000）
-      expect(out.stdout).toMatch(/^CAND app pid=2000 start=987654321 uid=\d+ ppid=1500 listen=123456789 args=[A-Za-z0-9+/=]+ exe=- bin=[A-Za-z0-9+/=]+$/m)
-      expect(out.stdout).toContain('CHAIN of=2000 pid=2000 ppid=1500 start=987654321')
+      expect(a.stdout).toMatch(/^SOCK 424242 0100007F:A000$/m)
+      expect(a.stdout).not.toContain('SOCK 555555')
+      // D-3/D-4 + D-5：应用端口门选中的恰是 0A32 的 inode；CAND start = stat
+      // 第 20 字段原值（$20 之病 = ppid 拼 0，如 15000）
+      expect(a.stdout).toMatch(/^CAND app pid=2000 start=987654321 uid=\d+ ppid=1500 listen=123456789 args=[A-Za-z0-9+/=]+ exe=- bin=[A-Za-z0-9+/=]+$/m)
+      expect(a.stdout).not.toContain('listen=234567890')
+      expect(a.stdout).toContain('CHAIN of=2000 pid=2000 ppid=1500 start=987654321')
       // 管道尽头是解析器：发射→解析全链路成（病态 $10 下此值为 undefined）
-      const t = parseLocatorTranscript(out.stdout)
-      expect(t).toBeDefined()
-      expect(t!.socks.map((s) => s.inode)).toContain('123456789')
-      expect(t!.candidates.find((c) => c.kind === 'app')?.start).toBe(987654321)
+      const ta = parseLocatorTranscript(a.stdout)
+      expect(ta).toBeDefined()
+      expect(ta!.socks.map((s) => s.inode)).toContain('123456789')
+      expect(ta!.candidates.find((c) => c.kind === 'app')?.start).toBe(987654321)
+
+      // ── 场景二：≥4096 端口 26100（65F4，本就 4 位）——保持绿 ────────────
+      const b = await execLocator(26100, '234567890')
+      expect(b.code).toBe(0)
+      expect(b.stdout).toContain('APPPORT 26100 65F4')
+      expect(b.stdout).toMatch(/^SOCK 234567890 0100007F:65F4$/m)
+      expect(b.stdout).toMatch(/^CAND app pid=2000 start=987654321 uid=\d+ ppid=1500 listen=234567890 /m)
+      expect(b.stdout).not.toContain('listen=123456789')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -890,7 +915,7 @@ describe('脚本形态', () => {
       execFile('sh', [prog], {}, (_e, stdout) => resolve(String(stdout)))
     })
     expect(out).toContain('LOCBEGIN')
-    expect(out).toContain(`APPPORT 59999 ${Number(59999).toString(16).toUpperCase()}`)
+    expect(out).toContain(`APPPORT 59999 ${Number(59999).toString(16).toUpperCase().padStart(4, '0')}`)
     expect(out).toContain('SELFUID')
     expect(out).toContain('LOCEND')
     // D-1..D-4 回归（POSIX CI 上的防线）：真实 /proc/net/tcp 在读的机器上，

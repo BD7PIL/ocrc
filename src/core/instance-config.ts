@@ -1565,7 +1565,10 @@ export function locatorScriptBody(o: { appVersion: string; instancePort: number;
     return `'${s.replaceAll("'", `'\\''`)}'`
   }
   const engineRaw = o.enginePath?.trim() ?? ''
-  const hex = o.instancePort.toString(16).toUpperCase()
+  // 端口 hex 必须 4 位补零：/proc/net/tcp 地址列恒 %04X（2610 → 0A32，不是
+  // A32）——APPINODES 门拿 PHEX 与 `${2#*:}` 逐字比对，短一位恒失配 → CAND
+  // app 永缺 → 绑定恒 no-app-listener（26.101 沙箱即 2610 端口部署，实证）。
+  const hex = o.instancePort.toString(16).toUpperCase().padStart(4, '0')
   return [
     `PORT=${o.instancePort}`,
     `PHEX='${hex}'`,
@@ -2292,11 +2295,13 @@ export function authSyncRunProgram(): string {
     '  const t = parseLocatorTranscript(Buffer.from(process.env.LOC_B64 || "", "base64").toString("utf8"));',
     '  if (!t) { out("LOCBAD"); out("ENGINE=probe-fail"); out("RUN_DONE"); return; }',
     '  // 转录原样回吐（白名单行；控制端判定器用它做同源交叉核验）。',
+    '  // 端口 hex 与定位器同规则 4 位补零（/proc 地址列恒 %04X）：转录是绑定',
+    '  // 证据，两端同形才可逐字对账；解析端只取数值，但格式不得漂移。',
     '  out("LOCBEGIN");',
     '  out("HOME " + t.home);',
     '  out("SELFUID " + t.selfUid);',
-    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase());',
-    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase());',
+    '  out("APPPORT " + t.appPort + " " + t.appPort.toString(16).toUpperCase().padStart(4, "0"));',
+    '  for (const s of t.socks) out("SOCK " + s.inode + " " + s.addr + ":" + s.port.toString(16).toUpperCase().padStart(4, "0"));',
     '  for (const c of t.candidates) {',
     '    const b64 = (v) => (v === undefined ? "-" : Buffer.from(String(v), "utf8").toString("base64"));',
     '    out("CAND " + c.kind + " pid=" + c.pid + " start=" + c.start + " uid=" + c.uid + " ppid=" + c.ppid + " listen=" + (c.listen.length ? c.listen.join(",") : "-") + " args=" + b64(c.args.join("\\n")) + " exe=" + b64(c.exe) + " bin=" + b64(c.bin));',

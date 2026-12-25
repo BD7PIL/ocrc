@@ -398,8 +398,37 @@ describe('远程服务器卡片', () => {
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(2))
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect(last).toBeTruthy()
-    expect((last as { body: { payload: { dryRun: boolean; keyDeletes: string[] } } }).body.payload)
-      .toMatchObject({ dryRun: false, keyDeletes: ['provider:acc-provider'] })
+    expect((last as { body: { payload: { dryRun: boolean; keyDeletes: string[]; deletes: string[] } } }).body.payload)
+      .toMatchObject({ dryRun: false, keyDeletes: ['provider:acc-provider'], deletes: [] })
+
+    // ── 文件删除往返（2026-12-25 历史缺陷修复回归）：deletes 收裸相对路径 ──
+    // peer 叶子段选「删除」→ 与已勾的配置项删除同屏，两数组同时正确（键族分区：
+    // `key:` 前缀进 keyDeletes，裸路径进 deletes——服务端按 peerOnly 精确匹配）
+    const delSegs = screen.getAllByRole('radio', { name: '删除' })
+    await act(async () => { delSegs[delSegs.length - 1]!.click() })
+    expect(screen.getByText('删除 1')).toBeTruthy()
+    await act(async () => { screen.getByText('同步配置（推 1）').click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(3))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { dryRun: boolean; deletes: string[]; keyDeletes: string[]; only: string[] } } }).body.payload)
+      .toEqual({ dryRun: false, deletes: ['agent/old.md'], keyDeletes: ['provider:acc-provider'], only: ['skill'] })
+
+    // 试运行同载荷：deletes 照发（试运行不得丢删除）
+    await act(async () => { screen.getByText('试运行（不写远程机器）').click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(4))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { dryRun: boolean; deletes: string[] } } }).body.payload)
+      .toMatchObject({ dryRun: true, deletes: ['agent/old.md'] })
+
+    // 目录级联：整目录切「删除」→ 载荷是该目录下全部叶子裸路径，不是目录路径
+    // （服务端对 deletes 精确匹配 peerOnly——发目录路径会静默全 miss）
+    const dirDelSegs = screen.getAllByRole('radio', { name: '删除' })
+    await act(async () => { dirDelSegs[0]!.click() })
+    await act(async () => { screen.getByText('同步配置（推 1）').click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(5))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { deletes: string[] } } }).body.payload)
+      .toMatchObject({ deletes: ['agent/old.md'] })
   })
 
   it('表单两屏（U3b⑥）：第一屏必填 3 + 登录方式；其余收「高级（可选）」折叠，自动决定的值只显示不给控件', async () => {

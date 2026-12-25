@@ -211,7 +211,11 @@ html, body {
 }
 .oc-subcard-head .oc-icon { transition: transform 150ms ease-out; }
 .oc-subcard-head[aria-expanded='true'] .oc-icon { transform: rotate(180deg); }
-.oc-subcard-summary { flex: 1 1 auto; min-width: 0; }
+.oc-subcard-summary { flex: 1 1 0; min-width: 0; }
+/* 窄宽守卫（19 号「详…」回归）：摘要 flex-basis 0——行不溢出时摘要照常 grow
+   铺满余下宽度（视觉与 1 1 auto 等价），行溢出时超额全部记在 basis 0 的摘要头
+   上、标题按 content 宽完整保留，截断只发生在摘要（oc-truncate ellipsis）；
+   仅当标题自身超整行时才由标题自己的 truncate 兜底。 */
 .oc-subcard-body { padding-top: calc(2rem / 14); }
 
 /* 配置差异卡区头：区名（13px/600 = RM 区头档 host-name/group-head）+ kit 计数

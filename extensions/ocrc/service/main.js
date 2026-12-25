@@ -4340,7 +4340,11 @@ function buildAuthSyncRunScript(nodeVersion, o) {
     "set -u",
     "LOC=$(mktemp /tmp/.ocrc-loc.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; exit 0; }",
     `PROG=$(mktemp /tmp/.ocrc-prog.XXXXXX 2>/dev/null) || { echo 'ENGINE=probe-fail'; echo 'RUN_DONE'; rm -f "$LOC"; exit 0; }`,
-    locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + ' > "$LOC"',
+    // 转录必须整段落盘：locatorScriptBody 是多行脚本，行尾拼接 `> "$LOC"` 只
+    // 重定向最后一行（echo LOCEND）——真机实证 $LOC 仅剩 LOCEND、整份转录漏到
+    // stdout → 解析恒 LOCBAD。花括号组把重定向作用于整段（body 含函数定义与
+    // 循环，组内原样展开）。
+    "{\n" + locatorScriptBody({ appVersion: o.appVersion, instancePort: o.instancePort, enginePath: o.enginePath }) + '\n} > "$LOC"',
     `N="${p.node}"`,
     `if [ ! -x "$N" ]; then echo 'ENGINE=runtime-missing'; rm -f "$LOC" "$PROG"; exit 0; fi`,
     // 程序体落临时文件后由 node 按文件执行：node 的 argv 里只有路径，无程序体。

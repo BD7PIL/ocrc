@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -824,6 +824,133 @@ describe('脚本形态', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('D-6 真执行回归（启动器编排全链路）：转录整段落盘 $LOC（stdout 零转录行）且经 LOC_B64 字节级送达程序（无 sh 环境跳过）', { skip: !HAS_POSIX_SH }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ocrc-redirect-'))
+    try {
+      const home = join(dir, 'home')
+      const procRoot = join(dir, 'proc')
+      // 仿真 /proc（同 D-1..D-5 夹具；默认端口 2610=0A32——真机沙箱部署形状）
+      mkdirSync(join(procRoot, 'net'), { recursive: true })
+      writeFileSync(join(procRoot, 'net', 'tcp'), [
+        '  0: 0100007F:0A32 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 123456789 1 0000000000000000',
+        '  2: 0100007F:A000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 424242 1 0000000000000000',
+        '',
+      ].join('\n'))
+      writeFileSync(join(procRoot, 'net', 'tcp6'), '')
+      const procStat = (pid: number, ppid: number, start: number): string =>
+        `${pid} (proc) S ${ppid} ${pid} ${pid} 0 -1 4194560 100 0 0 10 5 0 0 20 0 1 0 0 ${start} 12345678 18446744073709551615 1 0\n`
+      for (const [pid, ppid, start] of [[2000, 1500, 987654321], [1500, 1400, 111111111], [1400, 1, 222222222], [1, 0, 333333333]] as const) {
+        mkdirSync(join(procRoot, String(pid), 'fd'), { recursive: true })
+        writeFileSync(join(procRoot, String(pid), 'stat'), procStat(pid, ppid, start))
+      }
+      writeFileSync(join(procRoot, '2000', 'cmdline'), 'node\0/app/lib/cli.js\0')
+      writeFileSync(join(procRoot, '2000', 'environ'), 'OPENCODE_BINARY=/engine/bin\0HOME=/home/u\0')
+      // 假 node 桩钉在受管路径：把 LOC_B64 解码落到 LOC_DUMP（字节级取证），
+      // stdout 只吐 STUB_DONE——转录若漏 stdout 在此当场可见
+      const nodeBin = join(home, '.ocrc', 'remote', 'runtime', `node-v${NODE_RUNTIME.version}`, 'bin', 'node')
+      mkdirSync(dirname(nodeBin), { recursive: true })
+      writeFileSync(nodeBin, [
+        '#!/bin/sh',
+        'printf %s "$LOC_B64" | base64 -d > "$LOC_DUMP"',
+        'echo "STUB_DONE"',
+        'cat > /dev/null',
+      ].join('\n'))
+      chmodSync(nodeBin, 0o755)
+      // rm 桩：.ocrc-loc.* 只留档（cp 到 RM_DUMP）不真删——$LOC 得以存活供断言
+      const stubBin = join(dir, 'stub-bin')
+      mkdirSync(stubBin, { recursive: true })
+      const rmDump = join(dir, 'rm-dump')
+      mkdirSync(rmDump)
+      const rmLog = join(dir, 'rm-log.txt')
+      writeFileSync(join(stubBin, 'rm'), [
+        '#!/bin/sh',
+        'for a in "$@"; do',
+        '  echo "RM-ARG: $a" >> "$RM_LOG"',
+        '  case "$a" in */.ocrc-loc.*) cp "$a" "$RM_DUMP/${a##*/}" 2>>"$RM_LOG" ;; esac',
+        'done',
+        'exit 0',
+      ].join('\n'))
+      chmodSync(join(stubBin, 'rm'), 0o755)
+      const locDump = join(dir, 'loc-dump.txt')
+
+      const t = buildAuthSyncRunScript('24.22.0', {
+        mode: 'verify',
+        appVersion: '2.11.0',
+        instancePort: 2610,
+        enginePath: ENGINE_PIN,
+        providers: false,
+      })
+      // 启动器编排全链路：command（launcher）作为单 argv 元素 + payload 走 stdin
+      // （与 spawn('ssh', args) 同构）；PATH 前插 rm 桩目录
+      const stubDir = stubBin.replaceAll('\\', '/')
+      const fdDir = join(procRoot, '2000', 'fd').replaceAll('\\', '/')
+      // PATH 条目必须 MSYS 形（/c/…）——Windows 形（C:/…）在该位不参与命令查找
+      const msys = (p: string): string => p.replaceAll('\\', '/').replace(/^([A-Za-z]):/, (_, d: string) => `/${d.toLowerCase()}`)
+      // fd 的 socket:[…] 条目经 sh 重定向创建（Windows writeFileSync 写不进带
+      // 冒号文件名——同 D-1 的 ADS 坑）；随后启动器编排全链路：launcher 文本
+      // 本身就是 shell 代码（不得加引号当路径），payload 走 stdin（与
+      // spawn('ssh', args) 同构）；PATH 前插 rm 桩目录。
+      const command = `: > '${fdDir}/socket:[123456789]'; PATH='${msys(stubDir)}':"$PATH"\nexport PATH\n${t.command}`
+      // payload 走 stdin：仅做 /proc 根 shim（同 D-1；其余字节不动）
+      // payload 走 stdin：t.payload 是 base64(script)——先解码做 /proc 根 shim
+      // （同 D-1；其余字节不动）再按传输契约重新编码（直接对 base64 文本做
+      // replaceAll 会破坏 base64 字母表里的 '/'，解码即垃圾）。
+      const script = Buffer.from(t.payload, 'base64').toString('utf8').replaceAll('/proc/', '"$PROCROOT"/')
+      const out = await runSh(command, Buffer.from(script, 'utf8').toString('base64'), {
+        PROCROOT: procRoot.replaceAll('\\', '/'),
+        HOME: home.replaceAll('\\', '/'),
+        RM_DUMP: rmDump.replaceAll('\\', '/'),
+        RM_LOG: rmLog.replaceAll('\\', '/'),
+        LOC_DUMP: locDump.replaceAll('\\', '/'),
+      })
+      expect(out.code).toBe(0)
+      // stdout 只允许桩状态行——D-6 之病：整份转录漏到 stdout
+      expect(out.stdout.trim()).toBe('STUB_DONE')
+      expect(out.stdout).not.toContain('LOCBEGIN')
+      expect(out.stdout).not.toContain('SOCK ')
+      expect(out.stdout).not.toContain('APPPORT')
+      // $LOC 经 rm 桩留档读回：完整转录逐段在场（LOCBEGIN…APPPORT/SOCK/CAND/CHAIN…LOCEND）
+      const locFiles = readdirSync(rmDump).filter((f) => f.startsWith('.ocrc-loc.'))
+      expect(locFiles, `rm 桩日志：${readFileSync(rmLog, 'utf8').slice(0, 800)}`).toHaveLength(1)
+      const loc = readFileSync(join(rmDump, locFiles[0]!), 'utf8')
+      expect(loc).toContain('LOCBEGIN')
+      expect(loc).toContain('APPPORT 2610 0A32')
+      expect(loc).toMatch(/^SOCK 123456789 0100007F:0A32$/m)
+      expect(loc).toMatch(/^CAND app pid=2000 start=987654321 .* listen=123456789 /m)
+      expect(loc).toContain('CHAIN of=2000')
+      expect(loc.trim().endsWith('LOCEND')).toBe(true)
+      // 解析全链路：$LOC 即合法转录（病态下只有 LOCEND 一行 → undefined）
+      const parsed = parseLocatorTranscript(loc)
+      expect(parsed).toBeDefined()
+      expect(parsed!.appPort).toBe(2610)
+      expect(parsed!.candidates.find((c) => c.kind === 'app')?.start).toBe(987654321)
+      // LOC_B64 字节级送达程序环境：桩解码出的转录与 $LOC 逐字节相等
+      expect(readFileSync(locDump, 'utf8')).toBe(loc)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('D-6 源码级钉死：定位器段以花括号组整段重定向落盘，行尾拼接不得复活', () => {
+    const t = buildAuthSyncRunScript('24.22.0', {
+      mode: 'verify',
+      appVersion: '2.11.0',
+      instancePort: 2610,
+      enginePath: ENGINE_PIN,
+      providers: false,
+    })
+    const script = Buffer.from(t.payload, 'base64').toString('utf8')
+    const lines = script.split('\n')
+    const braceIdx = lines.findIndex((l) => l === '{')
+    const redirectIdx = lines.findIndex((l) => l === '} > "$LOC"')
+    // 花括号组：{ 起于发射器本体之前，} > "$LOC" 收于其后
+    expect(braceIdx).toBeGreaterThan(-1)
+    expect(redirectIdx).toBeGreaterThan(braceIdx)
+    expect(lines[braceIdx + 1]).toMatch(/^PORT=/)
+    // 旧行尾拼接形态不得复活（那会把重定向缩到 echo LOCEND 一行）
+    expect(script).not.toMatch(/echo LOCEND > "/)
   })
 
   it('F3 env 配对审计（防再犯）：脚本设置的每个变量程序都读；程序读的每个非缝变量脚本都设', () => {

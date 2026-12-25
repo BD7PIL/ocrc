@@ -225,16 +225,18 @@ export function oldVersionUpdateDiscovery(p) {
  *   latestZip: {present: boolean|null, digest: string|null},// ocrc-latest 通道实测（指针，允许 clobber）
  * }} existing
  * @param {{npmDigest: string|null, zipDigest: string|null}} ours
- * @returns {{ok: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
- *  action ∈ publish | skip | upload | repair-sidecar | repair-zip | refresh | push-mirror | abort
+ * @returns {{ok: boolean, npmBlocked: boolean, steps: Array<{target: string, action: string, reason?: string}>, aborts: string[]}}
+ *  action ∈ publish | skip | conflict | upload | repair-sidecar | repair-zip | refresh | push-mirror
  *
- * 固定 ZIP 与侧车**分别对账、分别补缺**：缺哪半补哪半（repair-*），两边都齐且同字节才 skip；
- * 任意已存在的固定资产冲突（字节/侧车内容对不上）即停，绝不覆盖。
+ * npm 等版但字节不同（跨 run 重建 tarball 的已知非确定性）→ 定向阻断 npm 自己
+ * （action=conflict，npmBlocked=true），绝不重发布；已证同源的固定资产缺项照常补
+ * （zip 配方固定 mtime/排序，同 S 同字节）。npm 状态未知、固定资产冲突、未知状态 → 全局停。
  */
 export function planWriteSteps(existing, ours) {
   const steps = []
   const aborts = []
-  // npm：固定件——已有则必须实测同字节才准跳过
+  let npmBlocked = false
+  // npm：固定件——已有则必须实测同字节才准跳过；等版不同字节 = 定向阻断 npm，不拦其它目标
   const npm = existing?.npm ?? { present: null, digest: null }
   if (npm.present === null) {
     aborts.push('npm: registry state unknown (cannot prove same-bytes skip)')
@@ -245,7 +247,8 @@ export function planWriteSteps(existing, ours) {
   } else if (ours.npmDigest != null && npm.digest === ours.npmDigest) {
     steps.push({ target: 'npm', action: 'skip', reason: 'registry tarball verified byte-identical' })
   } else {
-    aborts.push('npm: same version, different artifact — refusing to overwrite')
+    npmBlocked = true
+    steps.push({ target: 'npm', action: 'conflict', reason: 'registry 0.27.0-style version exists with different bytes — the published tarball is immutable and rebuilt bytes are never republished; only the npm item is blocked' })
   }
   // 固定 ZIP + 侧车：两半分别核，缺哪半补哪半
   const fixed = existing?.fixedZip ?? { present: null, digest: null }
@@ -285,7 +288,27 @@ export function planWriteSteps(existing, ours) {
   steps.push({ target: 'latestZip', action: 'refresh', reason: 'channel pointer follows the release' })
   // 镜像：force-push 后必须读回核验（调用方负责）
   steps.push({ target: 'mirror', action: 'push-mirror', reason: 'subtree split follows S' })
-  return { ok: aborts.length === 0, steps, aborts }
+  return { ok: aborts.length === 0, npmBlocked, steps, aborts }
+}
+
+// ---------------------------------------------------------------------------
+// Release 来源核验：已存在的 vX.Y.Z Release 必须对上不可变标签，且标签钉住核准的 S
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {{known: boolean, releaseExists: boolean, tagPeel: string|null, matchesS: boolean|null, reason: string}} f
+ * @returns {{ok: boolean, reasons: string[]}}
+ */
+export function judgeReleaseSource(f) {
+  const reasons = []
+  if (!f.known) reasons.push(`release source: ${f.reason ?? 'state unknown'}`)
+  else {
+    if (!f.tagPeel) reasons.push('release source: tag did not dereference to a commit')
+    if (f.matchesS === false) {
+      reasons.push(`release source: tag peels to ${f.tagPeel}, not the approved S — refusing to write against a moved/foreign tag`)
+    }
+  }
+  return { ok: reasons.length === 0, reasons }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,25 +482,38 @@ export async function mirrorTreeState(repo, s, ref, token, fetchImpl = fetchRetr
 }
 
 /**
- * 独立可核的旧客户端基线：从 Release 标签解析历史上已发布的扩展版本
- * （`vX.Y.Z` 与旧钉 `ocrc-X.Y.Z`），取严格小于候选的最高版。排除候选本身，
- * 因此重跑时镜像已推进到候选版本也不会冒充旧基线。
+ * 独立可核的旧客户端基线：只有**携带扩展资产**（`ocrc.zip`，旧钉与统一发布两种 Release
+ * 都以此分发扩展）的 Release 才是已发布的扩展版本——CLI-only、草稿、pack、通道指针、
+ * 候选本身一律不算；取严格小于候选的最高版。没有任何合格基线时如实拒绝（不把只有 CLI
+ * 发布的历史说成"首装"，也不虚构旧版）。
+ * @param {Array<{tag: string, assets?: string[]|{name: string}[], draft?: boolean}>} releases
+ * @param {string|null} candidateVersion
  * @returns {{known: boolean, version: string|null, reason: string}}
  */
-export function pickPreviousVersion(tags, candidateVersion) {
-  const versions = []
-  for (const t of tags ?? []) {
-    const m = /^(?:v|ocrc-)(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(String(t ?? ''))
-    if (m) versions.push(`${m[1]}.${m[2]}.${m[3]}`)
-  }
-  const below = versions.filter((v) => candidateVersion && compareVersions(v, candidateVersion) < 0)
+export function pickPreviousVersion(releases, candidateVersion) {
   if (!candidateVersion) return { known: false, version: null, reason: 'candidate version unknown' }
-  if (below.length === 0) {
-    // 没有任何更早发布 = 首次发布，旧客户端基线为空（发现检查空洞为真）
-    return { known: true, version: null, reason: 'no previous release below the candidate' }
+  const qualifying = []
+  for (const r of releases ?? []) {
+    const tag = typeof r === 'string' ? r : r?.tag
+    const assets = (typeof r === 'object' && r !== null ? r.assets : []) ?? []
+    const assetNames = assets.map((a) => (typeof a === 'string' ? a : a?.name ?? ''))
+    const m = /^(?:v|ocrc-)(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(String(tag ?? ''))
+    if (!m) continue // pack / ocrc-latest 通道指针 / 其它非版本 tag
+    if (r?.draft === true) continue // 草稿不是已发布
+    const version = `${m[1]}.${m[2]}.${m[3]}`
+    if (version === candidateVersion) continue // 候选本身不算基线
+    if (!assetNames.includes('ocrc.zip')) continue // CLI-only / 无扩展资产 = 不是已发布扩展
+    if (compareVersions(version, candidateVersion) < 0) qualifying.push(version)
   }
-  const prev = below.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b))
-  return { known: true, version: prev, reason: `previous release ${prev} (from release tags)` }
+  if (qualifying.length === 0) {
+    return {
+      known: false,
+      version: null,
+      reason: `no release below ${candidateVersion} carries extension assets (ocrc.zip) — no reliable old-extension baseline, refusing`,
+    }
+  }
+  const prev = qualifying.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b))
+  return { known: true, version: prev, reason: `previous extension release ${prev} (release with ocrc.zip assets)` }
 }
 
 export async function previousReleaseVersion(repo, candidateVersion, fetchImpl = fetchRetry) {
@@ -488,14 +524,52 @@ export async function previousReleaseVersion(repo, candidateVersion, fetchImpl =
     const text = await res.text()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const doc = text.length > 0 ? JSON.parse(text) : []
-    const tags = (doc ?? []).map((r) => r.tag_name)
-    const picked = pickPreviousVersion(tags, candidateVersion)
+    const releases = (doc ?? []).map((r) => ({
+      tag: r.tag_name,
+      assets: (r.assets ?? []).map((a) => a.name),
+      draft: r.draft === true,
+    }))
+    const picked = pickPreviousVersion(releases, candidateVersion)
     if ((doc ?? []).length >= 100) {
       return { known: false, version: null, reason: 'release listing hit the 100 cap — baseline could be incomplete, refusing' }
     }
     return picked
   } catch (e) {
     return { known: false, version: null, reason: `release listing failed (${e?.message ?? e}) — old-client baseline unknown, refusing` }
+  }
+}
+
+/**
+ * Release 来源状态（服务端）：候选 tag 是否存在、解引用到的 commit 是否等于核准 S。
+ * tag 404 = 不明（入口曾保证存在——消失/被移除是异常）；其它 API 错误同样不明。
+ * @returns {{known: boolean, releaseExists: boolean, tagPeel: string|null, matchesS: boolean|null, reason: string}}
+ */
+export async function releaseSourceState(repo, tag, expectS, token, fetchImpl = fetchRetry) {
+  try {
+    const refRes = await fetchImpl(`https://api.github.com/repos/${repo}/git/ref/tags/${encodeURIComponent(tag ?? '')}`, {
+      headers: ghHeaders(token, 'application/vnd.github+json'),
+    })
+    if (refRes.status === 404) {
+      return { known: false, releaseExists: false, tagPeel: null, matchesS: null, reason: `tag ${tag} does not exist on the server (vanished or removed)` }
+    }
+    if (!refRes.ok) {
+      return { known: false, releaseExists: null, tagPeel: null, matchesS: null, reason: `tag ${tag} lookup failed (HTTP ${refRes.status})` }
+    }
+    const refJson = JSON.parse(await refRes.text())
+    const refSha = refJson?.object?.sha ?? null
+    let peel = refSha
+    if (refSha) {
+      const objRes = await fetchImpl(`https://api.github.com/repos/${repo}/git/tags/${refSha}`, { headers: ghHeaders(token, 'application/vnd.github+json') })
+      if (objRes.status === 200) {
+        const objJson = JSON.parse(await objRes.text())
+        if (objJson?.object?.type === 'commit') peel = objJson.object.sha
+      } else if (objRes.status !== 404) {
+        return { known: false, releaseExists: null, tagPeel: null, matchesS: null, reason: `tag object ${refSha} lookup failed (HTTP ${objRes.status})` }
+      }
+    }
+    return { known: true, releaseExists: true, tagPeel: peel, matchesS: peel === expectS, reason: `tag ${tag} peels to ${peel}` }
+  } catch (e) {
+    return { known: false, releaseExists: null, tagPeel: null, matchesS: null, reason: `tag ${tag} lookup failed (${e?.message ?? e})` }
   }
 }
 
@@ -695,6 +769,9 @@ async function main() {
       if (sidecarAsset.text != null && ours.zipDigest != null) {
         sidecar.verified = verifySha256Sidecar(sidecarAsset.text, { expectedSha: ours.zipDigest, expectedName: 'ocrc.zip' }).ok
       }
+      // Release 来源核验：候选 tag 必须存在且解引用到核准的 S（已存在 Release 对上标签/S）
+      const source = await releaseSourceState(repo, tag, argValue('--expect-s'), token)
+      const sourceJudge = judgeReleaseSource(source)
       const plan = planWriteSteps(
         {
           npm: { present: npm.present, digest: npm.digest },
@@ -703,7 +780,17 @@ async function main() {
         },
         ours,
       )
-      printAndExit({ ...plan, npm, fixedZip: fixed, fixedSidecar: { ...sidecar, asset: sidecarAsset } })
+      const reasons = [...plan.aborts, ...sourceJudge.reasons]
+      printAndExit({
+        ok: plan.ok && sourceJudge.ok,
+        npmBlocked: plan.npmBlocked,
+        steps: plan.steps,
+        aborts: reasons,
+        npm,
+        fixedZip: fixed,
+        fixedSidecar: { ...sidecar, asset: sidecarAsset },
+        releaseSource: source,
+      })
       break
     }
     case 'verify-mirror-root': {

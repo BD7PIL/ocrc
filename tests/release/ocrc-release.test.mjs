@@ -56,12 +56,15 @@ import {
 import {
   aggregateReadback,
   extractChangelogSection,
+  judgeReleaseSource,
   mirrorManifestState,
   mirrorTreeState,
   oldVersionUpdateDiscovery,
   pickPreviousVersion,
   planWriteSteps,
+  previousReleaseVersion,
   readMirrorRootManifest,
+  releaseSourceState,
   TARBALL_REQUIRED_ENTRIES,
   verifyExtensionManifestWithSdk,
   verifySha256Sidecar,
@@ -1259,17 +1262,22 @@ test('write plan: same version different artifact refuses (fixed zip)', () => {
   assert.ok(plan.aborts.some((a) => a.includes('same version, different artifact')))
 })
 
-test('write plan: same version different artifact refuses (npm)', () => {
+test('write plan: npm version conflict blocks only the npm item (write jobs see it, fixed fills survive)', () => {
+  // npm 等版不同字节：定向阻断 npm（action=conflict + npmBlocked），固定资产照常核
   const plan = planWriteSteps(
     {
       npm: { present: true, digest: 'registry-other-bytes' },
       fixedZip: { present: false, digest: null },
+      fixedSidecar: { present: false, verified: null },
       latestZip: { present: false, digest: null },
     },
     { npmDigest: 'sha-npm', zipDigest: 'sha-zip' },
   )
-  assert.equal(plan.ok, false)
-  assert.ok(plan.aborts.some((a) => a.includes('npm')))
+  assert.equal(plan.ok, true, 'npm byte-conflict is targeted, not a global abort')
+  assert.equal(plan.npmBlocked, true, 'the run reports the npm block explicitly')
+  const npmStep = plan.steps.find((s) => s.target === 'npm')
+  assert.equal(npmStep.action, 'conflict')
+  assert.ok(npmStep.reason.includes('never republished'))
 })
 
 test('write plan: unknown states refuse (fail closed, never skip on unknown)', () => {
@@ -1318,6 +1326,39 @@ test('resume: npm published first — gate allows the equal version, plan skips 
   const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
   assert.equal(actions.npm, 'skip', 'same-bytes npm skips')
   assert.equal(actions.fixedZip, 'upload', 'missing fixed assets fill')
+})
+
+test('resume: rebuilt tarball bytes differ → npm item is blocked, never republished; proven-same-source gaps still fill', () => {
+  // 跨 run 重建的 tarball 字节不同（npm pack 保留 mtime，非确定）：已发布 tarball 不可变，
+  // 重建字节绝不替换 → npm 定向阻断；确定性配方的固定 zip（同 S 同字节）照常补缺。
+  const plan = planWriteSteps(
+    {
+      npm: { present: true, digest: 'published-by-run-1' },
+      fixedZip: { present: false, digest: null },
+      fixedSidecar: { present: false, verified: null },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
+  )
+  assert.equal(plan.ok, true, 'npm byte-conflict does not abort the provable same-source fills')
+  assert.equal(plan.npmBlocked, true)
+  const npmStep = plan.steps.find((s) => s.target === 'npm')
+  assert.equal(npmStep.action, 'conflict')
+  assert.ok(npmStep.reason.includes('never republished'))
+  const actions = Object.fromEntries(plan.steps.map((s) => [s.target, s.action]))
+  assert.equal(actions.fixedZip, 'upload', 'fixed assets still fill')
+  // 同一状态的固定资产冲突仍全局停
+  const withZipConflict = planWriteSteps(
+    {
+      npm: { present: true, digest: 'published-by-run-1' },
+      fixedZip: { present: true, digest: 'different-zip-bytes' },
+      fixedSidecar: { present: true, verified: true },
+      latestZip: { present: false, digest: null },
+    },
+    { npmDigest: 'rebuilt-by-run-2', zipDigest: 'sha-zip' },
+  )
+  assert.equal(withZipConflict.ok, false, 'fixed-asset conflict still stops everything')
+  assert.ok(withZipConflict.aborts.some((a) => a.includes('different artifact')))
 })
 
 test('resume: mirror advanced first — equal mirror version is not a downgrade', () => {
@@ -1378,24 +1419,128 @@ test('resume: matching sidecar but missing zip repairs only the zip', () => {
   assert.equal(actions.fixedZip, 'repair-zip', 'the missing zip is filled without touching the verified sidecar')
 })
 
-test('resume: old-client baseline comes from release tags, never from the advanced mirror', () => {
-  // 重跑时镜像已是 0.27.0；基线必须仍解析为 0.13.0（来自历史 ocrc-0.13.0 Release）
-  const picked = pickPreviousVersion(
-    ['v0.27.0', 'ocrc-0.13.0', 'ocrc-0.9.0', 'ocrc-openchamber-pack-2.3.3', 'ocrc-openchamber-pack-2.11.2'],
+// 混合 Release 历史（真实仓库的形状）：ocrc-0.13.0 带扩展 ZIP+侧车；v0.26.16 只有 CLI；
+// pack/通道指针/草稿/候选本身都不算基线。
+const MIXED_RELEASE_HISTORY = [
+  { tag: 'v0.27.0', assets: ['ocrc.zip', 'ocrc.zip.sha256', 'bd7pil-ocrc-0.27.0.tgz'], draft: false }, // 候选本身
+  { tag: 'v0.26.16', assets: [], draft: false }, // CLI-only：无扩展资产，不算扩展基线
+  { tag: 'ocrc-0.13.0', assets: ['ocrc.zip', 'ocrc.zip.sha256'], draft: false }, // 旧钉：有扩展 ZIP
+  { tag: 'ocrc-openchamber-pack-2.11.2', assets: ['ocrc-openchamber-pack-2.11.2-linux-x64-modern.tar.gz'], draft: false }, // pack
+  { tag: 'ocrc-latest', assets: ['ocrc.zip', 'ocrc.zip.sha256'], draft: false }, // 历史通道指针
+  { tag: 'v0.25.0', assets: [], draft: true }, // 草稿
+]
+
+test('resume: old-extension baseline is the highest extension-bearing release below the candidate', () => {
+  // 混合历史 + 候选 0.27.0：v0.26.16 是 CLI-only，必须忽略 → 基线 = ocrc-0.13.0
+  const picked = pickPreviousVersion(MIXED_RELEASE_HISTORY, '0.27.0')
+  assert.equal(picked.known, true, picked.reason)
+  assert.equal(picked.version, '0.13.0', 'the CLI-only v0.26.16 must NOT be taken as the extension baseline')
+  assert.match(picked.reason, /ocrc\.zip/)
+})
+
+test('resume: mirror-first re-run keeps the same baseline (no drift toward the advanced mirror)', () => {
+  // 镜像已先成功（0.27.0 已发布/镜像已推进）：候选本身被排除，基线仍是 0.13.0
+  const picked = pickPreviousVersion(MIXED_RELEASE_HISTORY, '0.27.0')
+  assert.equal(picked.version, '0.13.0')
+  // 带扩展资产的统一版本会成为未来候选的基线（不漂移：v0.28.0 的基线 = 0.27.0）
+  const withUnified = [
+    ...MIXED_RELEASE_HISTORY,
+    { tag: 'v0.27.0', assets: ['ocrc.zip', 'ocrc.zip.sha256'], draft: false },
+  ]
+  assert.equal(pickPreviousVersion(withUnified, '0.28.0').version, '0.27.0')
+})
+
+test('resume: CLI-only history / drafts / pack / pointer / candidate are all excluded', () => {
+  // 只有 CLI-only 发布的历史：没有可靠旧扩展证据 → 如实拒绝（不虚构首装或旧版）
+  const cliOnly = pickPreviousVersion(
+    [
+      { tag: 'v0.26.16', assets: [], draft: false },
+      { tag: 'ocrc-openchamber-pack-2.3.3', assets: ['ocrc-openchamber-pack-2.3.3-linux-x64-modern.tar.gz'], draft: false },
+      { tag: 'ocrc-latest', assets: ['ocrc.zip'], draft: false },
+    ],
     '0.27.0',
   )
-  assert.equal(picked.known, true)
-  assert.equal(picked.version, '0.13.0', 'the highest release below the candidate')
-  const first = pickPreviousVersion(['v0.27.0'], '0.27.0')
-  assert.equal(first.known, true)
-  assert.equal(first.version, null, 'first-ever release has no previous baseline (honest, not unknown)')
-  const unknown = pickPreviousVersion(['ocrc-0.28.0'], '0.27.0')
-  assert.equal(unknown.known, true, 'releases above the candidate simply do not count as the baseline')
-  assert.equal(unknown.version, null)
-  const bad = pickPreviousVersion([], '0.27.0')
-  assert.equal(bad.known, true)
-  assert.equal(bad.version, null)
-  assert.equal(pickPreviousVersion(['ocrc-0.13.0'], null).known, false, 'unknown candidate = unknown baseline')
+  assert.equal(cliOnly.known, false, 'no extension-bearing release below the candidate = unreliable baseline, refuse')
+  assert.match(cliOnly.reason, /no reliable old-extension baseline/)
+
+  const draftOnly = pickPreviousVersion([{ tag: 'ocrc-0.20.0', assets: ['ocrc.zip'], draft: true }], '0.27.0')
+  assert.equal(draftOnly.known, false, 'drafts are not published')
+
+  const candidateOnly = pickPreviousVersion([{ tag: 'v0.27.0', assets: ['ocrc.zip'], draft: false }], '0.27.0')
+  assert.equal(candidateOnly.known, false, 'the candidate itself is not its own baseline')
+
+  const unknownCandidate = pickPreviousVersion(MIXED_RELEASE_HISTORY, null)
+  assert.equal(unknownCandidate.known, false, 'unknown candidate = unknown baseline')
+})
+
+test('previousReleaseVersion: maps the real releases listing shape and refuses truncation', async () => {
+  const listing = [
+    { tag_name: 'v0.27.0', draft: false, assets: [{ name: 'ocrc.zip' }, { name: 'ocrc.zip.sha256' }] },
+    { tag_name: 'v0.26.16', draft: false, assets: [] },
+    { tag_name: 'ocrc-0.13.0', draft: false, assets: [{ name: 'ocrc.zip' }, { name: 'ocrc.zip.sha256' }] },
+  ]
+  const r = await previousReleaseVersion('BD7PIL/ocrc', '0.27.0', async () => ({
+    status: 200,
+    ok: true,
+    text: async () => JSON.stringify(listing),
+  }))
+  assert.equal(r.known, true)
+  assert.equal(r.version, '0.13.0')
+
+  const truncated = await previousReleaseVersion('BD7PIL/ocrc', '0.27.0', async () => ({
+    status: 200,
+    ok: true,
+    text: async () => JSON.stringify(Array.from({ length: 100 }, () => ({ tag_name: 'ocrc-0.13.0', draft: false, assets: [{ name: 'ocrc.zip' }] }))),
+  }))
+  assert.equal(truncated.known, false, 'a capped listing could be incomplete — refuse honestly')
+
+  const failed = await previousReleaseVersion('BD7PIL/ocrc', '0.27.0', async () => ({
+    status: 500,
+    ok: false,
+    text: async () => '{"message":"boom"}',
+  }))
+  assert.equal(failed.known, false)
+  assert.match(failed.reason, /baseline unknown, refusing/)
+})
+
+// ---------------------------------------------------------------------------
+// Release 来源核验：已存在的 Release/标签必须对上核准的 S
+// ---------------------------------------------------------------------------
+
+test('release source: tag must peel to the approved S; unknown and moved tags refuse', () => {
+  const ok = judgeReleaseSource({ known: true, releaseExists: true, tagPeel: S, matchesS: true, reason: 'peels to S' })
+  assert.equal(ok.ok, true)
+  const moved = judgeReleaseSource({ known: true, releaseExists: true, tagPeel: OTHER, matchesS: false, reason: 'peels elsewhere' })
+  assert.equal(moved.ok, false)
+  assert.ok(deniedWith(moved, 'not the approved S'), 'a moved/foreign tag must be named')
+  const vanished = judgeReleaseSource({ known: false, releaseExists: false, tagPeel: null, matchesS: null, reason: 'tag v0.27.0 does not exist on the server' })
+  assert.equal(vanished.ok, false)
+  assert.ok(deniedWith(vanished, 'release source:'), 'API/absence unknowns are refused with the reason')
+  const apiError = judgeReleaseSource({ known: false, releaseExists: null, tagPeel: null, matchesS: null, reason: 'tag v0.27.0 lookup failed (HTTP 502)' })
+  assert.equal(apiError.ok, false)
+  assert.ok(deniedWith(apiError, 'HTTP 502'))
+})
+
+test('releaseSourceState: real ref/tag shapes peel correctly and degrade on API errors', async () => {
+  const routes = {
+    'https://api.github.com/repos/BD7PIL/ocrc/git/ref/tags/v0.27.0': { object: { sha: sha40('7') } },
+    [`https://api.github.com/repos/BD7PIL/ocrc/git/tags/${sha40('7')}`]: { object: { type: 'commit', sha: S } },
+  }
+  const ok = await releaseSourceState('BD7PIL/ocrc', 'v0.27.0', S, '', async (url) => {
+    const body = routes[url]
+    if (!body) return { status: 500, ok: false, text: async () => '{"message":"no route"}' }
+    return { status: 200, ok: true, text: async () => JSON.stringify(body) }
+  })
+  assert.equal(ok.known, true)
+  assert.equal(ok.matchesS, true, 'the annotated tag peels to the approved S')
+
+  const missing = await releaseSourceState('BD7PIL/ocrc', 'v0.99.0', S, '', async () => ({ status: 404, ok: false, text: async () => '{"message":"Not Found"}' }))
+  assert.equal(missing.known, false, 'a vanished tag is an anomaly, not a pass')
+
+  const apiError = await releaseSourceState('BD7PIL/ocrc', 'v0.27.0', S, '', async () => ({ status: 403, ok: false, text: async () => '{"message":"rate limited"}' }))
+  assert.equal(apiError.known, false, 'rate limiting must not impersonate any definitive state')
+  const judged = judgeReleaseSource(apiError)
+  assert.equal(judged.ok, false)
 })
 
 // ---------------------------------------------------------------------------
@@ -1452,16 +1597,44 @@ test('verify-public: reports on partial failure (always) and never claims all gr
   assert.ok(v, 'verify-public job exists')
   assert.match(v, /always\(\)\s*&&\s*!cancelled\(\)/, 'runs even when a write job failed, so the per-channel summary is produced')
   // 真实 job result（gate/build 直接在 needs 里声明），不是不存在的 outputs.result
-  assert.match(v, /needs:\s*\[gate, build, npm-publish, release-fixed, mirror, channel-latest\]/, 'build is declared in needs')
+  assert.match(v, /needs:\s*\[gate, build, reconcile, npm-publish, release-fixed, mirror, channel-latest\]/, 'build and reconcile are declared in needs')
   assert.match(v, /needs\.gate\.result == 'success'/, 'gate job result (declared) gates the read-back')
   assert.match(v, /needs\.build\.result == 'success'/, 'build job result (declared) gates the read-back')
   assert.doesNotMatch(v, /needs\.gate\.outputs\.result/, 'no phantom needs.gate.outputs.result')
   assert.match(v, /be all green/i, 'the partial-failure wording is on the record')
   assert.match(v, /permissions:\s*\n\s*contents:\s*read/, 'verify-public stays read-only')
-  // 每个上游写入作业的结果都分别上报
-  for (const job of ['npm-publish', 'release-fixed', 'mirror', 'channel-latest']) {
+  // 每个上游作业的结果都分别上报（含公共对账）
+  for (const job of ['reconcile', 'npm-publish', 'release-fixed', 'mirror', 'channel-latest']) {
     assert.match(v, new RegExp(`needs\\.${job}\\.result`), `upstream ${job} result is reported`)
   }
+})
+
+test('common reconcile job: every production write depends on it; it is read-only', () => {
+  const wf = WF_RELEASE()
+  const rc = jobBlock(wf, 'reconcile')
+  assert.ok(rc, 'reconcile job exists')
+  assert.match(rc, /needs:\s*\[gate, build\]/, 'reconcile runs from the gate verdict and the verified candidate')
+  // 只读：没有 gh release / git push / App token / upload-artifact 等任何写路径
+  assert.ok(!/gh release (create|upload)/.test(rc), 'reconcile must not create or upload releases')
+  assert.ok(!rc.includes('git push'), 'reconcile must not push')
+  assert.ok(!rc.includes('create-github-app-token'), 'reconcile must not mint tokens')
+  assert.match(rc, /permissions:\s*\n\s*contents:\s*read/, 'reconcile is read-only')
+  assert.match(rc, /--expect-s "\$\{\{ needs\.gate\.outputs\.s \}\}"/, 'the release-source check pins the approved S')
+  // 三个正式写作业全部依赖 reconcile 成功
+  for (const job of ['npm-publish', 'release-fixed', 'mirror']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /needs:\s*\[gate, build, reconcile\]/, `${job} depends on reconcile`)
+    assert.match(block, /needs\.reconcile\.result == 'success'/, `${job} is released only after the common reconciliation succeeds`)
+  }
+  // npm / release-fixed / mirror 的写前 plan 都带 --expect-s（Release 来源对上核准 S）
+  let planCalls = 0
+  for (const job of ['npm-publish', 'release-fixed']) {
+    assert.match(jobBlock(wf, job), /--expect-s "\$\{\{ needs\.gate\.outputs\.s \}\}"/, `${job} plan pins the release source`)
+    planCalls++
+  }
+  assert.match(rc, /--expect-s/, 'reconcile plan pins the release source')
+  planCalls++
+  assert.equal(planCalls, 3, 'three plan call sites pin the release source')
 })
 
 test('channel-latest: the moving channel waits for npm + fixed zip + verified mirror', () => {

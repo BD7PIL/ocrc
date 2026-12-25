@@ -272,11 +272,63 @@ jobs:
           retention-days: 3
 
   # ===========================================================================
+  # 2b. 公共写前对账（只读）：npm-publish / release-fixed / mirror 都依赖它的成功结论。
+  #
+  #     用同次 run 已验候选与实际公开状态分别对账——npm registry、候选 tag 来源（解引用 ==
+  #     核准 S）、固定 ZIP 与侧车。任何未知/冲突（含已存在 Release 对不上标签/核准 S）
+  #     → 本作业红 → 三个正式写作业全部不放行。npm 等版但字节不同（跨 run 重建 tarball 的
+  #     已知非确定性）→ 定向阻断 npm 自己（npmBlocked=true 但不红），已证同源的固定资产
+  #     缺项照常补；npm 作业自己的 plan 步仍会拒绝发布。本作业无任何写路径。
+  # ===========================================================================
+  reconcile:
+    needs: [gate, build]
+    if: needs.gate.outputs.proceed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Fetch the verified candidate artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          path: rel
+
+      - id: plan
+        name: Common pre-write reconciliation (npm + release source + fixed zip + sidecar)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::no verified candidate summary — nothing may be written"; exit 1; }
+          node src-d/scripts/release/artifacts.mjs plan \
+            --version "${{ needs.gate.outputs.version }}" \
+            --package @bd7pil/ocrc \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/reconcile.json"
+          if [ "$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/reconcile.json','utf8')).npmBlocked")" = 'true' ]; then
+            echo "::warning::npm item blocked (existing version has different bytes — rebuilt tarballs are never republished); the other targets may still proceed"
+          fi
+
+  # ===========================================================================
   # 3. npm（唯一 id-token: write 的作业；只发核验过的 .tgz）
   # ===========================================================================
   npm-publish:
-    needs: [gate, build]
-    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production'
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -330,18 +382,26 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 首笔公开写入前核清：本版本 registry 状态 + 固定 zip/侧车状态。任何一端已知
-          # 冲突（字节/侧车不符）都在这里停，不让并行作业各自先写。
+          # 公共 reconcile 已放行；本步再取 npm 的定向动作。等版不同字节（跨 run 重建
+          # tarball）→ action=conflict → 本作业红：已发布的 tarball 不可变，重建字节
+          # 永不重发布；固定资产与镜像不受影响。
           node src-d/scripts/release/artifacts.mjs plan \
             --version "${{ needs.gate.outputs.version }}" \
             --package @bd7pil/ocrc \
             --repo "${{ github.repository }}" \
             --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/plan.json"
-          PUBLISH="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan.json','utf8')).steps.find(s=>s.target==='npm').action")"
+          PLAN_JSON="$(cat "$RUNNER_TEMP/plan.json")"
+          PUBLISH="$(node -p "JSON.parse(process.env.PLAN_JSON).steps.find(s=>s.target==='npm').action")"
           echo "publish=$PUBLISH" >> "$GITHUB_ENV"
+          if [ "$PUBLISH" = 'conflict' ]; then
+            REASON="$(node -p "JSON.parse(process.env.PLAN_JSON).steps.find(s=>s.target==='npm').reason")"
+            echo "::error::npm item blocked: $REASON"
+            exit 1
+          fi
           if [ "$PUBLISH" != 'publish' ] && [ "$PUBLISH" != 'skip' ]; then
             echo "::error::npm plan produced $PUBLISH — refusing"
             exit 1
@@ -373,8 +433,8 @@ jobs:
   # 4. vX.Y.Z Release + 固定 zip（与 npm 同名同版）
   # ===========================================================================
   release-fixed:
-    needs: [gate, build]
-    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production'
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -463,6 +523,7 @@ jobs:
             --package @bd7pil/ocrc \
             --repo "${{ github.repository }}" \
             --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/plan-fixed.json"
@@ -500,8 +561,8 @@ jobs:
   #    本阶段不创建 App、环境、密钥或规则（见 OPS「统一发布」）。
   # ===========================================================================
   mirror:
-    needs: [gate, build]
-    if: needs.gate.outputs.proceed == 'true'
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.reconcile.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # main 限定的发布环境（lead 待配置：main-only 保护规则；App 凭据按环境作用域提供）。
@@ -744,7 +805,7 @@ jobs:
   #    实测状态汇总出来——缺的渠道记 FAIL，绝不报全绿；本作业只读，不产生任何写入。
   # ===========================================================================
   verify-public:
-    needs: [gate, build, npm-publish, release-fixed, mirror, channel-latest]
+    needs: [gate, build, reconcile, npm-publish, release-fixed, mirror, channel-latest]
     if: >-
       always() &&
       !cancelled() &&
@@ -778,12 +839,13 @@ jobs:
             echo ""
             echo "| job | result |"
             echo "|---|---|"
+            echo "| reconcile | ${{ needs.reconcile.result }} (common pre-write reconciliation) |"
             echo "| npm-publish | ${{ needs.npm-publish.result }} |"
             echo "| release-fixed | ${{ needs.release-fixed.result }} |"
             echo "| mirror | ${{ needs.mirror.result }} (mirror_ok=${{ needs.mirror.outputs.mirror_ok }}) |"
             echo "| channel-latest | ${{ needs.channel-latest.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
-          for r in "${{ needs.npm-publish.result }}" "${{ needs.release-fixed.result }}" "${{ needs.mirror.result }}" "${{ needs.channel-latest.result }}"; do
+          for r in "${{ needs.reconcile.result }}" "${{ needs.npm-publish.result }}" "${{ needs.release-fixed.result }}" "${{ needs.mirror.result }}" "${{ needs.channel-latest.result }}"; do
             if [ "$r" != 'success' ]; then
               echo "::warning::at least one write job did not succeed ($r) — the read-back below must NOT be all green unless every channel verifies"
             fi

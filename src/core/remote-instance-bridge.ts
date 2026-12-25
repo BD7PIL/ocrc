@@ -585,7 +585,13 @@ export function classifyProviderVerify(o: {
   // ── Provider 定义检查（activation / package）──
   for (const key of exp.providerKeys) {
     const row = probe.providers.find((p) => p.id === key)
-    if (!row) { failPartial(`provider:${key}`, `provider ${key} 不在引擎 /api/provider`); continue }
+    if (!row) {
+      // D-9 预热缝：延迟重查后仍缺 → provider 语境点名（对应 model 快照未定
+      // 型措辞）；无重读标记 → 沿用既有文案。
+      const warmup = probe.provDelayedReread ? '（延迟重读后仍缺——引擎 provider 快照可能未定型）' : ''
+      failPartial(`provider:${key}`, `provider ${key} 不在引擎 /api/provider${warmup}`)
+      continue
+    }
     // activation 值域：auto/enabled/disabled；'active' 等未知值与 '?' → unknown；
     // 真缺失（undefined）→ 注记不阻断。
     const act = row.activation

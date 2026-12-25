@@ -42,11 +42,14 @@ const routes = new Map<string, { code: number; body: string; delayMs?: number }>
 const requestLog = new Map<number, string[]>()
 /** 依次弹出的模型应答（模型快照竞态缝：首查空、重读有行）。 */
 let modelQueue: string[] = []
+/** 依次弹出的 provider 应答（D-9 预热缝：首查空、延迟重查有行）。 */
+let providerQueue: string[] = []
 
 beforeEach(async () => {
   routes.clear()
   requestLog.clear()
   modelQueue = []
+  providerQueue = []
   secondServer = null
   server = createServer((req, res) => {
     const log = requestLog.get(port) ?? []
@@ -62,6 +65,11 @@ beforeEach(async () => {
     if (base === '/api/model' && modelQueue.length > 0) {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(modelQueue.shift())
+      return
+    }
+    if (base === '/api/provider' && providerQueue.length > 0) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(providerQueue.shift())
       return
     }
     if (r.delayMs) setTimeout(finish, r.delayMs)
@@ -1148,6 +1156,74 @@ describe('脚本形态', () => {
     expect(verdict.state).toBe('verified')
     expect(verdict.checks.every((c) => c.ok)).toBe(true)
     expect(JSON.stringify(verdict.checks)).toContain('在可用列表')
+  })
+
+  it('D-9 provider 预热延迟重读（镜像 model 快照缝）：首查空重查有行 → verified 恰 2 次；两次空 → partial 恰 2 次；非 200 → unknown 恰 1 次', async () => {
+    routes.set('/api/config', { code: 200, body: JSON.stringify([
+      { type: 'document', path: '/home/u/.config/opencode/opencode.json', info: { model: 'synth-a/mx', providers: { 'synth-a': { package: '@synth/pa' } } } },
+    ]) })
+    routes.set('/api/model', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'm1', providerID: 'synth-a', modelID: 'mx', name: 'MX', status: 'ready', enabled: true },
+    ] }) })
+    routes.set('/api/model/default', { code: 200, body: JSON.stringify({ location: { directory: '/home/u' }, data: { providerID: 'synth-a', modelID: 'mx' } }) })
+    routes.set('/api/credential', { code: 200, body: JSON.stringify({ data: [] }) })
+    const expectation = {
+      state: 'ok' as const,
+      providerKeys: ['synth-a'],
+      packageById: { 'synth-a': '@synth/pa' },
+      legacyNpmById: {},
+      model: { raw: 'synth-a/mx', providerID: 'synth-a', modelID: 'mx' },
+    }
+    const env = {
+      OC_PORT: String(port),
+      OC_PW: 'synth-engine-pw',
+      OCRC_HOME_DIR: '/home/u',
+      OC_DELAYRE_MS: '50',
+      EXPECTED_B64: Buffer.from(JSON.stringify({ pairs: [['synth-a', 'mx']], providerIds: ['synth-a'] }), 'utf8').toString('base64'),
+    }
+    const provCount = (): number => (requestLog.get(port) ?? []).filter((l) => l === 'GET /api/provider').length
+    const r4Row = JSON.stringify({ location: { directory: '/home/u' }, data: [
+      { id: 'synth-a', integrationID: 'synth-a', name: 'Synth A', activation: 'enabled', package: '@synth/pa', settings: {} },
+    ] })
+
+    // ① 首查空（引擎预热未完：合法信封 + 空列表）→ 一次 ≤2s 延迟重查有行 →
+    //    verified，恰 2 次请求
+    providerQueue = ['{"location":{"directory":"/home/u"},"data":[]}', r4Row]
+    const before1 = provCount()
+    const ok = await runProgram(env)
+    expect(ok.stdout).toContain('PROV_DELAYRE 1')
+    expect(ok.stdout).toMatch(/^PROV synth-a enabled @synth\/pa synth-a -$/m)
+    expect(provCount() - before1).toBe(2)
+    const viewOk = parseProviderProbe(ok.stdout)
+    expect(viewOk.provDelayedReread).toBe(true)
+    expect(viewOk.providers[0]?.activation).toBe('enabled')
+    const verdictOk = classifyProviderVerify({ expectation, probe: viewOk, effectiveIds: ['synth-a'], credentialIds: ['synth-a'] })
+    expect(verdictOk.state).toBe('verified')
+
+    // ② 两次都空（快照真的没起来：合法信封 + 空列表）→ partial 仍恰 2 次请求
+    //    （点名 provider 语境）
+    providerQueue = ['{"location":{"directory":"/home/u"},"data":[]}', '{"location":{"directory":"/home/u"},"data":[]}']
+    const before2 = provCount()
+    const part = await runProgram(env)
+    expect(part.stdout).toContain('PROV_DELAYRE 1')
+    expect(provCount() - before2).toBe(2)
+    const viewPart = parseProviderProbe(part.stdout)
+    expect(viewPart.providers).toHaveLength(0)
+    const verdictPart = classifyProviderVerify({ expectation, probe: viewPart, effectiveIds: [], credentialIds: ['synth-a'] })
+    expect(verdictPart.state).toBe('partial')
+    expect(JSON.stringify(verdictPart.checks)).toContain('延迟重读后仍缺')
+
+    // ③ 首查非 200（错误路径）→ 不重查，unknown，恰 1 次请求
+    providerQueue = []
+    routes.set('/api/provider', { code: 503, body: '{}' })
+    const before3 = provCount()
+    const unk = await runProgram(env)
+    expect(unk.stdout).toContain('ENDPROBE /api/provider 503')
+    expect(unk.stdout).not.toContain('PROV_DELAYRE')
+    expect(provCount() - before3).toBe(1)
+    const viewUnk = parseProviderProbe(unk.stdout)
+    const verdictUnk = classifyProviderVerify({ expectation, probe: viewUnk, effectiveIds: [], credentialIds: ['synth-a'] })
+    expect(verdictUnk.state).toBe('unknown')
   })
 
   it('发射器片段：零秘密词、零 curl/ps 首进程回退', () => {

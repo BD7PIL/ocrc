@@ -55,6 +55,7 @@ function probe(o: {
   envFail?: string[]
   deadline?: boolean
   delayedReread?: boolean
+  provDelayedReread?: boolean
 }): ProviderProbeView {
   return {
     docs: o.docs ?? [],
@@ -64,6 +65,7 @@ function probe(o: {
     providers: o.providers ?? [],
     provDone: 'provDone' in o ? o.provDone : (o.provBad ? undefined : (o.providers ?? []).length),
     provBad: o.provBad,
+    provDelayedReread: o.provDelayedReread,
     models: o.models ?? [],
     modelBad: o.modelBad,
     def: 'def' in o ? o.def : { providerID: 'synth-a', modelID: 'mx' },
@@ -320,6 +322,21 @@ describe('classifyProviderVerify（配置位置 / activation / package / 默认�
       effectiveIds: [], credentialIds: ['synth-a'],
     })
     expect(nocred.checks.find((c) => c.id === 'hook:synth-c')?.reason).toContain('不适用')
+  })
+
+  it('D-9 provider 预热延迟重读仍缺 → partial 点名 provider 语境（provDelayedReread）；无标记沿用既有文案', () => {
+    const exp = () => expectation({ providers: ['synth-a'], model: 'synth-a/mx' })
+    const docs = [DOC({ model: 'synth-a/mx', keys: ['synth-a'] })]
+    const models = [{ providerID: 'synth-a', modelID: 'mx', enabled: true }]
+    const def = { providerID: 'synth-a', modelID: 'mx' }
+    const re = probe({ docs, providers: [], models, def, provDelayedReread: true })
+    const r = classifyProviderVerify({ expectation: exp(), probe: re, effectiveIds: [], credentialIds: [] })
+    expect(r.state).toBe('partial')
+    expect(JSON.stringify(r.checks)).toContain('延迟重读后仍缺')
+    const noRe = probe({ docs, providers: [], models, def })
+    const r2 = classifyProviderVerify({ expectation: exp(), probe: noRe, effectiveIds: [], credentialIds: [] })
+    expect(r2.state).toBe('partial')
+    expect(JSON.stringify(r2.checks)).not.toContain('延迟重读')
   })
 
   it('默认模型：enabled 缺失 unknown（DEF 命中不算）；禁用/DEF - /不符 partial；DEF ? ? unknown', () => {

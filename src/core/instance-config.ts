@@ -1752,6 +1752,8 @@ export interface ProviderProbeView {
   deadline?: boolean
   /** 延迟只读重读已执行（模型快照竞态缝）。 */
   delayedReread?: boolean
+  /** 延迟只读重读已执行（D-9 provider 预热缝：首查合法但期望行缺失）。 */
+  provDelayedReread?: boolean
 }
 
 /** 探测核心（JS 源片段）：http 助手 + location 信封 + 四端点白名单投影。
@@ -1891,39 +1893,45 @@ function probeCoreJs(): string[] {
     '    }',
     '  }',
     '  {',
-    '    const r = await ocGet(port, pw, "/api/provider", locDir);',
-    '    if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
-    '    if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); }',
-    '    else {',
+    '    const wanted = new Set(expected.providerIds);',
+    '    let rows = null;',
+    '    let bad = false;',
+    '    let n = 0;',
+    '    // D-9 预热缝：引擎预热未完时首查偶发空列表（期望行缺失）→ 与 model 段',
+    '    // 同款的一次 ≤2s 延迟只读重查（计入总预算）；错误路径（非 200/解析失败）',
+    '    // 不重查，维持 unknown。重查行整段替换首查行（PROV_DELAYRE 标记）。',
+    '    for (let pass = 0; pass < 2; pass++) {',
+    '      const r = await ocGet(port, pw, "/api/provider", locDir);',
+    '      if (r.code === "DEADLINE") { out("DEADLINE /api/provider"); return; }',
+    '      if (r.code !== 200) { out("ENDPROBE /api/provider " + r.code); break; }',
     '      let j;',
     '      try { j = JSON.parse(r.body); } catch { j = undefined; }',
-    '      if (j === undefined) { out("PROV_BAD"); }',
-    '      else {',
-    '        const env = ocEnvelope(j, state);',
-    '        if (env.fail) { out("ENVFAIL /api/provider " + env.fail); }',
-    '        else {',
-    '          const rows = Array.isArray(env.data) ? env.data : null;',
-    '          if (rows === null) out("PROV_BAD");',
-    '          else {',
-    '            const wanted = new Set(expected.providerIds);',
-    '            let bad = false;',
-    '            let n = 0;',
-    '            for (const row of rows) {',
-    '              if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
-    '              if (!wanted.has(row.id)) continue;',
-    '              const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
-    '              // av 投影列保留（协议行格式零变化）：钉版 2.6.6 契约里行对象无',
-    '              // available 字段——本列对钉版引擎恒 "-"，仅诊断用；判定器不读它。',
-    '              const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
-    '              out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
-    '              n++;',
-    '            }',
-    '            if (bad) out("PROV_BAD");',
-    '            else out("PROVDONE " + n);',
-    '          }',
-    '        }',
+    '      if (j === undefined) { out("PROV_BAD"); break; }',
+    '      const env = ocEnvelope(j, state);',
+    '      if (env.fail) { out("ENVFAIL /api/provider " + env.fail); break; }',
+    '      const rr = Array.isArray(env.data) ? env.data : null;',
+    '      if (rr === null) { out("PROV_BAD"); break; }',
+    '      if (pass === 1) out("PROV_DELAYRE 1");',
+    '      rows = rr; bad = false; n = 0;',
+    '      for (const row of rr) {',
+    '        if (!row || typeof row.id !== "string" || !token(row.id)) { bad = true; continue; }',
+    '        if (!wanted.has(row.id)) continue;',
+    '        const act = row.activation === undefined || row.activation === null ? "-" : (token(String(row.activation)) ?? "?");',
+    '        // av 投影列保留（协议行格式零变化）：钉版 2.6.6 契约里行对象无',
+    '        // available 字段——本列对钉版引擎恒 "-"，仅诊断用；判定器不读它。',
+    '        const av = row.available === true ? "1" : row.available === false ? "0" : row.available === undefined ? "-" : "?";',
+    '        out("PROV " + row.id + " " + act + " " + field(row.package) + " " + field(row.integrationID) + " " + av);',
+    '        n++;',
     '      }',
+    '      // 期望 provider 首查缺失且预算允许 → 一次延迟重查（预算封顶同 model 段）。',
+    '      const missing = expected.providerIds.length > 0 && expected.providerIds.some((id) => !rr.some((row) => row && row.id === id));',
+    '      if (!(pass === 0 && missing)) break;',
+    '      if (Date.now() - OC_T0 + OC_DELAYRE_MS + 1000 > OC_DEADLINE) break;',
+    '      await OC_SLEEP(OC_DELAYRE_MS);',
     '    }',
+    '    if (rows === null) out("PROV_BAD");',
+    '    else if (bad) out("PROV_BAD");',
+    '    else out("PROVDONE " + n);',
     '  }',
     '  {',
     '    const want = expected.pairs.map((p) => p[0] + "/" + p[1]);',
@@ -2038,6 +2046,16 @@ export function parseProviderProbe(out: string): ProviderProbeView {
       continue
     }
     if (line === 'PROV_BAD') { view.provBad = true; continue }
+    // D-9 预热缝标记：provider 首查合法但期望行缺失 → 一次延迟重查；重查行
+    // 整段替换首查行（段落计数随之重置，协议计数核对不受影响）。
+    if (line === 'PROV_DELAYRE 1') {
+      view.providers = []
+      provLines.length = 0
+      view.provDone = undefined
+      view.provBad = false
+      view.provDelayedReread = true
+      continue
+    }
     m = /^PROVDONE (\d+)$/.exec(line)
     if (m) { view.provDone = Number(m[1]); continue }
     m = /^PROV (\S+) (\S+) (\S+) (\S+) (\S+)$/.exec(line)

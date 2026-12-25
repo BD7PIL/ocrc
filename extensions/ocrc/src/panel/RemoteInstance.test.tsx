@@ -740,6 +740,25 @@ describe('远程服务器卡片', () => {
     expect(phaseLabel(undefined)).toBe('未检查')
   })
 
+  it('高度契约（§5.9 修正前提后面板侧的真实不变量）：面板不调 setHeight——折叠/展开详情后仍零调用', async () => {
+    // §5.9 原意是「折叠/展开后 setHeight 收到新值」；核实代码：面板侧没有任何
+    // setHeight 调用（自报高度只在 status rail，main.tsx:76——宿主对面板帧自动
+    // 排高）。这里锁住面板侧的真实契约：任何折叠/展开交互都不得引入 setHeight。
+    const heights: number[] = []
+    const host = {
+      openUrl: async () => {},
+      writeClipboard: async () => {},
+      setHeight: async (n: number) => { heights.push(n) },
+    } as never
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={host} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByText('远程 2610 → 本机 4610')).toBeTruthy())
+    await openDetails() // 折叠
+    expect(heights).toEqual([])
+  })
+
   it('归属：两台机器各开日志卡互不顶掉（旧模型同类卡会静默搬家）', async () => {
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; id?: string } | undefined

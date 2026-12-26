@@ -9,7 +9,7 @@
 
 ```bash
 # 2.0 线目前是 alpha，发布在 next 通道；`latest` 仍是旧的 0.26.x 驾驶舱版，
-# 0.27.0 起稳定线由统一发布流水线交付（见下面「统一发布」，当前默认关闭）
+# 0.27.0 起稳定线由统一发布流水线交付（见下面「统一发布」；生产当前关闭，冒烟车道已开供隔离演练）
 npm i -g @bd7pil/ocrc@next   # 只用 Node 内建模块，零运行时依赖
 ocrc remote list             # 看已登记的远程实例
 ocrc remote add --host 192.0.2.10 --user user --ssh-auth key
@@ -347,9 +347,8 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   `ocrc-release` 里由固定完整 SHA 的官方 `actions/create-github-app-token`（v3.5.0，
   `acaece7d8da19e4b5d04e168913c70a76932682e`）换取仅本仓 Contents 写的 installation token
   （job 结束自动撤销）。凭据助手用 env 传值，token 不进 URL、不打印；**默认令牌没有写入
-  兜底**。App client-id / 私钥是待配置项（`vars.OCRC_RELEASE_APP_CLIENT_ID` +
-  `secrets.OCRC_RELEASE_APP_PRIVATE_KEY`，按 `ocrc-release` 环境作用域），本阶段不创建
-  App、环境、密钥或规则。
+  兜底**。专用发布 App 已安装到本仓，App client-id / 私钥已按 `ocrc-release` 环境作用域
+  配置（`vars.OCRC_RELEASE_APP_CLIENT_ID` + `secrets.OCRC_RELEASE_APP_PRIVATE_KEY`）。
 - **幂等与不覆盖（公共写前对账 + 续跑）**：**公共写前对账**（`reconcile` 作业，只读）先行——
   npm-publish、release-fixed、mirror 三个正式写作业都依赖其成功结论；它用同次 run 已验候选
   与实际公开状态分别对账：npm registry、候选 tag 来源（**解引用必须等于核准 S**，已存在
@@ -405,12 +404,14 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   `ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动——两者已于 2026-12-26 更名
   `app-pack.yml` / `engine-pin.yml`。
 - **未打开前的前置（此 PR 不代做）**：隔离车道实测——**含真实的"推标签 → workflow_run →
-  写入"全链路演练**（入口已改为 push 触发，真实事件接续未经平台实测，不可凭推断放行）；
-  发布 App 建好并装到本仓、`ocrc-release` 环境建好（main-only 保护规则）、
-  `OCRC_RELEASE_APP_CLIENT_ID` / `OCRC_RELEASE_APP_PRIVATE_KEY` 按环境作用域配置；
+  写入"全链路演练**（入口已改为 push 触发，真实事件接续未经平台实测，不可凭推断放行）。
+  前置已就位：发布 App 已建好并装到本仓、`ocrc-release` 环境已建（main-only 部署保护）、
+  `OCRC_RELEASE_APP_CLIENT_ID` / `OCRC_RELEASE_APP_PRIVATE_KEY` 已按环境作用域配置、
+  冒烟分支守卫规则集已激活——**冒烟车道已随策略打开**（`smoke: true`，`allowed_actor_ids`
+  与 `takeover_commit` 已配置，只写隔离镜像 `refs/heads/ocrc-guard-smoke`）专供该演练。
   npm Trusted Publisher 迁移、精确 `#ocrc` 保护读回、关闭冒烟与发布标签创建放行——全部完成
-  并由 lead 把策略改为 `production: true`（配好 `allowed_actor_ids` 与 `takeover_commit`）
-  之前，这条流水线不会产生任何公开写入。
+  并由 lead 把策略改为 `production: true`（身份/基线已按现策略配置）之前，这条流水线
+  不会产生任何公开写入。
 
 **面板与状态区（0.8.2 收缩：一个功能、一条动线）**
 

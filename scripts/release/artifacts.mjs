@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { compareVersions, mirrorRefFor } from './candidate.mjs'
+import { checkVersionSync, compareVersions, mirrorRefFor } from './candidate.mjs'
 
 // ---------------------------------------------------------------------------
 // 形状校验

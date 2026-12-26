@@ -2465,6 +2465,46 @@ test('CLI verify-mirror-root: missing entry file / wrong version / broken manife
 })
 
 // ---------------------------------------------------------------------------
+// six-point 真实 CLI 子进程：release.yml build 作业的调用面
+// （node artifacts.mjs six-point --root <S> --expect-version <gate 版本>）。
+// 回归点：six-point 分支曾引用未导入的 checkVersionSync → ReferenceError（exit 非 0
+// 但与门禁语义无关）。直接读仓内六点文件，零依赖、离线、不留临时文件。
+// ---------------------------------------------------------------------------
+
+test('CLI six-point: the synced repo passes as a real process and reports the version', () => {
+  const version = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version
+  const out = execFileSync(process.execPath, [ARTIFACTS_CLI, 'six-point',
+    '--root', ROOT,
+    '--expect-version', version,
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const json = JSON.parse(out)
+  assert.equal(json.ok, true, `the six synced points pass: ${JSON.stringify(json.reasons)}`)
+  assert.equal(json.version, version, 'the reported version equals the expected one')
+})
+
+test('CLI six-point: a wrong --expect-version fails with a named drift (exit non-zero)', () => {
+  let code = 0
+  let out = ''
+  try {
+    out = execFileSync(process.execPath, [ARTIFACTS_CLI, 'six-point',
+      '--root', ROOT,
+      '--expect-version', '9.9.9',
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    code = e.status ?? 1
+    out = `${e.stdout ?? ''}`
+  }
+  assert.notEqual(code, 0, 'a version mismatch must exit non-zero')
+  const json = JSON.parse(out)
+  assert.equal(json.ok, false)
+  assert.equal(json.version, JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version)
+  assert.ok(
+    (json.reasons ?? []).some((x) => x.includes('six-point sync: version') && x.includes('9.9.9')),
+    `the refusal names the mismatch: ${(json.reasons ?? []).join('; ')}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
 // 本地 Git 夹具：subtree split 的根树恒等于源码子树（工作流树恒等断言的数学基础）
 // ---------------------------------------------------------------------------
 

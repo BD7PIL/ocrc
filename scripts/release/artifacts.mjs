@@ -136,13 +136,14 @@ export async function loadSdk(sdkBase) {
 
 /**
  * 从 CHANGELOG 全文取 `## <version>` 小节正文（到下一个 `## ` 为止）。
+ * 同时接受 Keep a Changelog 的方括号式标题 `## [<version>] - YYYY-MM-DD`。
  * @param {string} markdown @param {string} version 不带 v
  * @returns {string|null} 非空正文；没有小节或正文为空 → null
  */
 export function extractChangelogSection(markdown, version) {
   if (typeof markdown !== 'string' || markdown.length === 0) return null
   const lines = markdown.split(/\r?\n/)
-  const head = new RegExp(`^## ${version}(?:[ —-]|$)`)
+  const head = new RegExp(`^## (?:\\[)?${version}(?:\\])?(?:[ —-]|$)`)
   const out = []
   let on = false
   for (const line of lines) {

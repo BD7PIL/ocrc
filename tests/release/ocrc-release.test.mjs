@@ -2003,15 +2003,70 @@ test('build job: same-run rerun reuses the original candidate — never re-packs
   for (const name of guarded) {
     const at = b.indexOf(name)
     assert.ok(at > 0, `step exists: ${name}`)
-    const guardWindow = b.slice(at, at + 220)
-    assert.match(guardWindow, /if: steps\.artifact-check\.outputs\.reuse != 'true'/, `step is skipped on the reuse path: ${name}`)
+    const guardWindow = b.slice(at, at + 260)
+    assert.match(
+      guardWindow,
+      /if: steps\.cache-restore\.outputs\.cache-hit != 'true' && steps\.artifact-check\.outputs\.reuse != 'true'/,
+      `step is skipped on both resume paths (cache hit or artifact reuse): ${name}`,
+    )
   }
   const uploadAt = b.indexOf('Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)')
   assert.ok(uploadAt > 0, 'the upload step declares non-overwrite/first-attempt')
-  assert.match(b.slice(uploadAt, uploadAt + 170), /if: steps\.artifact-check\.outputs\.reuse != 'true'/, 'no replacement upload on the reuse path')
+  assert.match(
+    b.slice(uploadAt, uploadAt + 300),
+    /if: steps\.cache-restore\.outputs\.cache-hit != 'true' && steps\.artifact-check\.outputs\.reuse != 'true'/,
+    'no replacement upload on either resume path',
+  )
   // provenance 持久化：run ID + 原 attempt 进 verify-summary
   assert.match(b, /--run-id "\$\{\{ github\.run_id \}\}"/, 'the summary records the run id')
   assert.match(b, /--run-attempt "\$\{\{ github\.run_attempt \}\}"/, 'the summary records the original attempt')
+})
+
+test('build job: the original candidate also rides actions/cache — Re-run all jobs wipes this run\'s artifacts (actions/upload-artifact#323), attempt≥2 resumes from the cache, re-verifies, re-uploads', () => {
+  const b = jobBlock(WF_RELEASE(), 'build')
+  assert.ok(b, 'build job exists')
+  // 恢复步：固定 SHA 的官方 actions/cache/restore v4，路径=候选目录，键含 run_id+tag（同 run 专用，跨 run 不可冒充）
+  assert.match(b, /- id: cache-restore\s*\n\s+name: Restore the original candidate of this run from the actions cache/, 'the cache restore step exists')
+  assert.match(b, /uses: actions\/cache\/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4/, 'restore is the pinned official actions/cache v4')
+  assert.match(
+    b,
+    /path: \$\{\{ runner\.temp \}\}\/rel\n\s+key: ocrc-candidate-\$\{\{ github\.run_id \}\}-\$\{\{ needs\.gate\.outputs\.tag \}\}/,
+    'the cache restores the exact candidate dir under the run-scoped key (run_id + tag)',
+  )
+  // 命中缓存 → 跳过工件决策（Re-run all jobs 已清空工件，attempt≥2 的决策必红）
+  const checkAt = b.indexOf('- id: artifact-check')
+  assert.ok(checkAt > 0, 'the artifact decision step exists')
+  assert.match(
+    b.slice(checkAt, checkAt + 200),
+    /if: steps\.cache-restore\.outputs\.cache-hit != 'true'/,
+    'the artifact decision is skipped on a cache hit',
+  )
+  // 缓存复验步：对恢复目录做与工件续跑同强度的新鲜核对（摘要缺失硬停 + run id/原 attempt 绑定）
+  const cacheVerifyAt = b.indexOf('Cache reuse — fresh byte/identity verification of the cached original candidate')
+  assert.ok(cacheVerifyAt > 0, 'the cache reuse re-verify step exists')
+  const cacheVerify = b.slice(cacheVerifyAt, b.indexOf('Re-upload the cached original candidate'))
+  assert.match(cacheVerify, /if: steps\.cache-restore\.outputs\.cache-hit == 'true'/, 'the cache re-verify runs only on the cache-resume path')
+  assert.match(cacheVerify, /cached verify-summary missing — cannot resume without the original candidate/, 'a missing cached summary hard-stops the resume honestly')
+  assert.match(cacheVerify, /SUMMARY="\$RUNNER_TEMP\/rel\/verify-summary\.json"/, 'the cache re-verify reads the restored summary')
+  assert.match(cacheVerify, /--expect-run-id "\$RUN_ID"/, 'the cache re-verify pins the same run id')
+  assert.match(cacheVerify, /--expect-attempt 1/, 'the cache re-verify pins the original attempt')
+  assert.match(cacheVerify, /--sidecar "\$RUNNER_TEMP\/rel\/ocrc\.zip\.sha256"/, 'the cache re-verify checks the restored sidecar')
+  // 补传步：验证通过后同一候选补传为本次 attempt 的工件（下游按 ID 下载不变）
+  const uploadReusedAt = b.indexOf('- id: upload-reused')
+  assert.ok(uploadReusedAt > 0, 'the re-upload step exists')
+  const uploadReused = b.slice(uploadReusedAt, uploadReusedAt + 600)
+  assert.match(uploadReused, /name: Re-upload the cached original candidate as this attempt's artifact/, 'the re-upload step is named so its artifact-id output is addressable')
+  assert.match(uploadReused, /if: steps\.cache-restore\.outputs\.cache-hit == 'true'/, 'the re-upload runs only on the cache-resume path (after the re-verify passed)')
+  assert.match(uploadReused, /uses: actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4/, 'the re-upload pins the official upload-artifact v4')
+  assert.match(uploadReused, /name: ocrc-release-\$\{\{ needs\.gate\.outputs\.tag \}\}-\$\{\{ github\.run_id \}\}/, 'the re-upload reuses the same run-scoped artifact name')
+  assert.match(uploadReused, /if-no-files-found: error/, 'the re-upload fails loudly on an empty restore')
+  // 保存步：首笔上传后原样存进 cache（键同恢复步；命中/工件续跑的 attempt 不重存）
+  const saveAt = b.indexOf('- name: Save the verified candidate into the actions cache')
+  assert.ok(saveAt > 0, 'the cache save step exists')
+  const save = b.slice(saveAt, saveAt + 520)
+  assert.match(save, /uses: actions\/cache\/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4/, 'save is the pinned official actions/cache v4')
+  assert.match(save, /if: steps\.cache-restore\.outputs\.cache-hit != 'true' && steps\.artifact-check\.outputs\.reuse != 'true'/, 'the save runs only on the fresh build path')
+  assert.match(save, /path: \$\{\{ runner\.temp \}\}\/rel\n\s+key: ocrc-candidate-\$\{\{ github\.run_id \}\}-\$\{\{ needs\.gate\.outputs\.tag \}\}/, 'the save stores the candidate under the same run-scoped key')
 })
 
 test('artifact id wiring: the verified decision id drives download-artifact artifact-ids (first attempt rides the upload output, rerun rides the decision id)', () => {
@@ -2019,11 +2074,13 @@ test('artifact id wiring: the verified decision id drives download-artifact arti
   const build = jobBlock(wf, 'build')
   assert.ok(build, 'build job exists')
   // build 导出唯一候选工件 ID：首笔（upload 步骤跑过）走 upload 的 artifact-id 输出，
-  // 续跑（upload 被守卫跳过）回落到决策里已验的原 ID —— 两个消费者看到的必须是同一候选。
+  // 缓存续跑（Re-run all jobs 清空工件后补传）走 upload-reused 的 artifact-id 输出，
+  // 缓存被逐出时的工件续跑（upload 两者都被守卫跳过）回落到决策里已验的原 ID ——
+  // 所有消费者看到的必须是同一候选。
   assert.match(
     build,
-    /artifact_id: \$\{\{ steps\.upload-candidate\.outputs\.artifact-id \|\| steps\.artifact-check\.outputs\.artifact_id \}\}/,
-    'build exports exactly one candidate artifact id for every consumer',
+    /artifact_id: \$\{\{ steps\.upload-candidate\.outputs\.artifact-id \|\| steps\.upload-reused\.outputs\.artifact-id \|\| steps\.artifact-check\.outputs\.artifact_id \}\}/,
+    'build exports exactly one candidate artifact id for every consumer (three resume paths, one id)',
   )
   assert.match(build, /- id: upload-candidate\s*\n\s+name: Upload artifacts for the write jobs of this run/, 'the upload step is named so its artifact-id output is addressable')
   // 决策步骤把已验 ID 解析成输出；reuse 时 ID 必须是正整数，缺失/非法即硬停

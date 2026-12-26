@@ -386,15 +386,21 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   本 attempt 新凭据）。镜像作业**不运行候选生命周期脚本**（npm ci/SDK 核验都在无发布权限
   的 build），只做树恒等绑定（split 后、App 签发前核 `split^{tree}` == `S:extensions/ocrc`）
   与发布后真实读回。
-- **续跑（同一可信 run/tag/S/D，只复用原工件）**：支持的 GitHub 重跑方式——① **Re-run
-  failed jobs**：原候选工件按 run 内唯一名字留存（verify-summary 含 run ID、原 attempt、
-  tag/版本/S/D、包与 ZIP 摘要、侧车），写前 reverify 逐项核对；注意 reconcile 未随重跑时
-  其放行凭据属旧 attempt，会在写入口被拒——此时走 ②；② **Re-run all jobs**：build 用
-  **可执行决策**（attempt × 工件矩阵，`artifacts.mjs artifact-decision`）判定——attempt=1
-  且无工件才构建一次；attempt≥2 必须恰有一份**未过期**原工件才复用（下载原工件 → 新鲜
-  reverify：tag/版本/S/D/run id/字节/侧车，通过才继续）；无工件/重复/全过期/API 不明 →
-  在构建与任何写入前失败，**绝不重新 npm pack 或上传替换品**（upload-artifact v4 本身
-  不可覆盖，是第二道保险）；公共 reconcile 随重跑用原包做新鲜只读对账。不同 run 有不同
+- **续跑（同一可信 run/tag/S/D，只复用原工件）**：GitHub 的 **Re-run all jobs 会清空该 run
+  的全部 artifacts**（actions/upload-artifact#323）——所以首笔候选在 upload 的同时**原样
+  存进 actions/cache**（键 `ocrc-candidate-<run_id>-<tag>`，含 run_id 跨 run 不可冒充；
+  Re-run all jobs 不清缓存）：attempt≥2 命中缓存 → 跳过工件决策（此时工件已被清空，决策
+  必红）→ 从缓存恢复原候选 → 新鲜 reverify（同 run/原 attempt/tag/版本/S/D/字节/侧车，
+  摘要缺失即失败，**绝不重新 npm pack**）→ **补传为本次 attempt 的 artifact** 供下游按 ID
+  下载（`artifact_id` 三路回退：首笔 upload → 缓存续跑补传 → 决策已验原 ID）。缓存被逐出
+  而工件仍在的续跑由**可执行决策**兜底（attempt × 工件矩阵，`artifacts.mjs
+  artifact-decision`：attempt=1 且无工件才构建一次；attempt≥2 必须恰有一份**未过期**原工件
+  才复用（下载原工件 → 新鲜 reverify，通过才继续）；无工件/重复/全过期/API 不明 → 在构建
+  与任何写入前失败；upload-artifact v4 本身不可覆盖，是第二道保险）。① **Re-run failed
+  jobs**：原候选工件按 run 内唯一名字留存（verify-summary 含 run ID、原 attempt、
+  tag/版本/S/D、包与 ZIP 摘要、侧车），写前 reverify 逐项核对；但 reconcile 未随重跑时其
+  放行凭据属旧 attempt，会在写入口被拒——**请用 ② Re-run all jobs**（build 从缓存续跑，
+  reconcile 随之重跑出本 attempt 新凭据，并用原包做新鲜只读对账）。不同 run 有不同
   run ID，无法冒充同 run 续跑；**跨 run 重建不是续跑**——npm pack 保留 mtime、字节非
   确定，同版异字节一律公共对账失败、全部正式写入停止（部分失败只补缺项 = 同 run 原工件
   在 + 公共 plan 判 skip/repair）。

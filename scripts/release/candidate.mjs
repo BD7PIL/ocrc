@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 发布候选判断（纯逻辑，无网络、无副作用）——ocrc-release 门的"候选"一半。
+ * 发布候选判断（纯逻辑，无网络、无副作用）——release 门的"候选"一半。
  *
  * 通用发布线共用：版本从 argv/env/事实对象传入，脚本不写死任何版本号。
  * 身份与钉死值（App ID、检查名、包名、扩展 id）由 `.github/ocrc-release-policy.json`

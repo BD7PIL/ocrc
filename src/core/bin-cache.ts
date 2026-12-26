@@ -40,7 +40,7 @@ export interface Manifest {
 /**
  * B2 — the CI offline bundle, consumed instead of re-downloaded.
  *
- * `ocrc-follow.yml`'s `bundle` job has always produced the pinned tgz files plus
+ * `engine-pin.yml`'s `bundle` job has always produced the pinned tgz files plus
  * a manifest, and **nothing ever read them**: every install path went to the
  * registry even when the bytes were already on disk. That made the bundle a
  * promise rather than a supply, and a control side holding the bundle but no

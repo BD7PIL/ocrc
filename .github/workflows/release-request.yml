@@ -1,6 +1,6 @@
-# ocrc-release-request — 发布入口（唯一的 request 门）：推一枚受约束的标签即启动。
+# release-request — 发布入口（唯一的 request 门）：推一枚受约束的标签即启动。
 #
-# 设计（与 ocrc-release.yml 成对，见仓库内 AGENTS/OPS 文档）：
+# 设计（与 release.yml 成对，见仓库内 AGENTS/OPS 文档）：
 #   · 单一用户动作 = 推标签：稳定版推 `vX.Y.Z`，冒烟推 `ocrc-guard-smoke-<后缀>`。
 #     没有 workflow_dispatch、没有手动回退——入口只认 push 事件（下游门禁拒绝一切手动事件）。
 #   · 标签语法粗筛在 `on.push.tags` 过滤器（v[0-9]+.[0-9]+.[0-9]+ / ocrc-guard-smoke-*），
@@ -11,11 +11,11 @@
 #   · 是否真能进入写入由受保护默认分支上的 .github/ocrc-release-policy.json 决定
 #     （production/smoke 两个开关，当前都是 false；上游输入打不开它）。
 #
-# 注意：push 触发的 run 由被推 commit 上的本文件执行；权威校验由默认分支的 ocrc-release.yml
+# 注意：push 触发的 run 由被推 commit 上的本文件执行；权威校验由默认分支的 release.yml
 # 凭服务端元数据重新做一遍（本仓与头仓、入口 ID/完整路径、actor、事件、终态、tag→S）。
 # 真实的 push → workflow_run → 写入 全链路接续尚待隔离实测（见 OPS「统一发布」）。
 
-name: ocrc-release-request
+name: release-request
 
 on:
   push:
@@ -26,10 +26,10 @@ on:
 permissions:
   contents: read
 
-run-name: ocrc-release-request ${{ github.ref_name }}
+run-name: release-request ${{ github.ref_name }}
 
 concurrency:
-  group: ocrc-release-request-${{ github.ref_name }}
+  group: release-request-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:

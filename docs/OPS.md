@@ -202,7 +202,7 @@ tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所
 - **控制端取件**：默认从 release manifest 下载并按 sha512 校验后缓存；离线/内网用
   `OCRC_PACK_DIR=<目录>` 指向本地包目录；两处都没有时回退控制端跨装（`npm install --os=linux`）。
 - **引擎（opencode v2）取件（B2）**：默认 npm registry → sha512 校验 → 缓存；离线/内网用
-  **`OCRC_BUNDLE_DIR=<目录>`** 指向 `ocrc-follow.yml` 的 `bundle` 产物（`cli-<target>-<ver>.tgz` +
+  **`OCRC_BUNDLE_DIR=<目录>`** 指向 `engine-pin.yml` 的 `bundle` 产物（`cli-<target>-<ver>.tgz` +
   `manifest.json`，内含每个 target 的 sha512/sha256/字节数）。取件顺序是 **缓存 → bundle → registry**：
   bundle 命中且摘要对得上就不走网络；**manifest 里没有摘要的 bundle 文件会被忽略**（不装没校验过的字节），
   摘要不符则**报错**而不是悄悄回退下载。
@@ -211,7 +211,7 @@ tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所
 - **构建**：`node scripts/build-app-pack.mjs --version <ver> --tier modern --out pack`；
   legacy 在 CI 的 centos:7 容器里跑（`scripts/build-pty-legacy-local.sh` 重建 pty，
   `objdump` 断言 GLIBC ≤ 2.17、GLIBCXX/CXXABI 引用 0）。工作流：
-  [`.github/workflows/ocrc-pack.yml`](../.github/workflows/ocrc-pack.yml)（每日 + 手动）。
+  [`.github/workflows/app-pack.yml`](../.github/workflows/app-pack.yml)（每日 + 手动）。
 - **一个版本只构建一次（2026-10-17 修正，octg 式闸门）**：`detect` 把 Release tag 当构建身份——
   `ocrc-openchamber-pack-<ver>` 已带齐 7 件核心资产就**整条链跳过**，所以每日 cron 在上游没发版的日子
   只花几秒，且**已发布的包永不被静默替换**。Release 存在但缺资产 = 不完整 → 门放行、补建，
@@ -234,9 +234,10 @@ tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所
   2026-10-17 追加：同一版本连跑两次 CI，modern（`0PBpyTNFD3Nwdupd…`）与 legacy
   （`YWHHK4OllFJhsilj…`）两次 sha512 各自完全一致；新包在 EL7 上解包 0 警告、
   `cli --version` → 2.4.0、`node-pty` 在 glibc 2.17 上 spawn 成功（`PTY_OK | /dev/pts/0`）。
-- **旧 tag 兼容**：`ocrc-remote-pack-2.3.3` 保留不动，字节与新 tag 下的一致。它是给
-  **2026-10-17 之前构建的扩展**（其内嵌的是旧包名）留的兜底；等所有控制端都换成新构建的扩展后再删。
-  修剪任务只匹配新前缀，所以它不会被自动清掉。
+- **旧 tag 兼容（已退役）**：`ocrc-remote-pack-2.3.3` 曾是给 **2026-10-17 之前构建的扩展**
+  （其内嵌的是旧包名）留的兜底；字节与新 tag 下的一致（历史验证结论保留）。该 release+tag
+  已于 2026-12-26 远端清理删除。确需钉版/离线分发时，用 `app-pack.yml` 按 lock 文件重建
+  （字节一致）；修剪任务只匹配新前缀。
 
 **装扩展（控制端，粘 URL）**
 
@@ -249,13 +250,13 @@ https://github.com/BD7PIL/ocrc#ocrc
 # ② 钉版本 / 离线分发：zip 通道（永不变），没有自更新
 https://github.com/BD7PIL/ocrc/releases/download/ocrc-latest/ocrc.zip
 
-# ②' 复现"这台机器装的是哪一版"：钉版本的 zip（不可变；历史 ocrc-<ver> 钉与
-#    新的同名 vX.Y.Z Release 都行）
-https://github.com/BD7PIL/ocrc/releases/download/ocrc-0.9.0/ocrc.zip
+# ②' 复现"这台机器装的是哪一版"：钉版本的 zip（不可变；固定 zip 钉在
+#    同名 vX.Y.Z Release / `ocrc-latest` 通道；历史 ocrc-<ver> 锚点保留）
+https://github.com/BD7PIL/ocrc/releases/download/ocrc-0.13.0/ocrc.zip
 https://github.com/BD7PIL/ocrc/releases/download/v0.27.0/ocrc.zip
 ```
 
-`ocrc` 是**扩展自己的分支**（统一发布线 `ocrc-release.yml` 的 mirror 作业每次发布用
+`ocrc` 是**扩展自己的分支**（统一发布线 `release.yml` 的 mirror 作业每次发布用
 `git subtree split` 把 `extensions/ocrc` 推到该分支，force-push）。为什么要有这个分支：
 `parseGitInstallUrl` 认 `url#ref`，但 `cloneGitRepository` 跑的是 `git clone --depth 1 --branch <ref>`
 并把**克隆根**当 guest 根，所以 monorepo 的子目录当不了 guest；subtree 分支的根就是扩展本身
@@ -279,18 +280,18 @@ https://github.com/BD7PIL/ocrc/releases/download/v0.27.0/ocrc.zip
   zip 装的升级方式 = **把同一个通道 URL 再粘一次**（弹冲突确认，确认后带 `replace:true` 覆盖安装；
   能力审批与启用状态都会保留）。
 - **URL 是活的**：`-latest` 那个 tag 每次统一发布都用 `gh release upload --clobber` 覆盖
-  （`.github/workflows/ocrc-release.yml` 的 channel-latest 作业，且在镜像分支读回通过之后才推），
+  （`.github/workflows/release.yml` 的 channel-latest 作业，且在镜像分支读回通过之后才推），
   所以同一个 zip URL 永远指向最新那份。实测：同一 URL 从
   0.7.0（253,525 B）变成 0.8.0（273,291 B），sha256 也变了。
 
 - 装完会有**一次 service 能力审批**（扩展要在宿主上跑 `ssh`）——批准；git 装法在应用更新后
   会**再问一次**（`requested` 里带着能力清单），这是上游行为，不是回归。
-- 升级后想确认装的是哪一版：看面板的扩展卡片，或 Release 资产的 label（现在是 `ocrc 0.10.3`）。
+- 升级后想确认装的是哪一版：看面板的扩展卡片，或 Release 资产的 label（现在是 `ocrc 0.13.0`）。
 
 **统一发布（npm 与扩展一个稳定版、一次流水线）**
 
 契约：一个 OCRC 稳定版 = 同一份通过主干 CI 的源码（**S**）+ 同一枚 `vX.Y.Z` 标签 + 同一次
-`ocrc-release` 流水线同时交付 npm `@bd7pil/ocrc` 与 OpenChamber 扩展 `ocrc`——两者同版本、
+`release` 流水线同时交付 npm `@bd7pil/ocrc` 与 OpenChamber 扩展 `ocrc`——两者同版本、
 一起发布，无每版手动 dispatch。两份清单与两份锁的六个版本点必须全等（`package.json` /
 `package-lock.json` / `extensions/ocrc/package.json` / `extensions/ocrc/package-lock.json`，
 各自的顶层与 `packages[""].version`；`tests/release/ocrc-release.test.mjs` 有仓内自检）。
@@ -304,7 +305,7 @@ git tag vX.Y.Z <已验证的 main 头> && git push origin vX.Y.Z
 git push origin refs/tags/ocrc-guard-smoke-<后缀>
 ```
 
-- **入口**（`ocrc-release-request.yml`，唯一 `name: ocrc-release-request`）：只由 **push 标签**
+- **入口**（`release-request.yml`，唯一 `name: release-request`）：只由 **push 标签**
   触发（`on.push.tags` = `v[0-9]+.[0-9]+.[0-9]+` / `ocrc-guard-smoke-*`）；**没有
   workflow_dispatch、没有手动回退**。粗筛（完整标签名 + ref 类型必须是 tag + 稳定版无前导零/
   无 prerelease + 冒烟后缀受约束且与冒烟分支不同名）→ 只读严格校验（精确 tag 存在、同名
@@ -313,7 +314,7 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   凭据、工件、远端写入。**404 才算不存在**：权限/网络/限流等 API 错误原样失败、绝不冒充
   404；头 ref 数据不足即拒绝并逐项点名未知。真实的 push → workflow_run → 写入全链路接续
   **尚待隔离实测**（见下面"未打开前的前置"）。
-- **门禁**（`ocrc-release.yml` 的 gate）：只读，用 GitHub 服务端元数据核对——入口工作流 ID 与
+- **门禁**（`release.yml` 的 gate）：只读，用 GitHub 服务端元数据核对——入口工作流 ID 与
   完整路径、本仓与头仓一致、原始 actor 数字 ID、入口 run 必须是 **push 事件**（手动事件一律
   拒绝）与成功终态；精确 tag、同名 ref 无歧义、解引用至唯一完整 S 且 S == 入口 head_sha
   （annotated tag 对象绑定等价成立）；production 另验 S 可从受保护 main 达到、在接管基线
@@ -323,7 +324,7 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   `app.id=15368`、completed/success、同一 check_suite），再取 suite 详情核实
   （head_branch=main、head_sha=S）——真实响应里 `check_suite` 只有 `{id}`、check-run 的
   `head_branch` 为 null，两处幻影字段一律不读；其它工作流的同名检查、错 suite/attempt 一律
-  不算。**D = 下游 ocrc-release run 触发时固化的 GITHUB_SHA**（以该 run 的服务端 head_sha
+  不算。**D = 下游 release run 触发时固化的 GITHUB_SHA**（以该 run 的服务端 head_sha
   对账，实时 main tip 绝不顶替；main 触发后移动不影响 D）。拒绝一切不明事实；
   **404 才算不存在**，权限/网络/限流错误原样点名。
 - **镜像预检与读回（子树根 = 安装根）**：`#ocrc` 分支的**根** `package.json` 就是安装清单
@@ -401,7 +402,8 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
 - **退役**：`publish.yml`（ID 368725350，tag push 发 npm）与 `ocrc-extension.yml`
   （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
   按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。
-  `ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动。
+  `ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动——两者已于 2026-12-26 更名
+  `app-pack.yml` / `engine-pin.yml`。
 - **未打开前的前置（此 PR 不代做）**：隔离车道实测——**含真实的"推标签 → workflow_run →
   写入"全链路演练**（入口已改为 push 触发，真实事件接续未经平台实测，不可凭推断放行）；
   发布 App 建好并装到本仓、`ocrc-release` 环境建好（main-only 保护规则）、
@@ -489,7 +491,7 @@ npm run preflight   # 磁盘/lint/文档链接 → 重建扩展 → 三处 typec
 所以把它固化成一条命令。
 
 - 发布走 ~~`.github/workflows/ocrc-extension.yml`（只有手动 dispatch）~~ —— **已退役
-  （2026-12-26）**，由统一发布线 `ocrc-release-request.yml` → `ocrc-release.yml` 接手
+  （2026-12-26）**，由统一发布线 `release-request.yml` → `release.yml` 接手
   （npm 与扩展同版本、一次发布；固定 zip 附同名 `vX.Y.Z` Release，不再另发扩展标签）。
   升级前先提 `extensions/<name>/package.json` 的 `version`，否则 git 装的副本看不到更新
   （与"钉 tag 会被跳过"是同一条规矩）。
@@ -665,7 +667,7 @@ Host airgapped-01
 | `OCRC_HOME` | `~/.ocrc` | 状态目录（实例记录、工件缓存、转发标记、日志） |
 | `OCRC_PACK_DIR` | — | 平铺镜像目录：离线部署时从这里取 `ocrc-openchamber-pack-*` 而不是去 registry |
 | `OCRC_REGISTRY` / `OCRC_CACHE_DIR` | — | 验收脚本用的 fixture registry / 缓存目录（产品路径不设） |
-| `OCRC_V2_PIN` | —（未设则动态跟随） | 运行时线引擎锁定版本覆盖（优先级：`<OCRC_HOME>/bin-cache/manifest.json` > 这个变量 > 动态跟随）。GitHub Actions 里的同名 repo 变量只作用于 CI 线（`ocrc-follow.yml`），与本变量不相通 |
+| `OCRC_V2_PIN` | —（未设则动态跟随） | 运行时线引擎锁定版本覆盖（优先级：`<OCRC_HOME>/bin-cache/manifest.json` > 这个变量 > 动态跟随）。GitHub Actions 里的同名 repo 变量只作用于 CI 线（`engine-pin.yml`），与本变量不相通 |
 | `OPENCODE_SERVER_PASSWORD` | — | 被控端引擎开了 Basic 认证时，转发/探活带它 |
 | `LOG_LEVEL` | `warn` | `debug` 更细；只写文件，stdout 会污染 TUI |
 

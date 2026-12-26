@@ -85,7 +85,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..')
 const S = 'a'.repeat(40)
 const D = 'b'.repeat(40)
 const OTHER = 'c'.repeat(40)
-const ENTRY_PATH = '.github/workflows/ocrc-release-request.yml'
+const ENTRY_PATH = '.github/workflows/release-request.yml'
 const CI_PATH = '.github/workflows/ci.yml'
 const APP_ID = 15368
 const OTHER_TREE = 'c'.repeat(40)
@@ -199,9 +199,9 @@ function prodFacts(over = {}) {
     downstream: {
       known: true,
       runId: 9001,
-      headSha: D, // 下游 ocrc-release run 的服务端 head_sha == 固化 GITHUB_SHA
+      headSha: D, // 下游 release run 的服务端 head_sha == 固化 GITHUB_SHA
       event: 'workflow_run',
-      path: '.github/workflows/ocrc-release.yml',
+      path: '.github/workflows/release.yml',
       headBranch: 'main',
       repositoryName: 'BD7PIL/ocrc',
     },
@@ -860,7 +860,7 @@ test('gate: wrong S (tag peels elsewhere) refuses', () => {
 })
 
 test('gate: frozen D binds to the downstream run — server head_sha must equal GITHUB_SHA', () => {
-  const wrongDownstream = prodFacts({ downstream: { known: true, runId: 9001, headSha: OTHER, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
+  const wrongDownstream = prodFacts({ downstream: { known: true, runId: 9001, headSha: OTHER, event: 'workflow_run', path: '.github/workflows/release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
   const r1 = judgeFacts({ facts: wrongDownstream, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(r1.verdict.allowed, false)
   assert.ok(deniedWith(r1.verdict, '!= the frozen GITHUB_SHA'), 'a live tip substituted for D must be caught')
@@ -868,9 +868,9 @@ test('gate: frozen D binds to the downstream run — server head_sha must equal 
   const unknownDownstream = prodFacts({ downstream: { known: false, headSha: null, reason: 'HTTP 502' } })
   const r2 = judgeFacts({ facts: unknownDownstream, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(r2.verdict.allowed, false)
-  assert.ok(deniedWith(r2.verdict, 'downstream ocrc-release run not fetched from the server'))
+  assert.ok(deniedWith(r2.verdict, 'downstream release run not fetched from the server'))
 
-  const wrongEvent = prodFacts({ downstream: { known: true, headSha: D, event: 'push', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
+  const wrongEvent = prodFacts({ downstream: { known: true, headSha: D, event: 'push', path: '.github/workflows/release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' } })
   const r3 = judgeFacts({ facts: wrongEvent, policyText: OPEN_PROD_POLICY, expectD: D })
   assert.equal(r3.verdict.allowed, false)
   assert.ok(deniedWith(r3.verdict, 'not workflow_run'))
@@ -897,13 +897,13 @@ test('gate: main moving after the trigger does NOT deny — the frozen D stays (
 })
 
 test('judgeDownstreamRun: shapes and rejections', () => {
-  const ok = judgeDownstreamRun({ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' }, { expectedD: D, repoFullName: 'BD7PIL/ocrc', defaultBranch: 'main' })
+  const ok = judgeDownstreamRun({ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/release.yml', headBranch: 'main', repositoryName: 'BD7PIL/ocrc' }, { expectedD: D, repoFullName: 'BD7PIL/ocrc', defaultBranch: 'main' })
   assert.equal(ok.ok, true)
   const cases = [
-    [{ known: true, headSha: null, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', repositoryName: 'BD7PIL/ocrc' }, 'head_sha unknown'],
-    [{ known: true, headSha: D, event: 'workflow_dispatch', path: '.github/workflows/ocrc-release.yml', repositoryName: 'BD7PIL/ocrc' }, 'not workflow_run'],
-    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/other.yml', repositoryName: 'BD7PIL/ocrc' }, 'is not .github/workflows/ocrc-release.yml'],
-    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', repositoryName: 'someone/else' }, 'repository'],
+    [{ known: true, headSha: null, event: 'workflow_run', path: '.github/workflows/release.yml', repositoryName: 'BD7PIL/ocrc' }, 'head_sha unknown'],
+    [{ known: true, headSha: D, event: 'workflow_dispatch', path: '.github/workflows/release.yml', repositoryName: 'BD7PIL/ocrc' }, 'not workflow_run'],
+    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/other.yml', repositoryName: 'BD7PIL/ocrc' }, 'is not .github/workflows/release.yml'],
+    [{ known: true, headSha: D, event: 'workflow_run', path: '.github/workflows/release.yml', repositoryName: 'someone/else' }, 'repository'],
     [{ known: false, reason: 'HTTP 403' }, 'not fetched from the server'],
     [null, 'not fetched from the server'],
   ]
@@ -922,7 +922,7 @@ test('gatherDownstreamRun: maps the real run shape and degrades on API errors', 
     fetchImpl: async () => ({
       status: 200,
       ok: true,
-      text: async () => JSON.stringify({ id: 9001, head_sha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } }),
+      text: async () => JSON.stringify({ id: 9001, head_sha: D, event: 'workflow_run', path: '.github/workflows/release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } }),
     }),
   })
   assert.equal(ok.known, true)
@@ -1681,7 +1681,7 @@ function fakeRest(opts = {}) {
     calls.push(path)
     if (path.includes('/repos/') && !path.includes('/actions/') && !path.includes('/git/') && !path.includes('/contents/') && !path.includes('/commits/') && !path.includes('/compare/') && !path.includes('/check-')) return json({ default_branch: 'main', full_name: 'BD7PIL/ocrc' })
     if (path.includes('/actions/workflows')) return json({ workflows: [{ id: 1001, path: ENTRY_PATH, state: 'active' }] })
-    if (path.includes('/actions/runs/9002')) return json({ id: 9002, head_sha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } })
+    if (path.includes('/actions/runs/9002')) return json({ id: 9002, head_sha: D, event: 'workflow_run', path: '.github/workflows/release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } })
     if (path.includes('/actions/runs/42') && !path.includes('/jobs')) return json({ id: 42, workflow_id: 1001, path: ENTRY_PATH, event: 'push', conclusion: 'success', head_branch: 'v0.27.0', head_sha: S, head_repository: { full_name: 'BD7PIL/ocrc' }, triggering_actor: { id: 777 } })
     if (path.includes('/actions/runs?head_sha=')) return json({ total_count: 1, workflow_runs: [{ id: 42, event: 'push', head_branch: 'main', head_sha: S, path: CI_PATH, status: 'completed', conclusion: 'success' }] })
     if (path.includes('/jobs')) return json({ total_count: 2, jobs: [
@@ -1881,8 +1881,8 @@ function jobBlock(yaml, name) {
   return lines.slice(start, end).join('\n')
 }
 
-const WF_REQUEST = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release-request.yml'), 'utf8')
-const WF_RELEASE = () => readFileSync(join(ROOT, '.github/workflows/ocrc-release.yml'), 'utf8')
+const WF_REQUEST = () => readFileSync(join(ROOT, '.github/workflows/release-request.yml'), 'utf8')
+const WF_RELEASE = () => readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8')
 const APP_TOKEN_SHA = 'acaece7d8da19e4b5d04e168913c70a76932682e' // actions/create-github-app-token v3.5.0
 const ARTIFACTS_CLI = join(ROOT, 'scripts', 'release', 'artifacts.mjs')
 
@@ -1904,7 +1904,7 @@ test('gate job: D is the frozen GITHUB_SHA verified against the downstream run �
   assert.match(dStepCode, /actions\/runs\/\$RUN_ID/, 'the downstream run itself is fetched from the server')
   assert.match(dStepCode, /run\.head_sha === frozen/, 'server head_sha must equal the frozen SHA')
   assert.match(dStepCode, /run\.event === 'workflow_run'/, 'the downstream run must be a workflow_run')
-  assert.match(dStepCode, /ocrc-release\.yml/, 'the downstream run path is pinned to ocrc-release.yml')
+  assert.match(dStepCode, /\.github\/workflows\/release\.yml/, 'the downstream run path is pinned to release.yml')
   assert.match(dStepCode, /run\.head_branch === repo\.default_branch/, 'the downstream run sits on the default branch')
   // gate.mjs 也拿到 --this-run-id 做第二重对账
   assert.match(gate, /--this-run-id "\$THIS_RUN_ID"/, 'the gate script re-verifies the downstream run server-side')
@@ -2285,7 +2285,7 @@ test('entry workflow: stable tags enter via push, never workflow_dispatch', () =
   assert.ok(/tags:\s*\n\s*-\s+'v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'/.test(wf), 'push.tags must list the stable vX.Y.Z glob')
   assert.ok(/-\s+'ocrc-guard-smoke-\*'/.test(wf), 'push.tags must list the smoke glob ocrc-guard-smoke-*')
   assert.doesNotMatch(wf, /^\s*workflow_dispatch\s*:/m, 'no manual dispatch entry — pushing a tag is the single user action')
-  assert.ok(/name: ocrc-release-request/.test(wf), 'entry name is stable (downstream workflow_run binds to it)')
+  assert.ok(/name: release-request/.test(wf), 'entry name is stable (downstream workflow_run binds to it)')
 })
 
 test('entry workflow: smoke glob cannot produce the smoke branch name', () => {

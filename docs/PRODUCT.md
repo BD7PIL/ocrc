@@ -15,7 +15,7 @@
 三条不可替代的能力，其余全部让给上游：
 
 1. **给装不上的机器供货**（两档兼容包 + 推送，对端零联网）。
-2. **引擎 pin 与 CI 跟随**（对端装什么版本由我们钉，`ocrc-follow.yml` 跟上游）；**应用 pin 取
+2. **引擎 pin 与 CI 跟随**（对端装什么版本由我们钉，`engine-pin.yml` 跟上游）；**应用 pin 取
    渠道最新已发布的 pack**（裁决 2026-10-24：升级目标 = `ocrc-openchamber-pack-<semver>` 七资产
    齐全的最新 release，`--to`/表单可钉死；`DEFAULT_APP_VERSION` 只是离线兜底，不再决定升级能到
    哪一版）。
@@ -31,7 +31,7 @@ openchamber 的界面、会话、Files/Git 都是它自己的，我们只负责�
 | 面板的界面、会话、文件、git、终端 | **上游 openchamber**（我们不改它，也不在它旁边再做一个） |
 | 在远程机器上装/起/连/同步这套能力 | **本仓库** |
 | Telegram/Web 通道、工作流、日程、技能、子代理、引擎级远程主机 | **别的项目**（作为独立的 openchamber 扩展；已从本仓库删除） |
-| 给"装不上"的机器供货的包与流水线 | **本仓库**（`ocrc-pack.yml` / `ocrc-follow.yml` / `ocrc-release-request.yml` + `ocrc-release.yml` 统一发布 / `bin-cache`） |
+| 给"装不上"的机器供货的包与流水线 | **本仓库**（`app-pack.yml` / `engine-pin.yml` / `release-request.yml` + `release.yml` 统一发布 / `bin-cache`） |
 
 ## 第零点二条：兼容硬边界
 

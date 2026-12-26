@@ -68,10 +68,14 @@ The git form is the only shape openchamber self-updates: the extension lives at 
 pipeline), which is what the app's update check needs. The version in `extensions/ocrc/package.json`
 **is** the update signal — a release that does not bump it is invisible to git-installed copies.
 Since the unified release, npm `@bd7pil/ocrc` and this extension always carry the **same version**,
-shipped together by one `vX.Y.Z` tag and one pipeline (`.github/workflows/ocrc-release.yml`); the
-fixed zip rides the same-name `vX.Y.Z` GitHub Release (the old per-extension `ocrc-<ver>` tags are
-history but stay in place). Then approve the **service** capability once (the extension runs `ssh`
+shipped together by one `vX.Y.Z` tag and one pipeline (`.github/workflows/release.yml`); the
+fixed zip rides the same-name `vX.Y.Z` GitHub Release (the old per-extension `ocrc-<ver>` tags were
+removed in the 2026-12-26 repo cleanup; the fixed zip rides the same-name `vX.Y.Z` release and the
+`ocrc-latest` channel). Then approve the **service** capability once (the extension runs `ssh`
 on the host); an in-app update asks again.
+
+The five workflows (`ci`, `release-request`, `release`, `engine-pin`, `app-pack`) are tabulated
+in [docs/ARCHITECTURE.md §六](docs/ARCHITECTURE.md).
 
 > An older install with `panel.id = ocrc-remote` (≤ 0.8.2) is a *different* extension: remove it
 > before installing this one, or both stay in the list.

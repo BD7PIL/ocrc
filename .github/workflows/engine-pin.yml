@@ -1,6 +1,6 @@
-# ocrc-follow: octg-style CI version tracking for the openchamber era.
+# engine-pin — keep the controlled hosts' opencode V2 pin aligned with upstream.
 #
-# Two decoupled version lines (docs/research/openchamber-release-following.md §7):
+# 作用：Two decoupled version lines (docs/research/openchamber-release-following.md §7):
 #   line 1 — openchamber panel (Win/Mac hosts, self-updating via upstream)
 #   line 2 — opencode V2 pin on controlled hosts (offline SSH push, our cache)
 #
@@ -11,20 +11,38 @@
 # a GitHub Actions variable; the runtime chain reads the bin-cache's own
 # manifest.json, which nothing in this repo produces).
 #
-# Daily cron + manual dispatch. Smoke tests run on GitHub runners (the EL7
-# dev box cannot host Node 24 — resource-constrained, no Docker).
+# 触发：daily cron 03:17 UTC (off the top of the hour) + manual workflow_dispatch
+#   (no inputs — the pin source is the OCRC_V2_PIN repo variable). Smoke tests
+#   run on GitHub runners (the EL7 dev box cannot host Node 24 —
+#   resource-constrained, no Docker).
+#
+# 权限：actions: write — only `gh variable set` in bump-pin needs the Actions
+#   scope; nothing here pushes commits or opens PRs.
+#
+# 门禁：fail-closed on ANY unknown (compatibility file missing, or found but the
+#   constant is not extractable) — an unknown probe must stay red, never
+#   silently green. Equality satisfies the minimum: crossed iff MIN > PIN
+#   strictly (MIN == PIN is NOT crossed — the old test counted equality as
+#   crossed, which skipped the bundle job forever once the pin caught up; real
+#   incident). The OCRC_V2_PIN repo variable must be set (the guard step names
+#   the command); a failed variable write is a HARD failure, not a warning.
+#
+# 产物与消费方：① repo variable OCRC_V2_PIN — the CI-line pin, bumped in place
+#   by bump-pin when upstream MIN crosses it; ② artifact
+#   `ocrc-offline-bundle-<pin>` (7 days: `cli-<target>-<pin>.tgz` per target +
+#   manifest.json carrying per-file digests) — consumed offline by
+#   src/core/bin-cache.ts via the OCRC_BUNDLE_DIR env var (取件顺序 缓存 →
+#   bundle → registry; a bundle file without a verified digest is ignored).
+#
+# 保留策略：bundle artifacts 7 days; runs are not pruned here (no cleanup job);
+#   the pin itself has no in-repo footprint to prune.
 
-name: ocrc-follow
+name: engine-pin
 
 on:
   schedule:
     - cron: '17 3 * * *' # daily, off the top of the hour
   workflow_dispatch:
-    inputs:
-      opencode_pin:
-        description: 'Not consumed by any step (declared only) — the pin source is the OCRC_V2_PIN repo variable'
-        required: false
-        type: string
 
 # Only `gh variable set` in bump-pin needs the Actions scope — nothing here
 # pushes commits or opens PRs anymore.
@@ -127,8 +145,8 @@ jobs:
             echo "pin $PIN satisfies upstream minimum $MIN"
           fi
 
-  # D10: two upstream facts we depend on, checked on every run so we learn about
-  # a change from CI rather than from a broken install. Neither is an error — the
+  # Two upstream facts we depend on, checked on every run so we learn about a
+  # change from CI rather than from a broken install. Neither is an error — the
   # whole point is to notice early and adapt (or drop our own workaround).
   upstream-asks:
     runs-on: ubuntu-latest
@@ -150,7 +168,7 @@ jobs:
             if printf '%s' "$body" | grep -A 20 'uploadBundleOverSsh' | grep -qE 'not implemented|TODO|throw new Error'; then
               echo "uploadBundleOverSsh: still declared-but-unimplemented (our push path remains necessary)"
             else
-              echo "::warning::uploadBundleOverSsh looks implemented upstream — re-evaluate our offline push layer (docs/handoff/rectification-plan-2026-10-17.md D10)"
+              echo "::warning::uploadBundleOverSsh looks implemented upstream — re-evaluate our offline push layer (it exists only because upstream cannot install on the peer itself)"
             fi
           else
             echo "uploadBundleOverSsh: gone from upstream (check whether managed mode changed shape)"
@@ -158,12 +176,12 @@ jobs:
 
       - name: Can the models.dev URL be overridden (our relay-only ask)?
         run: |
-          # Experiment #4: the provider/model catalogue comes from the SERVER's
-          # models.dev fetch, whose URL is hardcoded with no env override — so a
-          # peer without egress needs the proxy on the *server*, and panel
-          # terminals inherit it (experiment #6). An override would let us hang
-          # the proxy on the engine only. We asked upstream for it; this check
-          # tells us if it landed.
+          # The provider/model catalogue comes from the SERVER's models.dev
+          # fetch, whose URL is hardcoded with no env override — so a peer
+          # without egress needs the proxy on the *server*, and panel terminals
+          # inherit it. An override would let us hang the proxy on the engine
+          # only (asked upstream; see docs/research/openchamber-release-following.md).
+          # This check tells us if it landed.
           set +e
           body=$(curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/web/server/lib/package-manager.js" 2>/dev/null) || true
           if [ -z "$body" ]; then

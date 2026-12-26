@@ -1,22 +1,27 @@
-# ocrc-pack — build and publish the two Linux x64 app packs.
+# app-pack — build and publish the two Linux x64 app packs.
 #
-# A pack is the whole `@openchamber/web` prefix, built once per openchamber
-# release. `modern` keeps the official node-pty prebuild; `legacy-glibc217`
-# replaces it with a rebuild against glibc 2.17 and pairs with the glibc-217
-# Node runtime the control side already pushes.
-#
-# The control side prefers a verified pack (ensureAppPack) and only falls back
-# to the Windows cross-install when no pack is available.
-#
-# Build identity = the release tag `ocrc-openchamber-pack-<version>`. `detect` stops
-# the whole chain as soon as that release already carries its assets, so a
-# version is built exactly once and a published pack is never silently replaced
-# (no unconditional `--clobber` on a complete release). The daily cron is
-# therefore a cheap existence check on days upstream did not release anything.
-# To rebuild a published version on purpose, delete its release first — the gate
-# then sees it as missing and rebuilds it.
-#
-# Retention (see the `cleanup` job):
+# 作用：A pack is the whole `@openchamber/web` prefix, built once per openchamber
+#   release. `modern` keeps the official node-pty prebuild; `legacy-glibc217`
+#   replaces it with a rebuild against glibc 2.17 and pairs with the glibc-217
+#   Node runtime the control side already pushes. The control side prefers a
+#   verified pack (ensureAppPack) and only falls back to the Windows
+#   cross-install when no pack is available.
+# 触发：daily cron (off the top of the hour) + manual workflow_dispatch
+#   (inputs: openchamber_version, publish).
+# 权限：contents: write — create/upload the pack release; actions: write — the
+#   cleanup job prunes this workflow's own old runs.
+# 门禁：Build identity = the release tag `ocrc-openchamber-pack-<version>`.
+#   `detect` stops the whole chain as soon as that release already carries its
+#   assets, so a version is built exactly once and a published pack is never
+#   silently replaced (no unconditional `--clobber` on a complete release). The
+#   daily cron is therefore a cheap existence check on days upstream did not
+#   release anything. To rebuild a published version on purpose, delete its
+#   release first — the gate then sees it as missing and rebuilds it.
+# 产物与消费方：release `ocrc-openchamber-pack-<ver>` (7 core assets) → consumed
+#   by src/core/app-pack-registry.ts (ensureAppPack: channel-latest discovery)
+#   with DEFAULT_APP_VERSION in src/core/remote-instance.ts as the offline
+#   fallback.
+# 保留策略 (see the `cleanup` job):
 #   - intermediate pack artifacts: 3 days (long enough to re-run a failed publish)
 #   - runs of this workflow: newest 30, the rest deleted (daily cron adds up)
 #   - pack releases: pruned past 90 days, EXCEPT the version pinned by
@@ -24,7 +29,7 @@
 #     rebuildable on demand, and the frozen lock file shipped next to each pack
 #     makes that rebuild byte-identical.
 
-name: ocrc-pack
+name: app-pack
 
 on:
   workflow_dispatch:
@@ -265,7 +270,7 @@ jobs:
             const res = await github.rest.actions.listWorkflowRuns({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              workflow_id: 'ocrc-pack.yml',
+              workflow_id: 'app-pack.yml',
               status: 'completed',
               per_page: 100,
             })

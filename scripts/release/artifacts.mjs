@@ -1027,13 +1027,22 @@ async function main() {
       const runId = argValue('--run-id')
       const attempt = argValue('--attempt')
       const name = argValue('--name')
+      if (typeof name !== 'string' || name.length === 0) {
+        printAndExit({ ok: false, reuse: false, action: 'fail', reasons: ['--name is required: the decision must be scoped to one exact artifact name'], artifact: null })
+      }
       try {
         const doc = await fetchJson(
-          `https://api.github.com/repos/${repo}/actions/runs/${runId}/artifacts?name=${encodeURIComponent(name ?? '')}&per_page=100`,
+          `https://api.github.com/repos/${repo}/actions/runs/${runId}/artifacts?name=${encodeURIComponent(name)}&per_page=100`,
           { headers: ghHeaders(token, 'application/vnd.github+json') },
           'run artifacts',
         )
-        const artifacts = (doc?.artifacts ?? []).map((a) => ({ id: a.id ?? null, expired: a.expired === true, name: a.name ?? null }))
+        // 严验先于任何默认值或归一化（validateArtifactListing）：准确名称、唯一正整数 ID、
+        // 明确 expired（缺失=未知即拒）、总数/分页完整。无效响应、截断、意外名称在此全停，
+        // 绝不进入宽容默认的 reuse 路径；剩余格（缺失/全过期/重复）再由矩阵判定，同样不回落 pack。
+        const { artifacts, reasons } = validateArtifactListing(doc, name)
+        if (reasons.length > 0) {
+          printAndExit({ ok: false, reuse: false, action: 'fail', reasons, artifact: null })
+        }
         const decision = planArtifactReuse({ attempt: Number(attempt), artifacts })
         printAndExit({ ok: decision.action !== 'fail', reuse: decision.reuse, action: decision.action, reasons: decision.reasons, artifact: decision.artifact })
       } catch (e) {

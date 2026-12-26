@@ -168,6 +168,10 @@ jobs:
       contents: read
       # 工件列表查询（同 run 原候选探测）按实际调用声明只读 actions: read
       actions: read
+    # 本 run 唯一候选工件 ID（后续消费者的下载输入）：首笔走 upload 的 artifact-id 输出，
+    # 续跑（upload 被守卫跳过）走 artifact-decision 已验的原 ID——两边必是同一候选。
+    outputs:
+      artifact_id: ${{ steps.upload-candidate.outputs.artifact-id || steps.artifact-check.outputs.artifact_id }}
     steps:
       - name: Checkout S (explicit product source — never a bare checkout)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -198,7 +202,8 @@ jobs:
         run: |
           set -euo pipefail
           # 可执行决策（attempt × 工件矩阵）：attempt=1 且无工件 → build；attempt≥2 必须恰有
-          # 一份未过期原工件 → reuse；无工件/重复/全过期/API 不明 → 失败（绝不回落 pack）。
+          # 一份未过期原工件 → reuse；无工件/重复/全过期/API 不明/列表异常（缺 ID、缺 expired、
+          # 截断、意外名称）→ 失败（绝不回落 pack）。
           node src-d/scripts/release/artifacts.mjs artifact-decision \
             --repo "${{ github.repository }}" \
             --run-id "$RUN_ID" \
@@ -206,14 +211,28 @@ jobs:
             --name "$NAME" \
             --out "$RUNNER_TEMP/artifact-decision.json"
           REUSE="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).reuse")"
-          echo "reuse=$REUSE" >> "$GITHUB_OUTPUT"
-          echo "artifact decision: reuse=$REUSE"
+          # 续跑下载只认这次决策里已验的正整数工件 ID；缺 ID/非正整数在这里硬停。
+          ARTIFACT_ID="$(node -p "String(JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).artifact?.id ?? '')")"
+          if [ "$REUSE" = 'true' ]; then
+            case "$ARTIFACT_ID" in
+              ''|*[!0-9]*|0) echo "::error::reuse decision without a concrete positive artifact id — refusing to resume"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "reuse=$REUSE"
+            echo "artifact_id=$ARTIFACT_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo "artifact decision: reuse=$REUSE artifact_id=${ARTIFACT_ID:-<none>}"
 
       - name: Rerun reuse — read back the original candidate artifacts of this run
         if: steps.artifact-check.outputs.reuse == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          # 只按决策已验的精确工件 ID 下载（该 action 对空 artifact-ids 会退化为下载全部、
+          # 对查不到的 ID 直接抛错——都不许发生）；merge-multiple 让单一 ID 直接解到
+          # rel-original 根，与首笔上传布局一致（verify-summary.json 在根上）。
+          artifact-ids: ${{ steps.artifact-check.outputs.artifact_id }}
+          merge-multiple: true
           path: rel-original
 
       - name: Rerun reuse — fresh byte/identity verification of the original candidate (no fallback to re-pack)
@@ -343,7 +362,8 @@ jobs:
             --run-attempt "${{ github.run_attempt }}" \
             --out "$RUNNER_TEMP/rel/verify-summary.json"
 
-      - name: Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)
+      - id: upload-candidate
+        name: Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)
         if: steps.artifact-check.outputs.reuse != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -389,10 +409,23 @@ jobs:
           fetch-depth: 1
           path: src-d
 
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          # 空/非正整数 ID 一律硬停：download-artifact 的 artifact-ids 为空串会退化为
+          # “下载本 run 全部工件”——这正是被禁止的回退，所以先在这里拒绝，到不了下载步。
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
       - name: Fetch the verified candidate artifacts of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          # 只按 build 已验的精确工件 ID 下载本 run 的同一候选（不按名回退、不下载全部）；
+          # merge-multiple 让单一 ID 直接解到 rel 根，布局与按名下载一致（verify-summary.json 在根上）。
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: rel
 
       - id: plan
@@ -457,10 +490,19 @@ jobs:
             --repo "${{ github.repository }}" \
             --live-default-branch "${{ needs.gate.outputs.default_branch }}"
 
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
       - name: Fetch the artifacts of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: rel
 
       - name: Re-verify the artifact bytes against the summary
@@ -599,10 +641,19 @@ jobs:
             --repo "${{ github.repository }}" \
             --live-default-branch "${{ needs.gate.outputs.default_branch }}"
 
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
       - name: Fetch the artifacts of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: rel
 
       - name: Re-verify the artifact bytes against the summary
@@ -987,10 +1038,19 @@ jobs:
             --repo "${{ github.repository }}" \
             --live-default-branch "${{ needs.gate.outputs.default_branch }}"
 
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
       - name: Fetch the artifacts of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: rel
 
       - name: Re-verify the artifact bytes against the summary
@@ -1090,10 +1150,19 @@ jobs:
           fetch-depth: 1
           path: src-d
 
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
       - name: Fetch the artifacts of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: rel
 
       - name: Upstream write-job results (partial-failure context, no write)

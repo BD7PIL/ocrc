@@ -1998,6 +1998,53 @@ test('build job: same-run rerun reuses the original candidate — never re-packs
   assert.match(b, /--run-attempt "\$\{\{ github\.run_attempt \}\}"/, 'the summary records the original attempt')
 })
 
+test('artifact id wiring: the verified decision id drives download-artifact artifact-ids (first attempt rides the upload output, rerun rides the decision id)', () => {
+  const wf = WF_RELEASE()
+  const build = jobBlock(wf, 'build')
+  assert.ok(build, 'build job exists')
+  // build 导出唯一候选工件 ID：首笔（upload 步骤跑过）走 upload 的 artifact-id 输出，
+  // 续跑（upload 被守卫跳过）回落到决策里已验的原 ID —— 两个消费者看到的必须是同一候选。
+  assert.match(
+    build,
+    /artifact_id: \$\{\{ steps\.upload-candidate\.outputs\.artifact-id \|\| steps\.artifact-check\.outputs\.artifact_id \}\}/,
+    'build exports exactly one candidate artifact id for every consumer',
+  )
+  assert.match(build, /- id: upload-candidate\s*\n\s+name: Upload artifacts for the write jobs of this run/, 'the upload step is named so its artifact-id output is addressable')
+  // 决策步骤把已验 ID 解析成输出；reuse 时 ID 必须是正整数，缺失/非法即硬停
+  assert.match(build, /artifact\?\.id \?\? ''/, 'the decision step parses the verified artifact id out of the CLI decision')
+  assert.match(build, /artifact_id=\$ARTIFACT_ID/, 'the decision step emits artifact_id')
+  assert.match(build, /''\|\*\[!0-9\]\*\|0\)/, 'a missing or non-numeric id hard-stops the decision step')
+  // 续跑下载只按已验 ID：artifact-ids + merge-multiple（单一 ID 直接解到 rel-original 根，
+  // verify-summary.json 布局与按名下载一致），绝无按名回退
+  const reuseAt = build.indexOf('Rerun reuse — read back the original candidate artifacts of this run')
+  const freshAt = build.indexOf('Rerun reuse — fresh byte')
+  const reuseDownload = build.slice(reuseAt, freshAt)
+  assert.match(reuseDownload, /artifact-ids: \$\{\{ steps\.artifact-check\.outputs\.artifact_id \}\}/, 'the rerun download consumes exactly the decision-verified id')
+  assert.match(reuseDownload, /merge-multiple: true/, 'the rerun download keeps the flat layout (summary at the root)')
+  assert.ok(!/name: ocrc-release-/.test(reuseDownload), 'no by-name fallback on the rerun download')
+  // 五个读取候选的消费者（对账/npm/固定/公开读回/latest 通道）：先守卫 ID，再按 ID 下载
+  for (const job of ['reconcile', 'npm-publish', 'release-fixed', 'channel-latest', 'verify-public']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /case "\$\{\{ needs\.build\.outputs\.artifact_id \}\}" in/, `${job} guards the candidate artifact id`)
+    assert.match(block, /no verified candidate artifact id/, `${job} hard-stops on an empty/invalid id`)
+    assert.match(block, /artifact-ids: \$\{\{ needs\.build\.outputs\.artifact_id \}\}/, `${job} downloads exactly the build-verified candidate id`)
+    assert.match(block, /merge-multiple: true/, `${job} keeps the flat layout of the single verified id`)
+    assert.ok(!/name: ocrc-release-/.test(block), `${job} has no by-name download fallback`)
+  }
+  // 全工作流：每一处 download-artifact 都按 artifact-ids 下载（空 ID 会退化为“下载全部”，
+  // 由前置守卫硬停，到不了这里）
+  const lines = wf.split(/\r?\n/)
+  let downloads = 0
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].includes('actions/download-artifact@')) {
+      downloads++
+      const withBlock = lines.slice(i, i + 8).join('\n')
+      assert.match(withBlock, /artifact-ids:/, `download #${downloads} must be by the exact artifact id (no name, no download-all)`)
+    }
+  }
+  assert.equal(downloads, 6, 'every candidate download site is id-based')
+})
+
 test('write jobs: reverify pins the same-run provenance', () => {
   const wf = WF_RELEASE()
   let pins = 0
@@ -2083,6 +2130,99 @@ test('CLI summarize: provenance (run id / original attempt) persists into the su
     assert.equal(summary.runAttempt, '1', 'the original attempt is recorded')
     assert.equal(summary.tag, 'v0.27.0')
     assert.equal(summary.s, S)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// artifact-decision 真实 CLI 子进程（Node 子进程 + --import 脱机桩）。
+// 桩只应答本仓（BD7PIL/ocrc）本 run（9001）按精确名称的 GET artifacts —— 其余路由一律 599，
+// 证明真实 CLI 的查询确实绑定 repo/run/精确名称。回归点：缺 expired / 缺 ID /
+// total_count 截断 / 意外名称四个红例在真实 CLI 入口必须 fail/exit 1（宽容默认会把它们
+// 全部判成 reuse/exit 0）；成功格的已验工件 ID 正是工作流 artifact-ids 输入的唯一来源。
+// ---------------------------------------------------------------------------
+
+const DECISION_NAME = 'ocrc-release-v0.27.0-9001'
+
+const DECISION_STUB_SOURCE = [
+  '// Offline stub: answer ONLY the exact-name artifact listing GET of run 9001 in this repo.',
+  '// Any other route is a hard 599 — proves the real CLI query is bound to repo/run/exact name.',
+  "const PREFIX = 'https://api.github.com/repos/BD7PIL/ocrc/actions/runs/9001/artifacts'",
+  'const NAME = process.env.OCRC_STUB_NAME',
+  'globalThis.fetch = async (url) => {',
+  '  const u = String(url)',
+  '  if (u.startsWith(PREFIX) && u.includes(`name=${encodeURIComponent(NAME)}&per_page=100`)) {',
+  '    const status = Number(process.env.OCRC_STUB_STATUS || 200)',
+  "    return { status, ok: status < 400, text: async () => (status < 400 ? (process.env.OCRC_STUB_DOC || '') : JSON.stringify({ message: 'stub failure' })) }",
+  '  }',
+  "  return { status: 599, ok: false, text: async () => JSON.stringify({ message: 'offline stub: unexpected route' }) }",
+  '}',
+].join('\n')
+
+test('CLI artifact-decision (real subprocess, offline GET stub): four listing anomalies fail, the verified id rides the decision', () => {
+  const tmp = join(ROOT, '.tmp-artifact-decision-fixture')
+  rmSync(tmp, { recursive: true, force: true })
+  mkdirSync(tmp, { recursive: true })
+  const stubPath = join(tmp, 'stub-fetch-artifacts.mjs')
+  const decisionPath = join(tmp, 'artifact-decision.json')
+  writeFileSync(stubPath, DECISION_STUB_SOURCE)
+  const runDecisionCli = ({ attempt, doc, status = 0 }) => {
+    const env = {
+      ...process.env,
+      OCRC_STUB_NAME: DECISION_NAME,
+      OCRC_STUB_DOC: doc === undefined ? '' : JSON.stringify(doc),
+      OCRC_STUB_STATUS: status === 0 ? '' : String(status),
+      NODE_OPTIONS: `--import ${pathToFileURL(stubPath).href}`,
+    }
+    try {
+      execFileSync(process.execPath, [ARTIFACTS_CLI, 'artifact-decision',
+        '--repo', 'BD7PIL/ocrc',
+        '--run-id', '9001',
+        '--attempt', String(attempt),
+        '--name', DECISION_NAME,
+        '--out', decisionPath,
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env })
+      return 0
+    } catch (e) {
+      return e.status ?? 1
+    }
+  }
+  const readDecision = () => JSON.parse(readFileSync(decisionPath, 'utf8'))
+  const good = { total_count: 1, artifacts: [{ id: 17, expired: false, name: DECISION_NAME }] }
+  const cases = [
+    // (1,0) → build（唯一允许构建的一次；artifact 为 null，首笔 ID 由 upload 的 artifact-id 供出）
+    { attempt: 1, doc: { total_count: 0, artifacts: [] }, code: 0, action: 'build', id: null },
+    // (2,0) → fail（原工件缺失/过期/被删——绝不回落 pack/upload）
+    { attempt: 2, doc: { total_count: 0, artifacts: [] }, code: 1, action: 'fail', reason: /no original candidate artifact/ },
+    // (2,1) 完整条目 → reuse，已验 ID=17（工作流 artifact-ids 的输入）
+    { attempt: 2, doc: good, code: 0, action: 'reuse', id: 17 },
+    // --- lead 实证四格红例：宽容默认曾把它们全部判成 reuse/exit 0，必须 fail/exit 1 ---
+    { attempt: 2, doc: { total_count: 1, artifacts: [{ id: 17, name: DECISION_NAME }] }, code: 1, action: 'fail', reason: /malformed expired/ }, // 缺 expired
+    { attempt: 2, doc: { total_count: 1, artifacts: [{ expired: false, name: DECISION_NAME }] }, code: 1, action: 'fail', reason: /malformed id/ }, // 缺 ID
+    { attempt: 2, doc: { total_count: 2, artifacts: [{ id: 17, expired: false, name: DECISION_NAME }] }, code: 1, action: 'fail', reason: /truncated/ }, // total_count=2 只返回一项
+    { attempt: 2, doc: { total_count: 1, artifacts: [{ id: 17, expired: false, name: 'ocrc-release-v0.27.0-9002' }] }, code: 1, action: 'fail', reason: /unexpected name/ }, // 意外名称
+    // --- 其余异常格同样 fail ---
+    { attempt: 2, doc: { total_count: 1, artifacts: [{ id: 17, expired: true, name: DECISION_NAME }] }, code: 1, action: 'fail', reason: /are expired/ },
+    { attempt: 2, doc: { total_count: 2, artifacts: [good.artifacts[0], { id: 18, expired: false, name: DECISION_NAME }] }, code: 1, action: 'fail', reason: /duplicate/ },
+    { attempt: 2, status: 403, code: 1, action: 'fail', reason: /artifact listing unavailable/ },
+  ]
+  try {
+    for (const [i, c] of cases.entries()) {
+      const code = runDecisionCli(c)
+      assert.equal(code, c.code, `case ${i}: the real CLI must exit ${c.code}`)
+      const d = readDecision()
+      assert.equal(d.action, c.action, `case ${i}: action`)
+      if (c.id !== undefined) {
+        assert.equal(d.artifact ? d.artifact.id : null, c.id, `case ${i}: the verified artifact id rides the decision`)
+        if (c.id !== null) assert.equal(d.reuse, true, `case ${i}: reuse flag on the success cell`)
+      }
+      if (c.reason) {
+        assert.equal(d.ok, false, `case ${i}: ok=false`)
+        assert.equal(d.reuse, false, `case ${i}: reuse=false`)
+        assert.match(d.reasons.join(' '), c.reason, `case ${i}: reason`)
+      }
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

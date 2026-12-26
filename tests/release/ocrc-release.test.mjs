@@ -1208,6 +1208,11 @@ test('changelog section: extracts the published section, non-empty, history inta
   assert.equal(extractChangelogSection('', '0.27.0'), null)
   // 带尾注的标题（`## 0.27.0 — ...`）也命中
   assert.equal(extractChangelogSection('# Changelog\n\n## 0.27.0 — x\n\n内容\n', '0.27.0'), '内容')
+  // Keep a Changelog 方括号标题（`## [0.27.0] - YYYY-MM-DD`）也命中
+  const bracketed = '# Changelog\n\n## [0.27.0] - 2026-12-26\n\n- 方括号正文\n\n## [0.26.16] - 2026-12-01\n\n- 旧的\n'
+  assert.equal(extractChangelogSection(bracketed, '0.27.0'), '- 方括号正文')
+  assert.equal(extractChangelogSection(bracketed, '0.26.16'), '- 旧的')
+  assert.equal(extractChangelogSection(bracketed, '9.9.9'), null)
   // 真实仓库：0.27.0 段存在且非空
   const real = readFileSync(join(ROOT, 'CHANGELOG.md'), 'utf8')
   const realBody = extractChangelogSection(real, '0.27.0')

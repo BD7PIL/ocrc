@@ -85,7 +85,8 @@ is part of the product.
 - `README.md` — what it is, install, the one-command path.
 - `docs/PRODUCT.md` — boundaries; read before adding a feature.
 - `docs/ARCHITECTURE.md`, `docs/OPS.md` — how it works, how to operate it.
-- `CHANGELOG.md` — user-visible changes, newest first.
+- `CHANGELOG.md` — user-visible changes, newest first, in English, following the
+  [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 - `AGENTS.md` — orientation for AI agents working in this repo.
 
 Update the docs that would otherwise become false. Historical records under

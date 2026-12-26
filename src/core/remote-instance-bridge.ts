@@ -2324,7 +2324,7 @@ export function createRemoteInstanceManager(opts: {
     },
 
     /**
-     * D5 + 裁决 2026-10-24：升级目标 = 渠道最新已发布的 pack（`ocrc-pack.yml`
+     * D5 + 裁决 2026-10-24：升级目标 = 渠道最新已发布的 pack（`app-pack.yml`
      * 七资产齐全的 release），不再跟随构建期常量——常量会烂在旧扩展里，渠道
      * 不会。`to` 可显式钉死。三道诚实闸：查不到渠道说不查到、目标没包说没包、
      * 同版本说同版本；任何一道不过都不写远程机器。

@@ -4,7 +4,7 @@
   "smoke": false,
   "identity": {
     "repository": "BD7PIL/ocrc",
-    "entry_workflow_path": ".github/workflows/ocrc-release-request.yml",
+    "entry_workflow_path": ".github/workflows/release-request.yml",
     "allowed_actor_ids": []
   },
   "baseline": {

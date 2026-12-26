@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ocrc 发布门禁（只读）——ocrc-release.yml 的 gate 作业与各写入作业的再授权都调它。
+ * ocrc 发布门禁（只读）——release.yml 的 gate 作业与各写入作业的再授权都调它。
  *
  * 职责：用 GitHub 服务端元数据把"这次请求能不能进入写入"判成明确的 allow/deny，
  * 拒绝一切不明事实；产品内容一律取自显式 S，可信脚本/策略取自固化 D。本模块自身
@@ -226,11 +226,11 @@ export function judgeLivePolicy({ liveText, liveReason, dPolicy, mode }) {
 }
 
 // ---------------------------------------------------------------------------
-// 下游 run 事实：D = ocrc-release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账
+// 下游 run 事实：D = release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账
 // ---------------------------------------------------------------------------
 
 /**
- * 固化 D 的核对：下游 run 必须是本仓默认分支上的 ocrc-release workflow_run，且其服务端
+ * 固化 D 的核对：下游 run 必须是本仓默认分支上的 release workflow_run，且其服务端
  * head_sha 逐字节等于触发时固化的 GITHUB_SHA。实时 main tip 在这里没有任何地位——
  * main 在触发之后移动不影响 D，也不允许用实时 main ref 顶替固化值。
  * @param {object|null} run  gatherDownstreamRun 的结果
@@ -238,11 +238,11 @@ export function judgeLivePolicy({ liveText, liveReason, dPolicy, mode }) {
  */
 export function judgeDownstreamRun(run, expected = {}) {
   const reasons = []
-  const RELEASE_PATH = '.github/workflows/ocrc-release.yml'
+  const RELEASE_PATH = '.github/workflows/release.yml'
   if (!run || typeof run !== 'object' || run.known !== true) {
     return {
       ok: false,
-      reasons: [`D: downstream ocrc-release run not fetched from the server (${run?.reason ?? 'unknown'}) — the frozen D is unverified`],
+      reasons: [`D: downstream release run not fetched from the server (${run?.reason ?? 'unknown'}) — the frozen D is unverified`],
       run: null,
     }
   }
@@ -267,7 +267,7 @@ export function judgeDownstreamRun(run, expected = {}) {
   return { ok: reasons.length === 0, reasons, run }
 }
 
-/** 服务端取回下游 ocrc-release run 本体（失败 = unknown，由 judgeDownstreamRun 拒绝）。 */
+/** 服务端取回下游 release run 本体（失败 = unknown，由 judgeDownstreamRun 拒绝）。 */
 export async function gatherDownstreamRun({ repo, token, runId, fetchImpl = ghFetch }) {
   try {
     const r = await jsonOrThrow(await fetchImpl(`/repos/${repo}/actions/runs/${runId}`, { token }), 'downstream run')
@@ -665,7 +665,7 @@ export async function gatherFacts({ repo, token, runId, thisRunId = null, fetchI
     facts.liveDefaultHead = null
   }
 
-  // ② 下游 ocrc-release run 本体：固化 D 的服务端对账依据（无 thisRunId = 未核对 → 拒绝）
+  // ② 下游 release run 本体：固化 D 的服务端对账依据（无 thisRunId = 未核对 → 拒绝）
   facts.downstream = thisRunId
     ? await gatherDownstreamRun({ repo, token, runId: thisRunId, fetchImpl })
     : { known: false, headSha: null, event: null, path: null, headBranch: null, repositoryName: null, reason: 'no downstream run id supplied' }
@@ -677,7 +677,7 @@ export async function gatherFacts({ repo, token, runId, thisRunId = null, fetchI
   facts.entry.known = true
   const wfRes = await fetchImpl(`/repos/${repo}/actions/workflows`, { token })
   const wfJson = await jsonOrThrow(wfRes, 'workflows list')
-  const entryPath = '.github/workflows/ocrc-release-request.yml'
+  const entryPath = '.github/workflows/release-request.yml'
   const wf = (wfJson.workflows ?? []).find((w) => w.path === entryPath)
   facts.entryWorkflow = wf ? { known: true, id: wf.id, path: wf.path, state: wf.state } : { known: false, id: null, path: entryPath, state: null }
 
@@ -928,7 +928,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
 
   const entryExpected = {
     workflowId: facts.entryWorkflow?.known ? facts.entryWorkflow.id : null,
-    path: '.github/workflows/ocrc-release-request.yml',
+    path: '.github/workflows/release-request.yml',
     repoFullName: facts.defaults?.fullName ?? null,
   }
   const entry = judgeEntryRun(facts.entry.run, entryExpected)
@@ -958,7 +958,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     tagRefSha: facts.tag?.tagRefSha ?? null,
     tagObjectType: facts.tag?.tagObjectType ?? null,
   })
-  // D = 下游 ocrc-release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账；
+  // D = 下游 release run 触发时固化的 GITHUB_SHA，以服务端 head_sha 对账；
   // 实时 main tip（facts.liveDefaultHead）只是信息性记录，绝不顶替 D。
   const downstream = judgeDownstreamRun(facts.downstream, {
     expectedD: expectD ?? null,

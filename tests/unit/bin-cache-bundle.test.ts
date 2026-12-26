@@ -10,7 +10,7 @@ import {
 /**
  * B2 — the CI offline bundle, consumed instead of re-downloaded.
  *
- * `ocrc-follow.yml` has always produced `cli-<target>-<version>.tgz` + a
+ * `engine-pin.yml` has always produced `cli-<target>-<version>.tgz` + a
  * manifest, and no code ever read them: every install went to the registry even
  * with the bytes on disk. These tests pin the two rules that make consuming it
  * safe — a bundle file without a digest is ignored, and a mismatching digest is

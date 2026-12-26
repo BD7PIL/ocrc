@@ -6,7 +6,7 @@ import { appPackManifestUrl, appPackName, appPackPath, parseAppPackManifest, typ
 /**
  * 渠道最新的发现（裁决 2026-10-24：升级目标 = 我们自己的供给渠道里最新已发布的
  * pack，不再跟随代码里的构建期常量）。"最新"只认 `ocrc-openchamber-pack-<semver>`
- * release 且七项核心资产齐全——`ocrc-pack.yml` 的 detect 门禁定义的那七项。一个
+ * release 且七项核心资产齐全——`app-pack.yml` 的 detect 门禁定义的那七项。一个
  * 不完整的 release 不是可安装的版本，永远不该被当成"最新"推荐给用户。
  *
  * 失败必须诚实：网络不通/限流/没有 release 都返回 `{ok:false, error}`，调用方
@@ -20,7 +20,7 @@ export interface PublishedPack {
 
 const PACK_TAG = /^ocrc-openchamber-pack-(\d+\.\d+\.\d+)$/
 const TIERS: AppPackTier[] = ['modern', 'legacy-glibc217']
-/** The 7 core assets a complete pack release carries (`ocrc-pack.yml` detect gate).
+/** The 7 core assets a complete pack release carries (`app-pack.yml` detect gate).
  *  注意 per-tier 的 json 是 `<stem>.json`（**不带** `.tar.gz`）——workflow 的
  *  expected() 就是这么写的，别从 tar 名直接续后缀（真实数据回归：2.5.1 release）。 */
 export function packReleaseAssets(version: string): string[] {

@@ -7,10 +7,10 @@
   （0.27.0 承接 npm latest 0.26.16 与扩展 0.13.0），无每版手动 dispatch。新固定 ZIP 附在
   同名 vX.Y.Z Release 下，不再另发扩展标签；`#ocrc`、`ocrc-latest`、历史固定 ZIP/Release/tag
   全部保留。
-- **入口与门禁**：`.github/workflows/ocrc-release-request.yml`（唯一入口，**推一枚稳定
+- **入口与门禁**：`.github/workflows/release-request.yml`（唯一入口，**推一枚稳定
   `vX.Y.Z` 标签即启动**——`on.push.tags` 触发，无手动 dispatch；粗筛 + 只读严格校验，
   无 checkout/凭据/工件/远端写入；冒烟推 `ocrc-guard-smoke-<后缀>`，与冒烟分支不同名）→
-  `.github/workflows/ocrc-release.yml`（workflow_run 接续：只读 gate 用服务端元数据核对入口
+  `.github/workflows/release.yml`（workflow_run 接续：只读 gate 用服务端元数据核对入口
   身份/精确 tag/同名 ref 歧义/S==入口 head_sha，push 事件之外一律拒绝；production 另验 S
   可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的 test (20)/(24)
   经 run→jobs→check_run_url→check-run/suite 全链对账（App 15368，不借同名检查，幻影字段
@@ -44,7 +44,13 @@
   与 `npm run preflight`；README/OPS/ARCHITECTURE/PRODUCT/AGENTS 同步。
 - **退役**：`publish.yml`（tag push 发 npm）与 `ocrc-extension.yml`（手动 dispatch 发扩展 zip）
   从本版起移除（工作流 ID 368725350 / 388363732，合并前按 ID 停用并读回 disabled_manually，
-  历史运行保留）。`ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动。
+  历史运行保留）。`ocrc-pack.yml` 与 `ocrc-follow.yml` 当时未动（其后于本版内更名，见下）。
+- **工作流改名与仓库清理（2026-12-26）**：`ocrc-pack.yml` → `app-pack.yml`、
+  `ocrc-follow.yml` → `engine-pin.yml`（展示名、`run-name`/concurrency、`workflow_run` 匹配名、
+  gate 内联路径校验、策略文件与全部引用同步，行为零变化；`release.yml` 的 `gh release create`
+  显式加 `--latest`，Latest 徽章对齐 `ocrc-0.13.0`）；`.github/dependabot.yml` 收紧（npm 忽略
+  major、github-actions 版本 PR 关闭）；远端清理 63 releases / 146 tags / 14 PR / 17 分支，
+  4 个锚点（`ocrc-latest`、`ocrc-0.13.0`、`ocrc-openchamber-pack-2.12.0` / `2.11.0`）保留。
 - **本版不上线**：生产仍关闭——待 lead 完成：隔离实测、npm Trusted Publisher 迁移、精确
   `#ocrc` 保护读回、关闭冒烟与发布标签创建放行等前置（见 OPS「统一发布」一节）。
 

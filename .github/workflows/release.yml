@@ -1,7 +1,7 @@
-# ocrc-release — 统一发布流水线（一个稳定版：同一源码 S、同一枚 vX.Y.Z 标签、同一次流水线
+# release — 统一发布流水线（一个稳定版：同一源码 S、同一枚 vX.Y.Z 标签、同一次流水线
 # 交付 npm @bd7pil/ocrc 与 OpenChamber 扩展 ocrc，两者同版本、一起发布）。
 #
-# 接续 ocrc-release-request（受保护默认分支上的本文件凭 workflow_run completed 接续；
+# 接续 release-request（受保护默认分支上的本文件凭 workflow_run completed 接续；
 # 刻意不用 branches 过滤——上游入口跑在被推的标签 ref 上，标签没有 branch）。入口由
 # 推标签触发（唯一用户动作），手动事件一律被 gate 拒绝。
 #
@@ -35,18 +35,18 @@
 # 公开写入。打开生产的逐项前置条件（含发布 App/环境/密钥配置与 push→workflow_run 全链路
 # 隔离实测）见 PR/OPS 文档，不在本文件里代做。
 
-name: ocrc-release
+name: release
 
 on:
   workflow_run:
-    workflows: [ocrc-release-request]
+    workflows: [release-request]
     types: [completed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ocrc-release-pipeline
+  group: release-pipeline
   # 正式工作组串行：绝不取消正在写入的运行。
   cancel-in-progress: false
 
@@ -86,7 +86,7 @@ jobs:
           # 已审 provenance 约束：D = 下游 workflow_run 在触发时固化的 GITHUB_SHA。
           # 这里不得查询实时 main ref（git/ref/heads）来"刷新"D——main 在触发之后移动
           # 与 D 无关。服务端核对本 run：head_sha 逐字节等于固化值，且是本仓默认分支上
-          # 的 ocrc-release workflow_run；核对不过直接红，不降级、不改手动路径。
+          # 的 release workflow_run；核对不过直接红，不降级、不改手动路径。
           gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP_DIR/this-run.json"
           gh api "repos/$GH_REPO" > "$RUNNER_TEMP_DIR/repo.json"
           node --input-type=module <<'NODE'
@@ -98,7 +98,7 @@ jobs:
           must(typeof frozen === 'string' && /^[0-9a-f]{40}$/.test(frozen), `frozen GITHUB_SHA malformed: ${JSON.stringify(frozen)}`)
           must(run.head_sha === frozen, `downstream run head_sha ${run.head_sha} != the frozen GITHUB_SHA ${frozen}`)
           must(run.event === 'workflow_run', `downstream run event is ${JSON.stringify(run.event)}, not workflow_run`)
-          must(run.path === '.github/workflows/ocrc-release.yml', `downstream run path ${JSON.stringify(run.path)} is not ocrc-release.yml`)
+          must(run.path === '.github/workflows/release.yml', `downstream run path ${JSON.stringify(run.path)} is not release.yml`)
           must(run.repository?.full_name === process.env.GH_REPO, `downstream run repository ${JSON.stringify(run.repository?.full_name)} != ${process.env.GH_REPO}`)
           must(run.head_branch === repo.default_branch, `downstream run head_branch ${JSON.stringify(run.head_branch)} is not the default branch`)
           appendFileSync(process.env.GITHUB_OUTPUT, `default_branch=${repo.default_branch}\n`)
@@ -723,6 +723,7 @@ jobs:
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
               --verify-tag \
+              --latest \
               --title "ocrc ${{ needs.gate.outputs.version }}" \
               --notes-file "$RUNNER_TEMP/notes.md"
           fi

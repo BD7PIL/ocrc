@@ -728,7 +728,7 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
-      - name: Attach the fixed zip + sidecar (per-plan: fill gaps, never overwrite)
+      - name: "Attach the fixed zip + sidecar (per-plan: fill gaps, never overwrite)"
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

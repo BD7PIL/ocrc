@@ -146,7 +146,8 @@ const REAL_MIRROR_ROOT = JSON.stringify({
   openchamber: { apiVersion: 1, contributes: { panel: { id: 'ocrc' } } },
 })
 
-// 真实策略文件：当前状态必须是 production=false、smoke=false（生产与冒烟都关闭）。
+// 真实策略文件：当前状态必须是 production=false、smoke=true（生产关闭；冒烟车道为隔离
+// 演练而开，actor 允许清单与接管基线已配置）。
 const REAL_POLICY = readFileSync(join(ROOT, '.github/ocrc-release-policy.json'), 'utf8')
 
 /** 打开 production 车道的策略文本（schema 与真文件一致，仅配置值不同）。 */
@@ -470,13 +471,13 @@ test('D pin: expected D must match the live default branch and the checkout', ()
 // 策略：严格 schema、关闭状态、身份/基线未配置保持关闭
 // ---------------------------------------------------------------------------
 
-test('policy: the shipped file is strictly valid and both lanes closed', () => {
+test('policy: the shipped file is strictly valid — smoke open (isolation rehearsal), production closed', () => {
   const p = parsePolicy(REAL_POLICY)
   assert.equal(p.production, false, 'production must ship closed')
-  assert.equal(p.smoke, false, 'smoke must ship closed')
+  assert.equal(p.smoke, true, 'smoke lane ships open for the isolation rehearsal')
   assert.equal(p.schema, POLICY_SCHEMA_ID)
-  assert.equal(identityConfigured(p), false, 'actor allowlist ships empty — identity not configured')
-  assert.equal(baselineConfigured(p), false, 'takeover_commit ships empty — baseline not configured')
+  assert.equal(identityConfigured(p), true, 'actor allowlist ships with the smoke actor — identity configured')
+  assert.equal(baselineConfigured(p), true, 'takeover_commit ships pinned — baseline configured')
 })
 
 test('policy schema: unknown keys, wrong types, wrong schema id all rejected', () => {
@@ -527,11 +528,21 @@ test('live policy: the current default-branch policy must still allow the mode a
 })
 
 test('policy judge: closed lanes deny even with perfect facts; identity/baseline gaps keep it closed', () => {
-  const closed = judgePolicy(REAL_POLICY, 'production')
+  // shipped 策略已为冒烟演练打开 smoke；「关闭即拒绝」的判定语义改用一份合成的
+  // 全关策略文本验证（schema 合法：production=false、smoke=false、身份与基线未配置）。
+  const allClosed = JSON.stringify({
+    ...JSON.parse(OPEN_PROD_POLICY),
+    production: false,
+    smoke: false,
+    identity: { repository: 'BD7PIL/ocrc', entry_workflow_path: ENTRY_PATH, allowed_actor_ids: [] },
+    baseline: { ...JSON.parse(OPEN_PROD_POLICY).baseline, takeover_commit: '' },
+  })
+  const closed = judgePolicy(allClosed, 'production')
   assert.equal(closed.allowed, false)
   assert.ok(closed.reasons.some((r) => r.includes('production lane is closed')))
   assert.ok(closed.reasons.some((r) => r.includes('identity not configured')))
   assert.ok(closed.reasons.some((r) => r.includes('baseline not configured')))
+  assert.equal(judgePolicy(allClosed, 'smoke').allowed, false, 'the all-closed policy keeps smoke shut too')
 
   const openButUnconfigured = JSON.stringify({
     ...JSON.parse(OPEN_PROD_POLICY),
@@ -2359,12 +2370,12 @@ test('release workflow: other write jobs unchanged in shape, smoke never reaches
   assert.doesNotMatch(wf, /x-access-token:/)
 })
 
-test('policy stays closed (production=false, smoke=false) with the same schema', () => {
+test('policy ships production-closed with smoke open (isolation rehearsal) and the same schema', () => {
   const p = parsePolicy(REAL_POLICY)
   assert.equal(p.production, false)
-  assert.equal(p.smoke, false)
-  assert.equal(identityConfigured(p), false)
-  assert.equal(baselineConfigured(p), false)
+  assert.equal(p.smoke, true)
+  assert.equal(identityConfigured(p), true)
+  assert.equal(baselineConfigured(p), true)
 })
 
 // ---------------------------------------------------------------------------

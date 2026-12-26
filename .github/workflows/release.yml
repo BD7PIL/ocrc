@@ -858,7 +858,7 @@ jobs:
             } catch {
               console.log('')
             }
-            NODE
+          NODE
             )"
             echo "current mirror version: ${VERSION:-<none>}"
           else

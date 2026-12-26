@@ -1,0 +1,1212 @@
+# ocrc-release — 统一发布流水线（一个稳定版：同一源码 S、同一枚 vX.Y.Z 标签、同一次流水线
+# 交付 npm @bd7pil/ocrc 与 OpenChamber 扩展 ocrc，两者同版本、一起发布）。
+#
+# 接续 ocrc-release-request（受保护默认分支上的本文件凭 workflow_run completed 接续；
+# 刻意不用 branches 过滤——上游入口跑在被推的标签 ref 上，标签没有 branch）。入口由
+# 推标签触发（唯一用户动作），手动事件一律被 gate 拒绝。
+#
+# 结构：
+#   gate      只读门禁（scripts/release/gate.mjs）：入口 ID/完整路径/本仓与头仓/原始 actor
+#             数字 ID/push 事件/成功终态，精确 tag、无同名 branch 歧义、解引用唯一 S 且
+#             S == 入口 run head_sha（annotated tag 的 head_sha 是不可变 tag 对象本身，绑定
+#             等价成立）；production 另验 S 可从受保护 main 达到、在接管基线之后、同一实际
+#             main-push ci.yml run 的 test (20)/(24) 由 App 15368 上报成功（不借同名 PR 检查）。
+#             策略文件 .github/ocrc-release-policy.json 关闭即拒绝，上游输入打不开它。
+#             失败关死：DENY 直接红，后续作业全部不跑。
+#   build     无发布凭据：从显式 S 重建（禁裸 checkout），构建 + 一次 npm pack，核验
+#             tarball 入口与清单；扩展 zip 按安装形状打包，OpenChamber SDK 验根清单；
+#             工件 + 校验摘要由同一次可信 run 传递。
+#   npm-publish    仅 production：发布核验过的 .tgz（唯一 id-token: write 的作业）。
+#   release-fixed  仅 production：vX.Y.Z Release（CHANGELOG 被发布版本段 notes）+ 固定 zip。
+#   mirror         生产/冒烟共用实现：扩展子树镜像到字面 refs/heads/ocrc 或
+#                  refs/heads/ocrc-guard-smoke（不收自由目标），推后先读回根树。
+#                  默认令牌只读，写入只用专用发布 App 换的短期令牌（main 限定发布环境 +
+#                  固定 SHA 官方 action；凭据为待配置项，本阶段不创建 App/环境/密钥/规则）。
+#   channel-latest 仅 production：镜像读回通过后才推进 ocrc-latest ZIP。
+#   verify-public  仅 production：公开读回 npm tarball/固定 zip/latest zip/镜像/旧版发现，
+#                  各项出状态，双端全绿才算完成。
+#
+# 凭据纪律：写前 reauthorize（策略仍允许 + 可信检出 == 固化 D + tag 仍钉 S + 不降级）；
+# 镜像 push 只用 App 短期令牌（gh 凭据助手，env 传值，token 不进 URL、不打印），默认令牌
+# 无写入兜底；npm 用 OIDC（唯一 id-token 作业）；所有第三方 action 固定完整 SHA；checkout
+# 一律 persist-credentials: false。
+#
+# 当前默认关闭：policy production=false 且 smoke=false → gate DENY，本流水线不会产生任何
+# 公开写入。打开生产的逐项前置条件（含发布 App/环境/密钥配置与 push→workflow_run 全链路
+# 隔离实测）见 PR/OPS 文档，不在本文件里代做。
+
+name: ocrc-release
+
+on:
+  workflow_run:
+    workflows: [ocrc-release-request]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocrc-release-pipeline
+  # 正式工作组串行：绝不取消正在写入的运行。
+  cancel-in-progress: false
+
+jobs:
+  # ===========================================================================
+  # 1. 只读门禁
+  # ===========================================================================
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # 按实际调用声明只读 scope：run/workflow/job 列表与详情（actions: read）、
+      # check-run/check-suite（checks: read）。不扩大到 workflow 级，不引入写权限。
+      actions: read
+      checks: read
+    outputs:
+      proceed: ${{ steps.export.outputs.proceed }}
+      mode: ${{ steps.export.outputs.mode }}
+      tag: ${{ steps.export.outputs.tag }}
+      version: ${{ steps.export.outputs.version }}
+      s: ${{ steps.export.outputs.s }}
+      d: ${{ steps.export.outputs.d }}
+      actor_id: ${{ steps.export.outputs.actor_id }}
+      default_branch: ${{ steps.d.outputs.default_branch }}
+    steps:
+      - id: d
+        name: Fix D — the downstream run's frozen GITHUB_SHA (never the live main tip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          FROZEN_SHA: ${{ github.sha }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # 已审 provenance 约束：D = 下游 workflow_run 在触发时固化的 GITHUB_SHA。
+          # 这里不得查询实时 main ref（git/ref/heads）来"刷新"D——main 在触发之后移动
+          # 与 D 无关。服务端核对本 run：head_sha 逐字节等于固化值，且是本仓默认分支上
+          # 的 ocrc-release workflow_run；核对不过直接红，不降级、不改手动路径。
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP_DIR/this-run.json"
+          gh api "repos/$GH_REPO" > "$RUNNER_TEMP_DIR/repo.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const run = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/this-run.json`, 'utf8'))
+          const repo = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/repo.json`, 'utf8'))
+          const must = (c, w) => { if (!c) { console.error(`D: ${w}`); process.exit(1) } }
+          const frozen = process.env.FROZEN_SHA
+          must(typeof frozen === 'string' && /^[0-9a-f]{40}$/.test(frozen), `frozen GITHUB_SHA malformed: ${JSON.stringify(frozen)}`)
+          must(run.head_sha === frozen, `downstream run head_sha ${run.head_sha} != the frozen GITHUB_SHA ${frozen}`)
+          must(run.event === 'workflow_run', `downstream run event is ${JSON.stringify(run.event)}, not workflow_run`)
+          must(run.path === '.github/workflows/ocrc-release.yml', `downstream run path ${JSON.stringify(run.path)} is not ocrc-release.yml`)
+          must(run.repository?.full_name === process.env.GH_REPO, `downstream run repository ${JSON.stringify(run.repository?.full_name)} != ${process.env.GH_REPO}`)
+          must(run.head_branch === repo.default_branch, `downstream run head_branch ${JSON.stringify(run.head_branch)} is not the default branch`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `default_branch=${repo.default_branch}\n`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `d=${frozen}\n`)
+          console.log(`D=${frozen} (frozen at trigger; server-verified as this run's head_sha; live main tip deliberately not consulted)`)
+          NODE
+
+      - name: Checkout D (trusted gate/scripts; explicit, no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.d.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run the read-only gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECTED_D: ${{ steps.d.outputs.d }}
+          THIS_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          node scripts/release/gate.mjs \
+            --event-file "$GITHUB_EVENT_PATH" \
+            --expect-d "$EXPECTED_D" \
+            --this-run-id "$THIS_RUN_ID" \
+            --out "$RUNNER_TEMP/ocrc-gate-verdict.json"
+
+      - id: export
+        name: Export gate verdict
+        if: always()
+        env:
+          VERDICT: ${{ runner.temp }}/ocrc-gate-verdict.json
+        run: |
+          set -euo pipefail
+          if [ ! -f "$VERDICT" ]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "no verdict — gate did not complete"
+            exit 0
+          fi
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const v = JSON.parse(readFileSync(process.env.VERDICT, 'utf8'))
+          const out = process.env.GITHUB_OUTPUT
+          const put = (k, val) => appendFileSync(out, `${k}=${val ?? ''}\n`)
+          put('proceed', v.allowed === true ? 'true' : 'false')
+          put('mode', v.mode ?? '')
+          put('tag', v.tag ?? '')
+          put('version', v.version ?? '')
+          put('s', v.s ?? '')
+          put('d', v.d ?? '')
+          put('actor_id', v.actorId ?? '')
+          if (v.allowed !== true) {
+            console.log('gate DENY — downstream jobs will not run:')
+            for (const r of v.reasons ?? []) console.log(`  - ${r}`)
+          }
+          NODE
+
+  # ===========================================================================
+  # 2. 无凭据重建（从显式 S）
+  # ===========================================================================
+  build:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      # 工件列表查询（同 run 原候选探测）按实际调用声明只读 actions: read
+      actions: read
+    # 本 run 唯一候选工件 ID（后续消费者的下载输入）：首笔走 upload 的 artifact-id 输出，
+    # 续跑（upload 被守卫跳过）走 artifact-decision 已验的原 ID——两边必是同一候选。
+    outputs:
+      artifact_id: ${{ steps.upload-candidate.outputs.artifact-id || steps.artifact-check.outputs.artifact_id }}
+    steps:
+      - name: Checkout S (explicit product source — never a bare checkout)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-s
+
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      # 同一可信 run/tag/S/D 的续跑：本 run 若已有原候选工件（早前 attempt 生成并校验过），
+      # 后续 attempt 只能读回并新鲜核对，绝不重新 npm pack 或上传替换品。工件名含 run_id，
+      # 不同 run 无法冒充同 run 续跑；upload-artifact v4 本身不可覆盖，是第二道保险。
+      - id: artifact-check
+        name: Decide build vs same-run reuse (attempt + artifact matrix, executable)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          NAME: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # 可执行决策（attempt × 工件矩阵）：attempt=1 且无工件 → build；attempt≥2 必须恰有
+          # 一份未过期原工件 → reuse；无工件/重复/全过期/API 不明/列表异常（缺 ID、缺 expired、
+          # 截断、意外名称）→ 失败（绝不回落 pack）。
+          node src-d/scripts/release/artifacts.mjs artifact-decision \
+            --repo "${{ github.repository }}" \
+            --run-id "$RUN_ID" \
+            --attempt "$RUN_ATTEMPT" \
+            --name "$NAME" \
+            --out "$RUNNER_TEMP/artifact-decision.json"
+          REUSE="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).reuse")"
+          # 续跑下载只认这次决策里已验的正整数工件 ID；缺 ID/非正整数在这里硬停。
+          ARTIFACT_ID="$(node -p "String(JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).artifact?.id ?? '')")"
+          if [ "$REUSE" = 'true' ]; then
+            case "$ARTIFACT_ID" in
+              ''|*[!0-9]*|0) echo "::error::reuse decision without a concrete positive artifact id — refusing to resume"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "reuse=$REUSE"
+            echo "artifact_id=$ARTIFACT_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo "artifact decision: reuse=$REUSE artifact_id=${ARTIFACT_ID:-<none>}"
+
+      - name: Rerun reuse — read back the original candidate artifacts of this run
+        if: steps.artifact-check.outputs.reuse == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          # 只按决策已验的精确工件 ID 下载（该 action 对空 artifact-ids 会退化为下载全部、
+          # 对查不到的 ID 直接抛错——都不许发生）；merge-multiple 让单一 ID 直接解到
+          # rel-original 根，与首笔上传布局一致（verify-summary.json 在根上）。
+          artifact-ids: ${{ steps.artifact-check.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel-original
+
+      - name: Rerun reuse — fresh byte/identity verification of the original candidate (no fallback to re-pack)
+        if: steps.artifact-check.outputs.reuse == 'true'
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel-original/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::original verify-summary missing — cannot resume without the original candidate"; exit 1; }
+          # 来历（同 run、原 attempt）、tag/版本/S/D、包与 ZIP 实际字节、侧车——逐项核对；
+          # 任何缺失、歧义或摘要/来源不符都失败，没有回退到重新 pack 的路径。
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary "$SUMMARY" \
+            --tgz "rel-original/$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")" \
+            --zip rel-original/ocrc.zip \
+            --sidecar rel-original/ocrc.zip.sha256 \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+          mkdir -p "$RUNNER_TEMP/rel"
+          cp rel-original/* "$RUNNER_TEMP/rel/"
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")"
+          echo "TGZ=$TGZ" >> "$GITHUB_ENV"
+          echo "reused the original verified candidate of run $RUN_ID (original attempt recorded in verify-summary)"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.artifact-check.outputs.reuse != 'true'
+        with:
+          node-version: 24
+
+      - name: Install (from S lockfiles only — no publish credentials)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          npm ci --prefix src-s
+          npm ci --prefix src-s/extensions/ocrc
+
+      - name: Verify the candidate at S (six-point sync + version identity)
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs six-point \
+            --root src-s \
+            --expect-version "${{ needs.gate.outputs.version }}"
+
+      - name: Build the cli from S (dist the tarball ships)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: npm run build --prefix src-s
+
+      - name: Pack the npm tarball (exactly once, first attempt only)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel"
+          ( cd src-s && npm pack --json --pack-destination "$RUNNER_TEMP/rel" ) > "$RUNNER_TEMP/pack.json"
+          TGZ="$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP+"/pack.json","utf8"));const a=Array.isArray(j)?j:[j];console.log(a[0].filename)')"
+          echo "TGZ=$TGZ" >> "$GITHUB_ENV"
+          echo "tarball: $TGZ"
+
+      - name: Verify tarball entries
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          tar -tzf "$RUNNER_TEMP/rel/$TGZ" | node src-d/scripts/release/artifacts.mjs verify-tarball
+
+      - name: Pack the extension zip (install shape, deterministic)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          EXT_DIR="src-s/extensions/ocrc"
+          STAGE="$RUNNER_TEMP/zipstage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/ocrc"
+          cp "$EXT_DIR/package.json" "$STAGE/ocrc/"
+          cp src-s/LICENSE "$STAGE/ocrc/LICENSE"
+          node src-d/scripts/release/artifacts.mjs zip-payload-dirs --manifest "$EXT_DIR/package.json" > "$RUNNER_TEMP/dirs.txt"
+          while IFS= read -r d; do
+            test -n "$d"
+            cp -r "$EXT_DIR/$d" "$STAGE/ocrc/"
+          done < "$RUNNER_TEMP/dirs.txt"
+          echo "payload dirs: $(tr '\n' ' ' < "$RUNNER_TEMP/dirs.txt")"
+          find "$STAGE" -exec touch -t 198001010000 {} +
+          ( cd "$STAGE" && find ocrc -type f | LC_ALL=C sort | zip -qX "$RUNNER_TEMP/rel/ocrc.zip" -@ )
+          # 侧车写裸文件名（不带 runner 绝对路径），下载目录里 `sha256sum -c ocrc.zip.sha256` 直接可用
+          ( cd "$RUNNER_TEMP/rel" && sha256sum ocrc.zip > ocrc.zip.sha256 )
+          cat "$RUNNER_TEMP/rel/ocrc.zip.sha256"
+
+      - name: Verify zip shape (single top-level ocrc/)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          unzip -Z1 "$RUNNER_TEMP/rel/ocrc.zip" | node src-d/scripts/release/artifacts.mjs verify-zip --ext ocrc
+
+      - name: Verify the extension root manifest with the OpenChamber SDK
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          TREE="$(cd "$RUNNER_TEMP/zipstage" && find ocrc -type f | LC_ALL=C sort | tr '\n' ',')"
+          TREE="${TREE%,}"
+          node src-d/scripts/release/artifacts.mjs verify-manifest-sdk \
+            --sdk-base src-s/extensions/ocrc \
+            --manifest src-s/extensions/ocrc/package.json \
+            --expect-id ocrc \
+            --expect-version "${{ needs.gate.outputs.version }}" \
+            --tree-files "$TREE"
+
+      - name: Verification summary (digests + provenance ride the same trusted run)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs summarize \
+            --dir "$RUNNER_TEMP/rel" \
+            --tgz "$TGZ" \
+            --zip ocrc.zip \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --version "${{ needs.gate.outputs.version }}" \
+            --s "${{ needs.gate.outputs.s }}" \
+            --d "${{ needs.gate.outputs.d }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --out "$RUNNER_TEMP/rel/verify-summary.json"
+
+      - id: upload-candidate
+        name: Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)
+        if: steps.artifact-check.outputs.reuse != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/rel/*
+          if-no-files-found: error
+          retention-days: 3
+
+  # ===========================================================================
+  # 2b. 公共写前对账（只读）：npm-publish / release-fixed / mirror 都依赖它的成功结论。
+  #
+  #     用同次 run 已验候选与实际公开状态分别对账——npm registry、候选 tag 来源（解引用 ==
+  #     核准 S）、固定 ZIP 与侧车。npm 等版异字节、任何未知/冲突（含已存在 Release 对不上
+  #     标签/核准 S）→ 本作业红 → 三个正式写作业全部不放行。已完成项只有确证同源同字节
+  #     才算 skip。本作业无任何写路径；被自身重跑时用原包做新鲜只读对账。
+  # ===========================================================================
+  reconcile:
+    needs: [gate, build]
+    if: needs.gate.outputs.proceed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # 放行凭据（绑定本次 attempt / 同一 run / 核准 tag·S·D / 同一候选摘要）——npm、固定
+    # Release、正式镜像、latest 的公开操作前逐项核对；旧 attempt 的凭据（re-run failed
+    # jobs 留存的）在写入口被拒，最小支持路径是 Re-run all jobs。
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      run_id: ${{ github.run_id }}
+      tag: ${{ needs.gate.outputs.tag }}
+      s: ${{ needs.gate.outputs.s }}
+      d: ${{ needs.gate.outputs.d }}
+      npm_sha256: ${{ steps.plan.outputs.npm_sha256 }}
+      zip_sha256: ${{ steps.plan.outputs.zip_sha256 }}
+      mirror_action: ${{ steps.plan.outputs.mirror_action }}
+      mirror_ref: ${{ steps.plan.outputs.mirror_ref }}
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          # 空/非正整数 ID 一律硬停：download-artifact 的 artifact-ids 为空串会退化为
+          # “下载本 run 全部工件”——这正是被禁止的回退，所以先在这里拒绝，到不了下载步。
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
+      - name: Fetch the verified candidate artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          # 只按 build 已验的精确工件 ID 下载本 run 的同一候选（不按名回退、不下载全部）；
+          # merge-multiple 让单一 ID 直接解到 rel 根，布局与按名下载一致（verify-summary.json 在根上）。
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - id: plan
+        name: Common pre-write reconciliation (npm + release source + fixed zip + sidecar + mirror)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.gate.outputs.mode }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::no verified candidate summary — nothing may be written"; exit 1; }
+          node src-d/scripts/release/artifacts.mjs plan \
+            --mode "$MODE" \
+            --version "${{ needs.gate.outputs.version }}" \
+            --package @bd7pil/ocrc \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/reconcile.json"
+          PLAN_JSON="$(cat "$RUNNER_TEMP/reconcile.json")"
+          RECONCILE_JSON="$RUNNER_TEMP/reconcile.json"
+          {
+            echo "npm_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")"
+            echo "zip_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")"
+            echo "mirror_action=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).steps.find(s=>s.target==='mirror').action")"
+            echo "mirror_ref=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).mirror.ref ?? ''")"
+          } >> "$GITHUB_OUTPUT"
+
+  # ===========================================================================
+  # 3. npm（唯一 id-token: write 的作业；只发核验过的 .tgz）
+  # ===========================================================================
+  npm-publish:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm provenance 的 OIDC——全流水线仅此一处
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --checkout-dir src-d \
+            --repo "${{ github.repository }}" \
+            --live-default-branch "${{ needs.gate.outputs.default_branch }}"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Re-verify the artifact bytes against the summary
+        run: |
+          set -euo pipefail
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")"
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$TGZ" \
+            --zip rel/ocrc.zip \
+            --expect-tag "${{ needs.gate.outputs.tag }}" \
+            --expect-version "${{ needs.gate.outputs.version }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
+          echo "TGZ=rel/$TGZ" >> "$GITHUB_ENV"
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - name: Pre-write state gate — npm + fixed zip + sidecar (publish only after the common plan passes)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 公共 reconcile 已放行；本步取 npm 的定向动作（publish / skip）。npm 等版异字节
+          # 在公共对账即全局失败，走不到这里；此处任何非 publish/skip 仍拒绝。
+          node src-d/scripts/release/artifacts.mjs plan \
+            --version "${{ needs.gate.outputs.version }}" \
+            --package @bd7pil/ocrc \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/plan.json"
+          PUBLISH="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan.json','utf8')).steps.find(s=>s.target==='npm').action")"
+          echo "publish=$PUBLISH" >> "$GITHUB_ENV"
+          if [ "$PUBLISH" != 'publish' ] && [ "$PUBLISH" != 'skip' ]; then
+            echo "::error::npm plan produced $PUBLISH — refusing"
+            exit 1
+          fi
+
+      - name: Use Node.js 24 + npm >= 11.5.1 (Trusted Publishing floor)
+        if: env.publish == 'publish'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Upgrade npm to the pinned Trusted Publishing version
+        if: env.publish == 'publish'
+        run: |
+          set -euo pipefail
+          npm install -g npm@11.5.1
+          node src-d/scripts/release/candidate.mjs 11.5.1 "$(npm -v)"
+
+      - name: Publish the verified tarball (provenance, latest — no rebuild here)
+        if: env.publish == 'publish'
+        env:
+          NODE_AUTH_TOKEN: '' # 空串强制 OIDC 回退
+        run: |
+          set -euo pipefail
+          npm publish "$TGZ" --ignore-scripts --provenance --access public --tag latest
+
+  # ===========================================================================
+  # 4. vX.Y.Z Release + 固定 zip（与 npm 同名同版）
+  # ===========================================================================
+  release-fixed:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Release 与资产上传（写前先 reauthorize）
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Checkout S (product CHANGELOG for the notes)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-s
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --checkout-dir src-d \
+            --repo "${{ github.repository }}" \
+            --live-default-branch "${{ needs.gate.outputs.default_branch }}"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Re-verify the artifact bytes against the summary
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")" \
+            --zip rel/ocrc.zip \
+            --expect-tag "${{ needs.gate.outputs.tag }}" \
+            --expect-version "${{ needs.gate.outputs.version }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - name: Release notes from the CHANGELOG section of the published version
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs notes \
+            --changelog src-s/CHANGELOG.md \
+            --version "${{ needs.gate.outputs.version }}" \
+            --out "$RUNNER_TEMP/notes.md"
+
+      - name: Create or reuse the vX.Y.Z release (verify-tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.gate.outputs.tag }}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "ocrc ${{ needs.gate.outputs.version }}" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Attach the fixed zip + sidecar (per-plan: fill gaps, never overwrite)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 首笔公开写入前核清两个产品与固定资产状态（npm + 固定 zip + 侧车）；
+          # 任意冲突 → plan.ok=false → 本步（以及并行的 npm 作业的同一 plan）直接红。
+          node src-d/scripts/release/artifacts.mjs plan \
+            --version "${{ needs.gate.outputs.version }}" \
+            --package @bd7pil/ocrc \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/plan-fixed.json"
+          ACTION="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan-fixed.json','utf8')).steps.find(s=>s.target==='fixedZip').action")"
+          case "$ACTION" in
+            skip)
+              echo "fixed zip + sidecar both on the release and verified against the candidate — skip"
+              ;;
+            upload)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "attached the fixed ocrc.zip + ocrc.zip.sha256 to ${{ needs.gate.outputs.tag }}"
+              ;;
+            repair-sidecar)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "zip verified byte-identical; repaired the missing ocrc.zip.sha256 on ${{ needs.gate.outputs.tag }}"
+              ;;
+            repair-zip)
+              gh release upload "${{ needs.gate.outputs.tag }}" rel/ocrc.zip -R "$GITHUB_REPOSITORY"
+              echo "sidecar verified against the candidate; repaired the missing ocrc.zip on ${{ needs.gate.outputs.tag }}"
+              ;;
+            *)
+              echo "::error::fixed-zip plan produced $ACTION — refusing"
+              exit 1
+              ;;
+          esac
+
+  # ===========================================================================
+  # 5. 镜像（生产/冒烟共用实现；推后先读回正确根树）
+  #
+  #    写入凭据：默认令牌只读（contents: read，检出/查询够用），镜像 push 只用专用发布
+  #    App 换来的短期令牌——所有门禁通过、目标 ref 与模式核验之后，才在 main 限定的发布
+  #    环境里由固定完整 SHA 的官方 actions/create-github-app-token 换取仅本仓 Contents 写的
+  #    installation token（job 结束自动撤销）。凭据助手用 env 传值，token 不进 URL、不打印；
+  #    默认令牌没有写入兜底。App 的 client-id / 私钥是待配置的环境变量/环境密钥名称，
+  #    本阶段不创建 App、环境、密钥或规则（见 OPS「统一发布」）。
+  # ===========================================================================
+  mirror:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # main 限定的发布环境（lead 待配置：main-only 保护规则；App 凭据按环境作用域提供）。
+    # 当前策略关闭 → 本作业从不运行 → 环境不会被隐式创建。
+    environment: ocrc-release
+    permissions:
+      contents: read # 默认令牌只读：检出/查询够用，写入没有兜底
+    outputs:
+      mirror_ok: ${{ steps.readback.outputs.mirror_ok }}
+      mirror_ref: ${{ steps.ref.outputs.ref }}
+      pre_push_mirror_version: ${{ steps.pre.outputs.version }}
+      mirror_tree: ${{ steps.readback.outputs.mirror_tree }}
+      source_tree: ${{ steps.readback.outputs.source_tree }}
+    steps:
+      - name: Checkout S (full history — the subtree split needs it)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: src-s
+
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists (default token, read-only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode "${{ needs.gate.outputs.mode }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --checkout-dir src-d \
+            --repo "${{ github.repository }}" \
+            --live-default-branch "${{ needs.gate.outputs.default_branch }}"
+
+      - id: repo
+        name: Resolve the repository name (App token is scoped to this repo only)
+        run: |
+          set -euo pipefail
+          echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      - id: ref
+        name: Map the mode to the literal mirror ref (allowlist asserted twice)
+        run: |
+          set -euo pipefail
+          REF="$(node src-d/scripts/release/candidate.mjs --print-mirror-ref "${{ needs.gate.outputs.mode }}")"
+          case "$REF" in
+            refs/heads/ocrc | refs/heads/ocrc-guard-smoke) ;;
+            *) echo "::error::mirror ref $REF is not in the allowlist"; exit 1 ;;
+          esac
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "mirror target: $REF"
+
+      - id: pre
+        name: Read the currently published mirror version (pre-push, for discovery)
+        working-directory: src-s
+        run: |
+          set -euo pipefail
+          REF="${{ steps.ref.outputs.ref }}"
+          VERSION=""
+          if git fetch --depth 1 origin "$REF" 2>/dev/null; then
+            VERSION="$(node --input-type=module <<'NODE'
+            import { execFileSync } from 'node:child_process'
+            try {
+              const raw = execFileSync('git', ['show', 'FETCH_HEAD:package.json'], { encoding: 'utf8' })
+              console.log(JSON.parse(raw).version ?? '')
+            } catch {
+              console.log('')
+            }
+            NODE
+            )"
+            echo "current mirror version: ${VERSION:-<none>}"
+          else
+            echo "mirror branch $REF does not exist yet"
+          fi
+          {
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          # 摘要绑定不在此处（镜像经树恒等绑定到 S:extensions/ocrc）；attempt/run/tag/S/D
+          # 必须绑定本次——旧 attempt 的放行凭据（re-run failed jobs 留存）在这里被拒。
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: null, zipSha256: null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID}`)
+          NODE
+
+      - name: Guard — the reconciled mirror action must be a known literal
+        run: |
+          set -euo pipefail
+          case "${{ needs.reconcile.outputs.mirror_action }}" in
+            push-mirror) echo "reconcile approved: push the verified subtree" ;;
+            skip-mirror) echo "reconcile approved: skip the mirror write (read-only re-verification only)" ;;
+            *) echo "::error::unexpected mirror_action '${{ needs.reconcile.outputs.mirror_action }}' — refusing"; exit 1 ;;
+          esac
+
+      - id: split
+        name: Split the verified subtree and bind it to S:extensions/ocrc (before any credential exists)
+        working-directory: src-s
+        run: |
+          set -euo pipefail
+          git config user.name "ocrc-release"
+          git config user.email "ocrc-release@users.noreply.github.com"
+          git subtree split --prefix="extensions/ocrc" -b split-ocrc "${{ needs.gate.outputs.s }}" >/dev/null
+          MIRROR_TREE="$(git rev-parse 'split-ocrc^{tree}')"
+          SOURCE_TREE="$(git rev-parse '${{ needs.gate.outputs.s }}:extensions/ocrc')"
+          echo "split root tree:   $MIRROR_TREE"
+          echo "S:extensions/ocrc:  $SOURCE_TREE"
+          test -n "$MIRROR_TREE" && test -n "$SOURCE_TREE"
+          if [ "$MIRROR_TREE" != "$SOURCE_TREE" ]; then
+            echo "::error::subtree split tree != S:extensions/ocrc — refusing to mint credentials or push"
+            exit 1
+          fi
+          {
+            echo "mirror_tree=$MIRROR_TREE"
+            echo "source_tree=$SOURCE_TREE"
+          } >> "$GITHUB_OUTPUT"
+
+      # 无候选生命周期脚本在此作业运行（SDK 核验留给无发布权限的 build）；候选/S 子树/发出树
+      # 的绑定已在上面核完，才换取 App 短期令牌。凭据名称是待配置项（环境 ocrc-release 作用域）。
+      # reconcile 判定 skip-mirror 时：不签发 App token、不 push——只保留后续只读树恒等与
+      # 清单复验；若复验发现漂移（树/清单不符）即失败，绝不默默转为推送。
+      - id: app-token
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
+        name: Mint the short-lived mirror-write token (dedicated release App — pending configuration)
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.OCRC_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OCRC_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-contents: write # 仅本仓 Contents 写；token 在 job 结束时自动撤销
+
+      - name: Push the extension subtree (App token only — no default-token fallback)
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
+        working-directory: src-s
+        env:
+          # 唯一的写入凭据来源：上面的 App token 步骤输出（env 传值，token 不进 URL、不打印）。
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ steps.ref.outputs.ref }}"
+          case "$REF" in
+            refs/heads/ocrc | refs/heads/ocrc-guard-smoke) ;;
+            *) echo "::error::refusing to push: $REF is not in the allowlist"; exit 1 ;;
+          esac
+          test -n "$GH_TOKEN"
+          gh auth setup-git # 用上面的 App token 注册凭据助手（env 传值）
+          # 只推签发凭据前已通过树恒等核验的 split-ocrc 引用，不在此处再生成任何新对象
+          git push --force origin "refs/heads/split-ocrc:$REF"
+          echo "pushed subtree to $REF"
+
+      - id: readback
+        name: Read back the mirror root tree before anything else advances
+        run: |
+          set -euo pipefail
+          REF="${{ steps.ref.outputs.ref }}"
+          git -C src-s fetch --depth 1 origin "$REF" --force
+          # 镜像根树恒等（服务端+本地双核）：subtree split 的根树必须逐字节等于
+          # 已验源码 S:extensions/ocrc 的子树树对象
+          MIRROR_TREE="$(git -C src-s rev-parse 'FETCH_HEAD^{tree}')"
+          SOURCE_TREE="$(git -C src-s rev-parse '${{ needs.gate.outputs.s }}:extensions/ocrc')"
+          echo "mirror root tree:  $MIRROR_TREE"
+          echo "S:extensions/ocrc:  $SOURCE_TREE"
+          test -n "$MIRROR_TREE" && test -n "$SOURCE_TREE"
+          if [ "$MIRROR_TREE" != "$SOURCE_TREE" ]; then
+            echo "::error::mirror root tree != S:extensions/ocrc — the pushed mirror is not the verified source subtree"
+            exit 1
+          fi
+          # 按镜像根的真实布局摆目录，复用同一核验器做清单/入口/版号/旧版发现校验
+          # （SDK 解析级校验在无发布权限的 build 作业完成；此处已由树恒等绑定到该候选）
+          rm -rf "$RUNNER_TEMP/mirror-root"
+          mkdir -p "$RUNNER_TEMP/mirror-root/panel" "$RUNNER_TEMP/mirror-root/status" "$RUNNER_TEMP/mirror-root/service"
+          git -C src-s show "FETCH_HEAD:package.json" > "$RUNNER_TEMP/mirror-root/package.json"
+          git -C src-s show "FETCH_HEAD:panel/index.html" > "$RUNNER_TEMP/mirror-root/panel/index.html"
+          git -C src-s show "FETCH_HEAD:status/index.html" > "$RUNNER_TEMP/mirror-root/status/index.html"
+          git -C src-s show "FETCH_HEAD:service/main.js" > "$RUNNER_TEMP/mirror-root/service/main.js"
+          node "${{ github.workspace }}/src-d/scripts/release/artifacts.mjs" verify-mirror-root \
+            --root "$RUNNER_TEMP/mirror-root" \
+            --expect-id ocrc \
+            --expect-version "${{ needs.gate.outputs.version }}" \
+            --installed-version "${{ steps.pre.outputs.version }}" \
+            --out "$RUNNER_TEMP/mirror-verdict.json"
+          {
+            echo "mirror_tree=$MIRROR_TREE"
+            echo "source_tree=$SOURCE_TREE"
+          } >> "$GITHUB_OUTPUT"
+          echo "mirror_ok=true" >> "$GITHUB_OUTPUT"
+
+  # ===========================================================================
+  # 6. ocrc-latest 通道（移动通道）：等 npm、固定 ZIP 与验证过的镜像三个结果齐全才推进
+  # ===========================================================================
+  channel-latest:
+    needs: [gate, build, reconcile, npm-publish, release-fixed, mirror]
+    if: >-
+      needs.gate.outputs.proceed == 'true' &&
+      needs.gate.outputs.mode == 'production' &&
+      needs.reconcile.result == 'success' &&
+      needs.mirror.outputs.mirror_ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --checkout-dir src-d \
+            --repo "${{ github.repository }}" \
+            --live-default-branch "${{ needs.gate.outputs.default_branch }}"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Re-verify the artifact bytes against the summary
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")" \
+            --zip rel/ocrc.zip \
+            --expect-tag "${{ needs.gate.outputs.tag }}" \
+            --expect-version "${{ needs.gate.outputs.version }}" \
+            --expect-s "${{ needs.gate.outputs.s }}" \
+            --expect-d "${{ needs.gate.outputs.d }}" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - name: Ensure the ocrc-latest channel release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view ocrc-latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "channel ocrc-latest exists"
+          else
+            gh release create ocrc-latest -R "$GITHUB_REPOSITORY" \
+              --title "ocrc (latest)" --latest=false \
+              --notes "Channel pointer: always the newest ocrc bundle. Stable install URL https://github.com/$GITHUB_REPOSITORY/releases/download/ocrc-latest/ocrc.zip"
+          fi
+
+      - name: Refresh the channel zip (our verified bytes, clobber by design)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload ocrc-latest rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY" --clobber
+          echo "channel ocrc-latest now serves ${{ needs.gate.outputs.version }}"
+
+  # ===========================================================================
+  # 7. 公开读回（各项出状态；双端全绿才算完成）
+  #
+  #    关键：即使某个发布作业失败（部分完成），本作业仍然运行并把每个渠道的
+  #    实测状态汇总出来——缺的渠道记 FAIL，绝不报全绿；本作业只读，不产生任何写入。
+  # ===========================================================================
+  verify-public:
+    needs: [gate, build, reconcile, npm-publish, release-fixed, mirror, channel-latest]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.gate.outputs.proceed == 'true' &&
+      needs.gate.outputs.mode == 'production' &&
+      needs.gate.result == 'success' &&
+      needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        run: |
+          set -euo pipefail
+          case "${{ needs.build.outputs.artifact_id }}" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: ${{ needs.build.outputs.artifact_id }}" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Upstream write-job results (partial-failure context, no write)
+        run: |
+          {
+            echo "### Release pipeline results (candidate entered; read-back below)"
+            echo ""
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| reconcile | ${{ needs.reconcile.result }} (common pre-write reconciliation) |"
+            echo "| npm-publish | ${{ needs.npm-publish.result }} |"
+            echo "| release-fixed | ${{ needs.release-fixed.result }} |"
+            echo "| mirror | ${{ needs.mirror.result }} (mirror_ok=${{ needs.mirror.outputs.mirror_ok }}) |"
+            echo "| channel-latest | ${{ needs.channel-latest.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "${{ needs.reconcile.result }}" "${{ needs.npm-publish.result }}" "${{ needs.release-fixed.result }}" "${{ needs.mirror.result }}" "${{ needs.channel-latest.result }}"; do
+            if [ "$r" != 'success' ]; then
+              echo "::warning::at least one write job did not succeed ($r) — the read-back below must NOT be all green unless every channel verifies"
+            fi
+          done
+
+      - name: Public read-back (registry + releases + mirror + tree identity, explicit statuses)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WANT_NPM="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          WANT_ZIP="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          node src-d/scripts/release/artifacts.mjs readback \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.gate.outputs.tag }}" \
+            --version "${{ needs.gate.outputs.version }}" \
+            --package @bd7pil/ocrc \
+            --npm-sha "$WANT_NPM" \
+            --zip-sha "$WANT_ZIP" \
+            --expect-id ocrc \
+            --s "${{ needs.gate.outputs.s }}" \
+            --expect-tree "${{ needs.mirror.outputs.source_tree }}" \
+            --out "$RUNNER_TEMP/readback.json" | tee "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach the verdict JSON to the run summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/readback.json" ]; then
+            cat "$RUNNER_TEMP/readback.json" >> "$GITHUB_STEP_SUMMARY"
+          fi

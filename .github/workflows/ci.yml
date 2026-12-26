@@ -56,6 +56,11 @@ jobs:
       - name: Test (cli)
         run: npm test
 
+      # 发布门禁的真实逻辑（gate/candidate/artifacts 模块）：纯 node --test，零依赖，
+      # 发布工作流调用的就是这些导出。这里与 cli 测试同腿跑两遍（20/24）。
+      - name: Test (release gate logic)
+        run: node --test tests/release/ocrc-release.test.mjs
+
       # Coverage + hard floor on the main line (node 24) only — the numbers are
       # version-sensitive (v8 instrumentation differs across node lines) and the
       # baseline is anchored to what node 24 reports: the same line the dev

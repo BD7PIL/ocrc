@@ -31,7 +31,7 @@ openchamber 的界面、会话、Files/Git 都是它自己的，我们只负责�
 | 面板的界面、会话、文件、git、终端 | **上游 openchamber**（我们不改它，也不在它旁边再做一个） |
 | 在远程机器上装/起/连/同步这套能力 | **本仓库** |
 | Telegram/Web 通道、工作流、日程、技能、子代理、引擎级远程主机 | **别的项目**（作为独立的 openchamber 扩展；已从本仓库删除） |
-| 给"装不上"的机器供货的包与流水线 | **本仓库**（`ocrc-pack.yml` / `ocrc-follow.yml` / `bin-cache`） |
+| 给"装不上"的机器供货的包与流水线 | **本仓库**（`ocrc-pack.yml` / `ocrc-follow.yml` / `ocrc-release-request.yml` + `ocrc-release.yml` 统一发布 / `bin-cache`） |
 
 ## 第零点二条：兼容硬边界
 
@@ -63,10 +63,12 @@ openchamber 的界面、会话、Files/Git 都是它自己的，我们只负责�
 ## 第零点五条：命名与工件
 
 - 品牌 **OCRC**，机器标识一律 **`ocrc`**：扩展目录 `extensions/ocrc`、`panel.id = ocrc`、
-  资产 `ocrc.zip`、tag `ocrc-<ver>` / `ocrc-latest`、镜像分支 `ocrc`。裁决与代价见
+  资产 `ocrc.zip`、稳定版标签 `vX.Y.Z`（npm 与扩展同版本同一次发布）、镜像分支 `ocrc`。
+  裁决与代价见
   [decisions/2026-10-18-rename-to-ocrc.md](decisions/2026-10-18-rename-to-ocrc.md)。
 - 包名 `ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz`（平铺目录寻址，版本必须在名字里）；
-  tag 寻址的靠 tag（zip 不带版本）。旧 tag `ocrc-remote-pack-2.3.3` 保留不动（老扩展的兜底）。
+  tag 寻址的靠 tag（zip 不带版本）。新固定 zip 附在同名 `vX.Y.Z` Release（统一发布线），
+  **不再另发扩展标签**；历史 `ocrc-<ver>` 钉与旧 tag `ocrc-remote-pack-2.3.3` 保留不动。
 
 ## 第零点六条：面板 = openchamber 的 UI
 
@@ -112,6 +114,8 @@ preflight 就红）。面板只做一条动线：**添加服务器 → 检查并
 10-14 基座换位（面板让位 openchamber）；10-16/17 面板侧 provisioning 与对端能力；
 **10-19 收缩到只剩远程实例**（驾驶舱删除，见 [AGENTS.md](../AGENTS.md) 的「已删除」）；
 **10-24 升级目标改渠道最新 + 面板令牌化重设计 + 操作台**（见
-[decisions/2026-10-24-upgrade-target-channel-latest.md](decisions/2026-10-24-upgrade-target-channel-latest.md)）。
+[decisions/2026-10-24-upgrade-target-channel-latest.md](decisions/2026-10-24-upgrade-target-channel-latest.md)）；
+**12-26 统一发布线**（npm 与扩展一个稳定版一次发布，`vX.Y.Z` 标签统一钉，扩展不再另发标签；
+生产默认关闭，前置见 OPS「统一发布」）。
 本文件此前关于驾驶舱的条文（双拓扑、backend 域模型、功能范围、远控会话与配对、UI 原则的
 调色/字号/动效寄存器）随那些代码一起作废；裁决沿革在 `docs/decisions/` 与 `docs/research/`。

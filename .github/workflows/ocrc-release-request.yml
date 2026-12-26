@@ -1,0 +1,188 @@
+# ocrc-release-request — 发布入口（唯一的 request 门）：推一枚受约束的标签即启动。
+#
+# 设计（与 ocrc-release.yml 成对，见仓库内 AGENTS/OPS 文档）：
+#   · 单一用户动作 = 推标签：稳定版推 `vX.Y.Z`，冒烟推 `ocrc-guard-smoke-<后缀>`。
+#     没有 workflow_dispatch、没有手动回退——入口只认 push 事件（下游门禁拒绝一切手动事件）。
+#   · 标签语法粗筛在 `on.push.tags` 过滤器（v[0-9]+.[0-9]+.[0-9]+ / ocrc-guard-smoke-*），
+#     严格校验在步骤里：完整标签名、ref 类型必须是 tag、稳定版无前导零/无 prerelease、
+#     冒烟后缀受约束且与冒烟分支 `ocrc-guard-smoke` 不同名。
+#   · 本工作流只读：无 checkout、无发布凭据（默认 token 只做 GET）、无工件、无远端写入。
+#     校验失败 = run 失败 → 下游 workflow_run 门禁看到失败终态，同样拒绝。
+#   · 是否真能进入写入由受保护默认分支上的 .github/ocrc-release-policy.json 决定
+#     （production/smoke 两个开关，当前都是 false；上游输入打不开它）。
+#
+# 注意：push 触发的 run 由被推 commit 上的本文件执行；权威校验由默认分支的 ocrc-release.yml
+# 凭服务端元数据重新做一遍（本仓与头仓、入口 ID/完整路径、actor、事件、终态、tag→S）。
+# 真实的 push → workflow_run → 写入 全链路接续尚待隔离实测（见 OPS「统一发布」）。
+
+name: ocrc-release-request
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'ocrc-guard-smoke-*'
+
+permissions:
+  contents: read
+
+run-name: ocrc-release-request ${{ github.ref_name }}
+
+concurrency:
+  group: ocrc-release-request-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # --------------------------------------------------------------- 粗筛
+      - name: Coarse filter — the pushed ref must be a constrained release tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          node --input-type=module <<'NODE'
+          const ok = (cond, why) => { if (!cond) { console.error(`coarse: ${why}`); process.exit(1) } }
+          const STABLE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          const SMOKE = /^ocrc-guard-smoke-[a-z0-9][a-z0-9-]*$/
+          const name = process.env.REF_NAME ?? ''
+          ok(process.env.REF_TYPE === 'tag', `pushed ref type is ${JSON.stringify(process.env.REF_TYPE)}, not a tag`)
+          ok(process.env.REF === `refs/tags/${name}`, `pushed ref ${JSON.stringify(process.env.REF)} is not refs/tags/${JSON.stringify(name)}`)
+          ok(name !== 'ocrc-guard-smoke', 'the bare ocrc-guard-smoke name belongs to the smoke branch — tags must use ocrc-guard-smoke-<suffix>')
+          const stable = STABLE.test(name)
+          const smoke = SMOKE.test(name)
+          ok(stable || smoke, `tag ${JSON.stringify(name)} is neither stable vX.Y.Z (no leading zeros, no prerelease) nor ocrc-guard-smoke-<suffix>`)
+          console.log(`coarse OK: tag=${name} mode=${stable ? 'production' : 'smoke'}`)
+          NODE
+
+      # ----------------------------------------------------- 严格校验（只读）
+      # 404 是确凿的不存在；权限/网络/限流等其它 API 错误绝不冒充 404——原样报错退出，
+      # 让 run 失败、下游门禁拒绝（拒绝不明事实，不做手动回退）。
+      - name: Strict validation — tag identity, peel to S, no same-name branch, manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'NODE'
+          const must = (cond, why) => { if (!cond) { console.error(`strict: ${why}`); process.exit(1) } }
+          const api = async (path, { raw = false } = {}) => {
+            const headers = { 'user-agent': 'ocrc-release-request', accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json' }
+            if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+            const res = await fetch(`https://api.github.com${path}`, { headers })
+            if (res.status === 404) return { status: 404 }
+            if (!res.ok) {
+              // 权限/限流/网络等错误不是 404：原样失败，绝不冒充"不存在"
+              console.error(`strict: API error (HTTP ${res.status}) on ${path} — refusing, not treating it as absence`)
+              process.exit(1)
+            }
+            return { status: res.status, body: raw ? await res.text() : await res.json() }
+          }
+          const tag = process.env.REF_NAME
+          const repo = process.env.REPO
+
+          // 精确 tag 必须存在
+          const ref = await api(`/repos/${repo}/git/ref/tags/${encodeURIComponent(tag)}`)
+          must(ref.status !== 404, `exact tag ${tag} does not exist (vanished between push and validation?)`)
+          const refSha = ref.body?.object?.sha ?? null
+          must(refSha, 'tag ref carries no object sha')
+
+          // 解引用到 commit（轻量 tag 的 ref 即 commit；annotated 再取一层 tag 对象）
+          let peeled = refSha
+          let tagObjectType = 'commit'
+          const obj = await api(`/repos/${repo}/git/tags/${refSha}`)
+          if (obj.status !== 404) {
+            tagObjectType = obj.body?.object?.type ?? 'commit'
+            peeled = tagObjectType === 'commit' ? obj.body.object.sha : obj.body?.object?.sha ?? peeled
+            if (tagObjectType === 'tag') {
+              const inner = await api(`/repos/${repo}/git/tags/${obj.body.object.sha}`)
+              if (inner.status !== 404 && inner.body?.object?.type === 'commit') peeled = inner.body.object.sha
+            }
+          }
+
+          // 本次 run 的 sha：轻量 tag = commit 本身；annotated tag 的 Actions sha 可能是 tag
+          // 对象自身（GitHub 已知行为）——该对象不可变且唯一解出上面的 peeled，两者任一命中
+          // 都算绑定成立；其余偏差一律拒绝。
+          const runSha = process.env.RUN_SHA
+          must(runSha === peeled || runSha === refSha,
+            `tag ${tag} peels to ${peeled} (ref sha ${refSha}) but this run ran at ${runSha}`)
+
+          // 同名 branch 歧义：两种模式都拒绝（冒烟标签与冒烟分支按契约不同名）
+          const branch = await api(`/repos/${repo}/git/ref/heads/${encodeURIComponent(tag)}`)
+          if (branch.status !== 404) {
+            must(false, `a branch named ${tag} exists — ambiguous with the pushed tag`)
+          }
+
+          // S 的 commit 本体可取（唯一完整源码）
+          const commit = await api(`/repos/${repo}/commits/${peeled}`)
+          must(commit.status !== 404 && commit.body?.sha === peeled, 'commit S could not be fetched back')
+
+          // 标签指向的两份清单版本一致：稳定版必须等于 vX.Y.Z；冒烟版两份互相一致
+          const manifestVersion = async (path) => {
+            const r = await api(`/repos/${repo}/contents/${path}?ref=${encodeURIComponent(tag)}`, { raw: true })
+            must(r.status !== 404, `${path} missing at the tag ref`)
+            try {
+              const v = JSON.parse(r.body).version
+              must(typeof v === 'string' && v.length > 0, `${path} has no version at the tag ref`)
+              return v
+            } catch (e) {
+              must(false, `${path} is not readable JSON at the tag ref (${e?.message ?? e})`)
+            }
+          }
+          const STABLE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          const rootV = await manifestVersion('package.json')
+          const extV = await manifestVersion('extensions/ocrc/package.json')
+          if (STABLE.test(tag)) {
+            const want = tag.slice(1)
+            must(rootV === want, `package.json version ${rootV} != tag ${tag} at the tag ref`)
+            must(extV === want, `extensions/ocrc/package.json version ${extV} != tag ${tag} at the tag ref`)
+          } else {
+            must(rootV === extV, `smoke tree manifests disagree: package.json ${rootV} vs extension ${extV}`)
+          }
+          console.log(`strict OK: tag=${tag} S=${peeled}`)
+          NODE
+
+      # ------------------------------------------- 策略闭合状态（信息性，只读）
+      - name: Report policy state (informational — the downstream gate enforces it)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          const api = async (path) => {
+            const res = await fetch(`https://api.github.com${path}`, {
+              headers: {
+                'user-agent': 'ocrc-release-request',
+                accept: 'application/vnd.github.raw',
+                ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+              },
+            })
+            return { status: res.status, text: res.ok ? await res.text() : '' }
+          }
+          let defaultBranch = null
+          try {
+            const r0 = await api(`/repos/${process.env.REPO}`)
+            defaultBranch = r0.status === 200 ? JSON.parse(r0.text).default_branch ?? null : null
+          } catch { defaultBranch = null }
+          if (!defaultBranch) {
+            console.log('policy file not read (default branch unknown) — downstream gate enforces')
+            process.exit(0)
+          }
+          const r = await api(`/repos/${process.env.REPO}/contents/.github/ocrc-release-policy.json?ref=${encodeURIComponent(defaultBranch)}`)
+          if (r.status !== 200) {
+            console.log(`policy file unreadable from ${defaultBranch} (HTTP ${r.status}) — downstream gate enforces`)
+            process.exit(0)
+          }
+          try {
+            const p = JSON.parse(r.text)
+            console.log(`policy state: production=${p.production} smoke=${p.smoke}` +
+              (p.production || p.smoke ? '' : ' — the release pipeline stays closed; nothing will be written'))
+          } catch (e) {
+            console.log(`policy file on ${defaultBranch} is not valid JSON: ${e?.message ?? e}`)
+          }
+          process.exit(0)
+          NODE

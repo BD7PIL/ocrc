@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.27.0 — 统一发布线落地（npm 与扩展同版本同流水线；生产默认关闭）
+
+- **一个稳定版一次发布（用户契约）**：同一份通过主干 CI 的源码、同一枚 vX.Y.Z 标签、同一次
+  `ocrc-release` 流水线同时交付 npm `@bd7pil/ocrc` 与 OpenChamber 扩展 `ocrc`——两者同版本
+  （0.27.0 承接 npm latest 0.26.16 与扩展 0.13.0），无每版手动 dispatch。新固定 ZIP 附在
+  同名 vX.Y.Z Release 下，不再另发扩展标签；`#ocrc`、`ocrc-latest`、历史固定 ZIP/Release/tag
+  全部保留。
+- **入口与门禁**：`.github/workflows/ocrc-release-request.yml`（唯一入口，**推一枚稳定
+  `vX.Y.Z` 标签即启动**——`on.push.tags` 触发，无手动 dispatch；粗筛 + 只读严格校验，
+  无 checkout/凭据/工件/远端写入；冒烟推 `ocrc-guard-smoke-<后缀>`，与冒烟分支不同名）→
+  `.github/workflows/ocrc-release.yml`（workflow_run 接续：只读 gate 用服务端元数据核对入口
+  身份/精确 tag/同名 ref 歧义/S==入口 head_sha，push 事件之外一律拒绝；production 另验 S
+  可从受保护 main 达到、在接管基线之后、同一实际 main-push ci.yml run 的 test (20)/(24)
+  经 run→jobs→check_run_url→check-run/suite 全链对账（App 15368，不借同名检查，幻影字段
+  不读）；**D = 下游 run 触发时固化的 GITHUB_SHA**（服务端对账，实时 main tip 不顶替）；
+  镜像预检/读回只认 `#ocrc` 的**根**清单（子树根=安装根，坏根清单绝不当作未发布）。
+  **push → workflow_run 全链路接续尚待隔离实测**。
+- **策略文件**：`.github/ocrc-release-policy.json`（严格 schema）——`production=false`、
+  `smoke=false`：身份/基线未配置前发布线保持关闭，上游输入打不开它。
+- **同源工件**：构建作业无发布凭据，从显式 S 重建、一次 npm pack（核验 dist/index.js、
+  dist/index.d.ts、dist/cli/index.js、NOTICE），扩展 zip 按安装形状打包（唯一顶层 `ocrc/`），
+  OpenChamber SDK 验根清单（`panel.id=ocrc`、版号、panel/status/service 三入口）；npm 作业只发
+  核验过的 .tgz（`npm publish <verified.tgz> --ignore-scripts --provenance --access public
+  --tag latest`，全流水线唯一 `id-token: write`）；镜像写入只用专用发布 App 换的短期令牌
+  （main 限定发布环境 + 固定完整 SHA 官方 action，默认令牌只读、无写入兜底；App/环境/密钥为
+  待配置项，本阶段只引用名称）。npm `next` 继续指向 2.0.0-alpha.26，不受影响。
+- **幂等与不覆盖（公共写前对账 + 续跑）**：**公共写前对账**（`reconcile` 作业，只读）先行——
+  npm-publish、release-fixed、mirror 三个正式写作业都依赖其成功结论；它用同次 run 已验候选
+  与实际公开状态分别对账：npm registry、候选 tag 来源（**解引用必须等于核准 S**）、固定
+  ZIP 与侧车；**任何同版异字节、未知或无法对账的公开产物 → 全部正式写入不放行**（npm
+  冲突不定向放行其它目标）。npm / 固定 ZIP / 侧车**分别对账、分别补缺**（repair-zip /
+  repair-sidecar），任意已存在固定资产冲突即停、绝不覆盖；**等版且字节/来源对得上 =
+  已完成项跳过**；严格更低或状态未知才拒。**续跑只复用原工件**：同 run 重跑失败作业 =
+  原工件留存 + 写前逐项核对；重跑全部作业 = build 探测到本 run 原工件即走复用路径（下载
+  → 新鲜 reverify，通过才继续），缺原包/摘要或来源不符 → 全部正式写入失败，绝不重新
+  npm pack 或上传替换品；跨 run 重建不是续跑。
+- **固定资产幂等**：npm/固定 ZIP 已存在则实际下载校验同 S 同字节才准跳过，冲突即停不覆盖；
+  部分完成按同一可信 run/tag/S 与原摘要对账补缺；不移动标签、不降级；fail closed 时留证据。
+- **测试与文档**：`tests/release/ocrc-release.test.mjs`（node --test，导入真 gate/candidate/
+  artifacts 逻辑：六点漂移、事件/actor/同名 ref/错误 S 或 D/CI 来源、生产关闭/冒烟隔离、
+  旧版读根清单、同版本异产物拒绝、部分完成补齐）接入 `ci.yml`（test (20)/(24) 检查名不变）
+  与 `npm run preflight`；README/OPS/ARCHITECTURE/PRODUCT/AGENTS 同步。
+- **退役**：`publish.yml`（tag push 发 npm）与 `ocrc-extension.yml`（手动 dispatch 发扩展 zip）
+  从本版起移除（工作流 ID 368725350 / 388363732，合并前按 ID 停用并读回 disabled_manually，
+  历史运行保留）。`ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动。
+- **本版不上线**：生产仍关闭——待 lead 完成：隔离实测、npm Trusted Publisher 迁移、精确
+  `#ocrc` 保护读回、关闭冒烟与发布标签创建放行等前置（见 OPS「统一发布」一节）。
+
 ## ocrc 扩展 0.13.0 — 核验与凭据契约线 + 面板 UI 重排（2026-12-25/26 工作批）
 
 - **凭据同步六态契约 + 只读核验（verify-auth）**：sync-auth 给出六态结论——已验证 /

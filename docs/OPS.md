@@ -8,7 +8,8 @@
 ## 安装（控制端 CLI）
 
 ```bash
-# 2.0 线目前是 alpha，发布在 next 通道；`latest` 仍是旧的 0.26.x 驾驶舱版
+# 2.0 线目前是 alpha，发布在 next 通道；`latest` 仍是旧的 0.26.x 驾驶舱版，
+# 0.27.0 起稳定线由统一发布流水线交付（见下面「统一发布」，当前默认关闭）
 npm i -g @bd7pil/ocrc@next   # 只用 Node 内建模块，零运行时依赖
 ocrc remote list             # 看已登记的远程实例
 ocrc remote add --host 192.0.2.10 --user user --ssh-auth key
@@ -180,7 +181,7 @@ ocrc remote bootstrap user@192.0.2.10 --with-components --yes       # 再做
 | 件 | 资产名 | 版本轴 |
 |---|---|---|
 | 远程机器 openchamber 应用包 | `ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz` | tag `ocrc-openchamber-pack-<ver>`，同时也在文件名里 |
-| 控制端扩展 | `ocrc.zip`（`ocrc-omo-view.zip` 已随 omo-view 扩展删除停发） | tag `ocrc-<ver>`（钉）/ `ocrc-latest`（通道） |
+| 控制端扩展 | `ocrc.zip`（`ocrc-omo-view.zip` 已随 omo-view 扩展删除停发） | 新固定 zip 附同名 `vX.Y.Z` Release（与 npm 同版本）；`ocrc-latest`（通道）；历史 `ocrc-<ver>` 钉保留不动 |
 
 应用包文件名**必须**带版本：`OCRC_PACK_DIR` 是平铺目录，离线镜像会把多个版本放在一起，
 tag 不是唯一的版本轴。扩展相反——它只有一个入口 URL，所以文件名恒定、版本全交给 tag。
@@ -248,15 +249,17 @@ https://github.com/BD7PIL/ocrc#ocrc
 # ② 钉版本 / 离线分发：zip 通道（永不变），没有自更新
 https://github.com/BD7PIL/ocrc/releases/download/ocrc-latest/ocrc.zip
 
-# ②' 复现"这台机器装的是哪一版"：钉 tag 的 zip（不可变）
+# ②' 复现"这台机器装的是哪一版"：钉版本的 zip（不可变；历史 ocrc-<ver> 钉与
+#    新的同名 vX.Y.Z Release 都行）
 https://github.com/BD7PIL/ocrc/releases/download/ocrc-0.9.0/ocrc.zip
+https://github.com/BD7PIL/ocrc/releases/download/v0.27.0/ocrc.zip
 ```
 
-`ocrc` 是**扩展自己的分支**（`ocrc-extension.yml` 每次发布用 `git subtree split` 把
-`extensions/ocrc` 推到该分支，force-push）。为什么要有这个分支：`parseGitInstallUrl`
-认 `url#ref`，但 `cloneGitRepository` 跑的是 `git clone --depth 1 --branch <ref>` 并把**克隆根**
-当 guest 根，所以 monorepo 的子目录当不了 guest；subtree 分支的根就是扩展本身（根目录有
-`package.json`），两个条件同时满足。
+`ocrc` 是**扩展自己的分支**（统一发布线 `ocrc-release.yml` 的 mirror 作业每次发布用
+`git subtree split` 把 `extensions/ocrc` 推到该分支，force-push）。为什么要有这个分支：
+`parseGitInstallUrl` 认 `url#ref`，但 `cloneGitRepository` 跑的是 `git clone --depth 1 --branch <ref>`
+并把**克隆根**当 guest 根，所以 monorepo 的子目录当不了 guest；subtree 分支的根就是扩展本身
+（根目录有 `package.json`），两个条件同时满足。
 
 **自更新到底是怎么成立的（源码级 + 本机实测）**：
 
@@ -275,13 +278,137 @@ https://github.com/BD7PIL/ocrc/releases/download/ocrc-0.9.0/ocrc.zip
   guest 没有 git origin，所以"检查更新"对它返回 **not-git**，不是"已是最新"。
   zip 装的升级方式 = **把同一个通道 URL 再粘一次**（弹冲突确认，确认后带 `replace:true` 覆盖安装；
   能力审批与启用状态都会保留）。
-- **URL 是活的**：`-latest` 那个 tag 每次发布都用 `gh release upload --clobber` 覆盖
-  （`.github/workflows/ocrc-extension.yml`），所以同一个 zip URL 永远指向最新那份。实测：同一 URL 从
+- **URL 是活的**：`-latest` 那个 tag 每次统一发布都用 `gh release upload --clobber` 覆盖
+  （`.github/workflows/ocrc-release.yml` 的 channel-latest 作业，且在镜像分支读回通过之后才推），
+  所以同一个 zip URL 永远指向最新那份。实测：同一 URL 从
   0.7.0（253,525 B）变成 0.8.0（273,291 B），sha256 也变了。
 
 - 装完会有**一次 service 能力审批**（扩展要在宿主上跑 `ssh`）——批准；git 装法在应用更新后
   会**再问一次**（`requested` 里带着能力清单），这是上游行为，不是回归。
 - 升级后想确认装的是哪一版：看面板的扩展卡片，或 Release 资产的 label（现在是 `ocrc 0.10.3`）。
+
+**统一发布（npm 与扩展一个稳定版、一次流水线）**
+
+契约：一个 OCRC 稳定版 = 同一份通过主干 CI 的源码（**S**）+ 同一枚 `vX.Y.Z` 标签 + 同一次
+`ocrc-release` 流水线同时交付 npm `@bd7pil/ocrc` 与 OpenChamber 扩展 `ocrc`——两者同版本、
+一起发布，无每版手动 dispatch。两份清单与两份锁的六个版本点必须全等（`package.json` /
+`package-lock.json` / `extensions/ocrc/package.json` / `extensions/ocrc/package-lock.json`，
+各自的顶层与 `packages[""].version`；`tests/release/ocrc-release.test.mjs` 有仓内自检）。
+npm `next` 通道不受影响（继续指向 2.0.0-alpha.26）；发布只打 `latest`。
+
+```bash
+# 发一个稳定版（生产打开之后；当前默认关闭，见下面"未打开前的前置"）
+# 单一用户动作 = 推标签：推稳定 vX.Y.Z 标签即启动只读入口，之后全自动
+git tag vX.Y.Z <已验证的 main 头> && git push origin vX.Y.Z
+# 冒烟推独立命名空间的标签：ocrc-guard-smoke-<后缀>（与冒烟分支 ocrc-guard-smoke 不同名）
+git push origin refs/tags/ocrc-guard-smoke-<后缀>
+```
+
+- **入口**（`ocrc-release-request.yml`，唯一 `name: ocrc-release-request`）：只由 **push 标签**
+  触发（`on.push.tags` = `v[0-9]+.[0-9]+.[0-9]+` / `ocrc-guard-smoke-*`）；**没有
+  workflow_dispatch、没有手动回退**。粗筛（完整标签名 + ref 类型必须是 tag + 稳定版无前导零/
+  无 prerelease + 冒烟后缀受约束且与冒烟分支不同名）→ 只读严格校验（精确 tag 存在、同名
+  branch 歧义两种模式都拒绝、解引用 commit 绑定本次 run head_sha——annotated tag 的
+  Actions sha 是不可变 tag 对象本身，绑定等价成立、标签树两份清单版本一致）；无 checkout、
+  凭据、工件、远端写入。**404 才算不存在**：权限/网络/限流等 API 错误原样失败、绝不冒充
+  404；头 ref 数据不足即拒绝并逐项点名未知。真实的 push → workflow_run → 写入全链路接续
+  **尚待隔离实测**（见下面"未打开前的前置"）。
+- **门禁**（`ocrc-release.yml` 的 gate）：只读，用 GitHub 服务端元数据核对——入口工作流 ID 与
+  完整路径、本仓与头仓一致、原始 actor 数字 ID、入口 run 必须是 **push 事件**（手动事件一律
+  拒绝）与成功终态；精确 tag、同名 ref 无歧义、解引用至唯一完整 S 且 S == 入口 head_sha
+  （annotated tag 对象绑定等价成立）；production 另验 S 可从受保护 main 达到、在接管基线
+  之后、**同一实际 main-push `ci.yml` run**（精确 workflow id/path、event=push、main、同 S、
+  completed/success）**及其当前已完成 attempt**：经 `actions/runs/<id>/jobs?filter=latest` 的
+  `test (20)` / `test (24)` job 各自的 `check_run_url` 取回 check-run 对账（head_sha=S、
+  `app.id=15368`、completed/success、同一 check_suite），再取 suite 详情核实
+  （head_branch=main、head_sha=S）——真实响应里 `check_suite` 只有 `{id}`、check-run 的
+  `head_branch` 为 null，两处幻影字段一律不读；其它工作流的同名检查、错 suite/attempt 一律
+  不算。**D = 下游 ocrc-release run 触发时固化的 GITHUB_SHA**（以该 run 的服务端 head_sha
+  对账，实时 main tip 绝不顶替；main 触发后移动不影响 D）。拒绝一切不明事实；
+  **404 才算不存在**，权限/网络/限流错误原样点名。
+- **镜像预检与读回（子树根 = 安装根）**：`#ocrc` 分支的**根** `package.json` 就是安装清单
+  （真实 88a148e…：ocrc 0.13.0 / panel.id ocrc；嵌套 `extensions/ocrc/…` 是 404）——不降级
+  预检与公开读回都只读根清单。语义：分支本体 404 = 确凿未发布；分支存在但根清单 404 /
+  坏 JSON / 无版本 / **name 不是扩展 id（比如误推整仓的 CLI 清单）** = **broken，绝不当作
+  "未发布"或有效发布**；其它 API 错误 = unknown 拒绝。镜像读回另验**树恒等**（镜像头根树 ==
+  `S:extensions/ocrc`）与 SDK 认的 ID/版号/三入口。
+- **策略**：`.github/ocrc-release-policy.json`（严格 schema）——`production` / `smoke` 两个
+  开关，`allowed_actor_ids` 与 `takeover_commit`（接管基线）任一未配置都保持关闭；
+  **上游输入打不开它**，只有主干上的受审提交能改。
+- **同源工件**：构建作业无发布凭据，从显式 S 重建（禁裸 checkout）、一次 npm pack（核验
+  `dist/index.js`、`dist/index.d.ts`、`dist/cli/index.js`、`NOTICE`），扩展 zip 按安装形状
+  打包（唯一顶层 `ocrc/`）并用 OpenChamber SDK 验根清单（`panel.id=ocrc`、版号、
+  panel/status/service 三入口）；npm 作业只发核验过的 .tgz（`npm publish <verified.tgz>
+  --ignore-scripts --provenance --access public --tag latest`，全流水线唯一 `id-token: write`），
+  不在源码目录二次构建。
+- **镜像凭据**：默认令牌只读（`contents: read`，检出/查询），镜像 push 只用**专用发布 App**
+  换来的短期令牌——门禁通过、目标 ref 与模式核验之后，才在 main 限定的发布环境
+  `ocrc-release` 里由固定完整 SHA 的官方 `actions/create-github-app-token`（v3.5.0，
+  `acaece7d8da19e4b5d04e168913c70a76932682e`）换取仅本仓 Contents 写的 installation token
+  （job 结束自动撤销）。凭据助手用 env 传值，token 不进 URL、不打印；**默认令牌没有写入
+  兜底**。App client-id / 私钥是待配置项（`vars.OCRC_RELEASE_APP_CLIENT_ID` +
+  `secrets.OCRC_RELEASE_APP_PRIVATE_KEY`，按 `ocrc-release` 环境作用域），本阶段不创建
+  App、环境、密钥或规则。
+- **幂等与不覆盖（公共写前对账 + 续跑）**：**公共写前对账**（`reconcile` 作业，只读）先行——
+  npm-publish、release-fixed、mirror 三个正式写作业都依赖其成功结论；它用同次 run 已验候选
+  与实际公开状态分别对账：npm registry、候选 tag 来源（**解引用必须等于核准 S**，已存在
+  Release 对不上标签/S、标签消失或 API 异常即拒）、固定 ZIP 与侧车、**正式 `#ocrc` 镜像状态**
+  （同版异树/坏树/更新版/不明都是公共失败；同版同树才跳过镜像写）；**任何同版异字节、
+  未知或无法对账的公开产物 → 本作业红 → 全部正式写入不放行**（npm 冲突不定向放行其它
+  目标）。npm / 固定 ZIP / 侧车**分别对账、分别补缺**——已存在则**实际下载**校验同 S 同
+  字节（侧车还须点名裸 `ocrc.zip` 且 hash 等于已验候选）才准跳过；缺哪半补哪半
+  （repair-zip / repair-sidecar），任意已存在的固定资产冲突即停、绝不覆盖；等版（候选 ==
+  已发布版）且字节/来源对得上 = 已完成项跳过；严格更低或状态未知才拒。不移动标签、
+  不重造官方版本；写前再验（策略仍允许 + 可信检出 == 固化 D + tag 仍钉 S + 不降级 +
+  **现行受保护默认分支策略仍允许相同身份与模式**——关开关、移除授权、策略不可读即停；
+  D 仍是可信代码与 provenance 基准，不改成 live main SHA）；镜像推后**先读回根树**（含
+  **树恒等**：镜像头根树必须等于 `S:extensions/ocrc` 子树树对象）再推进 `ocrc-latest`；
+  `ocrc-latest`（移动通道）等 npm、固定 ZIP 与验证过的镜像三个结果齐全才推进；最终公开
+  读回 npm tarball、固定与 latest ZIP（**含 `ocrc.zip.sha256` 侧车**）、镜像根清单、
+  **镜像树恒等**、旧版发现（基线=**携带扩展资产 `ocrc.zip` 的已发布 Release** 中严格低于
+  候选的最高版——CLI-only、草稿、pack、通道指针、候选本身一律不算；无可靠旧扩展证据或
+  读失败则该项如实失败），各项出状态；**部分完成时读回照跑**（`always() && !cancelled()`，
+  reconcile/gate/build 须成功），作业结果与渠道结果分别上报，缺的渠道记 FAIL、绝不报全绿。
+  生产与冒烟共用镜像实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；
+  隔离路径结构性挡在真实 OIDC / Release / npm / #ocrc 之外。
+- **冒烟版本透传**：冒烟标签不带版本号（`ocrc-guard-smoke-<后缀>`），候选版本从已验 S
+  清单的六点一致 versionSync 取——使 SDK 验包、构建与镜像读回在冒烟车道也有具体候选版本
+  可校验；清单不一致即拒绝。冒烟公共对账只核 tag/S 绑定与隔离目标状态，生产 npm/固定
+  Release/#ocrc/latest 状态不是冒烟放行条件；隔离目标上 absent/broken/异树异版 → push
+  （两个已核子树证真实非快进更新），同树 → skip（重跑只读复验），unknown → 拒。
+- **最小只读权限**：gate 声明 `contents: read` + `actions: read`（run/workflow/job 列表与
+  详情）+ `checks: read`（check-run/check-suite）；build 声明 `contents: read` +
+  `actions: read`（工件列表查询）。不扩大到 workflow 级，不引入写权限。部分公开资源
+  无认证可读，但权限声明按 scope 最小化；真实 GITHUB_TOKEN 响应留隔离演练验证。
+- **放行凭据绑定本次 attempt**：reconcile 留存 attempt/run/tag/S/D/候选摘要，四个写入口
+  （npm、固定 Release、正式镜像、latest）公开操作前逐项核对——旧 attempt 的凭据（re-run
+  failed jobs 留存）在写入口被拒，最小支持路径是 **Re-run all jobs**（reconcile 随之重跑出
+  本 attempt 新凭据）。镜像作业**不运行候选生命周期脚本**（npm ci/SDK 核验都在无发布权限
+  的 build），只做树恒等绑定（split 后、App 签发前核 `split^{tree}` == `S:extensions/ocrc`）
+  与发布后真实读回。
+- **续跑（同一可信 run/tag/S/D，只复用原工件）**：支持的 GitHub 重跑方式——① **Re-run
+  failed jobs**：原候选工件按 run 内唯一名字留存（verify-summary 含 run ID、原 attempt、
+  tag/版本/S/D、包与 ZIP 摘要、侧车），写前 reverify 逐项核对；注意 reconcile 未随重跑时
+  其放行凭据属旧 attempt，会在写入口被拒——此时走 ②；② **Re-run all jobs**：build 用
+  **可执行决策**（attempt × 工件矩阵，`artifacts.mjs artifact-decision`）判定——attempt=1
+  且无工件才构建一次；attempt≥2 必须恰有一份**未过期**原工件才复用（下载原工件 → 新鲜
+  reverify：tag/版本/S/D/run id/字节/侧车，通过才继续）；无工件/重复/全过期/API 不明 →
+  在构建与任何写入前失败，**绝不重新 npm pack 或上传替换品**（upload-artifact v4 本身
+  不可覆盖，是第二道保险）；公共 reconcile 随重跑用原包做新鲜只读对账。不同 run 有不同
+  run ID，无法冒充同 run 续跑；**跨 run 重建不是续跑**——npm pack 保留 mtime、字节非
+  确定，同版异字节一律公共对账失败、全部正式写入停止（部分失败只补缺项 = 同 run 原工件
+  在 + 公共 plan 判 skip/repair）。
+- **退役**：`publish.yml`（ID 368725350，tag push 发 npm）与 `ocrc-extension.yml`
+  （ID 388363732，手动 dispatch 发扩展 zip）已从仓库移除；合并前由 lead 核实无在途 run、
+  按 ID 停用并读回 `disabled_manually`，历史运行保留（官方无 DELETE workflow 路线，不重启旧 ID）。
+  `ocrc-pack.yml` 与 `ocrc-follow.yml` 原样未动。
+- **未打开前的前置（此 PR 不代做）**：隔离车道实测——**含真实的"推标签 → workflow_run →
+  写入"全链路演练**（入口已改为 push 触发，真实事件接续未经平台实测，不可凭推断放行）；
+  发布 App 建好并装到本仓、`ocrc-release` 环境建好（main-only 保护规则）、
+  `OCRC_RELEASE_APP_CLIENT_ID` / `OCRC_RELEASE_APP_PRIVATE_KEY` 按环境作用域配置；
+  npm Trusted Publisher 迁移、精确 `#ocrc` 保护读回、关闭冒烟与发布标签创建放行——全部完成
+  并由 lead 把策略改为 `production: true`（配好 `allowed_actor_ids` 与 `takeover_commit`）
+  之前，这条流水线不会产生任何公开写入。
 
 **面板与状态区（0.8.2 收缩：一个功能、一条动线）**
 
@@ -354,16 +481,18 @@ node extensions/ocrc/scripts/audit.mjs --only 15  # 只跑某一项
 **提交前自检**
 
 ```bash
-npm run preflight   # 磁盘/lint/文档链接 → 重建扩展 → 三处 typecheck → CLI+扩展测试与覆盖率 → guest 不变式/样式令牌门禁 → 产物暂存
+npm run preflight   # 磁盘/lint/文档链接 → 重建扩展 → 三处 typecheck → CLI+发布门禁+扩展测试与覆盖率 → guest 不变式/样式令牌门禁 → 产物暂存
 ```
 
 扩展的安装产物是提交进仓库的（`panel/ status/ service/ shared/`），改了 `src/` 忘了重建
 会被 CI 的 dist 一致性拦下——这条已经栽过两次（第二次是共享层同步进 ocrc-omo-view 时），
 所以把它固化成一条命令。
 
-- 发布走 [`.github/workflows/ocrc-extension.yml`](../.github/workflows/ocrc-extension.yml)（**只有手动
-  dispatch**）：钉 tag 只写一次、通道 tag 按设计覆盖。升级前先提
-  `extensions/<name>/package.json` 的 `version`，否则钉 tag 会被跳过。
+- 发布走 ~~`.github/workflows/ocrc-extension.yml`（只有手动 dispatch）~~ —— **已退役
+  （2026-12-26）**，由统一发布线 `ocrc-release-request.yml` → `ocrc-release.yml` 接手
+  （npm 与扩展同版本、一次发布；固定 zip 附同名 `vX.Y.Z` Release，不再另发扩展标签）。
+  升级前先提 `extensions/<name>/package.json` 的 `version`，否则 git 装的副本看不到更新
+  （与"钉 tag 会被跳过"是同一条规矩）。
 - 一个 zip 只装一个扩展：安装器的 `unwrapGuestRoot` 只在"恰好一个顶层目录且里面有
   `package.json`"时 unwrap，所以旧的 `ocrc-extensions-*.tar.gz`（顶层两个目录）**装不上**。
   两个扩展要分别粘两个 URL。

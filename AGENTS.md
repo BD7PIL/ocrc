@@ -3,7 +3,7 @@
 **一句话**：这个仓库只做一件事——**把一整套 openchamber 装到远程 Linux 机器上，起它，配对进桌面 app，并保持它的配置与凭据同步**。别的都不要了（见下"已删除"）。
 
 - **命名**：品牌 **OCRC**，机器标识一律 **`ocrc`**——CLI 命令 `ocrc`、npm 包 `@bd7pil/ocrc`、扩展目录 `extensions/ocrc`、`panel.id = ocrc`、发布资产 `ocrc.zip`、tag `ocrc-<ver>` / `ocrc-latest`、镜像分支 `ocrc`。**不再有 `-remote` / `ext-` 这类限定词**。扩展 `panel.id` 变更过 → **旧安装（id `ocrc-remote`）要卸载重装**。`ocrc-omo-view` 扩展已删除（2026-10-29：omo 引擎侧退役后数据源已死）→ **旧安装要卸载**。
-- **工件命名**：平铺目录寻址的带版本（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz`，因为 `OCRC_PACK_DIR` 是平铺镜像目录）；tag 寻址的靠 tag（`ocrc.zip`，`ocrc-<ver>` 钉 / `ocrc-latest` 通道）。扩展**粘 URL 安装**：git 装法（`https://github.com/BD7PIL/ocrc#ocrc`）能自更新，zip 装法不能。发布走 `.github/workflows/ocrc-extension.yml`（仅手动 dispatch）。
+- **工件命名**：平铺目录寻址的带版本（`ocrc-openchamber-pack-<ver>-linux-x64-<tier>.tar.gz`，因为 `OCRC_PACK_DIR` 是平铺镜像目录）；tag 寻址的靠 tag（`ocrc.zip`，钉在同名 `vX.Y.Z` Release / `ocrc-latest` 通道；历史 `ocrc-<ver>` 钉保留不动）。扩展**粘 URL 安装**：git 装法（`https://github.com/BD7PIL/ocrc#ocrc`）能自更新，zip 装法不能。发布走**统一线**：`.github/workflows/ocrc-release-request.yml`（唯一入口，**推一枚稳定 `vX.Y.Z` 标签即启动只读入口**，无手动 dispatch）→ `ocrc-release.yml`——npm `@bd7pil/ocrc` 与扩展 `ocrc` 同版本、一次流水线一起发；镜像写入走专用发布 App 的短期令牌（默认令牌只读）；生产默认关闭（`.github/ocrc-release-policy.json`，见 OPS「统一发布」）。
 
 ## 仓库里有什么
 
@@ -14,7 +14,7 @@
 | 组件源 | 控制端 `~/.config/opencode/opencode.json(c)` 的 `plugins` 数组（§2.1）。`--with-components` 读它：带 `provision.json` 的条目带包安装（对端写目录条目）、npm 串不带则只同步条目、本地路径/URL 不写入或原样同步；同包判定按 `nameOf`（npm 串去版本 scope 保留、目录条目取 `.ocrc/components/<n>`）。配置同步时一个组件在对端只留**一条目录条目**（§2.3）：同包的 npm 串/对象条目折并进去、options 深合并；裸 sync 的组件名从对端目录条目反推。仓内组件清单已删（用户裁定：ocrc 看配置，不维护清单）；`--component` 显式源照旧 |
 | `src/cli/remote.ts` | `ocrc remote add\|plan\|apply\|up\|down\|pairlink\|config-diff\|sync-config\|sync-auth\|peerlog\|upgrade\|prepare\|bootstrap\|offline-proof` —— 面板的 headless 等价物。`bootstrap` 只是把前七步按顺序串起来，不新增底层能力。 |
 | 引擎 pin | 不落仓（`ops/` 已随组件清单退役删除）：CI 线 = GitHub Actions repo 变量 `OCRC_V2_PIN`（`ocrc-follow.yml` 读写）；运行时线 = 被控端 `bin-cache` 自带的 `manifest.json`（仓内无生产者），两条线不相连。 |
-| `scripts/` | `accept-remote-instance.sh`（真机端到端验收）、`preflight.mjs`（提交前自检）、`check-guest-bundles.mjs`、`build-app-pack.mjs`、EL7 node-pty 重建脚本。 |
+| `scripts/` | `accept-remote-instance.sh`（真机端到端验收）、`preflight.mjs`（提交前自检）、`check-guest-bundles.mjs`、`build-app-pack.mjs`、`release/`（统一发布的 gate/candidate/artifacts 可信脚本——发布工作流与 `tests/release/` 共用同一份逻辑）、EL7 node-pty 重建脚本。 |
 | `docs/` | [PRODUCT](docs/PRODUCT.md)（边界，新需求先过）· [ARCHITECTURE](docs/ARCHITECTURE.md) · [OPS](docs/OPS.md) · `decisions/`（裁决）· `handoff/` 与 `research/`（历史记录，多数已加"已过时"banner）。 |
 
 ## 开发
@@ -24,7 +24,8 @@ npm install && npm run build          # CLI（tsc）
 npm test                              # 763 项（实例线；1 项运行时条件跳过）
 npm run test:coverage && npm run check:coverage   # 覆盖率硬门槛（基线 scripts/coverage-baseline.json，只升不降）
 npm run typecheck && npm run typecheck:tests
-npm run preflight                     # 提交前必跑：lint + 文档链接 + 重建 ocrc 扩展 + 三处 typecheck + 两套测试 + 覆盖率门槛 + guest/样式门禁 + 产物暂存
+node --test tests/release/ocrc-release.test.mjs   # 发布门禁逻辑（47 项，零依赖；ci.yml 同步跑）
+npm run preflight                     # 提交前必跑：lint + 文档链接 + 重建 ocrc 扩展 + 三处 typecheck + 两套测试 + 发布门禁 + 覆盖率门槛 + guest/样式门禁 + 产物暂存
 npm --prefix extensions/ocrc test     # 扩展测试（166 项）
 node extensions/ocrc/scripts/preview.mjs   # 真面板挂假宿主，?scenario= 切状态
 node extensions/ocrc/scripts/audit.mjs     # 逐组件截图（57 张清单见 preview/audit/README.md）

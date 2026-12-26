@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { compareVersions } from './candidate.mjs'
+import { compareVersions, mirrorRefFor } from './candidate.mjs'
 
 // ---------------------------------------------------------------------------
 // 形状校验
@@ -308,6 +308,45 @@ export function planWriteSteps(existing, ours) {
 // 工件复用决策（工作流 artifact-decision 实际调用的可执行逻辑）
 // ---------------------------------------------------------------------------
 
+/** 工件列表严验（按真实 API 文档字段形状）：准确 run/名称、唯一正整数 ID、明确
+ * `expired` 布尔（缺失 = 未知即拒）、总数/分页完整；任何异常都拒绝而不是宽容默认。
+ * @param {{total_count?: number, artifacts?: Array<object>|null}} doc  GET .../artifacts?name= 的返回
+ * @param {string} requestedName  决策所用工件名（列表里出现其它名字即异常）
+ * @returns {{artifacts: Array<{id: number, expired: boolean, name: string}>, reasons: string[]}}
+ */
+export function validateArtifactListing(doc, requestedName) {
+  const reasons = []
+  const total = doc?.total_count
+  if (!Number.isInteger(total)) reasons.push('artifact listing incomplete: total_count missing')
+  const raw = Array.isArray(doc?.artifacts) ? doc.artifacts : null
+  if (!raw) reasons.push('artifact listing incomplete: artifacts array missing')
+  if (reasons.length > 0) return { artifacts: [], reasons }
+  if (total !== raw.length) {
+    reasons.push(`artifact listing truncated: total_count ${total} != returned ${raw.length} — facts incomplete, refusing`)
+  }
+  if (total >= 100) {
+    reasons.push(`artifact listing hit the per-page cap (${total} >= 100) — listing may be incomplete, refusing`)
+  }
+  const artifacts = []
+  for (const a of raw) {
+    const name = typeof a?.name === 'string' ? a.name : null
+    if (name !== requestedName) {
+      reasons.push(`artifact listing contains an unexpected name ${JSON.stringify(name)} (expected ${JSON.stringify(requestedName)})`)
+      continue
+    }
+    if (!Number.isInteger(a?.id) || a.id <= 0) {
+      reasons.push(`artifact entry has a malformed id ${JSON.stringify(a?.id ?? null)} — refusing`)
+      continue
+    }
+    if (typeof a?.expired !== 'boolean') {
+      reasons.push(`artifact entry ${a.id} has a malformed expired field ${JSON.stringify(a?.expired ?? null)} — missing counts as unknown, refusing`)
+      continue
+    }
+    artifacts.push({ id: a.id, expired: a.expired, name })
+  }
+  return { artifacts, reasons }
+}
+
 /**
  * 决策矩阵（lead 实测四格 + 异常格）：
  *   attempt=1, count=0        → build（唯一允许构建的一次）
@@ -370,6 +409,38 @@ export function judgeReconcileApproval(approval, expected) {
   if (approval.npmSha256 !== expected.npmSha256 && expected.npmSha256 != null) reasons.push('reconcile approval npm digest mismatch (different candidate than this run)')
   if (approval.zipSha256 !== expected.zipSha256 && expected.zipSha256 != null) reasons.push('reconcile approval zip digest mismatch (different candidate than this run)')
   return { ok: reasons.length === 0, reasons }
+}
+
+/**
+ * 冒烟隔离镜像目标判定（固定字面 ocrc-guard-smoke ref）：
+ *   absent / broken → push（隔离目标本就是要被核验子树替换/修复的，真实更新证明）
+ *   published 同树  → skip（同一已核子树已在，重跑只读复验）
+ *   published 异树/异版 → push（**两个已核子树**证真实非快进更新——这正是冒烟要证的）
+ *   unknown（API 错误）→ 拒绝（不能凭不明状态写）
+ * 生产镜像版本/npm/固定 Release/latest 的状态**不是**冒烟放行条件。
+ * @param {{state: string, version: string|null, reason?: string}} manifestState
+ * @param {{known: boolean, equal: boolean|null, reason?: string}} treeState
+ * @returns {{ok: boolean, action: 'push-mirror'|'skip-mirror', reasons: string[]}}
+ */
+export function judgeSmokeMirrorState(manifestState, treeState) {
+  const state = manifestState?.state
+  if (state === 'absent') {
+    return { ok: true, action: 'push-mirror', reasons: ['smoke mirror target does not exist yet — fresh isolated install'] }
+  }
+  if (state === 'broken') {
+    return { ok: true, action: 'push-mirror', reasons: ['smoke mirror target exists but is broken — the isolated update repairs it with the verified subtree'] }
+  }
+  if (state === 'unknown') {
+    return { ok: false, action: 'push-mirror', reasons: [`smoke mirror target state unknown (${manifestState?.reason ?? 'API error'}) — refusing`] }
+  }
+  // published：同树 → skip；异树/异版 → push（真实非快进更新证明）
+  if (treeState?.known !== true) {
+    return { ok: false, action: 'push-mirror', reasons: [`smoke mirror tree identity unknown (${treeState?.reason ?? 'unreadable'}) — refusing`] }
+  }
+  if (treeState.equal === true) {
+    return { ok: true, action: 'skip-mirror', reasons: ['smoke mirror already holds the verified subtree — read-only re-verification only'] }
+  }
+  return { ok: true, action: 'push-mirror', reasons: ['smoke mirror holds a different tree — a real non-fast-forward update to the verified subtree'] }
 }
 
 /**
@@ -883,11 +954,18 @@ async function main() {
       const repo = argValue('--repo')
       const tag = argValue('--tag')
       const expectS = argValue('--expect-s')
+      const mode = argValue('--mode') ?? 'production'
+      if (mode !== 'production' && mode !== 'smoke') {
+        console.error(`plan: unknown mode ${JSON.stringify(mode)}`)
+        process.exit(2)
+      }
       const ours = { npmDigest: argValue('--npm-digest'), zipDigest: argValue('--zip-digest'), candidateVersion: version }
-      const npm = await npmRegistryState(version, packageName)
-      const fixed = await releaseAssetState(repo, tag, 'ocrc.zip', token)
+      // 镜像 ref 按已验模式在代码中映射字面值（不收自由 ref）：production → #ocrc，smoke → ocrc-guard-smoke
+      const mirrorRef = mirrorRefFor(mode)
+      const npm = mode === 'production' ? await npmRegistryState(version, packageName) : { present: null, digest: null, reason: 'not an isolation condition' }
+      const fixed = mode === 'production' ? await releaseAssetState(repo, tag, 'ocrc.zip', token) : { present: null, digest: null, reason: 'not an isolation condition' }
       // 侧车单独对账：存在则必须是点名裸 ocrc.zip 且 hash 等于我们已验候选的记录
-      const sidecarAsset = await releaseAssetTextState(repo, tag, 'ocrc.zip.sha256', token)
+      const sidecarAsset = mode === 'production' ? await releaseAssetTextState(repo, tag, 'ocrc.zip.sha256', token) : { present: null, text: null, digest: null, reason: 'not an isolation condition' }
       const sidecar = { present: sidecarAsset.present, verified: null }
       if (sidecarAsset.text != null && ours.zipDigest != null) {
         sidecar.verified = verifySha256Sidecar(sidecarAsset.text, { expectedSha: ours.zipDigest, expectedName: 'ocrc.zip' }).ok
@@ -895,16 +973,33 @@ async function main() {
       // Release 来源核验：候选 tag 必须存在且解引用到核准的 S（已存在 Release 对上标签/S）
       const source = await releaseSourceState(repo, tag, expectS, token)
       const sourceJudge = judgeReleaseSource(source)
-      // 正式 #ocrc 镜像状态：同版异树/坏树/更新版是公共失败；同版同树才可跳过镜像写
-      const mirrorManifest = await mirrorManifestState(repo, 'refs/heads/ocrc', token)
-      const mirrorTree = await mirrorTreeState(repo, expectS, 'refs/heads/ocrc', token)
+      // 镜像状态：production 对正式 #ocrc（同版异树/坏树/更新版是公共失败；同版同树才可跳过
+      // 镜像写）；smoke 对隔离目标（absent/broken/异树异版 → push 证真实非快进更新；同树 →
+      // skip 只读复验；unknown → 拒）。生产镜像版本/npm/固定 Release/latest 不是冒烟放行条件。
+      const mirrorManifest = await mirrorManifestState(repo, mirrorRef, token)
+      const mirrorTree = await mirrorTreeState(repo, expectS, mirrorRef, token)
       const mirror = {
         state: mirrorManifest.state,
         version: mirrorManifest.version,
         treeKnown: mirrorTree.known === true,
         treeEqual: mirrorTree.equal ?? null,
       }
-      const plan = planWriteSteps(
+      let plan
+      if (mode === 'smoke') {
+        const smokeJudge = judgeSmokeMirrorState(mirrorManifest, mirrorTree)
+        const smokeReasons = [...sourceJudge.reasons, ...smokeJudge.reasons]
+        plan = { ok: sourceJudge.ok && smokeJudge.ok, steps: [{ target: 'mirror', action: smokeJudge.action, reason: smokeJudge.reasons[0] ?? 'isolated mirror' }], aborts: smokeReasons, npmBlocked: false }
+        printAndExit({
+          ok: plan.ok,
+          mode,
+          steps: plan.steps,
+          aborts: plan.aborts,
+          releaseSource: source,
+          mirror: { ref: mirrorRef, ...mirror, tree: mirrorTree, manifestReason: mirrorManifest.reason },
+        })
+        break
+      }
+      plan = planWriteSteps(
         {
           npm: { present: npm.present, digest: npm.digest },
           fixedZip: { present: fixed.present, digest: fixed.digest },
@@ -916,6 +1011,7 @@ async function main() {
       const reasons = [...plan.aborts, ...sourceJudge.reasons]
       printAndExit({
         ok: plan.ok && sourceJudge.ok,
+        mode,
         steps: plan.steps,
         aborts: reasons,
         npm,
@@ -1066,6 +1162,7 @@ async function main() {
         ['--expect-s', 's', 'S'],
         ['--expect-d', 'd', 'D'],
         ['--expect-run-id', 'runId', 'run id'],
+        ['--expect-attempt', 'runAttempt', 'original attempt'],
       ]) {
         const want = argValue(argKey)
         if (want && summary[sumKey] !== want) reasons.push(`reverify: summary ${label} ${JSON.stringify(summary[sumKey])} != expected ${JSON.stringify(want)}`)

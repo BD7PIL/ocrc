@@ -371,6 +371,15 @@ git push origin refs/tags/ocrc-guard-smoke-<后缀>
   reconcile/gate/build 须成功），作业结果与渠道结果分别上报，缺的渠道记 FAIL、绝不报全绿。
   生产与冒烟共用镜像实现，严格映射到字面 `refs/heads/ocrc` / `refs/heads/ocrc-guard-smoke`；
   隔离路径结构性挡在真实 OIDC / Release / npm / #ocrc 之外。
+- **冒烟版本透传**：冒烟标签不带版本号（`ocrc-guard-smoke-<后缀>`），候选版本从已验 S
+  清单的六点一致 versionSync 取——使 SDK 验包、构建与镜像读回在冒烟车道也有具体候选版本
+  可校验；清单不一致即拒绝。冒烟公共对账只核 tag/S 绑定与隔离目标状态，生产 npm/固定
+  Release/#ocrc/latest 状态不是冒烟放行条件；隔离目标上 absent/broken/异树异版 → push
+  （两个已核子树证真实非快进更新），同树 → skip（重跑只读复验），unknown → 拒。
+- **最小只读权限**：gate 声明 `contents: read` + `actions: read`（run/workflow/job 列表与
+  详情）+ `checks: read`（check-run/check-suite）；build 声明 `contents: read` +
+  `actions: read`（工件列表查询）。不扩大到 workflow 级，不引入写权限。部分公开资源
+  无认证可读，但权限声明按 scope 最小化；真实 GITHUB_TOKEN 响应留隔离演练验证。
 - **放行凭据绑定本次 attempt**：reconcile 留存 attempt/run/tag/S/D/候选摘要，四个写入口
   （npm、固定 Release、正式镜像、latest）公开操作前逐项核对——旧 attempt 的凭据（re-run
   failed jobs 留存）在写入口被拒，最小支持路径是 **Re-run all jobs**（reconcile 随之重跑出

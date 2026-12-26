@@ -59,6 +59,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      # 按实际调用声明只读 scope：run/workflow/job 列表与详情（actions: read）、
+      # check-run/check-suite（checks: read）。不扩大到 workflow 级，不引入写权限。
+      actions: read
+      checks: read
     outputs:
       proceed: ${{ steps.export.outputs.proceed }}
       mode: ${{ steps.export.outputs.mode }}
@@ -162,6 +166,8 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      # 工件列表查询（同 run 原候选探测）按实际调用声明只读 actions: read
+      actions: read
     steps:
       - name: Checkout S (explicit product source — never a bare checkout)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -233,7 +239,8 @@ jobs:
             --expect-version "$EXPECT_VERSION" \
             --expect-s "$EXPECT_S" \
             --expect-d "$EXPECT_D" \
-            --expect-run-id "$RUN_ID"
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
           mkdir -p "$RUNNER_TEMP/rel"
           cp rel-original/* "$RUNNER_TEMP/rel/"
           TGZ="$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")"
@@ -371,6 +378,8 @@ jobs:
       d: ${{ needs.gate.outputs.d }}
       npm_sha256: ${{ steps.plan.outputs.npm_sha256 }}
       zip_sha256: ${{ steps.plan.outputs.zip_sha256 }}
+      mirror_action: ${{ steps.plan.outputs.mirror_action }}
+      mirror_ref: ${{ steps.plan.outputs.mirror_ref }}
     steps:
       - name: Checkout D (trusted scripts)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -390,11 +399,13 @@ jobs:
         name: Common pre-write reconciliation (npm + release source + fixed zip + sidecar + mirror)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.gate.outputs.mode }}
         run: |
           set -euo pipefail
           SUMMARY='rel/verify-summary.json'
           test -f "$SUMMARY" || { echo "::error::no verified candidate summary — nothing may be written"; exit 1; }
           node src-d/scripts/release/artifacts.mjs plan \
+            --mode "$MODE" \
             --version "${{ needs.gate.outputs.version }}" \
             --package @bd7pil/ocrc \
             --repo "${{ github.repository }}" \
@@ -403,9 +414,13 @@ jobs:
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/reconcile.json"
+          PLAN_JSON="$(cat "$RUNNER_TEMP/reconcile.json")"
+          RECONCILE_JSON="$RUNNER_TEMP/reconcile.json"
           {
             echo "npm_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")"
             echo "zip_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")"
+            echo "mirror_action=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).steps.find(s=>s.target==='mirror').action")"
+            echo "mirror_ref=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).mirror.ref ?? ''")"
           } >> "$GITHUB_OUTPUT"
 
   # ===========================================================================
@@ -461,7 +476,8 @@ jobs:
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
             --sidecar rel/ocrc.zip.sha256 \
-            --expect-run-id "${{ github.run_id }}"
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
           echo "TGZ=rel/$TGZ" >> "$GITHUB_ENV"
 
       - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
@@ -601,7 +617,8 @@ jobs:
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
             --sidecar rel/ocrc.zip.sha256 \
-            --expect-run-id "${{ github.run_id }}"
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
 
       - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
         env:
@@ -831,6 +848,15 @@ jobs:
           console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID}`)
           NODE
 
+      - name: Guard — the reconciled mirror action must be a known literal
+        run: |
+          set -euo pipefail
+          case "${{ needs.reconcile.outputs.mirror_action }}" in
+            push-mirror) echo "reconcile approved: push the verified subtree" ;;
+            skip-mirror) echo "reconcile approved: skip the mirror write (read-only re-verification only)" ;;
+            *) echo "::error::unexpected mirror_action '${{ needs.reconcile.outputs.mirror_action }}' — refusing"; exit 1 ;;
+          esac
+
       - id: split
         name: Split the verified subtree and bind it to S:extensions/ocrc (before any credential exists)
         working-directory: src-s
@@ -855,7 +881,10 @@ jobs:
 
       # 无候选生命周期脚本在此作业运行（SDK 核验留给无发布权限的 build）；候选/S 子树/发出树
       # 的绑定已在上面核完，才换取 App 短期令牌。凭据名称是待配置项（环境 ocrc-release 作用域）。
+      # reconcile 判定 skip-mirror 时：不签发 App token、不 push——只保留后续只读树恒等与
+      # 清单复验；若复验发现漂移（树/清单不符）即失败，绝不默默转为推送。
       - id: app-token
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
         name: Mint the short-lived mirror-write token (dedicated release App — pending configuration)
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -866,6 +895,7 @@ jobs:
           permission-contents: write # 仅本仓 Contents 写；token 在 job 结束时自动撤销
 
       - name: Push the extension subtree (App token only — no default-token fallback)
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
         working-directory: src-s
         env:
           # 唯一的写入凭据来源：上面的 App token 步骤输出（env 传值，token 不进 URL、不打印）。
@@ -975,7 +1005,8 @@ jobs:
             --expect-s "${{ needs.gate.outputs.s }}" \
             --expect-d "${{ needs.gate.outputs.d }}" \
             --sidecar rel/ocrc.zip.sha256 \
-            --expect-run-id "${{ github.run_id }}"
+            --expect-run-id "${{ github.run_id }}" \
+            --expect-attempt 1
 
       - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
         env:

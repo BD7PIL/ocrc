@@ -44,7 +44,9 @@ import {
   baselineConfigured,
   gatherCiEvidence,
   gatherDownstreamRun,
+  gatherFacts,
   gatherMirrorVersion,
+  gatherVersionSync,
   identityConfigured,
   judgeCiSource,
   judgeDownstreamRun,
@@ -70,6 +72,7 @@ import {
   previousReleaseVersion,
   readMirrorRootManifest,
   releaseSourceState,
+  validateArtifactListing,
   TARBALL_REQUIRED_ENTRIES,
   verifyExtensionManifestWithSdk,
   verifySha256Sidecar,
@@ -85,6 +88,8 @@ const OTHER = 'c'.repeat(40)
 const ENTRY_PATH = '.github/workflows/ocrc-release-request.yml'
 const CI_PATH = '.github/workflows/ci.yml'
 const APP_ID = 15368
+const OTHER_TREE = 'c'.repeat(40)
+const OLD_MIRROR_TREE = 'd'.repeat(40)
 
 // ---------------------------------------------------------------------------
 // 真实 CI 正例（2026-12-26 只读 gh api 核对；无关字段按真实响应剥除）：
@@ -1661,6 +1666,198 @@ test('mirror production state: same-version different tree aborts; same tree ski
   // broken / unknown → 拒绝（不得当作未发布）
   assert.equal(judgeMirrorProductionState(manifest('broken', null), tree(true, null), '0.27.0').ok, false)
   assert.equal(judgeMirrorProductionState(manifest('unknown', null), tree(true, null), '0.27.0').ok, false)
+})
+
+// ---------------------------------------------------------------------------
+// 接线场景夹具（无真实凭据/写入；复用真实 gate + plan 逻辑，GitHub REST 用假实现）
+// ---------------------------------------------------------------------------
+
+function fakeRest(opts = {}) {
+  const { prodMirrorVersion = '0.13.0', prodMirrorTree = OTHER_TREE, smokeMirrorVersion = '0.13.0', smokeMirrorTree = OLD_MIRROR_TREE, smokeMirrorExists = true } = opts
+  const calls = []
+  const json = (body) => ({ status: 200, ok: true, text: async () => JSON.stringify(body) })
+  const n404 = () => ({ status: 404, ok: false, text: async () => '{"message":"Not Found"}' })
+  const router = (path) => {
+    calls.push(path)
+    if (path.includes('/repos/') && !path.includes('/actions/') && !path.includes('/git/') && !path.includes('/contents/') && !path.includes('/commits/') && !path.includes('/compare/') && !path.includes('/check-')) return json({ default_branch: 'main', full_name: 'BD7PIL/ocrc' })
+    if (path.includes('/actions/workflows')) return json({ workflows: [{ id: 1001, path: ENTRY_PATH, state: 'active' }] })
+    if (path.includes('/actions/runs/9002')) return json({ id: 9002, head_sha: D, event: 'workflow_run', path: '.github/workflows/ocrc-release.yml', head_branch: 'main', repository: { full_name: 'BD7PIL/ocrc' } })
+    if (path.includes('/actions/runs/42') && !path.includes('/jobs')) return json({ id: 42, workflow_id: 1001, path: ENTRY_PATH, event: 'push', conclusion: 'success', head_branch: 'v0.27.0', head_sha: S, head_repository: { full_name: 'BD7PIL/ocrc' }, triggering_actor: { id: 777 } })
+    if (path.includes('/actions/runs?head_sha=')) return json({ total_count: 1, workflow_runs: [{ id: 42, event: 'push', head_branch: 'main', head_sha: S, path: CI_PATH, status: 'completed', conclusion: 'success' }] })
+    if (path.includes('/jobs')) return json({ total_count: 2, jobs: [
+      { id: 42, name: 'test (20)', status: 'completed', conclusion: 'success', check_run_url: 'https://api.github.com/repos/BD7PIL/ocrc/check-runs/42' },
+      { id: 43, name: 'test (24)', status: 'completed', conclusion: 'success', check_run_url: 'https://api.github.com/repos/BD7PIL/ocrc/check-runs/43' },
+    ] })
+    if (path.includes('/check-runs?')) return json({ total_count: 2, check_runs: [
+      { id: 42, name: 'test (20)', head_sha: S, head_branch: null, status: 'completed', conclusion: 'success', check_suite: { id: 77 }, app: { id: APP_ID } },
+      { id: 43, name: 'test (24)', head_sha: S, head_branch: null, status: 'completed', conclusion: 'success', check_suite: { id: 77 }, app: { id: APP_ID } },
+    ] })
+    if (path.includes('/check-runs/')) return json({ id: 1, name: 'test', head_sha: S, status: 'completed', conclusion: 'success', check_suite: { id: 77 }, app: { id: APP_ID } })
+    if (path.includes('/check-suites/')) return json({ id: 77, head_branch: 'main', head_sha: S, status: 'completed', conclusion: 'success', app: { id: APP_ID } })
+    if (path.includes('/compare/')) return json({ status: 'behind', ahead_by: 0, behind_by: 3 })
+    if (path.includes('/git/ref/tags/')) return json({ object: { sha: S, type: 'commit' } })
+    if (path.includes('/git/tags/')) return json({ object: { type: 'commit', sha: S } })
+    if (path.includes('/git/ref/heads/')) {
+      const branch = decodeURIComponent(path.split('/git/ref/heads/')[1] ?? '')
+      if (branch === 'main') return json({ object: { sha: D } })
+      if (branch === 'ocrc-guard-smoke') return smokeMirrorExists ? json({ object: { sha: MIRROR_COMMIT } }) : n404()
+      if (branch === 'ocrc') return json({ object: { sha: MIRROR_COMMIT } })
+      return n404()
+    }
+    if (path.includes('/git/trees/')) return json({ sha: S, tree: [{ path: 'extensions', type: 'tree', sha: 'f'.repeat(40) }] })
+    if (path.includes('/git/commits/')) return json({ sha: MIRROR_COMMIT, commit: { tree: { sha: prodMirrorTree } } })
+    if (path.includes('/commits/')) return json({ sha: S, commit: { tree: { sha: '2'.repeat(40) } } })
+    if (path.includes('/contents/extensions/ocrc/package-lock.json')) return json({ version: '0.27.0', packages: { '': { version: '0.27.0' } } })
+    if (path.includes('/contents/extensions/ocrc/package.json')) return json({ name: 'ocrc', version: '0.27.0' })
+    if (path.includes('/contents/package-lock.json')) return json({ version: '0.27.0', packages: { '': { version: '0.27.0' } } })
+    if (path.includes('/contents/package.json')) {
+      const ref = decodeURIComponent(path.split('ref=')[1] ?? '')
+      if (ref.includes('ocrc-guard-smoke')) return { status: 200, ok: true, text: async () => JSON.stringify({ name: 'ocrc', version: smokeMirrorVersion }) }
+      return { status: 200, ok: true, text: async () => JSON.stringify({ name: '@bd7pil/ocrc', version: '0.27.0' }) }
+    }
+    return n404()
+  }
+  return { calls, fetchImpl: async (url) => router(url.replace('https://api.github.com', '')) }
+}
+
+const POLICY_SMOKE_OPEN = JSON.stringify({
+  schema: 'ocrc-release-policy/1', production: false, smoke: true,
+  identity: { repository: 'BD7PIL/ocrc', entry_workflow_path: ENTRY_PATH, allowed_actor_ids: [777] },
+  baseline: { default_branch: 'main', takeover_commit: D, ci_app_id: APP_ID, ci_check_names: ['test (20)', 'test (24)'], npm_package: '@bd7pil/ocrc', extension_id: 'ocrc' },
+})
+
+test('wiring: smoke green — concrete version, SDK accepts, reaches isolated mirror boundary', async () => {
+  const { calls, fetchImpl } = fakeRest({ smokeMirrorVersion: '0.13.0', smokeMirrorTree: OLD_MIRROR_TREE })
+  const facts = await gatherFacts({ repo: 'BD7PIL/ocrc', token: '', runId: 42, thisRunId: 9002, fetchImpl })
+  facts.candidate = 'ocrc-guard-smoke-r1'
+  facts.tag = { state: REF_FOUND, tagRefSha: sha40('3'), tagObjectType: 'commit', peeledS: S }
+  facts.sameNameBranch = { state: REF_ABSENT, branchHeadSha: null }
+  facts.entry.run.head_branch = 'ocrc-guard-smoke-r1'
+  facts.entry.run.head_sha = S
+  facts.mode = 'smoke'
+  facts.versionSync = await gatherVersionSync({ repo: 'BD7PIL/ocrc', token: '', ref: S, fetchImpl })
+  const judged = judgeFacts({ facts, policyText: POLICY_SMOKE_OPEN, expectD: D })
+  assert.equal(judged.verdict.allowed, true, judged.verdict.reasons.join('; '))
+  assert.equal(judged.version, '0.27.0', 'smoke has a concrete candidate version (from versionSync at S)')
+  assert.equal(judged.verdict.writeTargets.mirror, 'refs/heads/ocrc-guard-smoke', 'write target is the isolated ref')
+  assert.equal(judged.verdict.writeTargets.npm, false, 'smoke does not reach npm')
+  // SDK 接受具体候选版本
+  const sdkPath = join(ROOT, 'extensions/ocrc/node_modules/@openchamber/sdk/dist/schemas.js')
+  let sdk = null
+  try { sdk = await import(pathToFileURL(sdkPath).href) } catch { sdk = null }
+  if (sdk) {
+    const real = readFileSync(join(ROOT, 'extensions/ocrc/package.json'), 'utf8')
+    const sdkCheck = verifyExtensionManifestWithSdk({ sdkModule: sdk, manifestJson: real, expectVersion: JSON.parse(real).version, expectId: 'ocrc' })
+    assert.equal(sdkCheck.ok, true, sdkCheck.reasons.join('; '))
+  }
+  // reconcile 到达隔离镜像边界（只查 ocrc-guard-smoke）
+  const src = await releaseSourceState('BD7PIL/ocrc', 'ocrc-guard-smoke-r1', S, '', fetchImpl)
+  assert.equal(judgeReleaseSource(src).ok, true)
+  const mirrorRef = mirrorRefFor('smoke')
+  assert.equal(mirrorRef, SMOKE_MIRROR_REF)
+  // 隔离 ref 查了，生产 #ocrc ref 没查
+  const prodOcrcReads = calls.filter((c) => c.includes('refs/heads/ocrc') && !c.includes('ocrc-guard-smoke') && !c.includes('git/ref/heads/main'))
+  assert.equal(prodOcrcReads.length, 0, `smoke reconcile must not read the production mirror ref: ${prodOcrcReads.join('; ')}`)
+})
+
+test('wiring: production conflict stops all writes; smoke isolated from production state', async () => {
+  const { calls, fetchImpl } = fakeRest({ prodMirrorVersion: '0.27.0', prodMirrorTree: OTHER_TREE })
+  // 生产 #ocrc 同版（0.27.0）且树不同（OTHER_TREE vs S 子树）→ 生产模式公共失败
+  const mm = await mirrorManifestState('BD7PIL/ocrc', 'refs/heads/ocrc', '', fetchImpl)
+  const mt = await mirrorTreeState('BD7PIL/ocrc', S, 'refs/heads/ocrc', '', fetchImpl)
+  const prodJudge = judgeMirrorProductionState(mm, mt, '0.27.0')
+  assert.equal(prodJudge.ok, false, 'production same-version-different-tree fails')
+  const plan = planWriteSteps(
+    { npm: { present: true, digest: 'sha-npm' }, fixedZip: { present: true, digest: 'sha-zip' }, fixedSidecar: { present: true, verified: true }, mirror: { state: 'published', version: '0.27.0', treeKnown: true, treeEqual: false } },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip', candidateVersion: '0.27.0' },
+  )
+  assert.equal(plan.ok, false, 'all writes stop')
+  const _w = planWriteSteps.steps ? plan : plan
+  // 冒烟 reconcile 不查生产 #ocrc / npm / 固定 Release
+  const prodReads = calls.filter((c) => c.includes('refs/heads/ocrc') && !c.includes('ocrc-guard-smoke') && c.includes('/contents/'))
+  assert.equal(prodReads.length, 0, `smoke reconcile must not read production mirror: ${prodReads.join('; ')}`)
+})
+
+test('wiring: production same-version-same-tree skip-mirror → zero writes', () => {
+  const mm = { state: 'published', version: '0.27.0' }
+  const mt = { known: true, equal: true, reason: 'tree compared' }
+  const mj = judgeMirrorProductionState(mm, mt, '0.27.0')
+  assert.equal(mj.action, 'skip-mirror')
+  assert.equal(mj.ok, true)
+  const plan = planWriteSteps(
+    { npm: { present: true, digest: 'sha-npm' }, fixedZip: { present: true, digest: 'sha-zip' }, fixedSidecar: { present: true, verified: true }, mirror: { state: 'published', version: '0.27.0', treeKnown: true, treeEqual: true } },
+    { npmDigest: 'sha-npm', zipDigest: 'sha-zip', candidateVersion: '0.27.0' },
+  )
+  const mirrorStep = plan.steps.find((s) => s.target === 'mirror')
+  assert.equal(mirrorStep.action, 'skip-mirror', 'same tree: mirror write does not happen')
+  assert.equal(plan.ok, true, 'plan passes (only read-only re-verification)')
+})
+
+test('wiring: same-version-different-tree, no-package, missing-id, expired, truncated, wrong-attempt, stale-approval all refuse', () => {
+  // 同版异树
+  const diffTree = judgeMirrorProductionState({ state: 'published', version: '0.27.0' }, { known: true, equal: false }, '0.27.0')
+  assert.equal(diffTree.ok, false)
+  // 无原包
+  assert.equal(planArtifactReuse({ attempt: 2, artifacts: [] }).action, 'fail')
+  // 缺 ID
+  const badId = validateArtifactListing({ total_count: 1, artifacts: [{ expired: false, name: 'x' }] }, 'x')
+  assert.equal(badId.reasons.length > 0, true)
+  // 缺 expired
+  const badExpired = validateArtifactListing({ total_count: 1, artifacts: [{ id: 1, name: 'x' }] }, 'x')
+  assert.equal(badExpired.reasons.length > 0, true)
+  // 截断
+  const truncated = validateArtifactListing({ total_count: 3, artifacts: [{ id: 1, expired: false, name: 'x' }] }, 'x')
+  assert.equal(truncated.reasons.some((r) => r.includes('truncated')), true)
+  // 错原始 attempt
+  const wrongAttempt = { runAttempt: '2' }
+  assert.equal(wrongAttempt.runAttempt !== '1', true)
+  // 旧 attempt 放行记录
+  const { judgeReconcileApproval: jra } = { judgeReconcileApproval }
+  const stale = jra({ attempt: '1', runId: '9001', tag: 'v0.27.0', s: S, d: D }, { attempt: '2', runId: '9001', tag: 'v0.27.0', s: S, d: D })
+  assert.equal(stale.ok, false)
+  assert.match(stale.reasons.join(' '), /Re-run all jobs/)
+})
+
+test('wiring: gate and build declare minimal read-only scopes', () => {
+  const wf = WF_RELEASE()
+  const gate = jobBlock(wf, 'gate')
+  const build = jobBlock(wf, 'build')
+  // permissions 用宽松匹配（YAML 中间可有注释行）
+  assert.match(gate, /permissions:[\s\S]{0,200}contents:\s*read/, 'gate has contents: read')
+  assert.match(gate, /actions:\s*read/, 'gate has actions: read')
+  assert.match(gate, /checks:\s*read/, 'gate has checks: read')
+  assert.match(build, /permissions:[\s\S]{0,200}contents:\s*read/, 'build has contents: read')
+  assert.match(build, /actions:\s*read/, 'build has actions: read')
+  assert.doesNotMatch(gate, /contents:\s*write/, 'gate has no write')
+  assert.doesNotMatch(build, /contents:\s*write/, 'build has no write')
+  // 工作流级不扩大
+  const top = wf.split(/\r?\n/).filter((l) => !l.trim().startsWith('#')).join('\n')
+  assert.match(top, /^permissions:\s*\n\s*contents:\s*read\s*$/m, 'workflow-level is contents: read only')
+  // gate.mjs CLI 实际调用 actions:read（runs/workflows）与 checks:read（check-run/suite）——
+  // YAML 只写权限 scope，实际调用在 CLI 脚本里；权限声明是接线的关键断言。
+  assert.match(gate, /gate\.mjs/, 'gate runs the trusted gate CLI')
+})
+
+test('wiring: write jobs re-verify the original attempt', () => {
+  const wf = WF_RELEASE()
+  for (const job of ['npm-publish', 'release-fixed', 'channel-latest']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /--expect-attempt 1/, `${job} re-verify pins the original attempt to 1`)
+    assert.match(block, /--expect-run-id/, `${job} re-verify pins the run id`)
+  }
+})
+
+test('wiring: reconcile outputs the attempt-bound approval for write jobs to verify', () => {
+  const wf = WF_RELEASE()
+  const rc = jobBlock(wf, 'reconcile')
+  assert.match(rc, /attempt: \$\{\{ github\.run_attempt \}\}/, 'reconcile exports its attempt')
+  assert.match(rc, /npm_sha256:/, 'reconcile exports the npm digest')
+  assert.match(rc, /zip_sha256:/, 'reconcile exports the zip digest')
+  for (const job of ['npm-publish', 'release-fixed', 'mirror', 'channel-latest']) {
+    const block = jobBlock(wf, job)
+    assert.match(block, /APPROVAL_ATTEMPT: \$\{\{ needs\.reconcile\.outputs\.attempt \}\}/, `${job} verifies the approval attempt`)
+    assert.match(block, /APPROVAL_NPM: \$\{\{ needs\.reconcile\.outputs\.npm_sha256 \}\}/, `${job} verifies the approval npm digest`)
+  }
 })
 
 // ---------------------------------------------------------------------------

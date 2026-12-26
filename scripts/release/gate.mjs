@@ -31,7 +31,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { REF_ABSENT, REF_FOUND, REF_UNKNOWN } from './candidate.mjs'
+import { checkVersionSync, REF_ABSENT, REF_FOUND, REF_UNKNOWN } from './candidate.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   judgeDPinned,
@@ -915,7 +915,15 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
   const candidate = facts.candidate
   const mode = modeForCandidate(candidate)
   facts.mode = mode
-  const version = mode === 'production' ? parseStableVersion(candidate) : null
+  // 稳定候选版本：production 来自 vX.Y.Z 标签名；smoke 标签不带版本，从**已验 S 清单**
+  // （六点一致的 versionSync，见 gatherVersionSync）取——使 SDK 验包、构建与镜像读回在
+  // 冒烟车道也有具体候选版本可校验；取不到（清单不一致/未收集）即拒绝。
+  const version =
+    mode === 'production'
+      ? parseStableVersion(candidate)
+      : facts.versionSync?.ok === true
+        ? facts.versionSync.version ?? null
+        : null
   const policyResult = judgePolicy(policyText, mode)
 
   const entryExpected = {
@@ -1024,7 +1032,7 @@ export function judgeFacts({ facts, policyText, expectD } = {}) {
     versionSync,
     policy: policyResult,
   })
-  return { verdict, entry, refs, tagPin, dPin, downstream, reachability, baseline, ci, downgrade, versionSync, policyResult }
+  return { verdict, version, entry, refs, tagPin, dPin, downstream, reachability, baseline, ci, downgrade, versionSync, policyResult }
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,7 +1216,7 @@ async function main() {
     allowed: v.allowed,
     mode: v.mode,
     tag: facts.candidate,
-    version: judged.entry.run ? (v.mode === 'production' ? parseStableVersion(facts.candidate ?? '') : null) : null,
+    version: judged.version ?? null,
     s: facts.tag?.peeledS ?? null,
     d: expectD ?? null,
     defaultBranchHead: facts.liveDefaultHead ?? null,

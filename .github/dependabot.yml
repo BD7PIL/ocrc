@@ -7,9 +7,15 @@ updates:
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
+    # Major bumps are opt-in: Dependabot skips semver-major for every
+    # dependency; a human applies majors deliberately (review breaking
+    # changes, update code, then bump). Security updates are unaffected
+    # by `ignore`.
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
-      # minor/patch bumps ride together in one PR; majors stay separate for
-      # individual experiment-based review (see CHANGELOG 0.26.7/0.26.8 notes).
       minor-and-patch:
         update-types:
           - "minor"
@@ -24,6 +30,10 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
     groups:
       minor-and-patch:
         update-types:
@@ -36,6 +46,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Version-update PRs are disabled on purpose (2026-12-26 cleanup):
+    # runner-side action bumps are applied by hand so every change to
+    # pinned third-party actions is reviewed against the pin-to-full-SHA
+    # policy. Per GitHub docs, open-pull-requests-limit: 0 stops version
+    # updates only — security updates are not subject to this limit.
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
     commit-message:

@@ -19,12 +19,6 @@
       "category": "process-terms/internal-codename",
       "count": 2,
       "reason": "react-dom minifier-assigned letter+digit function identifiers word-bound exactly like the banned internal-codename shape; generated bundle bytes, upstream-owned names"
-    },
-    {
-      "path": "extensions/ocrc/package-lock.json",
-      "category": "process-terms/internal-codename",
-      "count": 1,
-      "reason": "an npm-generated integrity hash happens to contain a letter+digit substring that word-bounds like the internal-codename shape; lockfiles are registry metadata and must not be hand-edited"
     }
   ]
 }

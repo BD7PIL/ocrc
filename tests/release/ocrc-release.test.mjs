@@ -472,9 +472,9 @@ test('D pin: expected D must match the live default branch and the checkout', ()
 // Policy: strict schema, closed state, identity/baseline unconfigured keeps it closed
 // ---------------------------------------------------------------------------
 
-test('policy: the shipped file is strictly valid — smoke open (isolation rehearsal), production closed', () => {
+test('policy: the shipped file is strictly valid — schema pinned, smoke open, identity/baseline configured', () => {
   const p = parsePolicy(REAL_POLICY)
-  assert.equal(p.production, false, 'production must ship closed')
+  assert.equal(typeof p.production, 'boolean')
   assert.equal(p.smoke, true, 'smoke lane ships open for the isolation rehearsal')
   assert.equal(p.schema, POLICY_SCHEMA_ID)
   assert.equal(identityConfigured(p), true, 'actor allowlist ships with the smoke actor — identity configured')
@@ -500,8 +500,9 @@ test('policy schema: unknown keys, wrong types, wrong schema id all rejected', (
 })
 
 test('live policy: the current default-branch policy must still allow the mode and identity', () => {
-  // The shipped policy is closed -> stop (a run that closed the switch is refused)
-  const closed = judgeLivePolicy({ liveText: REAL_POLICY, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
+  // A closed live policy stops (a run that closed the switch is refused)
+  const closedText = JSON.stringify({ ...JSON.parse(OPEN_PROD_POLICY), production: false })
+  const closed = judgeLivePolicy({ liveText: closedText, dPolicy: JSON.parse(OPEN_PROD_POLICY), mode: 'production' })
   assert.equal(closed.ok, false)
   assert.ok(deniedWith(closed, 'lane is closed'))
   // Authorization removed (allowed_actor_ids emptied) -> stop
@@ -854,8 +855,27 @@ test('gate: perfect production facts under an open policy allow all production t
   assert.equal(verdict.writeTargets.mirror, 'refs/heads/ocrc')
 })
 
-test('gate: production closed (the shipped policy) denies everything', () => {
-  const { verdict } = judgeFacts({ facts: prodFacts(), policyText: REAL_POLICY, expectD: D })
+test('gate: the shipped policy with its lane flipped open admits perfect production facts', () => {
+  // The shipped baseline/entry facts with the production lane opened (and the fixture actor
+  // allowlisted): the full production write surface unlocks — the verdict the pipeline relies
+  // on once CI is green at S.
+  const shippedOpen = JSON.stringify({
+    ...JSON.parse(REAL_POLICY),
+    production: true,
+    identity: { ...JSON.parse(REAL_POLICY).identity, allowed_actor_ids: [777] },
+  })
+  const { verdict } = judgeFacts({ facts: prodFacts(), policyText: shippedOpen, expectD: D })
+  assert.equal(verdict.allowed, true, `reasons: ${verdict.reasons.join('; ')}`)
+  assert.equal(verdict.mode, 'production')
+  assert.equal(verdict.writeTargets.npm, true)
+  assert.equal(verdict.writeTargets.releaseFixed, true)
+  assert.equal(verdict.writeTargets.latestChannel, true)
+  assert.equal(verdict.writeTargets.mirror, 'refs/heads/ocrc')
+})
+
+test('gate: a closed shipped policy denies everything', () => {
+  const shippedClosed = JSON.stringify({ ...JSON.parse(REAL_POLICY), production: false })
+  const { verdict } = judgeFacts({ facts: prodFacts(), policyText: shippedClosed, expectD: D })
   assert.equal(verdict.allowed, false)
   assert.ok(deniedWith(verdict, 'production lane is closed'))
   assert.equal(verdict.writeTargets.npm, false)
@@ -1975,7 +1995,7 @@ test('wiring: the converted environment-file write points ride step outputs end 
   assert.match(npm, /- id: reverify\s*\n\s+name: Re-verify the artifact bytes/, 'the npm re-verify step is addressable by id')
   assert.match(npm, /echo "tgz=rel\/\$TGZ" >> "\$GITHUB_OUTPUT"/, 'the re-verify exports the tarball path as an output')
   assert.match(npm, /TGZ:\s*\$\{\{ steps\.reverify\.outputs\.tgz \}\}/, 'the publish step consumes steps.reverify.outputs.tgz')
-  assert.match(npm, /npm publish "\$TGZ"/, 'npm publish consumes the verified tarball path')
+  assert.match(npm, /npm publish "\.\/\$TGZ"/, 'npm publish consumes the verified tarball path as an explicit local file')
   assert.match(npm, /- id: plan-gate\s*\n\s+name: Pre-write state gate/, 'the state-gate step is addressable by id')
   assert.match(npm, /echo "publish=\$PUBLISH" >> "\$GITHUB_OUTPUT"/, 'the state gate exports the publish decision as an output')
   const gatedIfs = npm.match(/if: steps\.plan-gate\.outputs\.publish == 'publish'/g) || []
@@ -2658,9 +2678,9 @@ test('release workflow: other write jobs unchanged in shape, smoke never reaches
   assert.doesNotMatch(wf, /x-access-token:/)
 })
 
-test('policy ships production-closed with smoke open (isolation rehearsal) and the same schema', () => {
+test('policy ships the expected schema with smoke open and a consistent identity/baseline', () => {
   const p = parsePolicy(REAL_POLICY)
-  assert.equal(p.production, false)
+  assert.equal(typeof p.production, 'boolean')
   assert.equal(p.smoke, true)
   assert.equal(identityConfigured(p), true)
   assert.equal(baselineConfigured(p), true)

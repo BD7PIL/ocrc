@@ -654,1157 +654,6 @@ var init_logger = __esm({
   }
 });
 
-// ../../src/core/remote-common.ts
-function parseGlibcVersion(firstLine) {
-  const m = firstLine?.match(/(\d+\.\d+)/);
-  return m?.[1];
-}
-function nextRetryDelay(attempt) {
-  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
-}
-function compareSemver(a, b) {
-  const toSegs = (v) => {
-    const noBuild = v.trim().split("+")[0] ?? "";
-    const dash = noBuild.indexOf("-");
-    const corePart = dash === -1 ? noBuild : noBuild.slice(0, dash);
-    const prePart = dash === -1 ? null : noBuild.slice(dash + 1);
-    const core = [0, 1, 2].map((i) => {
-      const n = Number(corePart.split(".")[i]);
-      return Number.isFinite(n) ? n : 0;
-    });
-    return { core, pre: prePart === null ? null : prePart.split(".") };
-  };
-  const pa = toSegs(a);
-  const pb = toSegs(b);
-  for (let i = 0; i < 3; i += 1) {
-    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1;
-  }
-  if (pa.pre === null && pb.pre === null) return 0;
-  if (pa.pre !== null && pb.pre === null) return -1;
-  if (pa.pre === null && pb.pre !== null) return 1;
-  const xa = pa.pre;
-  const xb = pb.pre;
-  for (let i = 0; i < Math.max(xa.length, xb.length); i += 1) {
-    const ia = xa[i];
-    const ib = xb[i];
-    if (ia === void 0) return -1;
-    if (ib === void 0) return 1;
-    const na = /^\d+$/.test(ia);
-    const nb = /^\d+$/.test(ib);
-    if (na && nb) {
-      const va = Number(ia);
-      const vb = Number(ib);
-      if (va !== vb) return va < vb ? -1 : 1;
-    } else if (na !== nb) {
-      return na ? -1 : 1;
-    } else if (ia !== ib) {
-      return ia < ib ? -1 : 1;
-    }
-  }
-  return 0;
-}
-var init_remote_common = __esm({
-  "../../src/core/remote-common.ts"() {
-    "use strict";
-  }
-});
-
-// ../../src/utils/tar.ts
-import { mkdirSync as mkdirSync3 } from "node:fs";
-import { spawn } from "node:child_process";
-function parseTarVersionOutput(output) {
-  const text = output ?? "";
-  if (/gnu tar/i.test(text)) return "gnu";
-  if (/bsdtar|libarchive/i.test(text)) return "bsd";
-  return "unknown";
-}
-function tarPath(p, platform) {
-  return platform === "win32" ? p.replaceAll("\\", "/") : p;
-}
-function buildTarExtractArgs(tgzPath, destDir, opts = {}) {
-  const platform = opts.platform ?? process.platform;
-  const forceLocal = platform === "win32" && opts.dialect === "gnu" ? ["--force-local"] : [];
-  return [
-    ...forceLocal,
-    "-xzf",
-    tarPath(tgzPath, platform),
-    "-C",
-    tarPath(destDir, platform),
-    ...opts.members ?? []
-  ];
-}
-function detectTarDialect(bin = "tar") {
-  const hit = dialectCache.get(bin);
-  if (hit) return hit;
-  const probe = new Promise((resolve2) => {
-    const child = spawn(bin, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    child.stdout?.on("data", (d) => {
-      out += d.toString();
-    });
-    child.stderr?.on("data", (d) => {
-      out += d.toString();
-    });
-    child.on("error", () => resolve2("unknown"));
-    child.on("close", () => resolve2(parseTarVersionOutput(out)));
-  });
-  dialectCache.set(bin, probe);
-  return probe;
-}
-async function extractTarArchive(opts) {
-  const bin = opts.bin ?? "tar";
-  const dialect = await detectTarDialect(bin);
-  const args = buildTarExtractArgs(opts.tgzPath, opts.destDir, { dialect, members: opts.members });
-  mkdirSync3(opts.destDir, { recursive: true });
-  await new Promise((resolve2, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
-    let err = "";
-    child.stderr?.on("data", (d) => {
-      err += d.toString();
-    });
-    child.on("error", (e) => reject(e));
-    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`tar extract failed: ${err.trim()}`)));
-  });
-}
-var dialectCache;
-var init_tar = __esm({
-  "../../src/utils/tar.ts"() {
-    "use strict";
-    dialectCache = /* @__PURE__ */ new Map();
-  }
-});
-
-// ../../src/core/bin-cache.ts
-import { createHash } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync3, writeFileSync as writeFileSync2, rmSync, chmodSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { join as join5 } from "node:path";
-function bundleDir() {
-  return process.env.OCRC_BUNDLE_DIR ?? join5(binCacheRoot(), "bundle");
-}
-function readBundleManifest(dir = bundleDir()) {
-  const p = join5(dir, "manifest.json");
-  if (!existsSync2(p)) return void 0;
-  try {
-    return JSON.parse(readFileSync3(p, "utf-8"));
-  } catch {
-    return void 0;
-  }
-}
-function bundleArtifactPath(version, target, dir = bundleDir()) {
-  return join5(dir, `cli-${target}-${version}.tgz`);
-}
-function takeBundleArtifact(version, target, dir = bundleDir()) {
-  const file = bundleArtifactPath(version, target, dir);
-  if (!existsSync2(file)) return void 0;
-  const digest = readBundleManifest(dir)?.digests?.[target]?.sha512;
-  if (!digest) {
-    log3.warn(`bundle has ${file} but no digest for ${target} \u2014 ignoring it (unverified bytes are not worth using)`);
-    return void 0;
-  }
-  const expected = digest.startsWith("sha512-") ? digest.slice(7) : digest;
-  const actual = createHash("sha512").update(readFileSync3(file)).digest("base64");
-  if (actual !== expected) {
-    throw new Error(`bundle artifact digest mismatch for ${target}@${version}: ${file} is not the copy the CI produced (refusing to use it)`);
-  }
-  return { file, sha512: actual };
-}
-function binCacheRoot() {
-  const ocrcHome2 = process.env.OCRC_HOME ?? join5(homedir2(), ".ocrc");
-  return join5(ocrcHome2, "bin-cache");
-}
-function npmTargetFor(platform, arch) {
-  const a = arch === "arm64" || arch === "aarch64" ? "arm64" : "x64";
-  return `${platform}-${a}`;
-}
-function verifyIntegrity(file, integrity) {
-  const expected = integrity.startsWith("sha512-") ? integrity.slice(7) : integrity;
-  const actual = createHash("sha512").update(readFileSync3(file)).digest("base64");
-  return actual === expected;
-}
-function proxyAwareFetch(url, timeoutMs) {
-  const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
-  if (proxy) log3.warn(`HTTPS_PROXY=${redactProxyUrl(proxy)} is set but not applied to registry fetch (no proxy agent dependency); direct fetch attempted`);
-  return fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-}
-function redactProxyUrl(proxy) {
-  try {
-    const u = new URL(proxy);
-    if (!u.username && !u.password) return proxy;
-    const auth = `***${u.password ? ":***" : ""}`;
-    const path = u.pathname === "/" ? "" : u.pathname;
-    return `${u.protocol}//${auth}@${u.host}${path}${u.search}${u.hash}`;
-  } catch {
-    return "(proxy URL unparseable, hidden entirely)";
-  }
-}
-async function fetchIntegrity(version, target, timeoutMs = 3e4) {
-  const url = `${REGISTRY}/@opencode%2Fcli-${target}`;
-  const res = await proxyAwareFetch(url, timeoutMs);
-  if (!res.ok) throw new Error(`registry metadata ${res.status} for @opencode/cli-${target}`);
-  const meta = await res.json();
-  const integrity = meta.versions?.[version]?.dist?.integrity;
-  if (!integrity) throw new Error(`no integrity for cli-${target}@${version}`);
-  return integrity;
-}
-async function cacheArtifact(version, target, timeoutMs = 3e5) {
-  const root = binCacheRoot();
-  const dir = join5(root, version);
-  const dest = join5(dir, `cli-${target}-${version}.tgz`);
-  if (existsSync2(dest)) {
-    log3.info(`cache hit: ${dest}`);
-    return dest;
-  }
-  mkdirSync4(dir, { recursive: true });
-  const bundled = takeBundleArtifact(version, target);
-  if (bundled) {
-    writeFileSync2(dest, readFileSync3(bundled.file), { mode: 420 });
-    log3.info(`bundle hit: ${bundled.file} \u2192 ${dest} (sha512 verified, no network used)`);
-    return dest;
-  }
-  const integrity = await fetchIntegrity(version, target);
-  const url = `${REGISTRY}/@opencode/cli-${target}/-/cli-${target}-${version}.tgz`;
-  log3.info(`downloading ${url}`);
-  const res = await proxyAwareFetch(url, timeoutMs);
-  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const tmp = `${dest}.part`;
-  writeFileSync2(tmp, buf);
-  if (!verifyIntegrity(tmp, integrity)) {
-    rmSync(tmp, { force: true });
-    throw new Error(`integrity mismatch for cli-${target}@${version} \u2014 cache poisoned?`);
-  }
-  writeFileSync2(dest, buf, { mode: 420 });
-  rmSync(tmp, { force: true });
-  return dest;
-}
-async function extractBinary(tgzPath, destDir) {
-  mkdirSync4(destDir, { recursive: true });
-  await extractTarArchive({ tgzPath, destDir, members: ["package/bin/opencode"] });
-  const bin = join5(destDir, "package", "bin", "opencode");
-  if (!existsSync2(bin)) throw new Error(`binary missing after extract: ${bin}`);
-  chmodSync(bin, 493);
-  return bin;
-}
-function resolveV2Pin() {
-  return process.env.OCRC_V2_PIN ?? void 0;
-}
-var log3, REGISTRY;
-var init_bin_cache = __esm({
-  "../../src/core/bin-cache.ts"() {
-    "use strict";
-    init_logger();
-    init_tar();
-    log3 = createLogger("bin-cache");
-    REGISTRY = "https://registry.npmjs.org";
-  }
-});
-
-// ../../src/core/ssh-askpass.ts
-import { chmodSync as chmodSync2, mkdirSync as mkdirSync5, writeFileSync as writeFileSync3 } from "node:fs";
-import { join as join6 } from "node:path";
-function needsAskpass(spec) {
-  return spec.sshAuth === "password" && !!spec.sshPassword;
-}
-function askpassShellScript() {
-  return [
-    "#!/bin/sh",
-    "# Generated by ocrc. Contains no secret: the password arrives in",
-    `# ${ASKPASS_VALUE_ENV} (see src/core/ssh-askpass.ts).`,
-    'prompt="$1"',
-    'case "$prompt" in',
-    `  *assword*|*assphrase*) printf '%s\\n' "$${ASKPASS_VALUE_ENV}"; exit 0 ;;`,
-    "esac",
-    "printf '\\n'",
-    ""
-  ].join("\n");
-}
-function askpassPowerShellScript() {
-  return [
-    `$value = [Environment]::GetEnvironmentVariable('${ASKPASS_VALUE_ENV}')`,
-    "if ($null -ne $value) { [Console]::Out.WriteLine($value) }",
-    ""
-  ].join("\n");
-}
-function askpassCmdWrapper() {
-  return [
-    "@echo off\r",
-    '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0askpass.ps1"\r',
-    ""
-  ].join("\n");
-}
-function askpassDir(home = ocrcHome()) {
-  return join6(home, "ssh");
-}
-function ensureAskpassFiles(dir = askpassDir(), platform = process.platform) {
-  const wrapper = platform === "win32" ? join6(dir, "askpass.cmd") : join6(dir, "askpass.sh");
-  if (written.has(wrapper)) return wrapper;
-  mkdirSync5(dir, { recursive: true, mode: 448 });
-  if (platform === "win32") {
-    writeFileSync3(join6(dir, "askpass.ps1"), askpassPowerShellScript());
-    writeFileSync3(wrapper, askpassCmdWrapper());
-  } else {
-    writeFileSync3(wrapper, askpassShellScript(), { mode: 448 });
-    chmodSync2(wrapper, 448);
-  }
-  written.add(wrapper);
-  return wrapper;
-}
-function askpassEnv(spec, opts = {}) {
-  if (!needsAskpass(spec)) return void 0;
-  const helper = ensureAskpassFiles(opts.dir ?? askpassDir(), opts.platform);
-  return {
-    ...process.env,
-    SSH_ASKPASS_REQUIRE: "force",
-    SSH_ASKPASS: helper,
-    DISPLAY: "1",
-    [ASKPASS_VALUE_ENV]: String(spec.sshPassword)
-  };
-}
-var ASKPASS_VALUE_ENV, written;
-var init_ssh_askpass = __esm({
-  "../../src/core/ssh-askpass.ts"() {
-    "use strict";
-    init_paths();
-    ASKPASS_VALUE_ENV = "OPENCHAMBER_SSH_ASKPASS_VALUE";
-    written = /* @__PURE__ */ new Set();
-  }
-});
-
-// ../../src/core/remote-instance-push.ts
-import { createHash as createHash2 } from "node:crypto";
-import { execFileSync, spawn as spawn2 } from "node:child_process";
-import {
-  copyFileSync,
-  createReadStream,
-  existsSync as existsSync3,
-  mkdirSync as mkdirSync6,
-  readFileSync as readFileSync4,
-  renameSync as renameSync3,
-  rmSync as rmSync2,
-  statSync as statSync3,
-  writeFileSync as writeFileSync4
-} from "node:fs";
-import { dirname as dirname2, join as join7, win32 as win32Path } from "node:path";
-function appCacheDir(appVersion) {
-  return join7(binCacheRoot(), "remote-app", appVersion);
-}
-function appTreeDir(appVersion) {
-  return join7(appCacheDir(appVersion), "tree");
-}
-function appPayloadPath(appVersion) {
-  return join7(appCacheDir(appVersion), `app-${appVersion}.tar.gz`);
-}
-function appPackTierForGlibc(glibc) {
-  const m = glibc?.match(/(\d+)\.(\d+)/);
-  if (!m) return "modern";
-  const major = Number(m[1]);
-  const minor = Number(m[2]);
-  return major < 2 || major === 2 && minor < 31 ? "legacy-glibc217" : "modern";
-}
-function appPackName(appVersion, tier) {
-  return `ocrc-openchamber-pack-${appVersion}-linux-x64-${tier}.tar.gz`;
-}
-function appPackPath(appVersion, tier) {
-  return join7(appCacheDir(appVersion), appPackName(appVersion, tier));
-}
-function appPackManifestUrl(appVersion) {
-  const base = (process.env.OCRC_PACK_BASE ?? `https://github.com/BD7PIL/ocrc/releases/download/ocrc-openchamber-pack-${appVersion}`).replace(/\/+$/, "");
-  return `${base}/ocrc-openchamber-pack-manifest.json`;
-}
-function parseAppPackManifest(raw, tier) {
-  const manifest = raw;
-  const entry = manifest?.tiers?.[tier];
-  if (!entry?.asset || !entry.sha512Base64) return void 0;
-  return { asset: entry.asset, sha512Base64: entry.sha512Base64 };
-}
-function verifiedPack(file, marker) {
-  if (!existsSync3(file) || !existsSync3(marker)) return void 0;
-  const sha = readFileSync4(marker, "utf-8").trim();
-  if (!sha || sha512Base64(file) !== sha) return void 0;
-  return { sha, shaHex: sha512Hex(file) };
-}
-async function ensureAppPack(appVersion, tier, opts = {}) {
-  const file = appPackPath(appVersion, tier);
-  const marker = `${file}.sha512`;
-  if (!opts.force) {
-    const cached = verifiedPack(file, marker);
-    if (cached) return { file, bytes: statSync3(file).size, sha: cached.sha, shaHex: cached.shaHex, prepared: false, tier };
-  }
-  for (const dir of [opts.packDir, process.env.OCRC_PACK_DIR].filter((d) => !!d?.trim())) {
-    const candidate = join7(dir, appPackName(appVersion, tier));
-    if (!existsSync3(candidate)) continue;
-    const sha = sha512Base64(candidate);
-    mkdirSync6(dirname2(file), { recursive: true });
-    copyFileSync(candidate, file);
-    writeFileSync4(marker, `${sha}
-`);
-    opts.onLog?.(`app pack in place: ${appPackName(appVersion, tier)} (local directory)`);
-    return { file, bytes: statSync3(file).size, sha, shaHex: sha512Hex(file), prepared: false, tier };
-  }
-  try {
-    const doFetch = opts.fetchImpl ?? fetch;
-    const manifestUrl = appPackManifestUrl(appVersion);
-    const res = await doFetch(manifestUrl, { signal: AbortSignal.timeout(2e4) });
-    if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
-    const entry = parseAppPackManifest(await res.json(), tier);
-    if (!entry) throw new Error(`manifest has no ${tier} tier`);
-    const url = new URL(entry.asset, manifestUrl).toString();
-    const dl = await doFetch(url, { signal: AbortSignal.timeout(6e5) });
-    if (!dl.ok) throw new Error(`pack HTTP ${dl.status}`);
-    const bytes = Buffer.from(await dl.arrayBuffer());
-    const sha = createHash2("sha512").update(bytes).digest("base64");
-    if (sha !== entry.sha512Base64) throw new Error("pack sha512 mismatch");
-    mkdirSync6(dirname2(file), { recursive: true });
-    writeFileSync4(file, bytes);
-    writeFileSync4(marker, `${sha}
-`);
-    opts.onLog?.(`app pack fetched: ${appPackName(appVersion, tier)} (${(bytes.length / 1e6).toFixed(1)}MB)`);
-    return { file, bytes: bytes.length, sha, shaHex: sha512Hex(file), prepared: false, tier };
-  } catch (err) {
-    opts.onLog?.(`app pack unavailable (${err.message}) \u2014 falling back to the control-side cross-install`);
-    return void 0;
-  }
-}
-function runtimeCacheDir() {
-  return join7(binCacheRoot(), "remote-runtime", NODE_RUNTIME.version);
-}
-function runtimePayloadPath() {
-  return join7(runtimeCacheDir(), NODE_RUNTIME.tarball);
-}
-function npmBinary(platform = process.platform) {
-  return platform === "win32" ? "npm.cmd" : "npm";
-}
-function buildWindowsCommandLine(cmd, args) {
-  for (const token of [cmd, ...args]) {
-    if (/["%\r\n]/.test(token)) {
-      const shown = token.length > 80 ? `${token.slice(0, 80)}\u2026` : token;
-      throw new Error(`Windows command line rejected an unsafe token (quote / % expansion / newline): ${JSON.stringify(shown)}`);
-    }
-  }
-  const quote = (a) => /[\s"&|<>^()%]/.test(a) ? `"${a}"` : a;
-  return [cmd, ...args.map(quote)].join(" ");
-}
-function buildCrossInstallInvocation(appVersion, treeDir, platform = process.platform) {
-  return {
-    cmd: npmBinary(platform),
-    // `npm.cmd` needs a shell on Windows; nothing else here does.
-    needsShell: platform === "win32",
-    args: [
-      "install",
-      "-g",
-      "--prefix",
-      treeDir,
-      "--os=linux",
-      "--cpu=x64",
-      "--libc=glibc",
-      "--no-audit",
-      "--no-fund",
-      "--loglevel=error",
-      `${APP_PACKAGE}@${appVersion}`
-    ]
-  };
-}
-function buildPackInvocation(treeDirName, outFileName) {
-  return { cmd: "tar", args: ["-czf", outFileName, "-C", treeDirName, "."], needsShell: false };
-}
-function findAppPackageDir(treeDir) {
-  for (const rel of ["lib/node_modules", "node_modules"]) {
-    const dir = join7(treeDir, rel, "@openchamber", "web");
-    if (existsSync3(join7(dir, "package.json"))) return dir;
-  }
-  return void 0;
-}
-function normalizeTreeLayout(treeDir) {
-  const app = findAppPackageDir(treeDir);
-  if (!app) throw new Error(`app package not found in tree: ${treeDir} (run the cross install first)`);
-  if (app.startsWith(join7(treeDir, "lib"))) return { appPackageDir: app, moved: false };
-  const src = join7(treeDir, "node_modules");
-  const dest = join7(treeDir, "lib", "node_modules");
-  mkdirSync6(join7(treeDir, "lib"), { recursive: true });
-  if (existsSync3(dest)) rmSync2(dest, { recursive: true, force: true });
-  renameSync3(src, dest);
-  for (const shim of ["openchamber", "openchamber.cmd", "openchamber.ps1"]) {
-    rmSync2(join7(treeDir, shim), { force: true });
-  }
-  return { appPackageDir: join7(dest, "@openchamber", "web"), moved: true };
-}
-function parseShasumsLine(text, name) {
-  for (const line of (text ?? "").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const m = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(trimmed);
-    if (m && m[2].trim() === name) return m[1];
-  }
-  return void 0;
-}
-function buildRuntimeProbeCommand() {
-  const p = instancePaths("x");
-  return `if [ -x ${p.node} ]; then ${p.node} --version; else echo MISSING; fi`;
-}
-function buildAppProbeCommand(appVersion) {
-  const p = instancePaths(appVersion);
-  return `if [ -f ${p.cli} ]; then ${p.node} ${p.cli} --version; else echo MISSING; fi`;
-}
-function buildRuntimePushScript(sha256Hex2) {
-  const p = instancePaths("x");
-  const short = `node-v${NODE_RUNTIME.version}`;
-  return [
-    "set -e",
-    `R="${p.root}"`,
-    `S="$R/.staging/runtime-node-${NODE_RUNTIME.version}"`,
-    'rm -rf "$S"',
-    'mkdir -p "$S"',
-    'cat > "$S/payload.tar.xz"',
-    `if ! printf '%s  %s\\n' '${sha256Hex2}' "$S/payload.tar.xz" | sha256sum -c - >/dev/null 2>&1; then`,
-    '  echo "payload sha256 mismatch (transfer corrupted or cache tainted)" >&2',
-    "  exit 4",
-    "fi",
-    `mkdir -p "$R/runtime"`,
-    `cd "$R/runtime"`,
-    `tar xf "$S/payload.tar.xz"`,
-    `rm -rf ${short}`,
-    `mv ${NODE_RUNTIME.unpackedDir} ${short}`,
-    'rm -rf "$S"',
-    `${p.node} --version`,
-    `echo "runtime: pushed"`
-  ].join("\n");
-}
-function buildAppPushScript(appVersion, sha512Base642) {
-  const p = instancePaths(appVersion);
-  const cliRel = APP_CLI_REL;
-  return [
-    "set -e",
-    `R="${p.root}"`,
-    `N="${p.node}"`,
-    `S="$R/.staging/app-${appVersion}"`,
-    `P="${p.appPrefix}"`,
-    `if [ ! -x "$N" ]; then echo "runtime missing: $N (push the runtime first)" >&2; exit 6; fi`,
-    'rm -rf "$S"',
-    'mkdir -p "$S/unpacked"',
-    'cat > "$S/payload.tar.gz"',
-    `if ! printf '%s  %s\\n' '${sha512Base642}' "$S/payload.tar.gz" | sha512sum -c - >/dev/null 2>&1; then`,
-    '  echo "payload sha512 mismatch (transfer corrupted or cache tainted)" >&2',
-    "  exit 4",
-    "fi",
-    'tar xzf "$S/payload.tar.gz" -C "$S/unpacked"',
-    `if [ ! -f "$S/unpacked/${cliRel}" ]; then`,
-    '  echo "payload shape unexpected: ' + cliRel + ' missing from payload" >&2',
-    "  exit 5",
-    "fi",
-    `mkdir -p "$R/openchamber"`,
-    `if [ -e "$P" ]; then rm -rf "$P.ocrc-bak"; mv "$P" "$P.ocrc-bak"; echo "backup: openchamber/${appVersion} \u2192 .ocrc-bak"; fi`,
-    'mv "$S/unpacked" "$P"',
-    'rm -rf "$S"',
-    `"$N" "$P/${cliRel}" --version`,
-    `echo "app: pushed"`
-  ].join("\n");
-}
-function parseAppSlots(lsOutput) {
-  return (lsOutput ?? "").split("\n").map((l) => l.trim()).filter((l) => APP_SLOT_NAME.test(l));
-}
-function pickRollbackTarget(slots, current) {
-  const versions = [...new Set(slots)].filter((s) => /^\d+\.\d+\.\d+$/.test(s) && compareSemver(s, current) < 0).sort(compareSemver);
-  return versions[versions.length - 1];
-}
-function pruneVictims(slots, keep) {
-  return slots.filter((s) => APP_SLOT_NAME.test(s) && s !== keep && s !== `${keep}.ocrc-bak`);
-}
-function buildListAppSlotsCommand() {
-  return `ls -1 "${instancePaths("x").root}/openchamber" 2>/dev/null || true`;
-}
-function buildPruneAppSlotsCommand(victims) {
-  const dir = `${instancePaths("x").root}/openchamber`;
-  return [
-    "set -e",
-    ...victims.map((v) => `rm -rf -- "${dir}/${v}"`),
-    ...victims.map((v) => `echo "pruned: ${v}"`),
-    'echo "PRUNE_DONE"'
-  ].join("\n");
-}
-function buildStagingCleanupCommand() {
-  return `rm -rf "${instancePaths("x").staging}" && echo "staging: cleaned"`;
-}
-function engineCacheDir(version, target = ENGINE_TARGET) {
-  return join7(binCacheRoot(), "remote-engine", `${version}-${target}`);
-}
-function engineBinaryPath(version, target = ENGINE_TARGET) {
-  return join7(engineCacheDir(version, target), "package", "bin", "opencode");
-}
-function controlDesktopEngineManifestPath(deps) {
-  if (deps.platform !== "win32") return void 0;
-  const localAppData = deps.env.LOCALAPPDATA;
-  if (!localAppData) return void 0;
-  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "resources", "opencode-server", "assets", "manifest.json");
-}
-function controlDesktopEnginePath(deps) {
-  if (deps.platform !== "win32") return void 0;
-  const localAppData = deps.env.LOCALAPPDATA;
-  if (!localAppData) return void 0;
-  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "OpenCode.exe");
-}
-function parseDesktopEngineManifestText(text) {
-  if (!text) return void 0;
-  try {
-    const v = JSON.parse(text).version;
-    return typeof v === "string" && v ? parseOpenCodeVersionOutput(v) : void 0;
-  } catch {
-    return void 0;
-  }
-}
-function parseOpenCodeVersionOutput(text) {
-  return /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(text ?? "")?.[1];
-}
-function probeControlEngineVersion(deps = defaultControlEngineDeps) {
-  const manifest = controlDesktopEngineManifestPath(deps);
-  if (manifest && deps.exists(manifest)) {
-    const v = parseDesktopEngineManifestText(deps.readText(manifest));
-    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
-  }
-  const desktop = controlDesktopEnginePath(deps);
-  if (desktop && deps.exists(desktop)) {
-    const v = parseOpenCodeVersionOutput(deps.versionOut(desktop, "desktop"));
-    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
-  }
-  const fromPath = parseOpenCodeVersionOutput(deps.versionOut("opencode", "path"));
-  if (fromPath && isSupportedEngineVersion(fromPath)) return { version: fromPath, via: "control-path" };
-  return void 0;
-}
-function controlEngineMemoized() {
-  if (controlEngineMemo === void 0) controlEngineMemo = probeControlEngineVersion() ?? null;
-  return controlEngineMemo ?? void 0;
-}
-function resolveEnginePinWithSource(explicit, deps) {
-  const named = explicit?.trim();
-  if (named) return { version: named, source: "explicit" };
-  const envPin = resolveV2Pin();
-  if (envPin) return { version: envPin, source: "env" };
-  const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized();
-  if (probe) return { version: probe.version, source: probe.via };
-  return { version: DEFAULT_ENGINE_PIN, source: "fallback" };
-}
-function resolveEnginePin(explicit) {
-  return resolveEnginePinWithSource(explicit).version;
-}
-function enginePinSourceNote(source) {
-  switch (source) {
-    case "explicit":
-      return "--engine-version explicitly given";
-    case "env":
-      return "pinned by the OCRC_V2_PIN env var";
-    case "control-desktop":
-      return "following the OpenChamber desktop-embedded engine on the control machine";
-    case "control-path":
-      return "following the opencode on the control machine's PATH";
-    case "fallback":
-      return "fallback pin (control-machine engine probe failed)";
-  }
-}
-function enginePinLine(version, source) {
-  return `engine version ${version} (${enginePinSourceNote(source)})`;
-}
-function engineGlibcHintLine(version, tier) {
-  if (version === DEFAULT_ENGINE_PIN) return void 0;
-  if (tier !== "legacy-glibc217") return void 0;
-  return `note: engine ${version} on the legacy-glibc217 (glibc 2.17) target needs on-target verification (the verified baseline is ${DEFAULT_ENGINE_PIN})`;
-}
-function buildDeployedEngineProbeCommand() {
-  const e = `${instancePaths("x").engineDir}/opencode`;
-  return `if [ -x ${e} ]; then ${e} --version; else echo MISSING; fi`;
-}
-function buildEnginePushScript(version, sha256Hex2) {
-  const p = instancePaths("x");
-  return [
-    "set -e",
-    `R="${p.root}"`,
-    `E="${p.engineDir}/opencode"`,
-    `S="$R/.staging/engine-${version}"`,
-    'rm -rf "$S"',
-    'mkdir -p "$S" "$(dirname "$E")"',
-    'cat > "$S/opencode"',
-    `if ! printf '%s  %s\\n' '${sha256Hex2}' "$S/opencode" | sha256sum -c - >/dev/null 2>&1; then`,
-    '  echo "payload sha256 mismatch (transfer corrupted or cache tainted)" >&2',
-    "  exit 4",
-    "fi",
-    'chmod 755 "$S/opencode"',
-    'V=$("$S/opencode" --version 2>&1 | head -1)',
-    `case "$V" in *'${version}'*) ;; *) echo "engine version gate failed: $V (expected ${version})" >&2; exit 7 ;; esac`,
-    `if [ -e "$E" ]; then cp -p "$E" "$E.ocrc-bak"; echo "backup: engine/opencode \u2192 .ocrc-bak"; fi`,
-    'mv "$S/opencode" "$E"',
-    'rm -rf "$S"',
-    '"$E" --version',
-    'echo "engine: pushed"'
-  ].join("\n");
-}
-function findEgressCommands(script) {
-  const hits = /* @__PURE__ */ new Set();
-  for (const [name, re] of EGRESS_PATTERNS) if (re.test(script)) hits.add(name);
-  return [...hits];
-}
-function assertOfflineSafe(script, what = "remote script") {
-  const hits = findEgressCommands(script);
-  if (hits.length > 0) throw new Error(`${what} contains egress commands (${hits.join(", ")}) \u2014 forbidden in an offline setup`);
-}
-function buildOfflineGuardExports(port = 1) {
-  const dead = `http://127.0.0.1:${port}`;
-  return `export http_proxy='${dead}' https_proxy='${dead}' HTTP_PROXY='${dead}' HTTPS_PROXY='${dead}' no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost' npm_config_registry='${dead}/'; `;
-}
-function wrapForTrace(script, traceFile) {
-  const b64 = Buffer.from(script, "utf-8").toString("base64");
-  const p = instancePaths("x");
-  return [
-    `mkdir -p "${p.staging}"`,
-    `printf %s '${b64}' | base64 -d > "${p.staging}/traced.sh"`,
-    `strace -f -e trace=connect -o '${traceFile}' sh "${p.staging}/traced.sh"`,
-    "rc=$?",
-    `rm -f "${p.staging}/traced.sh"`,
-    "exit $rc"
-  ].join("\n");
-}
-function sha512Base64(file) {
-  return createHash2("sha512").update(readFileSync4(file)).digest("base64");
-}
-function sha512Hex(file) {
-  return createHash2("sha512").update(readFileSync4(file)).digest("hex");
-}
-function sha256Hex(file) {
-  return createHash2("sha256").update(readFileSync4(file)).digest("hex");
-}
-function stdinRunTransport(script, opts = {}) {
-  const command = [
-    ...opts.marker ? [`# ${opts.marker}`] : [],
-    "T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || exit 95",
-    'base64 -d > "$T" || { rm -f "$T"; exit 95; }',
-    'sh "$T"',
-    "rc=$?",
-    'rm -f "$T"',
-    "exit $rc"
-  ].join("\n");
-  return { command, payload: Buffer.from(script, "utf8").toString("base64") };
-}
-function sshRun(target, command, opts = {}) {
-  return new Promise((resolve2) => {
-    const child = spawn2("ssh", buildSshExecArgs(target, command), {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: askpassEnv(target)
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = opts.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs) : void 0;
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
-    });
-    child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
-      resolve2({ code: null, stdout, stderr: `${stderr}
-${err.message}` });
-    });
-    child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      resolve2({ code, stdout, stderr });
-    });
-  });
-}
-function sshRunWithStdin(target, command, input, opts = {}) {
-  return new Promise((resolve2) => {
-    const child = spawn2("ssh", buildSshExecArgs(target, command), {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: askpassEnv(target)
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const done = (r) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve2(r);
-    };
-    const timer = opts.timeoutMs ? setTimeout(() => {
-      child.kill("SIGKILL");
-      done({ code: null, stdout, stderr: `${stderr}
-timeout after ${opts.timeoutMs}ms` });
-    }, opts.timeoutMs) : void 0;
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
-    });
-    child.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
-${err.message}` }));
-    child.on("close", (code) => done({ code, stdout, stderr }));
-    child.stdin?.on("error", () => {
-    });
-    child.stdin?.end(input);
-  });
-}
-function pushFileOverSsh(target, file, script, opts = {}) {
-  return new Promise((resolve2) => {
-    const total = statSync3(file).size;
-    let sent = 0;
-    const child = spawn2("ssh", buildSshExecArgs(target, script), {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: askpassEnv(target)
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const done = (r) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve2(r);
-    };
-    const timer = opts.timeoutMs ? setTimeout(() => {
-      child.kill("SIGKILL");
-      done({ code: null, stdout, stderr: `${stderr}
-timeout after ${opts.timeoutMs}ms` });
-    }, opts.timeoutMs) : void 0;
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
-    });
-    child.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
-${err.message}` }));
-    child.on("close", (code) => done({ code, stdout, stderr }));
-    const src = createReadStream(file);
-    src.on("data", (chunk) => {
-      sent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-      opts.onProgress?.(sent, total);
-    });
-    src.on("error", (err) => {
-      try {
-        child.kill();
-      } catch {
-      }
-      done({ code: null, stdout, stderr: `${stderr}
-read ${file}: ${err.message}` });
-    });
-    child.stdin?.on("error", (err) => {
-      if (err.code !== "EPIPE") stderr += `
-stdin: ${err.message}`;
-    });
-    src.pipe(child.stdin);
-  });
-}
-function pipeTarOverSsh(target, dir, script, timeoutMs = 12e4) {
-  return new Promise((resolve2) => {
-    const tar = spawn2("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
-    const remote = spawn2("ssh", buildSshExecArgs(target, script), {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: askpassEnv(target)
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const done = (r) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve2(r);
-    };
-    const timer = setTimeout(() => {
-      try {
-        remote.kill("SIGKILL");
-      } catch {
-      }
-      try {
-        tar.kill("SIGKILL");
-      } catch {
-      }
-      done({ code: null, stdout, stderr: `${stderr}
-timeout after ${timeoutMs}ms` });
-    }, timeoutMs);
-    remote.stdout?.on("data", (d) => {
-      stdout += d.toString();
-    });
-    remote.stderr?.on("data", (d) => {
-      stderr += d.toString();
-    });
-    remote.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
-${err.message}` }));
-    remote.on("close", (code) => done({ code, stdout, stderr }));
-    remote.stdin?.on("error", () => {
-    });
-    tar.on("error", (err) => {
-      try {
-        remote.kill();
-      } catch {
-      }
-      done({ code: null, stdout, stderr: `${stderr}
-tar: ${err.message}` });
-    });
-    tar.stderr?.on("data", (d) => {
-      stderr += d.toString();
-    });
-    tar.stdout?.pipe(remote.stdin);
-  });
-}
-async function runInvocation(inv, cwd) {
-  await new Promise((resolve2, reject) => {
-    const child = inv.needsShell ? spawn2(buildWindowsCommandLine(inv.cmd, inv.args), { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] }) : spawn2(inv.cmd, inv.args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
-    let err = "";
-    child.stderr?.on("data", (d) => {
-      err += d.toString();
-    });
-    child.on("error", (e) => reject(new Error(`${inv.cmd}: ${e.message}`)));
-    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`${inv.cmd} ${inv.args.join(" ")} exited with code ${code}
-${err.trim().slice(-2e3)}`)));
-  });
-}
-async function ensureAppTree(appVersion, opts = {}) {
-  const treeDir = appTreeDir(appVersion);
-  if (opts.force) rmSync2(treeDir, { recursive: true, force: true });
-  if (findAppPackageDir(treeDir)) {
-    const layout2 = normalizeTreeLayout(treeDir);
-    if (layout2.moved) opts.onLog?.(`tree normalized to lib/node_modules: ${layout2.appPackageDir}`);
-    return { treeDir, installed: false };
-  }
-  mkdirSync6(dirname2(treeDir), { recursive: true });
-  const inv = buildCrossInstallInvocation(appVersion, treeDir);
-  opts.onLog?.(`$ ${inv.cmd} ${inv.args.join(" ")}`);
-  await runInvocation(inv, dirname2(treeDir));
-  const layout = normalizeTreeLayout(treeDir);
-  opts.onLog?.(`tree ready: ${layout.appPackageDir}${layout.moved ? " (normalized to lib/node_modules)" : ""}`);
-  return { treeDir, installed: true };
-}
-async function ensureAppPayload(appVersion, opts = {}) {
-  if (opts.tier) {
-    const pack = await ensureAppPack(appVersion, opts.tier, { force: opts.force, onLog: opts.onLog, packDir: opts.packDir });
-    if (pack) return pack;
-  }
-  const { treeDir } = await ensureAppTree(appVersion, opts);
-  const payload = appPayloadPath(appVersion);
-  const marker = `${payload}.sha512`;
-  const fresh = existsSync3(payload) && existsSync3(marker) && statSync3(payload).mtimeMs >= statSync3(treeDir).mtimeMs;
-  if (fresh && !opts.force) {
-    const bytes = statSync3(payload).size;
-    return { file: payload, bytes, sha: readFileSync4(marker, "utf-8").trim(), shaHex: sha512Hex(payload), prepared: false };
-  }
-  const inv = buildPackInvocation("tree", `app-${appVersion}.tar.gz`);
-  opts.onLog?.(`$ tar czf ${payload} -C ${treeDir} .`);
-  await runInvocation(inv, appCacheDir(appVersion));
-  const sha = sha512Base64(payload);
-  writeFileSync4(marker, `${sha}
-`);
-  return { file: payload, bytes: statSync3(payload).size, sha, shaHex: sha512Hex(payload), prepared: true };
-}
-async function ensureRuntimePayload(opts = {}) {
-  const file = runtimePayloadPath();
-  const sums = join7(runtimeCacheDir(), "SHASUMS256.txt");
-  const marker = `${file}.sha256`;
-  if (existsSync3(file) && existsSync3(marker) && !opts.force) {
-    const sha2 = readFileSync4(marker, "utf-8").trim();
-    if (sha256Hex(file) === sha2) return { file, bytes: statSync3(file).size, sha: sha2, shaHex: sha2, prepared: false };
-    opts.onLog?.(`cache checksum mismatch, refetching: ${file}`);
-    rmSync2(file, { force: true });
-  }
-  mkdirSync6(runtimeCacheDir(), { recursive: true });
-  const fetchTo = async (url, dest) => {
-    opts.onLog?.(`$ curl -fsSL ${url}`);
-    const res = await fetch(url, { signal: AbortSignal.timeout(6e5) });
-    if (!res.ok) throw new Error(`GET ${url} \u2192 HTTP ${res.status}`);
-    writeFileSync4(dest, Buffer.from(await res.arrayBuffer()));
-  };
-  await fetchTo(`${NODE_RUNTIME.base}/SHASUMS256.txt`, sums);
-  await fetchTo(`${NODE_RUNTIME.base}/${NODE_RUNTIME.tarball}`, file);
-  const expected = parseShasumsLine(readFileSync4(sums, "utf-8"), NODE_RUNTIME.tarball);
-  if (!expected) throw new Error(`SHASUMS256.txt has no entry for ${NODE_RUNTIME.tarball}`);
-  const sha = sha256Hex(file);
-  if (sha !== expected) {
-    rmSync2(file, { force: true });
-    throw new Error(`runtime tarball sha256 mismatch: expected ${expected.slice(0, 16)}\u2026, got ${sha.slice(0, 16)}\u2026`);
-  }
-  writeFileSync4(marker, `${sha}
-`);
-  return { file, bytes: statSync3(file).size, sha, shaHex: sha, prepared: true };
-}
-function decorate(script, what, diag, label) {
-  assertOfflineSafe(script, `${label} remote script`);
-  let out = diag?.guard ? `${buildOfflineGuardExports()}${script}` : script;
-  if (diag?.trace) out = wrapForTrace(out, `${diag.trace}.${what}`);
-  return out;
-}
-function tailLine(r, host) {
-  const text = `${r.stdout}
-${r.stderr}`.split("\n").map((l) => l.trim()).filter(Boolean);
-  const line = text[text.length - 1] ?? `exit ${r.code}`;
-  const hint = host ? hostKeyFailureHint(host, r.stderr) : "";
-  return hint ? `${line}
-${hint}` : line;
-}
-async function probeRemoteRuntime(target) {
-  const r = await sshRun(target, buildRuntimeProbeCommand(), { timeoutMs: 3e4 });
-  const v = r.stdout.trim().split("\n")[0] ?? "";
-  return v && v !== "MISSING" ? v : void 0;
-}
-async function probeRemoteApp(target, appVersion) {
-  const r = await sshRun(target, buildAppProbeCommand(appVersion), { timeoutMs: 6e4 });
-  const v = r.stdout.trim().split("\n")[0] ?? "";
-  return v && v !== "MISSING" ? v : void 0;
-}
-async function deployRuntimeToRemote(target, opts = {}) {
-  const existing = await probeRemoteRuntime(target);
-  if (existing === `v${NODE_RUNTIME.version}` && !opts.force) {
-    opts.onLog?.(`runtime already in place: ${existing} (skipping push)`);
-    return { ok: true, detail: `already in place ${existing}` };
-  }
-  const payload = await ensureRuntimePayload(opts);
-  const script = decorate(buildRuntimePushScript(payload.shaHex), "runtime", opts, "runtime push");
-  opts.onLog?.(`pushing runtime ${(payload.bytes / 1e6).toFixed(1)}MB (sha256 ${payload.shaHex.slice(0, 12)}\u2026)`);
-  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 9e5, onProgress: opts.onProgress });
-  if (r.code !== 0) return { ok: false, detail: `runtime push failed: ${tailLine(r, target.host)}` };
-  const version = r.stdout.trim().split("\n").filter((l) => /^v\d/.test(l)).pop() ?? "";
-  if (version !== `v${NODE_RUNTIME.version}`) return { ok: false, detail: `runtime version mismatch: ${version || "(no output)"}` };
-  return { ok: true, detail: `pushed ${version}` };
-}
-async function deployAppToRemote(target, appVersion, opts = {}) {
-  const existing = await probeRemoteApp(target, appVersion);
-  if (existing === appVersion && !opts.force) {
-    opts.onLog?.(`app already in place: ${existing} (skipping push)`);
-    return { ok: true, detail: `already in place ${existing}` };
-  }
-  const payload = await ensureAppPayload(appVersion, opts);
-  const script = decorate(buildAppPushScript(appVersion, payload.shaHex), "app", opts, "app push");
-  opts.onLog?.(`pushing app ${(payload.bytes / 1e6).toFixed(1)}MB (sha512 ${payload.shaHex.slice(0, 12)}\u2026)`);
-  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 18e5, onProgress: opts.onProgress });
-  if (r.code !== 0) return { ok: false, detail: `app push failed: ${tailLine(r, target.host)}` };
-  const version = r.stdout.trim().split("\n").filter((l) => /^\d+\.\d+\.\d+/.test(l)).pop() ?? "";
-  if (version !== appVersion) return { ok: false, detail: `app version mismatch: ${version || "(no output)"}` };
-  return { ok: true, detail: `pushed ${version}` };
-}
-async function ensureEngineBinary(opts = {}) {
-  const resolution = resolveEnginePinWithSource(opts.version);
-  if (!opts.version?.trim()) opts.onLog?.(enginePinLine(resolution.version, resolution.source));
-  const version = resolution.version;
-  const target = opts.target ?? npmTargetFor("linux", "x64");
-  const bin = engineBinaryPath(version, target);
-  const marker = `${bin}.sha256`;
-  if (existsSync3(bin) && existsSync3(marker) && !opts.force) {
-    const sha2 = sha256Hex(bin);
-    if (sha2 === readFileSync4(marker, "utf-8").trim()) {
-      return { file: bin, bytes: statSync3(bin).size, sha: sha2, shaHex: sha2, prepared: false, version, target };
-    }
-    opts.onLog?.(`engine cache checksum mismatch, refetching: ${bin}`);
-    rmSync2(bin, { force: true });
-  }
-  opts.onLog?.(`$ bin-cache: @opencode/cli-${target}@${version}`);
-  const tgz = await cacheArtifact(version, target);
-  const extracted = await extractBinary(tgz, engineCacheDir(version, target));
-  const sha = sha256Hex(extracted);
-  writeFileSync4(`${extracted}.sha256`, `${sha}
-`);
-  return { file: extracted, bytes: statSync3(extracted).size, sha, shaHex: sha, prepared: true, version, target };
-}
-async function probeRemoteEngine(target) {
-  const r = await sshRun(target, buildDeployedEngineProbeCommand(), { timeoutMs: 3e4 });
-  const v = r.stdout.trim().split("\n")[0] ?? "";
-  return v && v !== "MISSING" ? v : void 0;
-}
-async function deployEngineToRemote(target, opts = {}) {
-  const payload = await ensureEngineBinary(opts);
-  const expected = `opencode v${payload.version}`;
-  const existing = await probeRemoteEngine(target);
-  const path = `${instancePaths("x").engineDir}/opencode`;
-  if (existing === expected && !opts.force) {
-    opts.onLog?.(`engine already in place: ${existing} (skipping push)`);
-    return { ok: true, detail: `already in place ${expected}`, version: payload.version, path };
-  }
-  const script = decorate(buildEnginePushScript(payload.version, payload.shaHex), "engine", opts, "engine push");
-  opts.onLog?.(`pushing engine ${payload.version} ${(payload.bytes / 1e6).toFixed(0)}MB (sha256 ${payload.shaHex.slice(0, 12)}\u2026)`);
-  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 9e5, onProgress: opts.onProgress });
-  if (r.code !== 0) return { ok: false, detail: `engine push failed: ${tailLine(r, target.host)}`, version: payload.version, path };
-  const printed = r.stdout.trim().split("\n").filter((l) => /opencode v/.test(l)).pop() ?? "";
-  if (printed !== expected) return { ok: false, detail: `engine version mismatch: ${printed || "(no output)"} (expected ${expected})`, version: payload.version, path };
-  return { ok: true, detail: `pushed ${printed}`, version: payload.version, path };
-}
-async function provisionOffline(target, appVersion, opts = {}) {
-  const runtime = await deployRuntimeToRemote(target, opts);
-  if (!runtime.ok) {
-    const why = { version: resolveEnginePin(opts.engineVersion), path: `${instancePaths("x").engineDir}/opencode` };
-    return {
-      ok: false,
-      runtime,
-      engine: { ok: false, detail: "runtime not ready, skipping engine", ...why },
-      app: { ok: false, detail: "runtime not ready, skipping app" }
-    };
-  }
-  const engine = opts.skipEngine ? { ok: true, detail: "skipped by explicit pin (using the remote machine's existing engine)", version: opts.engineVersion ?? "", path: "" } : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
-  const app = await deployAppToRemote(target, appVersion, opts);
-  const ok = runtime.ok && engine.ok && app.ok;
-  if (ok) {
-    const r = await sshRun(target, buildStagingCleanupCommand(), { timeoutMs: 3e4 });
-    if (r.code !== 0) opts.onLog?.("staging cleanup did not succeed (non-blocking; the next successful install sweeps again)");
-  }
-  return { ok, runtime, engine, app };
-}
-var log4, APP_PACKAGE, APP_SLOT_NAME, ENGINE_TARGET, PATH_PROBE_BIN, defaultControlEngineDeps, controlEngineMemo, EGRESS_PATTERNS;
-var init_remote_instance_push = __esm({
-  "../../src/core/remote-instance-push.ts"() {
-    "use strict";
-    init_logger();
-    init_bin_cache();
-    init_remote_common();
-    init_ssh_askpass();
-    init_remote_instance();
-    log4 = createLogger("remote-instance-push");
-    APP_PACKAGE = "@openchamber/web";
-    APP_SLOT_NAME = /^(\d+\.\d+\.\d+)(\.ocrc-bak)?$/;
-    ENGINE_TARGET = "linux-x64";
-    PATH_PROBE_BIN = "opencode";
-    defaultControlEngineDeps = {
-      platform: process.platform,
-      env: process.env,
-      exists: (p) => existsSync3(p),
-      readText: (p) => {
-        try {
-          return readFileSync4(p, "utf8");
-        } catch {
-          return void 0;
-        }
-      },
-      versionOut: (bin, via) => {
-        try {
-          const stdio = ["ignore", "pipe", "pipe"];
-          if (via === "path" && process.platform === "win32") {
-            if (bin !== PATH_PROBE_BIN) {
-              throw new Error(`the through-shell PATH probe only allows the internal constant ${PATH_PROBE_BIN}, got: ${bin}`);
-            }
-            return execFileSync(`${bin} --version`, { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio, shell: true });
-          }
-          return execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio });
-        } catch {
-          return void 0;
-        }
-      }
-    };
-    EGRESS_PATTERNS = [
-      ["curl", /\bcurl\b/],
-      ["wget", /\bwget\b/],
-      ["npm", /\bnpm\b/],
-      ["npx", /\bnpx\b/],
-      ["yarn", /\byarn\b/],
-      ["pnpm", /\bpnpm\b/],
-      ["bun", /\bbun\b/],
-      ["git", /\bgit\b/],
-      ["pip", /\bpip3?\b/],
-      ["apt", /\bapt(-get)?\b/],
-      ["yum", /\byum\b/],
-      ["dnf", /\bdnf\b/],
-      ["ssh", /\bssh\b/],
-      ["scp/sftp", /\b(?:scp|sftp)\b/],
-      ["nc/telnet", /\b(?:nc|ncat|telnet)\b/],
-      ["upstream installer", /opencode\.ai\/install/]
-    ];
-  }
-});
-
 // ../../src/utils/jsonc.ts
 function stripJsonc(text) {
   let out = "";
@@ -1944,12 +793,1163 @@ var init_config_merge = __esm({
   }
 });
 
+// ../../src/utils/tar.ts
+import { mkdirSync as mkdirSync2 } from "node:fs";
+import { spawn } from "node:child_process";
+function parseTarVersionOutput(output) {
+  const text = output ?? "";
+  if (/gnu tar/i.test(text)) return "gnu";
+  if (/bsdtar|libarchive/i.test(text)) return "bsd";
+  return "unknown";
+}
+function tarPath(p, platform) {
+  return platform === "win32" ? p.replaceAll("\\", "/") : p;
+}
+function buildTarExtractArgs(tgzPath, destDir, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const forceLocal = platform === "win32" && opts.dialect === "gnu" ? ["--force-local"] : [];
+  return [
+    ...forceLocal,
+    "-xzf",
+    tarPath(tgzPath, platform),
+    "-C",
+    tarPath(destDir, platform),
+    ...opts.members ?? []
+  ];
+}
+function detectTarDialect(bin = "tar") {
+  const hit = dialectCache.get(bin);
+  if (hit) return hit;
+  const probe = new Promise((resolve2) => {
+    const child = spawn(bin, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout?.on("data", (d) => {
+      out += d.toString();
+    });
+    child.stderr?.on("data", (d) => {
+      out += d.toString();
+    });
+    child.on("error", () => resolve2("unknown"));
+    child.on("close", () => resolve2(parseTarVersionOutput(out)));
+  });
+  dialectCache.set(bin, probe);
+  return probe;
+}
+async function extractTarArchive(opts) {
+  const bin = opts.bin ?? "tar";
+  const dialect = await detectTarDialect(bin);
+  const args = buildTarExtractArgs(opts.tgzPath, opts.destDir, { dialect, members: opts.members });
+  mkdirSync2(opts.destDir, { recursive: true });
+  await new Promise((resolve2, reject) => {
+    const child = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr?.on("data", (d) => {
+      err += d.toString();
+    });
+    child.on("error", (e) => reject(e));
+    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`tar extract failed: ${err.trim()}`)));
+  });
+}
+var dialectCache;
+var init_tar = __esm({
+  "../../src/utils/tar.ts"() {
+    "use strict";
+    dialectCache = /* @__PURE__ */ new Map();
+  }
+});
+
+// ../../src/core/bin-cache.ts
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync as mkdirSync3, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join3 } from "node:path";
+function bundleDir() {
+  return process.env.OCRC_BUNDLE_DIR ?? join3(binCacheRoot(), "bundle");
+}
+function readBundleManifest(dir = bundleDir()) {
+  const p = join3(dir, "manifest.json");
+  if (!existsSync(p)) return void 0;
+  try {
+    return JSON.parse(readFileSync(p, "utf-8"));
+  } catch {
+    return void 0;
+  }
+}
+function bundleArtifactPath(version, target, dir = bundleDir()) {
+  return join3(dir, `cli-${target}-${version}.tgz`);
+}
+function takeBundleArtifact(version, target, dir = bundleDir()) {
+  const file = bundleArtifactPath(version, target, dir);
+  if (!existsSync(file)) return void 0;
+  const digest = readBundleManifest(dir)?.digests?.[target]?.sha512;
+  if (!digest) {
+    log.warn(`bundle has ${file} but no digest for ${target} \u2014 ignoring it (unverified bytes are not worth using)`);
+    return void 0;
+  }
+  const expected = digest.startsWith("sha512-") ? digest.slice(7) : digest;
+  const actual = createHash("sha512").update(readFileSync(file)).digest("base64");
+  if (actual !== expected) {
+    throw new Error(`bundle artifact digest mismatch for ${target}@${version}: ${file} is not the copy the CI produced (refusing to use it)`);
+  }
+  return { file, sha512: actual };
+}
+function binCacheRoot() {
+  const ocrcHome2 = process.env.OCRC_HOME ?? join3(homedir2(), ".ocrc");
+  return join3(ocrcHome2, "bin-cache");
+}
+function npmTargetFor(platform, arch) {
+  const a = arch === "arm64" || arch === "aarch64" ? "arm64" : "x64";
+  return `${platform}-${a}`;
+}
+function verifyIntegrity(file, integrity) {
+  const expected = integrity.startsWith("sha512-") ? integrity.slice(7) : integrity;
+  const actual = createHash("sha512").update(readFileSync(file)).digest("base64");
+  return actual === expected;
+}
+function proxyAwareFetch(url, timeoutMs) {
+  const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
+  if (proxy) log.warn(`HTTPS_PROXY=${redactProxyUrl(proxy)} is set but not applied to registry fetch (no proxy agent dependency); direct fetch attempted`);
+  return fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+}
+function redactProxyUrl(proxy) {
+  try {
+    const u = new URL(proxy);
+    if (!u.username && !u.password) return proxy;
+    const auth = `***${u.password ? ":***" : ""}`;
+    const path = u.pathname === "/" ? "" : u.pathname;
+    return `${u.protocol}//${auth}@${u.host}${path}${u.search}${u.hash}`;
+  } catch {
+    return "(proxy URL unparseable, hidden entirely)";
+  }
+}
+async function fetchIntegrity(version, target, timeoutMs = 3e4) {
+  const url = `${REGISTRY}/@opencode%2Fcli-${target}`;
+  const res = await proxyAwareFetch(url, timeoutMs);
+  if (!res.ok) throw new Error(`registry metadata ${res.status} for @opencode/cli-${target}`);
+  const meta = await res.json();
+  const integrity = meta.versions?.[version]?.dist?.integrity;
+  if (!integrity) throw new Error(`no integrity for cli-${target}@${version}`);
+  return integrity;
+}
+async function cacheArtifact(version, target, timeoutMs = 3e5) {
+  const root = binCacheRoot();
+  const dir = join3(root, version);
+  const dest = join3(dir, `cli-${target}-${version}.tgz`);
+  if (existsSync(dest)) {
+    log.info(`cache hit: ${dest}`);
+    return dest;
+  }
+  mkdirSync3(dir, { recursive: true });
+  const bundled = takeBundleArtifact(version, target);
+  if (bundled) {
+    writeFileSync(dest, readFileSync(bundled.file), { mode: 420 });
+    log.info(`bundle hit: ${bundled.file} \u2192 ${dest} (sha512 verified, no network used)`);
+    return dest;
+  }
+  const integrity = await fetchIntegrity(version, target);
+  const url = `${REGISTRY}/@opencode/cli-${target}/-/cli-${target}-${version}.tgz`;
+  log.info(`downloading ${url}`);
+  const res = await proxyAwareFetch(url, timeoutMs);
+  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const tmp = `${dest}.part`;
+  writeFileSync(tmp, buf);
+  if (!verifyIntegrity(tmp, integrity)) {
+    rmSync(tmp, { force: true });
+    throw new Error(`integrity mismatch for cli-${target}@${version} \u2014 cache poisoned?`);
+  }
+  writeFileSync(dest, buf, { mode: 420 });
+  rmSync(tmp, { force: true });
+  return dest;
+}
+async function extractBinary(tgzPath, destDir) {
+  mkdirSync3(destDir, { recursive: true });
+  await extractTarArchive({ tgzPath, destDir, members: ["package/bin/opencode"] });
+  const bin = join3(destDir, "package", "bin", "opencode");
+  if (!existsSync(bin)) throw new Error(`binary missing after extract: ${bin}`);
+  chmodSync(bin, 493);
+  return bin;
+}
+function resolveV2Pin() {
+  return process.env.OCRC_V2_PIN ?? void 0;
+}
+var log, REGISTRY;
+var init_bin_cache = __esm({
+  "../../src/core/bin-cache.ts"() {
+    "use strict";
+    init_logger();
+    init_tar();
+    log = createLogger("bin-cache");
+    REGISTRY = "https://registry.npmjs.org";
+  }
+});
+
+// ../../src/core/remote-common.ts
+function parseGlibcVersion(firstLine) {
+  const m = firstLine?.match(/(\d+\.\d+)/);
+  return m?.[1];
+}
+function nextRetryDelay(attempt) {
+  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
+}
+function compareSemver(a, b) {
+  const toSegs = (v) => {
+    const noBuild = v.trim().split("+")[0] ?? "";
+    const dash = noBuild.indexOf("-");
+    const corePart = dash === -1 ? noBuild : noBuild.slice(0, dash);
+    const prePart = dash === -1 ? null : noBuild.slice(dash + 1);
+    const core = [0, 1, 2].map((i) => {
+      const n = Number(corePart.split(".")[i]);
+      return Number.isFinite(n) ? n : 0;
+    });
+    return { core, pre: prePart === null ? null : prePart.split(".") };
+  };
+  const pa = toSegs(a);
+  const pb = toSegs(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1;
+  }
+  if (pa.pre === null && pb.pre === null) return 0;
+  if (pa.pre !== null && pb.pre === null) return -1;
+  if (pa.pre === null && pb.pre !== null) return 1;
+  const xa = pa.pre;
+  const xb = pb.pre;
+  for (let i = 0; i < Math.max(xa.length, xb.length); i += 1) {
+    const ia = xa[i];
+    const ib = xb[i];
+    if (ia === void 0) return -1;
+    if (ib === void 0) return 1;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) {
+      const va = Number(ia);
+      const vb = Number(ib);
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
+}
+var init_remote_common = __esm({
+  "../../src/core/remote-common.ts"() {
+    "use strict";
+  }
+});
+
+// ../../src/core/ssh-askpass.ts
+import { chmodSync as chmodSync2, mkdirSync as mkdirSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join4 } from "node:path";
+function needsAskpass(spec) {
+  return spec.sshAuth === "password" && !!spec.sshPassword;
+}
+function askpassShellScript() {
+  return [
+    "#!/bin/sh",
+    "# Generated by ocrc. Contains no secret: the password arrives in",
+    `# ${ASKPASS_VALUE_ENV} (see src/core/ssh-askpass.ts).`,
+    'prompt="$1"',
+    'case "$prompt" in',
+    `  *assword*|*assphrase*) printf '%s\\n' "$${ASKPASS_VALUE_ENV}"; exit 0 ;;`,
+    "esac",
+    "printf '\\n'",
+    ""
+  ].join("\n");
+}
+function askpassPowerShellScript() {
+  return [
+    `$value = [Environment]::GetEnvironmentVariable('${ASKPASS_VALUE_ENV}')`,
+    "if ($null -ne $value) { [Console]::Out.WriteLine($value) }",
+    ""
+  ].join("\n");
+}
+function askpassCmdWrapper() {
+  return [
+    "@echo off\r",
+    '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0askpass.ps1"\r',
+    ""
+  ].join("\n");
+}
+function askpassDir(home = ocrcHome()) {
+  return join4(home, "ssh");
+}
+function ensureAskpassFiles(dir = askpassDir(), platform = process.platform) {
+  const wrapper = platform === "win32" ? join4(dir, "askpass.cmd") : join4(dir, "askpass.sh");
+  if (written.has(wrapper)) return wrapper;
+  mkdirSync4(dir, { recursive: true, mode: 448 });
+  if (platform === "win32") {
+    writeFileSync2(join4(dir, "askpass.ps1"), askpassPowerShellScript());
+    writeFileSync2(wrapper, askpassCmdWrapper());
+  } else {
+    writeFileSync2(wrapper, askpassShellScript(), { mode: 448 });
+    chmodSync2(wrapper, 448);
+  }
+  written.add(wrapper);
+  return wrapper;
+}
+function askpassEnv(spec, opts = {}) {
+  if (!needsAskpass(spec)) return void 0;
+  const helper = ensureAskpassFiles(opts.dir ?? askpassDir(), opts.platform);
+  return {
+    ...process.env,
+    SSH_ASKPASS_REQUIRE: "force",
+    SSH_ASKPASS: helper,
+    DISPLAY: "1",
+    [ASKPASS_VALUE_ENV]: String(spec.sshPassword)
+  };
+}
+var ASKPASS_VALUE_ENV, written;
+var init_ssh_askpass = __esm({
+  "../../src/core/ssh-askpass.ts"() {
+    "use strict";
+    init_paths();
+    ASKPASS_VALUE_ENV = "OPENCHAMBER_SSH_ASKPASS_VALUE";
+    written = /* @__PURE__ */ new Set();
+  }
+});
+
+// ../../src/core/remote-instance-push.ts
+import { createHash as createHash2 } from "node:crypto";
+import { execFileSync, spawn as spawn2 } from "node:child_process";
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync as existsSync2,
+  mkdirSync as mkdirSync5,
+  readFileSync as readFileSync2,
+  renameSync as renameSync2,
+  rmSync as rmSync2,
+  statSync as statSync2,
+  writeFileSync as writeFileSync3
+} from "node:fs";
+import { dirname, join as join5, win32 as win32Path } from "node:path";
+function appCacheDir(appVersion) {
+  return join5(binCacheRoot(), "remote-app", appVersion);
+}
+function appTreeDir(appVersion) {
+  return join5(appCacheDir(appVersion), "tree");
+}
+function appPayloadPath(appVersion) {
+  return join5(appCacheDir(appVersion), `app-${appVersion}.tar.gz`);
+}
+function appPackTierForGlibc(glibc) {
+  const m = glibc?.match(/(\d+)\.(\d+)/);
+  if (!m) return "modern";
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major < 2 || major === 2 && minor < 31 ? "legacy-glibc217" : "modern";
+}
+function appPackName(appVersion, tier) {
+  return `ocrc-openchamber-pack-${appVersion}-linux-x64-${tier}.tar.gz`;
+}
+function appPackPath(appVersion, tier) {
+  return join5(appCacheDir(appVersion), appPackName(appVersion, tier));
+}
+function appPackManifestUrl(appVersion) {
+  const base = (process.env.OCRC_PACK_BASE ?? `https://github.com/BD7PIL/ocrc/releases/download/ocrc-openchamber-pack-${appVersion}`).replace(/\/+$/, "");
+  return `${base}/ocrc-openchamber-pack-manifest.json`;
+}
+function parseAppPackManifest(raw, tier) {
+  const manifest = raw;
+  const entry = manifest?.tiers?.[tier];
+  if (!entry?.asset || !entry.sha512Base64) return void 0;
+  return { asset: entry.asset, sha512Base64: entry.sha512Base64 };
+}
+function verifiedPack(file, marker) {
+  if (!existsSync2(file) || !existsSync2(marker)) return void 0;
+  const sha = readFileSync2(marker, "utf-8").trim();
+  if (!sha || sha512Base64(file) !== sha) return void 0;
+  return { sha, shaHex: sha512Hex(file) };
+}
+async function ensureAppPack(appVersion, tier, opts = {}) {
+  const file = appPackPath(appVersion, tier);
+  const marker = `${file}.sha512`;
+  if (!opts.force) {
+    const cached = verifiedPack(file, marker);
+    if (cached) return { file, bytes: statSync2(file).size, sha: cached.sha, shaHex: cached.shaHex, prepared: false, tier };
+  }
+  for (const dir of [opts.packDir, process.env.OCRC_PACK_DIR].filter((d) => !!d?.trim())) {
+    const candidate = join5(dir, appPackName(appVersion, tier));
+    if (!existsSync2(candidate)) continue;
+    const sha = sha512Base64(candidate);
+    mkdirSync5(dirname(file), { recursive: true });
+    copyFileSync(candidate, file);
+    writeFileSync3(marker, `${sha}
+`);
+    opts.onLog?.(`app pack in place: ${appPackName(appVersion, tier)} (local directory)`);
+    return { file, bytes: statSync2(file).size, sha, shaHex: sha512Hex(file), prepared: false, tier };
+  }
+  try {
+    const doFetch = opts.fetchImpl ?? fetch;
+    const manifestUrl = appPackManifestUrl(appVersion);
+    const res = await doFetch(manifestUrl, { signal: AbortSignal.timeout(2e4) });
+    if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
+    const entry = parseAppPackManifest(await res.json(), tier);
+    if (!entry) throw new Error(`manifest has no ${tier} tier`);
+    const url = new URL(entry.asset, manifestUrl).toString();
+    const dl = await doFetch(url, { signal: AbortSignal.timeout(6e5) });
+    if (!dl.ok) throw new Error(`pack HTTP ${dl.status}`);
+    const bytes = Buffer.from(await dl.arrayBuffer());
+    const sha = createHash2("sha512").update(bytes).digest("base64");
+    if (sha !== entry.sha512Base64) throw new Error("pack sha512 mismatch");
+    mkdirSync5(dirname(file), { recursive: true });
+    writeFileSync3(file, bytes);
+    writeFileSync3(marker, `${sha}
+`);
+    opts.onLog?.(`app pack fetched: ${appPackName(appVersion, tier)} (${(bytes.length / 1e6).toFixed(1)}MB)`);
+    return { file, bytes: bytes.length, sha, shaHex: sha512Hex(file), prepared: false, tier };
+  } catch (err) {
+    opts.onLog?.(`app pack unavailable (${err.message}) \u2014 falling back to the control-side cross-install`);
+    return void 0;
+  }
+}
+function runtimeCacheDir() {
+  return join5(binCacheRoot(), "remote-runtime", NODE_RUNTIME.version);
+}
+function runtimePayloadPath() {
+  return join5(runtimeCacheDir(), NODE_RUNTIME.tarball);
+}
+function npmBinary(platform = process.platform) {
+  return platform === "win32" ? "npm.cmd" : "npm";
+}
+function buildWindowsCommandLine(cmd, args) {
+  for (const token of [cmd, ...args]) {
+    if (/["%\r\n]/.test(token)) {
+      const shown = token.length > 80 ? `${token.slice(0, 80)}\u2026` : token;
+      throw new Error(`Windows command line rejected an unsafe token (quote / % expansion / newline): ${JSON.stringify(shown)}`);
+    }
+  }
+  const quote = (a) => /[\s"&|<>^()%]/.test(a) ? `"${a}"` : a;
+  return [cmd, ...args.map(quote)].join(" ");
+}
+function buildCrossInstallInvocation(appVersion, treeDir, platform = process.platform) {
+  return {
+    cmd: npmBinary(platform),
+    // `npm.cmd` needs a shell on Windows; nothing else here does.
+    needsShell: platform === "win32",
+    args: [
+      "install",
+      "-g",
+      "--prefix",
+      treeDir,
+      "--os=linux",
+      "--cpu=x64",
+      "--libc=glibc",
+      "--no-audit",
+      "--no-fund",
+      "--loglevel=error",
+      `${APP_PACKAGE}@${appVersion}`
+    ]
+  };
+}
+function buildPackInvocation(treeDirName, outFileName) {
+  return { cmd: "tar", args: ["-czf", outFileName, "-C", treeDirName, "."], needsShell: false };
+}
+function findAppPackageDir(treeDir) {
+  for (const rel of ["lib/node_modules", "node_modules"]) {
+    const dir = join5(treeDir, rel, "@openchamber", "web");
+    if (existsSync2(join5(dir, "package.json"))) return dir;
+  }
+  return void 0;
+}
+function normalizeTreeLayout(treeDir) {
+  const app = findAppPackageDir(treeDir);
+  if (!app) throw new Error(`app package not found in tree: ${treeDir} (run the cross install first)`);
+  if (app.startsWith(join5(treeDir, "lib"))) return { appPackageDir: app, moved: false };
+  const src = join5(treeDir, "node_modules");
+  const dest = join5(treeDir, "lib", "node_modules");
+  mkdirSync5(join5(treeDir, "lib"), { recursive: true });
+  if (existsSync2(dest)) rmSync2(dest, { recursive: true, force: true });
+  renameSync2(src, dest);
+  for (const shim of ["openchamber", "openchamber.cmd", "openchamber.ps1"]) {
+    rmSync2(join5(treeDir, shim), { force: true });
+  }
+  return { appPackageDir: join5(dest, "@openchamber", "web"), moved: true };
+}
+function parseShasumsLine(text, name) {
+  for (const line of (text ?? "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(trimmed);
+    if (m && m[2].trim() === name) return m[1];
+  }
+  return void 0;
+}
+function buildRuntimeProbeCommand() {
+  const p = instancePaths("x");
+  return `if [ -x ${p.node} ]; then ${p.node} --version; else echo MISSING; fi`;
+}
+function buildAppProbeCommand(appVersion) {
+  const p = instancePaths(appVersion);
+  return `if [ -f ${p.cli} ]; then ${p.node} ${p.cli} --version; else echo MISSING; fi`;
+}
+function buildRuntimePushScript(sha256Hex2) {
+  const p = instancePaths("x");
+  const short = `node-v${NODE_RUNTIME.version}`;
+  return [
+    "set -e",
+    `R="${p.root}"`,
+    `S="$R/.staging/runtime-node-${NODE_RUNTIME.version}"`,
+    'rm -rf "$S"',
+    'mkdir -p "$S"',
+    'cat > "$S/payload.tar.xz"',
+    `if ! printf '%s  %s\\n' '${sha256Hex2}' "$S/payload.tar.xz" | sha256sum -c - >/dev/null 2>&1; then`,
+    '  echo "payload sha256 mismatch (transfer corrupted or cache tainted)" >&2',
+    "  exit 4",
+    "fi",
+    `mkdir -p "$R/runtime"`,
+    `cd "$R/runtime"`,
+    `tar xf "$S/payload.tar.xz"`,
+    `rm -rf ${short}`,
+    `mv ${NODE_RUNTIME.unpackedDir} ${short}`,
+    'rm -rf "$S"',
+    `${p.node} --version`,
+    `echo "runtime: pushed"`
+  ].join("\n");
+}
+function buildAppPushScript(appVersion, sha512Base642) {
+  const p = instancePaths(appVersion);
+  const cliRel = APP_CLI_REL;
+  return [
+    "set -e",
+    `R="${p.root}"`,
+    `N="${p.node}"`,
+    `S="$R/.staging/app-${appVersion}"`,
+    `P="${p.appPrefix}"`,
+    `if [ ! -x "$N" ]; then echo "runtime missing: $N (push the runtime first)" >&2; exit 6; fi`,
+    'rm -rf "$S"',
+    'mkdir -p "$S/unpacked"',
+    'cat > "$S/payload.tar.gz"',
+    `if ! printf '%s  %s\\n' '${sha512Base642}' "$S/payload.tar.gz" | sha512sum -c - >/dev/null 2>&1; then`,
+    '  echo "payload sha512 mismatch (transfer corrupted or cache tainted)" >&2',
+    "  exit 4",
+    "fi",
+    'tar xzf "$S/payload.tar.gz" -C "$S/unpacked"',
+    `if [ ! -f "$S/unpacked/${cliRel}" ]; then`,
+    '  echo "payload shape unexpected: ' + cliRel + ' missing from payload" >&2',
+    "  exit 5",
+    "fi",
+    `mkdir -p "$R/openchamber"`,
+    `if [ -e "$P" ]; then rm -rf "$P.ocrc-bak"; mv "$P" "$P.ocrc-bak"; echo "backup: openchamber/${appVersion} \u2192 .ocrc-bak"; fi`,
+    'mv "$S/unpacked" "$P"',
+    'rm -rf "$S"',
+    `"$N" "$P/${cliRel}" --version`,
+    `echo "app: pushed"`
+  ].join("\n");
+}
+function parseAppSlots(lsOutput) {
+  return (lsOutput ?? "").split("\n").map((l) => l.trim()).filter((l) => APP_SLOT_NAME.test(l));
+}
+function pickRollbackTarget(slots, current) {
+  const versions = [...new Set(slots)].filter((s) => /^\d+\.\d+\.\d+$/.test(s) && compareSemver(s, current) < 0).sort(compareSemver);
+  return versions[versions.length - 1];
+}
+function pruneVictims(slots, keep) {
+  return slots.filter((s) => APP_SLOT_NAME.test(s) && s !== keep && s !== `${keep}.ocrc-bak`);
+}
+function buildListAppSlotsCommand() {
+  return `ls -1 "${instancePaths("x").root}/openchamber" 2>/dev/null || true`;
+}
+function buildPruneAppSlotsCommand(victims) {
+  const dir = `${instancePaths("x").root}/openchamber`;
+  return [
+    "set -e",
+    ...victims.map((v) => `rm -rf -- "${dir}/${v}"`),
+    ...victims.map((v) => `echo "pruned: ${v}"`),
+    'echo "PRUNE_DONE"'
+  ].join("\n");
+}
+function buildStagingCleanupCommand() {
+  return `rm -rf "${instancePaths("x").staging}" && echo "staging: cleaned"`;
+}
+function engineCacheDir(version, target = ENGINE_TARGET) {
+  return join5(binCacheRoot(), "remote-engine", `${version}-${target}`);
+}
+function engineBinaryPath(version, target = ENGINE_TARGET) {
+  return join5(engineCacheDir(version, target), "package", "bin", "opencode");
+}
+function controlDesktopEngineManifestPath(deps) {
+  if (deps.platform !== "win32") return void 0;
+  const localAppData = deps.env.LOCALAPPDATA;
+  if (!localAppData) return void 0;
+  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "resources", "opencode-server", "assets", "manifest.json");
+}
+function controlDesktopEnginePath(deps) {
+  if (deps.platform !== "win32") return void 0;
+  const localAppData = deps.env.LOCALAPPDATA;
+  if (!localAppData) return void 0;
+  return win32Path.join(localAppData, "Programs", "@openchamberelectron", "OpenCode.exe");
+}
+function parseDesktopEngineManifestText(text) {
+  if (!text) return void 0;
+  try {
+    const v = JSON.parse(text).version;
+    return typeof v === "string" && v ? parseOpenCodeVersionOutput(v) : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseOpenCodeVersionOutput(text) {
+  return /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(text ?? "")?.[1];
+}
+function probeControlEngineVersion(deps = defaultControlEngineDeps) {
+  const manifest = controlDesktopEngineManifestPath(deps);
+  if (manifest && deps.exists(manifest)) {
+    const v = parseDesktopEngineManifestText(deps.readText(manifest));
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
+  }
+  const desktop = controlDesktopEnginePath(deps);
+  if (desktop && deps.exists(desktop)) {
+    const v = parseOpenCodeVersionOutput(deps.versionOut(desktop, "desktop"));
+    if (v && isSupportedEngineVersion(v)) return { version: v, via: "control-desktop" };
+  }
+  const fromPath = parseOpenCodeVersionOutput(deps.versionOut("opencode", "path"));
+  if (fromPath && isSupportedEngineVersion(fromPath)) return { version: fromPath, via: "control-path" };
+  return void 0;
+}
+function controlEngineMemoized() {
+  if (controlEngineMemo === void 0) controlEngineMemo = probeControlEngineVersion() ?? null;
+  return controlEngineMemo ?? void 0;
+}
+function resolveEnginePinWithSource(explicit, deps) {
+  const named = explicit?.trim();
+  if (named) return { version: named, source: "explicit" };
+  const envPin = resolveV2Pin();
+  if (envPin) return { version: envPin, source: "env" };
+  const probe = deps ? probeControlEngineVersion(deps) : controlEngineMemoized();
+  if (probe) return { version: probe.version, source: probe.via };
+  return { version: DEFAULT_ENGINE_PIN, source: "fallback" };
+}
+function resolveEnginePin(explicit) {
+  return resolveEnginePinWithSource(explicit).version;
+}
+function enginePinSourceNote(source) {
+  switch (source) {
+    case "explicit":
+      return "--engine-version explicitly given";
+    case "env":
+      return "pinned by the OCRC_V2_PIN env var";
+    case "control-desktop":
+      return "following the OpenChamber desktop-embedded engine on the control machine";
+    case "control-path":
+      return "following the opencode on the control machine's PATH";
+    case "fallback":
+      return "fallback pin (control-machine engine probe failed)";
+  }
+}
+function enginePinLine(version, source) {
+  return `engine version ${version} (${enginePinSourceNote(source)})`;
+}
+function engineGlibcHintLine(version, tier) {
+  if (version === DEFAULT_ENGINE_PIN) return void 0;
+  if (tier !== "legacy-glibc217") return void 0;
+  return `note: engine ${version} on the legacy-glibc217 (glibc 2.17) target needs on-target verification (the verified baseline is ${DEFAULT_ENGINE_PIN})`;
+}
+function buildDeployedEngineProbeCommand() {
+  const e = `${instancePaths("x").engineDir}/opencode`;
+  return `if [ -x ${e} ]; then ${e} --version; else echo MISSING; fi`;
+}
+function buildEnginePushScript(version, sha256Hex2) {
+  const p = instancePaths("x");
+  return [
+    "set -e",
+    `R="${p.root}"`,
+    `E="${p.engineDir}/opencode"`,
+    `S="$R/.staging/engine-${version}"`,
+    'rm -rf "$S"',
+    'mkdir -p "$S" "$(dirname "$E")"',
+    'cat > "$S/opencode"',
+    `if ! printf '%s  %s\\n' '${sha256Hex2}' "$S/opencode" | sha256sum -c - >/dev/null 2>&1; then`,
+    '  echo "payload sha256 mismatch (transfer corrupted or cache tainted)" >&2',
+    "  exit 4",
+    "fi",
+    'chmod 755 "$S/opencode"',
+    'V=$("$S/opencode" --version 2>&1 | head -1)',
+    `case "$V" in *'${version}'*) ;; *) echo "engine version gate failed: $V (expected ${version})" >&2; exit 7 ;; esac`,
+    `if [ -e "$E" ]; then cp -p "$E" "$E.ocrc-bak"; echo "backup: engine/opencode \u2192 .ocrc-bak"; fi`,
+    'mv "$S/opencode" "$E"',
+    'rm -rf "$S"',
+    '"$E" --version',
+    'echo "engine: pushed"'
+  ].join("\n");
+}
+function findEgressCommands(script) {
+  const hits = /* @__PURE__ */ new Set();
+  for (const [name, re] of EGRESS_PATTERNS) if (re.test(script)) hits.add(name);
+  return [...hits];
+}
+function assertOfflineSafe(script, what = "remote script") {
+  const hits = findEgressCommands(script);
+  if (hits.length > 0) throw new Error(`${what} contains egress commands (${hits.join(", ")}) \u2014 forbidden in an offline setup`);
+}
+function buildOfflineGuardExports(port = 1) {
+  const dead = `http://127.0.0.1:${port}`;
+  return `export http_proxy='${dead}' https_proxy='${dead}' HTTP_PROXY='${dead}' HTTPS_PROXY='${dead}' no_proxy='127.0.0.1,localhost' NO_PROXY='127.0.0.1,localhost' npm_config_registry='${dead}/'; `;
+}
+function wrapForTrace(script, traceFile) {
+  const b64 = Buffer.from(script, "utf-8").toString("base64");
+  const p = instancePaths("x");
+  return [
+    `mkdir -p "${p.staging}"`,
+    `printf %s '${b64}' | base64 -d > "${p.staging}/traced.sh"`,
+    `strace -f -e trace=connect -o '${traceFile}' sh "${p.staging}/traced.sh"`,
+    "rc=$?",
+    `rm -f "${p.staging}/traced.sh"`,
+    "exit $rc"
+  ].join("\n");
+}
+function sha512Base64(file) {
+  return createHash2("sha512").update(readFileSync2(file)).digest("base64");
+}
+function sha512Hex(file) {
+  return createHash2("sha512").update(readFileSync2(file)).digest("hex");
+}
+function sha256Hex(file) {
+  return createHash2("sha256").update(readFileSync2(file)).digest("hex");
+}
+function stdinRunTransport(script, opts = {}) {
+  const command = [
+    ...opts.marker ? [`# ${opts.marker}`] : [],
+    "T=$(mktemp /tmp/.ocrc-pay.XXXXXX 2>/dev/null) || exit 95",
+    'base64 -d > "$T" || { rm -f "$T"; exit 95; }',
+    'sh "$T"',
+    "rc=$?",
+    'rm -f "$T"',
+    "exit $rc"
+  ].join("\n");
+  return { command, payload: Buffer.from(script, "utf8").toString("base64") };
+}
+function sshRun(target, command, opts = {}) {
+  return new Promise((resolve2) => {
+    const child = spawn2("ssh", buildSshExecArgs(target, command), {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: askpassEnv(target)
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = opts.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs) : void 0;
+    child.stdout?.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      resolve2({ code: null, stdout, stderr: `${stderr}
+${err.message}` });
+    });
+    child.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      resolve2({ code, stdout, stderr });
+    });
+  });
+}
+function sshRunWithStdin(target, command, input, opts = {}) {
+  return new Promise((resolve2) => {
+    const child = spawn2("ssh", buildSshExecArgs(target, command), {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: askpassEnv(target)
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve2(r);
+    };
+    const timer = opts.timeoutMs ? setTimeout(() => {
+      child.kill("SIGKILL");
+      done({ code: null, stdout, stderr: `${stderr}
+timeout after ${opts.timeoutMs}ms` });
+    }, opts.timeoutMs) : void 0;
+    child.stdout?.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
+${err.message}` }));
+    child.on("close", (code) => done({ code, stdout, stderr }));
+    child.stdin?.on("error", () => {
+    });
+    child.stdin?.end(input);
+  });
+}
+function pushFileOverSsh(target, file, script, opts = {}) {
+  return new Promise((resolve2) => {
+    const total = statSync2(file).size;
+    let sent = 0;
+    const child = spawn2("ssh", buildSshExecArgs(target, script), {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: askpassEnv(target)
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve2(r);
+    };
+    const timer = opts.timeoutMs ? setTimeout(() => {
+      child.kill("SIGKILL");
+      done({ code: null, stdout, stderr: `${stderr}
+timeout after ${opts.timeoutMs}ms` });
+    }, opts.timeoutMs) : void 0;
+    child.stdout?.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
+${err.message}` }));
+    child.on("close", (code) => done({ code, stdout, stderr }));
+    const src = createReadStream(file);
+    src.on("data", (chunk) => {
+      sent += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      opts.onProgress?.(sent, total);
+    });
+    src.on("error", (err) => {
+      try {
+        child.kill();
+      } catch {
+      }
+      done({ code: null, stdout, stderr: `${stderr}
+read ${file}: ${err.message}` });
+    });
+    child.stdin?.on("error", (err) => {
+      if (err.code !== "EPIPE") stderr += `
+stdin: ${err.message}`;
+    });
+    src.pipe(child.stdin);
+  });
+}
+function pipeTarOverSsh(target, dir, script, timeoutMs = 12e4) {
+  return new Promise((resolve2) => {
+    const tar = spawn2("tar", ["-czf", "-", "-C", dir, "."], { stdio: ["ignore", "pipe", "pipe"] });
+    const remote = spawn2("ssh", buildSshExecArgs(target, script), {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: askpassEnv(target)
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve2(r);
+    };
+    const timer = setTimeout(() => {
+      try {
+        remote.kill("SIGKILL");
+      } catch {
+      }
+      try {
+        tar.kill("SIGKILL");
+      } catch {
+      }
+      done({ code: null, stdout, stderr: `${stderr}
+timeout after ${timeoutMs}ms` });
+    }, timeoutMs);
+    remote.stdout?.on("data", (d) => {
+      stdout += d.toString();
+    });
+    remote.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    remote.on("error", (err) => done({ code: null, stdout, stderr: `${stderr}
+${err.message}` }));
+    remote.on("close", (code) => done({ code, stdout, stderr }));
+    remote.stdin?.on("error", () => {
+    });
+    tar.on("error", (err) => {
+      try {
+        remote.kill();
+      } catch {
+      }
+      done({ code: null, stdout, stderr: `${stderr}
+tar: ${err.message}` });
+    });
+    tar.stderr?.on("data", (d) => {
+      stderr += d.toString();
+    });
+    tar.stdout?.pipe(remote.stdin);
+  });
+}
+async function runInvocation(inv, cwd) {
+  await new Promise((resolve2, reject) => {
+    const child = inv.needsShell ? spawn2(buildWindowsCommandLine(inv.cmd, inv.args), { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] }) : spawn2(inv.cmd, inv.args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr?.on("data", (d) => {
+      err += d.toString();
+    });
+    child.on("error", (e) => reject(new Error(`${inv.cmd}: ${e.message}`)));
+    child.on("close", (code) => code === 0 ? resolve2() : reject(new Error(`${inv.cmd} ${inv.args.join(" ")} exited with code ${code}
+${err.trim().slice(-2e3)}`)));
+  });
+}
+async function ensureAppTree(appVersion, opts = {}) {
+  const treeDir = appTreeDir(appVersion);
+  if (opts.force) rmSync2(treeDir, { recursive: true, force: true });
+  if (findAppPackageDir(treeDir)) {
+    const layout2 = normalizeTreeLayout(treeDir);
+    if (layout2.moved) opts.onLog?.(`tree normalized to lib/node_modules: ${layout2.appPackageDir}`);
+    return { treeDir, installed: false };
+  }
+  mkdirSync5(dirname(treeDir), { recursive: true });
+  const inv = buildCrossInstallInvocation(appVersion, treeDir);
+  opts.onLog?.(`$ ${inv.cmd} ${inv.args.join(" ")}`);
+  await runInvocation(inv, dirname(treeDir));
+  const layout = normalizeTreeLayout(treeDir);
+  opts.onLog?.(`tree ready: ${layout.appPackageDir}${layout.moved ? " (normalized to lib/node_modules)" : ""}`);
+  return { treeDir, installed: true };
+}
+async function ensureAppPayload(appVersion, opts = {}) {
+  if (opts.tier) {
+    const pack = await ensureAppPack(appVersion, opts.tier, { force: opts.force, onLog: opts.onLog, packDir: opts.packDir });
+    if (pack) return pack;
+  }
+  const { treeDir } = await ensureAppTree(appVersion, opts);
+  const payload = appPayloadPath(appVersion);
+  const marker = `${payload}.sha512`;
+  const fresh = existsSync2(payload) && existsSync2(marker) && statSync2(payload).mtimeMs >= statSync2(treeDir).mtimeMs;
+  if (fresh && !opts.force) {
+    const bytes = statSync2(payload).size;
+    return { file: payload, bytes, sha: readFileSync2(marker, "utf-8").trim(), shaHex: sha512Hex(payload), prepared: false };
+  }
+  const inv = buildPackInvocation("tree", `app-${appVersion}.tar.gz`);
+  opts.onLog?.(`$ tar czf ${payload} -C ${treeDir} .`);
+  await runInvocation(inv, appCacheDir(appVersion));
+  const sha = sha512Base64(payload);
+  writeFileSync3(marker, `${sha}
+`);
+  return { file: payload, bytes: statSync2(payload).size, sha, shaHex: sha512Hex(payload), prepared: true };
+}
+async function ensureRuntimePayload(opts = {}) {
+  const file = runtimePayloadPath();
+  const sums = join5(runtimeCacheDir(), "SHASUMS256.txt");
+  const marker = `${file}.sha256`;
+  if (existsSync2(file) && existsSync2(marker) && !opts.force) {
+    const sha2 = readFileSync2(marker, "utf-8").trim();
+    if (sha256Hex(file) === sha2) return { file, bytes: statSync2(file).size, sha: sha2, shaHex: sha2, prepared: false };
+    opts.onLog?.(`cache checksum mismatch, refetching: ${file}`);
+    rmSync2(file, { force: true });
+  }
+  mkdirSync5(runtimeCacheDir(), { recursive: true });
+  const fetchTo = async (url, dest) => {
+    opts.onLog?.(`$ curl -fsSL ${url}`);
+    const res = await fetch(url, { signal: AbortSignal.timeout(6e5) });
+    if (!res.ok) throw new Error(`GET ${url} \u2192 HTTP ${res.status}`);
+    writeFileSync3(dest, Buffer.from(await res.arrayBuffer()));
+  };
+  await fetchTo(`${NODE_RUNTIME.base}/SHASUMS256.txt`, sums);
+  await fetchTo(`${NODE_RUNTIME.base}/${NODE_RUNTIME.tarball}`, file);
+  const expected = parseShasumsLine(readFileSync2(sums, "utf-8"), NODE_RUNTIME.tarball);
+  if (!expected) throw new Error(`SHASUMS256.txt has no entry for ${NODE_RUNTIME.tarball}`);
+  const sha = sha256Hex(file);
+  if (sha !== expected) {
+    rmSync2(file, { force: true });
+    throw new Error(`runtime tarball sha256 mismatch: expected ${expected.slice(0, 16)}\u2026, got ${sha.slice(0, 16)}\u2026`);
+  }
+  writeFileSync3(marker, `${sha}
+`);
+  return { file, bytes: statSync2(file).size, sha, shaHex: sha, prepared: true };
+}
+function decorate(script, what, diag, label) {
+  assertOfflineSafe(script, `${label} remote script`);
+  let out = diag?.guard ? `${buildOfflineGuardExports()}${script}` : script;
+  if (diag?.trace) out = wrapForTrace(out, `${diag.trace}.${what}`);
+  return out;
+}
+function tailLine(r, host) {
+  const text = `${r.stdout}
+${r.stderr}`.split("\n").map((l) => l.trim()).filter(Boolean);
+  const line = text[text.length - 1] ?? `exit ${r.code}`;
+  const hint = host ? hostKeyFailureHint(host, r.stderr) : "";
+  return hint ? `${line}
+${hint}` : line;
+}
+async function probeRemoteRuntime(target) {
+  const r = await sshRun(target, buildRuntimeProbeCommand(), { timeoutMs: 3e4 });
+  const v = r.stdout.trim().split("\n")[0] ?? "";
+  return v && v !== "MISSING" ? v : void 0;
+}
+async function probeRemoteApp(target, appVersion) {
+  const r = await sshRun(target, buildAppProbeCommand(appVersion), { timeoutMs: 6e4 });
+  const v = r.stdout.trim().split("\n")[0] ?? "";
+  return v && v !== "MISSING" ? v : void 0;
+}
+async function deployRuntimeToRemote(target, opts = {}) {
+  const existing = await probeRemoteRuntime(target);
+  if (existing === `v${NODE_RUNTIME.version}` && !opts.force) {
+    opts.onLog?.(`runtime already in place: ${existing} (skipping push)`);
+    return { ok: true, detail: `already in place ${existing}` };
+  }
+  const payload = await ensureRuntimePayload(opts);
+  const script = decorate(buildRuntimePushScript(payload.shaHex), "runtime", opts, "runtime push");
+  opts.onLog?.(`pushing runtime ${(payload.bytes / 1e6).toFixed(1)}MB (sha256 ${payload.shaHex.slice(0, 12)}\u2026)`);
+  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 9e5, onProgress: opts.onProgress });
+  if (r.code !== 0) return { ok: false, detail: `runtime push failed: ${tailLine(r, target.host)}` };
+  const version = r.stdout.trim().split("\n").filter((l) => /^v\d/.test(l)).pop() ?? "";
+  if (version !== `v${NODE_RUNTIME.version}`) return { ok: false, detail: `runtime version mismatch: ${version || "(no output)"}` };
+  return { ok: true, detail: `pushed ${version}` };
+}
+async function deployAppToRemote(target, appVersion, opts = {}) {
+  const existing = await probeRemoteApp(target, appVersion);
+  if (existing === appVersion && !opts.force) {
+    opts.onLog?.(`app already in place: ${existing} (skipping push)`);
+    return { ok: true, detail: `already in place ${existing}` };
+  }
+  const payload = await ensureAppPayload(appVersion, opts);
+  const script = decorate(buildAppPushScript(appVersion, payload.shaHex), "app", opts, "app push");
+  opts.onLog?.(`pushing app ${(payload.bytes / 1e6).toFixed(1)}MB (sha512 ${payload.shaHex.slice(0, 12)}\u2026)`);
+  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 18e5, onProgress: opts.onProgress });
+  if (r.code !== 0) return { ok: false, detail: `app push failed: ${tailLine(r, target.host)}` };
+  const version = r.stdout.trim().split("\n").filter((l) => /^\d+\.\d+\.\d+/.test(l)).pop() ?? "";
+  if (version !== appVersion) return { ok: false, detail: `app version mismatch: ${version || "(no output)"}` };
+  return { ok: true, detail: `pushed ${version}` };
+}
+async function ensureEngineBinary(opts = {}) {
+  const resolution = resolveEnginePinWithSource(opts.version);
+  if (!opts.version?.trim()) opts.onLog?.(enginePinLine(resolution.version, resolution.source));
+  const version = resolution.version;
+  const target = opts.target ?? npmTargetFor("linux", "x64");
+  const bin = engineBinaryPath(version, target);
+  const marker = `${bin}.sha256`;
+  if (existsSync2(bin) && existsSync2(marker) && !opts.force) {
+    const sha2 = sha256Hex(bin);
+    if (sha2 === readFileSync2(marker, "utf-8").trim()) {
+      return { file: bin, bytes: statSync2(bin).size, sha: sha2, shaHex: sha2, prepared: false, version, target };
+    }
+    opts.onLog?.(`engine cache checksum mismatch, refetching: ${bin}`);
+    rmSync2(bin, { force: true });
+  }
+  opts.onLog?.(`$ bin-cache: @opencode/cli-${target}@${version}`);
+  const tgz = await cacheArtifact(version, target);
+  const extracted = await extractBinary(tgz, engineCacheDir(version, target));
+  const sha = sha256Hex(extracted);
+  writeFileSync3(`${extracted}.sha256`, `${sha}
+`);
+  return { file: extracted, bytes: statSync2(extracted).size, sha, shaHex: sha, prepared: true, version, target };
+}
+async function probeRemoteEngine(target) {
+  const r = await sshRun(target, buildDeployedEngineProbeCommand(), { timeoutMs: 3e4 });
+  const v = r.stdout.trim().split("\n")[0] ?? "";
+  return v && v !== "MISSING" ? v : void 0;
+}
+async function deployEngineToRemote(target, opts = {}) {
+  const payload = await ensureEngineBinary(opts);
+  const expected = `opencode v${payload.version}`;
+  const existing = await probeRemoteEngine(target);
+  const path = `${instancePaths("x").engineDir}/opencode`;
+  if (existing === expected && !opts.force) {
+    opts.onLog?.(`engine already in place: ${existing} (skipping push)`);
+    return { ok: true, detail: `already in place ${expected}`, version: payload.version, path };
+  }
+  const script = decorate(buildEnginePushScript(payload.version, payload.shaHex), "engine", opts, "engine push");
+  opts.onLog?.(`pushing engine ${payload.version} ${(payload.bytes / 1e6).toFixed(0)}MB (sha256 ${payload.shaHex.slice(0, 12)}\u2026)`);
+  const r = await pushFileOverSsh(target, payload.file, script, { timeoutMs: 9e5, onProgress: opts.onProgress });
+  if (r.code !== 0) return { ok: false, detail: `engine push failed: ${tailLine(r, target.host)}`, version: payload.version, path };
+  const printed = r.stdout.trim().split("\n").filter((l) => /opencode v/.test(l)).pop() ?? "";
+  if (printed !== expected) return { ok: false, detail: `engine version mismatch: ${printed || "(no output)"} (expected ${expected})`, version: payload.version, path };
+  return { ok: true, detail: `pushed ${printed}`, version: payload.version, path };
+}
+async function provisionOffline(target, appVersion, opts = {}) {
+  const runtime = await deployRuntimeToRemote(target, opts);
+  if (!runtime.ok) {
+    const why = { version: resolveEnginePin(opts.engineVersion), path: `${instancePaths("x").engineDir}/opencode` };
+    return {
+      ok: false,
+      runtime,
+      engine: { ok: false, detail: "runtime not ready, skipping engine", ...why },
+      app: { ok: false, detail: "runtime not ready, skipping app" }
+    };
+  }
+  const engine = opts.skipEngine ? { ok: true, detail: "skipped by explicit pin (using the remote machine's existing engine)", version: opts.engineVersion ?? "", path: "" } : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
+  const app = await deployAppToRemote(target, appVersion, opts);
+  const ok = runtime.ok && engine.ok && app.ok;
+  if (ok) {
+    const r = await sshRun(target, buildStagingCleanupCommand(), { timeoutMs: 3e4 });
+    if (r.code !== 0) opts.onLog?.("staging cleanup did not succeed (non-blocking; the next successful install sweeps again)");
+  }
+  return { ok, runtime, engine, app };
+}
+var log2, APP_PACKAGE, APP_SLOT_NAME, ENGINE_TARGET, PATH_PROBE_BIN, defaultControlEngineDeps, controlEngineMemo, EGRESS_PATTERNS;
+var init_remote_instance_push = __esm({
+  "../../src/core/remote-instance-push.ts"() {
+    "use strict";
+    init_logger();
+    init_bin_cache();
+    init_remote_common();
+    init_ssh_askpass();
+    init_remote_instance();
+    log2 = createLogger("remote-instance-push");
+    APP_PACKAGE = "@openchamber/web";
+    APP_SLOT_NAME = /^(\d+\.\d+\.\d+)(\.ocrc-bak)?$/;
+    ENGINE_TARGET = "linux-x64";
+    PATH_PROBE_BIN = "opencode";
+    defaultControlEngineDeps = {
+      platform: process.platform,
+      env: process.env,
+      exists: (p) => existsSync2(p),
+      readText: (p) => {
+        try {
+          return readFileSync2(p, "utf8");
+        } catch {
+          return void 0;
+        }
+      },
+      versionOut: (bin, via) => {
+        try {
+          const stdio = ["ignore", "pipe", "pipe"];
+          if (via === "path" && process.platform === "win32") {
+            if (bin !== PATH_PROBE_BIN) {
+              throw new Error(`the through-shell PATH probe only allows the internal constant ${PATH_PROBE_BIN}, got: ${bin}`);
+            }
+            return execFileSync(`${bin} --version`, { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio, shell: true });
+          }
+          return execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 15e3, windowsHide: true, stdio });
+        } catch {
+          return void 0;
+        }
+      }
+    };
+    EGRESS_PATTERNS = [
+      ["curl", /\bcurl\b/],
+      ["wget", /\bwget\b/],
+      ["npm", /\bnpm\b/],
+      ["npx", /\bnpx\b/],
+      ["yarn", /\byarn\b/],
+      ["pnpm", /\bpnpm\b/],
+      ["bun", /\bbun\b/],
+      ["git", /\bgit\b/],
+      ["pip", /\bpip3?\b/],
+      ["apt", /\bapt(-get)?\b/],
+      ["yum", /\byum\b/],
+      ["dnf", /\bdnf\b/],
+      ["ssh", /\bssh\b/],
+      ["scp/sftp", /\b(?:scp|sftp)\b/],
+      ["nc/telnet", /\b(?:nc|ncat|telnet)\b/],
+      ["upstream installer", /opencode\.ai\/install/]
+    ];
+  }
+});
+
 // ../../src/core/components.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { createHash as createHash3 } from "node:crypto";
-import { cpSync, existsSync as existsSync5, mkdirSync as mkdirSync7, readFileSync as readFileSync5, readdirSync as readdirSync2, rmSync as rmSync3, statSync as statSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { cpSync, existsSync as existsSync3, mkdirSync as mkdirSync6, readFileSync as readFileSync3, readdirSync, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync4 } from "node:fs";
 import { homedir as homedir3, tmpdir } from "node:os";
-import { basename, dirname as dirname3, isAbsolute, join as join9, resolve, sep } from "node:path";
+import { basename, dirname as dirname2, isAbsolute, join as join6, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 function fail(source, message) {
   throw new Error(`${source}: ${message}`);
@@ -2059,7 +2059,7 @@ function parseComponentManifest(raw, source = "provision.json") {
   return manifest;
 }
 function tarBinary() {
-  return process.platform === "win32" ? join9(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+  return process.platform === "win32" ? join6(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 }
 function tarReadMember(tarball, member) {
   return execFileSync2(tarBinary(), ["-xOf", tarball, member], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
@@ -2074,11 +2074,11 @@ function reconcileVersion(manifest, packageJsonText) {
   return manifest;
 }
 function readManifestFromDir(dir) {
-  const file = join9(dir, "provision.json");
-  if (!existsSync5(file)) throw new Error(`${dir}: no provision.json (a component must ship its own install contract)`);
-  const manifest = parseComponentManifest(JSON.parse(readFileSync5(file, "utf8")), file);
-  const pkgFile = join9(dir, "package.json");
-  return reconcileVersion(manifest, existsSync5(pkgFile) ? readFileSync5(pkgFile, "utf8") : null);
+  const file = join6(dir, "provision.json");
+  if (!existsSync3(file)) throw new Error(`${dir}: no provision.json (a component must ship its own install contract)`);
+  const manifest = parseComponentManifest(JSON.parse(readFileSync3(file, "utf8")), file);
+  const pkgFile = join6(dir, "package.json");
+  return reconcileVersion(manifest, existsSync3(pkgFile) ? readFileSync3(pkgFile, "utf8") : null);
 }
 function readManifestFromTarball(tarball) {
   let text;
@@ -2096,16 +2096,16 @@ function readManifestFromTarball(tarball) {
   return reconcileVersion(manifest, pkgText);
 }
 function componentCacheDir() {
-  const home = process.env.OCRC_HOME ?? join9(homedir3(), ".ocrc");
-  return join9(home, "component-cache");
+  const home = process.env.OCRC_HOME ?? join6(homedir3(), ".ocrc");
+  return join6(home, "component-cache");
 }
 function sha256File(file) {
-  return createHash3("sha256").update(readFileSync5(file)).digest("hex");
+  return createHash3("sha256").update(readFileSync3(file)).digest("hex");
 }
 function packDirectory(dir) {
-  const staging = join9(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
-  const target = join9(staging, "package");
-  mkdirSync7(target, { recursive: true });
+  const staging = join6(tmpdir(), `ocrc-component-${process.pid}-${Date.now()}`);
+  const target = join6(staging, "package");
+  mkdirSync6(target, { recursive: true });
   cpSync(dir, target, {
     recursive: true,
     filter: (src) => {
@@ -2121,13 +2121,13 @@ function packDirectory(dir) {
 function findNpmCliJs() {
   const candidates = [];
   const viaEnv = process.env.npm_execpath;
-  if (viaEnv && /npm-cli\.js$/.test(viaEnv.replaceAll("\\", "/")) && existsSync5(viaEnv)) candidates.push(viaEnv);
-  const nodeDir = dirname3(process.execPath);
+  if (viaEnv && /npm-cli\.js$/.test(viaEnv.replaceAll("\\", "/")) && existsSync3(viaEnv)) candidates.push(viaEnv);
+  const nodeDir = dirname2(process.execPath);
   candidates.push(
-    join9(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
-    join9(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")
+    join6(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    join6(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js")
   );
-  return candidates.find((c) => existsSync5(c));
+  return candidates.find((c) => existsSync3(c));
 }
 function npmPackInvocation(spec, platform, execPath, npmCli) {
   const trimmed = spec.trim();
@@ -2143,8 +2143,8 @@ function npmPackInvocation(spec, platform, execPath, npmCli) {
   return { command: "npm", args: ["pack", spec] };
 }
 function packNpmSpec(spec) {
-  const dir = join9(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
-  mkdirSync7(dir, { recursive: true });
+  const dir = join6(tmpdir(), `ocrc-npm-${process.pid}-${Date.now()}`);
+  mkdirSync6(dir, { recursive: true });
   const inv = npmPackInvocation(spec, process.platform, process.execPath, findNpmCliJs());
   try {
     execFileSync2(inv.command, [...inv.args, "--silent", "--pack-destination", dir], {
@@ -2154,12 +2154,12 @@ function packNpmSpec(spec) {
     rmSync3(dir, { recursive: true, force: true });
     throw err;
   }
-  const tgz = readdirSync2(dir).find((f) => f.endsWith(".tgz"));
+  const tgz = readdirSync(dir).find((f) => f.endsWith(".tgz"));
   if (!tgz) {
     rmSync3(dir, { recursive: true, force: true });
     throw new Error(`npm pack ${spec}: produced no tgz`);
   }
-  return join9(dir, tgz);
+  return join6(dir, tgz);
 }
 function probeTarball(tarball) {
   let provision = null;
@@ -2190,8 +2190,8 @@ function fetchNpmSpec(spec) {
   const cache2 = componentCacheDir();
   const exact = exactNpmVersion(spec);
   if (exact) {
-    const cached = join9(cache2, `${exact.scopeless}-${exact.version}.tgz`);
-    if (existsSync5(cached)) {
+    const cached = join6(cache2, `${exact.scopeless}-${exact.version}.tgz`);
+    if (existsSync3(cached)) {
       const probe = probeTarball(cached);
       if (probe.kind === "component") return { kind: "component", manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) };
       if (probe.kind === "plain") return { kind: "plain", tarball: cached };
@@ -2201,11 +2201,11 @@ function fetchNpmSpec(spec) {
   try {
     const probe = probeTarball(packed);
     if (probe.kind === "corrupt") throw new Error(`${spec}: ${probe.message}`);
-    mkdirSync7(cache2, { recursive: true });
+    mkdirSync6(cache2, { recursive: true });
     if (probe.kind === "component") {
-      const cached = join9(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
-      if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
-        writeFileSync5(cached, readFileSync5(packed), { mode: 420 });
+      const cached = join6(cache2, `${probe.manifest.name}-${probe.manifest.version}.tgz`);
+      if (!existsSync3(cached) || sha256File(cached) !== sha256File(packed)) {
+        writeFileSync4(cached, readFileSync3(packed), { mode: 420 });
       }
       return { kind: "component", manifest: probe.manifest, tarball: cached, sha256: sha256File(cached) };
     }
@@ -2213,9 +2213,9 @@ function fetchNpmSpec(spec) {
       const pkg = JSON.parse(tarReadMember(packed, "package/package.json"));
       const name = typeof pkg.name === "string" && pkg.name ? pkg.name.includes("/") ? pkg.name.split("/").pop() : pkg.name : void 0;
       if (name && typeof pkg.version === "string" && pkg.version) {
-        const cached = join9(cache2, `${name}-${pkg.version}.tgz`);
-        if (!existsSync5(cached) || sha256File(cached) !== sha256File(packed)) {
-          writeFileSync5(cached, readFileSync5(packed), { mode: 420 });
+        const cached = join6(cache2, `${name}-${pkg.version}.tgz`);
+        if (!existsSync3(cached) || sha256File(cached) !== sha256File(packed)) {
+          writeFileSync4(cached, readFileSync3(packed), { mode: 420 });
         }
         return { kind: "plain", tarball: cached };
       }
@@ -2223,7 +2223,7 @@ function fetchNpmSpec(spec) {
     }
     return { kind: "plain" };
   } finally {
-    rmSync3(dirname3(packed), { recursive: true, force: true });
+    rmSync3(dirname2(packed), { recursive: true, force: true });
   }
 }
 async function prepareComponent(source) {
@@ -2231,12 +2231,12 @@ async function prepareComponent(source) {
   let temporary;
   let directory;
   let manifest;
-  if (existsSync5(source) && statSync4(source).isDirectory()) {
+  if (existsSync3(source) && statSync3(source).isDirectory()) {
     directory = source;
     manifest = readManifestFromDir(source);
     tarball = packDirectory(source);
     temporary = tarball;
-  } else if (existsSync5(source)) {
+  } else if (existsSync3(source)) {
     manifest = readManifestFromTarball(source);
     tarball = source;
   } else {
@@ -2246,10 +2246,10 @@ async function prepareComponent(source) {
     tarball = fetched.tarball;
   }
   const cache2 = componentCacheDir();
-  mkdirSync7(cache2, { recursive: true });
-  const cached = join9(cache2, `${manifest.name}-${manifest.version}.tgz`);
-  if (!existsSync5(cached) || sha256File(cached) !== sha256File(tarball)) {
-    writeFileSync5(cached, readFileSync5(tarball), { mode: 420 });
+  mkdirSync6(cache2, { recursive: true });
+  const cached = join6(cache2, `${manifest.name}-${manifest.version}.tgz`);
+  if (!existsSync3(cached) || sha256File(cached) !== sha256File(tarball)) {
+    writeFileSync4(cached, readFileSync3(tarball), { mode: 420 });
   }
   if (temporary) rmSync3(temporary, { force: true });
   return { manifest, tarball: cached, sha256: sha256File(cached), directory };
@@ -2258,13 +2258,13 @@ async function resolveComponentSources(opts = {}) {
   const out = { components: [], syncEntries: [], excludedLocal: [], names: [], notes: [], failures: [] };
   for (const source of opts.components ?? []) {
     const prepared = await prepareComponent(source);
-    const isDir = existsSync5(source) && statSync4(source).isDirectory();
+    const isDir = existsSync3(source) && statSync3(source).isDirectory();
     out.components.push({
       prepared,
       explicit: true,
       index: out.components.length + 1,
       raw: source,
-      sourceKind: isDir ? "directory" : existsSync5(source) ? "tarball" : "npm"
+      sourceKind: isDir ? "directory" : existsSync3(source) ? "tarball" : "npm"
     });
     out.names.push(prepared.manifest.name);
   }
@@ -2405,7 +2405,7 @@ function resolveLocalPathSpec(spec, configDir) {
   }
   if (/^file:/i.test(s)) return s.slice("file:".length);
   if (s === "~" || s.startsWith("~/") || s.startsWith(`~${sep}`)) {
-    return join9(process.env.HOME ?? process.env.USERPROFILE ?? "", s.slice(1));
+    return join6(process.env.HOME ?? process.env.USERPROFILE ?? "", s.slice(1));
   }
   if (isAbsolute(s)) return s;
   return resolve(configDir, s);
@@ -2436,9 +2436,9 @@ function classifyPluginEntry(value, configDir) {
   if (spec.startsWith("opencode.")) return { kind: "pass-through", entry, pkg: spec };
   if (isLocalPathSpec(spec)) {
     const abs = resolveLocalPathSpec(spec, configDir);
-    const exists = existsSync5(abs);
-    const isDir = exists && statSync4(abs).isDirectory();
-    const hasProvision = isDir && existsSync5(join9(abs, "provision.json"));
+    const exists = existsSync3(abs);
+    const isDir = exists && statSync3(abs).isDirectory();
+    const hasProvision = isDir && existsSync3(join6(abs, "provision.json"));
     return { kind: "local-path", entry, pkg: spec, abs, exists, isDir, hasProvision, options };
   }
   if (isUrlSpec(spec)) return { kind: "url", entry, pkg: spec, options };
@@ -2517,7 +2517,7 @@ function buildArtifactPushScript(dest, sha256, mode = "0644") {
   const f = dest.replace(/^~\//, "$HOME/");
   return [
     "set -e",
-    `D="${dirname3(f)}"`,
+    `D="${dirname2(f)}"`,
     `F="${f}"`,
     'mkdir -p "$D"',
     'cat > "$F.part"',
@@ -2549,21 +2549,21 @@ async function remoteSha(target, dest) {
   return (r.stdout.trim().split("\n").pop() ?? "").trim();
 }
 async function fetchArtifact(artifact) {
-  const cache2 = join9(componentCacheDir(), "artifacts");
-  mkdirSync7(cache2, { recursive: true });
-  const dest = join9(cache2, `${artifact.id}-${artifact.version}`);
-  if (existsSync5(dest) && sha256File(dest) === artifact.sha256) return dest;
+  const cache2 = join6(componentCacheDir(), "artifacts");
+  mkdirSync6(cache2, { recursive: true });
+  const dest = join6(cache2, `${artifact.id}-${artifact.version}`);
+  if (existsSync3(dest) && sha256File(dest) === artifact.sha256) return dest;
   const buf = /^https?:/.test(artifact.url) ? await (async () => {
     const res = await proxyAwareFetch(artifact.url, 9e5);
     if (!res.ok || !res.body) throw new Error(`download ${artifact.id} failed: HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
-  })() : readFileSync5(artifact.url);
+  })() : readFileSync3(artifact.url);
   if (artifact.size !== void 0 && buf.length !== artifact.size) {
     throw new Error(`${artifact.id} size mismatch: expected ${artifact.size}, got ${buf.length}`);
   }
   const actual = createHash3("sha256").update(buf).digest("hex");
   if (actual !== artifact.sha256) throw new Error(`${artifact.id} sha256 mismatch: expected ${artifact.sha256}, got ${actual}`);
-  writeFileSync5(dest, buf, { mode: 420 });
+  writeFileSync4(dest, buf, { mode: 420 });
   return dest;
 }
 async function installPreparedComponent(target, component, opts) {
@@ -2572,7 +2572,7 @@ async function installPreparedComponent(target, component, opts) {
   const { manifest } = component;
   const dir = componentRemoteDir(manifest);
   const tarballName = `${manifest.name}-${manifest.version}.tgz`;
-  mkdirSync7(componentCacheDir(), { recursive: true });
+  mkdirSync6(componentCacheDir(), { recursive: true });
   const push = await pushFileOverSsh(target, component.tarball, [
     "set -e",
     `mkdir -p "${dir}"`,
@@ -2619,7 +2619,7 @@ async function installPreparedComponent(target, component, opts) {
       else details.push(`extension ${ext.id}: download failed HTTP ${res.status} (does not block instance start)`);
     } else {
       try {
-        buf = readFileSync5(source);
+        buf = readFileSync3(source);
       } catch {
         details.push(`extension ${ext.id}: cannot read ${source} (does not block instance start)`);
       }
@@ -2628,8 +2628,8 @@ async function installPreparedComponent(target, component, opts) {
       if (buf.subarray(0, 2).toString() !== "PK") {
         details.push(`extension ${ext.id}: not a zip (does not block instance start)`);
       } else {
-        const zipLocal = join9(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
-        writeFileSync5(zipLocal, buf);
+        const zipLocal = join6(componentCacheDir(), `${ext.id}-${manifest.version}.zip`);
+        writeFileSync4(zipLocal, buf);
         const p = await pushFileOverSsh(target, zipLocal, [
           "set -e",
           `cat > "${zipPath}.part"`,
@@ -2794,6 +2794,7 @@ __export(instance_config_exports, {
   PEER_AUTH_PATH: () => PEER_AUTH_PATH,
   PEER_CONFIG_DIR: () => PEER_CONFIG_DIR,
   PROVIDER_PROBE_MARKER: () => PROVIDER_PROBE_MARKER,
+  SYNC_ENTRY_DIRECTIONS: () => SYNC_ENTRY_DIRECTIONS,
   applyKeyDeletes: () => applyKeyDeletes,
   authMergeProgram: () => authMergeProgram,
   authSyncRunProgram: () => authSyncRunProgram,
@@ -2810,6 +2811,7 @@ __export(instance_config_exports, {
   extractConfigTar: () => extractConfigTar,
   findPeerOnlyKeys: () => findPeerOnlyKeys,
   findShadowedKeys: () => findShadowedKeys,
+  formatSyncScope: () => formatSyncScope,
   gunzipCapped: () => gunzipCapped,
   isSafeConfigRel: () => isSafeConfigRel,
   judgeInstanceBinding: () => judgeInstanceBinding,
@@ -2825,26 +2827,69 @@ __export(instance_config_exports, {
   parsePullSize: () => parsePullSize,
   planConfigSync: () => planConfigSync,
   providerProbeProgram: () => providerProbeProgram,
+  pushScopeFileFilter: () => pushScopeFileFilter,
   readLocalConfig: () => readLocalConfig,
   readLocalEffectiveConfig: () => readLocalEffectiveConfig,
   resolveManagedPaths: () => resolveManagedPaths,
+  sanitizeSyncScope: () => sanitizeSyncScope,
+  scopeAllowsPull: () => scopeAllowsPull,
+  scopeAllowsPush: () => scopeAllowsPush,
   stageConfigFiles: () => stageConfigFiles,
   syncEntryCovering: () => syncEntryCovering,
-  syncEntrySources: () => syncEntrySources
+  syncEntrySources: () => syncEntrySources,
+  syncScopeCustomizedCount: () => syncScopeCustomizedCount,
+  syncScopeDirection: () => syncScopeDirection
 });
-import { copyFileSync as copyFileSync2, existsSync as existsSync6, mkdirSync as mkdirSync8, readFileSync as readFileSync6, readdirSync as readdirSync3, rmSync as rmSync4, statSync as statSync5, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync4, mkdirSync as mkdirSync7, readFileSync as readFileSync4, readdirSync as readdirSync2, rmSync as rmSync4, statSync as statSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { createHash as createHash4 } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { dirname as dirname4, join as join10, relative, sep as sep2 } from "node:path";
+import { dirname as dirname3, join as join7, relative, sep as sep2 } from "node:path";
 function expandTilde(p) {
   if (p !== "~" && !p.startsWith("~/") && !p.startsWith(`~${sep2}`)) return p;
-  return join10(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
+  return join7(process.env.HOME ?? process.env.USERPROFILE ?? "", p.slice(1));
 }
 function syncEntryCovering(rel) {
   return INSTANCE_SYNC_ENTRIES.find((e) => rel === e.entry || rel.startsWith(`${e.entry}/`));
 }
 function syncEntrySources() {
   return INSTANCE_SYNC_ENTRIES.filter((e) => e.localSource !== void 0).map((e) => ({ entry: e.entry, root: expandTilde(e.localSource) }));
+}
+function syncScopeDirection(scope, entry) {
+  const d = scope?.[entry];
+  return d === "push" || d === "pull" || d === "skip" ? d : "both";
+}
+function scopeAllowsPush(d) {
+  return d === "both" || d === "push";
+}
+function scopeAllowsPull(d) {
+  return d === "both" || d === "pull";
+}
+function sanitizeSyncScope(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const out = {};
+  for (const [entry, value] of Object.entries(raw)) {
+    if (!INSTANCE_SYNC_ENTRIES.some((e) => e.entry === entry)) continue;
+    if (value !== "push" && value !== "pull" && value !== "skip") continue;
+    out[entry] = value;
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+}
+function syncScopeCustomizedCount(scope) {
+  return scope ? Object.keys(scope).length : 0;
+}
+function pushScopeFileFilter(scope) {
+  const clean = sanitizeSyncScope(scope);
+  if (!clean) return void 0;
+  return (rel) => {
+    const entry = syncEntryCovering(rel);
+    return !entry || scopeAllowsPush(syncScopeDirection(clean, entry.entry));
+  };
+}
+function formatSyncScope(scope) {
+  const clean = sanitizeSyncScope(scope);
+  if (!clean) return "default (every entry takes part in both directions)";
+  const parts = Object.entries(clean).map(([entry, d]) => `${entry}=${d}`);
+  return `${parts.length} customized: ${parts.join(", ")}`;
 }
 function mergeConfigLayers(layers) {
   let effective = {};
@@ -2865,20 +2910,20 @@ function toPosix(p) {
   return sep2 === "/" ? p : p.split(sep2).join("/");
 }
 function walkEntry(root, emit, sub, out) {
-  const abs = sub === "" ? root : join10(root, sub);
-  if (!existsSync6(abs)) return;
-  const st = statSync5(abs);
+  const abs = sub === "" ? root : join7(root, sub);
+  if (!existsSync4(abs)) return;
+  const st = statSync4(abs);
   if (st.isFile()) {
-    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync6(abs)) });
+    out.push({ rel: toPosix(emit), hash: shortHash(readFileSync4(abs)) });
     return;
   }
   if (!st.isDirectory()) return;
-  for (const name of readdirSync3(abs)) {
+  for (const name of readdirSync2(abs)) {
     const child = sub === "" ? name : `${sub}/${name}`;
-    const childAbs = join10(root, child);
-    const childStat = statSync5(childAbs);
+    const childAbs = join7(root, child);
+    const childStat = statSync4(childAbs);
     if (childStat.isDirectory()) walkEntry(root, `${emit}/${name}`, child, out);
-    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync6(childAbs)) });
+    else if (childStat.isFile()) out.push({ rel: toPosix(`${emit}/${name}`), hash: shortHash(readFileSync4(childAbs)) });
   }
 }
 function parseLayer(basename3, raw) {
@@ -2891,12 +2936,12 @@ function parseLayer(basename3, raw) {
   return file;
 }
 function readLocalEffectiveConfig(opts = {}) {
-  const dir = opts.dir ?? join10(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
+  const dir = opts.dir ?? join7(process.env.HOME ?? process.env.USERPROFILE ?? "", ".config", "opencode");
   const layers = [];
   for (const name of CONFIG_CANDIDATES) {
-    const abs = join10(dir, name);
-    if (!existsSync6(abs)) continue;
-    layers.push(parseLayer(name, readFileSync6(abs, "utf-8")));
+    const abs = join7(dir, name);
+    if (!existsSync4(abs)) continue;
+    layers.push(parseLayer(name, readFileSync4(abs, "utf-8")));
   }
   const { effective, errors } = mergeConfigLayers(layers);
   return { dir, layers, effective, layerErrors: errors };
@@ -2904,12 +2949,12 @@ function readLocalEffectiveConfig(opts = {}) {
 function readLocalConfig(opts = {}) {
   const cfg = readLocalEffectiveConfig({ dir: opts.dir });
   const dir = cfg.dir;
-  const authPath = opts.authPath ?? join10(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
+  const authPath = opts.authPath ?? join7(process.env.HOME ?? process.env.USERPROFILE ?? "", ".local", "share", "opencode", "auth.json");
   const files = [];
   const warnings = [];
   for (const entry of INSTANCE_SYNC_ENTRIES) {
     const root = entry.localSource === void 0 ? dir : expandTilde(entry.localSource);
-    if (entry.localSource !== void 0 && !existsSync6(root)) {
+    if (entry.localSource !== void 0 && !existsSync4(root)) {
       warnings.push(`local source ${entry.localSource} for sync entry ${entry.entry} does not exist: the entry is treated as empty and no files under ${entry.entry}/ will be pushed to the remote machine`);
       continue;
     }
@@ -2917,7 +2962,7 @@ function readLocalConfig(opts = {}) {
     else walkEntry(root, entry.entry, "", files);
   }
   files.sort((a, b) => a.rel.localeCompare(b.rel));
-  return { dir, authPath, authPresent: existsSync6(authPath), layers: cfg.layers, effective: cfg.effective, layerErrors: cfg.layerErrors, warnings, files };
+  return { dir, authPath, authPresent: existsSync4(authPath), layers: cfg.layers, effective: cfg.effective, layerErrors: cfg.layerErrors, warnings, files };
 }
 function buildPeerConfigReadScript() {
   const list = INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(" ");
@@ -3335,22 +3380,22 @@ function isSafeConfigRel(rel) {
   return segs.every((s) => s.length > 0 && s !== "." && s !== "..");
 }
 function stageConfigFiles(opts) {
-  mkdirSync8(opts.destDir, { recursive: true });
+  mkdirSync7(opts.destDir, { recursive: true });
   const staged = [];
   for (const rel of opts.files) {
     if (!isSafeConfigRel(rel)) continue;
     if (CONFIG_CANDIDATES.includes(rel)) continue;
     const mapped = opts.sources?.find((s) => rel === s.entry || rel.startsWith(`${s.entry}/`));
     const sub = mapped ? rel.slice(mapped.entry.length + 1) : rel;
-    const src = join10(mapped ? mapped.root : opts.sourceDir, sub);
-    if (!existsSync6(src)) continue;
-    const dest = join10(opts.destDir, rel);
-    mkdirSync8(dirname4(dest), { recursive: true });
+    const src = join7(mapped ? mapped.root : opts.sourceDir, sub);
+    if (!existsSync4(src)) continue;
+    const dest = join7(opts.destDir, rel);
+    mkdirSync7(dirname3(dest), { recursive: true });
     copyFileSync2(src, dest);
     staged.push(rel);
   }
   if (opts.mergedConfig) {
-    writeFileSync6(join10(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
+    writeFileSync5(join7(opts.destDir, opts.mergedConfig.basename), opts.mergedConfig.content);
     staged.push(opts.mergedConfig.basename);
   }
   return staged;
@@ -4699,17 +4744,17 @@ function discardStaging(dir) {
 function listStaged(dir) {
   const out = [];
   const walk = (base) => {
-    for (const name of readdirSync3(base)) {
-      const abs = join10(base, name);
-      const st = statSync5(abs);
+    for (const name of readdirSync2(base)) {
+      const abs = join7(base, name);
+      const st = statSync4(abs);
       if (st.isDirectory()) walk(abs);
       else if (st.isFile()) out.push(toPosix(relative(dir, abs)));
     }
   };
-  if (existsSync6(dir)) walk(dir);
+  if (existsSync4(dir)) walk(dir);
   return out.sort();
 }
-var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, BINDING_REASON_TEXT, PROVIDER_PROBE_MARKER, AUTHSYNC_RUN_MARKER;
+var PEER_CONFIG_DIR, PEER_AUTH_PATH, INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, CONFIG_CANDIDATES, MANAGED_COLLECTIONS, MAX_PULL_BYTES, BINDING_REASON_TEXT, PROVIDER_PROBE_MARKER, AUTHSYNC_RUN_MARKER;
 var init_instance_config = __esm({
   "../../src/core/instance-config.ts"() {
     "use strict";
@@ -4731,6 +4776,7 @@ var init_instance_config = __esm({
       // reads; the peer still sees the relative name `skills/`, target unchanged.
       { entry: "skills", localSource: "~/.agents/skills" }
     ];
+    SYNC_ENTRY_DIRECTIONS = ["push", "pull", "skip"];
     CONFIG_CANDIDATES = ["opencode.json", "opencode.jsonc"];
     MANAGED_COLLECTIONS = [
       { id: "provider", path: ["provider"] },
@@ -4771,8 +4817,8 @@ init_remote_instance();
 
 // ../../src/core/remote-instances.ts
 init_logger();
-import { existsSync, mkdirSync as mkdirSync2, readFileSync, renameSync as renameSync2, writeFileSync } from "node:fs";
-import { dirname, join as join3 } from "node:path";
+import { existsSync as existsSync5, mkdirSync as mkdirSync8, readFileSync as readFileSync5, renameSync as renameSync3, writeFileSync as writeFileSync6 } from "node:fs";
+import { dirname as dirname4, join as join8 } from "node:path";
 
 // ../../src/utils/secret.ts
 import { randomBytes } from "node:crypto";
@@ -4826,21 +4872,22 @@ function escapeSegment(segment) {
 }
 
 // ../../src/core/remote-instances.ts
+init_instance_config();
 init_remote_instance();
-var log = createLogger("remote-instances");
+var log3 = createLogger("remote-instances");
 function remoteInstancesPath(home) {
-  return join3(home, "remote-instances.json");
+  return join8(home, "remote-instances.json");
 }
 function createRemoteInstancesStore(path, opts = {}) {
   let instances = [];
   function load() {
-    if (!existsSync(path)) return;
+    if (!existsSync5(path)) return;
     try {
-      const raw = JSON.parse(readFileSync(path, "utf-8"));
+      const raw = JSON.parse(readFileSync5(path, "utf-8"));
       if (!Array.isArray(raw.instances)) return;
       instances = raw.instances.filter((i) => i && typeof i.id === "string" && typeof i.host === "string" && i.host);
     } catch (err) {
-      log.warn(`failed to load ${path}: ${err.message}`);
+      log3.warn(`failed to load ${path}: ${err.message}`);
     }
   }
   let writeQueued;
@@ -4850,12 +4897,12 @@ function createRemoteInstancesStore(path, opts = {}) {
     const snapshot = pending;
     pending = void 0;
     try {
-      mkdirSync2(dirname(path), { recursive: true });
+      mkdirSync8(dirname4(path), { recursive: true });
       const tmp = `${path}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ instances: snapshot }, null, 2), { mode: 384 });
-      renameSync2(tmp, path);
+      writeFileSync6(tmp, JSON.stringify({ instances: snapshot }, null, 2), { mode: 384 });
+      renameSync3(tmp, path);
     } catch (err) {
-      log.warn(`persist failed: ${err.message}`);
+      log3.warn(`persist failed: ${err.message}`);
     }
   }
   function persist() {
@@ -4914,6 +4961,11 @@ function createRemoteInstancesStore(path, opts = {}) {
       // undefined → the default seed; [] is a user's explicit clear and must be
       // preserved as-is.
       ignorePaths: sanitizeIgnorePaths(i.ignorePaths ?? DEFAULT_IGNORE_PATHS),
+      // The per-entry sync scope: closed-set discipline — unknown entry names
+      // and unknown direction values are dropped here, and an empty/garbage
+      // scope reads back as undefined (= every entry participates, the
+      // behavior before the field existed).
+      syncScope: sanitizeSyncScope(i.syncScope),
       proxy: {
         enabled: i.proxy?.enabled ?? PROXY_DEFAULTS.enabled,
         localPort: i.proxy?.localPort && i.proxy.localPort > 0 ? i.proxy.localPort : PROXY_DEFAULTS.localPort,
@@ -4996,23 +5048,23 @@ function createRemoteInstancesStore(path, opts = {}) {
 }
 
 // ../../src/core/ssh-identities.ts
-import { readFileSync as readFileSync2, readdirSync, statSync as statSync2 } from "node:fs";
-import { join as join4 } from "node:path";
+import { readFileSync as readFileSync6, readdirSync as readdirSync3, statSync as statSync5 } from "node:fs";
+import { join as join9 } from "node:path";
 var NON_KEY = /(^|\.)(pub|bak|old)$|^(known_hosts|authorized_keys|config)/;
 function enumerateSshIdentities(home) {
-  const sshDir = join4(home, ".ssh");
+  const sshDir = join9(home, ".ssh");
   const candidates = [];
   let dirEntries = [];
   try {
-    dirEntries = readdirSync(sshDir, { withFileTypes: true }).map((e) => ({ name: e.name, isFile: e.isFile() }));
+    dirEntries = readdirSync3(sshDir, { withFileTypes: true }).map((e) => ({ name: e.name, isFile: e.isFile() }));
   } catch {
     return { candidates, error: `cannot read ${sshDir} (missing or unreadable)` };
   }
   for (const entry of dirEntries) {
     if (!entry.isFile || NON_KEY.test(entry.name)) continue;
-    const full = join4(sshDir, entry.name);
+    const full = join9(sshDir, entry.name);
     try {
-      if (!statSync2(full).isFile()) continue;
+      if (!statSync5(full).isFile()) continue;
     } catch {
       continue;
     }
@@ -5026,7 +5078,7 @@ function enumerateSshIdentities(home) {
   }
   let configText = "";
   try {
-    configText = readFileSync2(join4(sshDir, "config"), "utf-8");
+    configText = readFileSync6(join9(sshDir, "config"), "utf-8");
   } catch {
     return { candidates };
   }
@@ -5077,7 +5129,7 @@ import { dirname as dirname5, join as join12 } from "node:path";
 init_logger();
 import http from "node:http";
 import net from "node:net";
-var log2 = createLogger("remote-instance-proxy");
+var log4 = createLogger("remote-instance-proxy");
 function parseConnectTarget(line) {
   const m = /^CONNECT\s+(\[[0-9a-fA-F:.]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec((line ?? "").trim());
   if (!m) return void 0;
@@ -5146,7 +5198,7 @@ function createInstanceProxy(opts = {}) {
   const host = opts.host ?? "127.0.0.1";
   const connects = [];
   const say = (line) => {
-    log2.info(line);
+    log4.info(line);
     opts.onLog?.(line);
   };
   const server2 = http.createServer((req, res) => {
@@ -5246,8 +5298,8 @@ init_remote_instance_push();
 init_remote_common();
 init_remote_instance_push();
 init_remote_common();
-import { existsSync as existsSync4 } from "node:fs";
-import { join as join8 } from "node:path";
+import { existsSync as existsSync6 } from "node:fs";
+import { join as join10 } from "node:path";
 var PACK_TAG = /^ocrc-openchamber-pack-(\d+\.\d+\.\d+)$/;
 var TIERS = ["modern", "legacy-glibc217"];
 function packReleaseAssets(version) {
@@ -5339,12 +5391,12 @@ async function latestPublishedPack(opts = {}) {
 async function packReleaseAvailable(version, opts = {}) {
   for (const dir of [opts.packDir, process.env.OCRC_PACK_DIR].filter((d) => !!d?.trim())) {
     for (const tier of TIERS) {
-      if (existsSync4(join8(dir, appPackName(version, tier)))) return true;
+      if (existsSync6(join10(dir, appPackName(version, tier)))) return true;
     }
   }
   for (const tier of TIERS) {
     const file = appPackPath(version, tier);
-    if (existsSync4(file) && existsSync4(`${file}.sha512`)) return true;
+    if (existsSync6(file) && existsSync6(`${file}.sha512`)) return true;
   }
   try {
     const url = appPackManifestUrl(version);
@@ -5430,8 +5482,9 @@ function describeHolders(instanceId, home = ocrcHome()) {
 
 // ../../src/core/remote-instance-bridge.ts
 var log5 = createLogger("remote-instance");
-function configDocNote(plan, local) {
+function configDocNote(plan, local, scopeGated = false) {
   if (plan.configChanged) return `; config document merged and written to ${plan.basename}`;
+  if (scopeGated) return "; config document not rewritten (outside the default push scope)";
   if (local && local.layers.length === 0) return "";
   return "; config document unchanged (provider and other keys already match the control side on the remote machine; not rewritten)";
 }
@@ -7502,6 +7555,8 @@ ${hint}` : ""}`);
         unknown: diff.unknown.filter(notConfig),
         auth: diff.auth,
         ignore,
+        syncEntries: INSTANCE_SYNC_ENTRIES.map((e) => e.entry),
+        syncScope: sanitizeSyncScope(instance.syncScope),
         plan: {
           basename: plan.basename,
           configChanged: plan.configChanged,
@@ -7548,13 +7603,45 @@ ${hint}` : ""}`);
       plan.notes.push(...component.notes);
       const notes = [...new Set(component.notes)];
       const withNotes = (detail) => notes.length > 0 ? `${detail}; ${notes.join("; ")}` : detail;
+      let scopeExcluded = 0;
+      let scopeDocGated = false;
       if (syncOpts.only !== void 0) {
         const only = syncOpts.only.filter(isSafeConfigRel);
         const covered = (rel) => only.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
         plan.files = plan.files.filter((rel) => rel === plan.basename || covered(rel));
+      } else {
+        const scope = sanitizeSyncScope(instance.syncScope);
+        if (scope) {
+          const filter = pushScopeFileFilter(scope);
+          if (filter) {
+            const before = plan.files.length;
+            plan.files = plan.files.filter(filter);
+            scopeExcluded = before - plan.files.length;
+            if (scopeExcluded > 0) {
+              const note = `sync scope: ${scopeExcluded} file(s) are outside the default push scope and were not staged (an explicit --only overrides the scope)`;
+              plan.notes.push(note);
+              notes.push(note);
+            }
+          }
+          const docEntry = syncEntryCovering(plan.basename)?.entry;
+          if (docEntry && !scopeAllowsPush(syncScopeDirection(scope, docEntry))) {
+            plan.merged = void 0;
+            plan.configChanged = false;
+            scopeDocGated = true;
+            const note = `sync scope: ${docEntry} is outside the default push scope \u2014 the config document was left untouched`;
+            plan.notes.push(note);
+            notes.push(note);
+          }
+        }
       }
+      const scopeSuppressed = scopeExcluded > 0 || scopeDocGated;
       const nothing = plan.files.length === 0 && plan.deletes.length === 0;
       if (nothing) {
+        if (scopeSuppressed) {
+          pushLog(id, "sync-config: every difference is outside the default push scope, nothing written to the remote machine");
+          for (const note of notes) pushLog(id, note);
+          return { ok: true, detail: withNotes("sync scope: every difference is outside the default push scope \u2014 nothing written (an explicit --only overrides the scope)") };
+        }
         pushLog(id, "sync-config: no differences, nothing written to the remote machine");
         for (const note of notes) pushLog(id, note);
         return { ok: true, detail: withNotes("no differences: the remote machine already matches local (no file written)") };
@@ -7562,7 +7649,7 @@ ${hint}` : ""}`);
       if (syncOpts.dryRun) {
         return {
           ok: true,
-          detail: `dry run: would write ${plan.files.length} file(s)${plan.deletes.length ? `, delete ${plan.deletes.length}` : ""}${configDocNote(plan, local)}; ${plan.notes.join("; ")}`
+          detail: `dry run: would write ${plan.files.length} file(s)${plan.deletes.length ? `, delete ${plan.deletes.length}` : ""}${configDocNote(plan, local, scopeDocGated)}; ${plan.notes.join("; ")}`
         };
       }
       const staging = mkdtempSync(join12(tmpdir2(), "ocrc-cfgsync-"));
@@ -7593,7 +7680,7 @@ ${hint}` : ""}`);
         const written2 = result.stdout.split("\n").filter((l) => l.startsWith("new:") || l.startsWith("backup:")).length;
         const backedUp = result.stdout.split("\n").filter((l) => l.startsWith("backup:")).length;
         const deleted = result.stdout.split("\n").filter((l) => l.startsWith("deleted:")).length;
-        const detail = withNotes(`synced ${written2} file(s)${backedUp ? ` (${backedUp} old file(s) backed up first)` : ""}${deleted ? `, deleted ${deleted} (also backed up before deletion)` : ""}${configDocNote(plan, local)}` + (plan.droppedManagedKeys.length ? `; skipped ${plan.droppedManagedKeys.join("/")} (the remote machine's own plugin layer)` : ""));
+        const detail = withNotes(`synced ${written2} file(s)${backedUp ? ` (${backedUp} old file(s) backed up first)` : ""}${deleted ? `, deleted ${deleted} (also backed up before deletion)` : ""}${configDocNote(plan, local, scopeDocGated)}` + (plan.droppedManagedKeys.length ? `; skipped ${plan.droppedManagedKeys.join("/")} (the remote machine's own plugin layer)` : ""));
         pushLog(id, detail);
         for (const note of notes) pushLog(id, note);
         if (plan.secretsReplaced.length > 0) pushLog(id, `secrets rewritten to {env:\u2026}: ${plan.secretsReplaced.map((s) => s.env).join(", ")} (values never land in remote files)`);
@@ -7611,6 +7698,15 @@ ${hint}` : ""}`);
         const detail2 = `skills are control-authoritative; these entries are not pulled back: ${sourceMapped.join(", ")} (the control-side entities live in ~/.agents/skills) \u2014 edit the control side and sync down`;
         pushLog(id, detail2);
         return { ok: false, detail: detail2 };
+      }
+      const scope = sanitizeSyncScope(instance.syncScope);
+      if (scope) {
+        const blocked = [...new Set(paths.map((p) => syncEntryCovering(p)?.entry).filter((e) => e !== void 0 && !scopeAllowsPull(syncScopeDirection(scope, e))))];
+        if (blocked.length > 0) {
+          const detail2 = `sync scope: these entries do not take part in pulls (push-only or excluded): ${blocked.join(", ")} \u2014 adjust the scope in the panel's Sync scope card or pull entries that participate`;
+          pushLog(id, detail2);
+          return { ok: false, detail: detail2 };
+        }
       }
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath });
       const read = await ssh(instance, buildPeerConfigReadScript(), 45e3);
@@ -7991,6 +8087,7 @@ ${hint}` : ""}`);
 }
 
 // ../../src/remote-instance/index.ts
+init_instance_config();
 init_components();
 init_remote_instance_push();
 
@@ -8044,6 +8141,20 @@ function validateInstancePayload(payload) {
   const alias = payload?.sshAlias;
   if (alias !== void 0 && alias !== null && typeof alias !== "string") {
     return "invalid sshAlias: expected a string (empty string restores the default identity)";
+  }
+  const scope = payload?.syncScope;
+  if (scope !== void 0 && scope !== null) {
+    if (typeof scope !== "object" || Array.isArray(scope)) {
+      return "invalid syncScope: expected an object (entry name \u2192 push/pull/skip; {} resets to the default)";
+    }
+    for (const [entry, direction] of Object.entries(scope)) {
+      if (!INSTANCE_SYNC_ENTRIES.some((e) => e.entry === entry)) {
+        return `invalid syncScope entry: ${entry} (accepted: ${INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(", ")})`;
+      }
+      if (!SYNC_ENTRY_DIRECTIONS.includes(direction)) {
+        return `invalid syncScope direction for ${entry}: ${String(direction)} (accepted: ${SYNC_ENTRY_DIRECTIONS.join(", ")})`;
+      }
+    }
   }
   return void 0;
 }

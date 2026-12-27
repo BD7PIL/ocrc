@@ -98,7 +98,26 @@ export interface RemoteInstance extends SshAuthSpec {
    *  an internal gateway, so the URL the control side uses is not always the one
    *  the peer must use. Opt-in and explicit — we never guess a URL. */
   providerBaseUrl?: Record<string, string>
+  /** Per-entry default sync scope (the panel's "Sync scope" card): a direction
+   *  per whitelisted entry. Closed vocabulary: `push` = push only (never pulled
+   *  back), `pull` = pull only (never pushed), `skip` = excluded from both
+   *  directions. An entry absent from the map — or the whole field absent —
+   *  means "both directions", which is exactly the behavior before this field
+   *  existed. The standing default for every sync that carries no explicit
+   *  selection (`sync-config` without `--only`, a panel sync whose tree is
+   *  untouched); an explicit `--only`/tree selection always overrides it.
+   *  sanitizeSyncScope drops unknown entry names and unknown values at
+   *  normalize time, so a hand-edited record can never smuggle in an entry the
+   *  whitelist does not own. */
+  syncScope?: InstanceSyncScope
 }
+
+/** Direction of one whitelisted sync entry under a record's scope. */
+export type SyncEntryDirection = 'push' | 'pull' | 'skip'
+
+/** Per-entry scope map: whitelist entry name → direction. Entries absent from
+ *  the map participate in both directions (the default). */
+export type InstanceSyncScope = Record<string, SyncEntryDirection>
 
 export type ProvisionMode = 'push' | 'reuse'
 

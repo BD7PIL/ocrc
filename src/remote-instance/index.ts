@@ -34,6 +34,11 @@ export type {
 
 export { DEFAULT_IGNORE_PATHS, sanitizeIgnorePaths } from '../utils/ignore-patterns.js'
 
+/** The sync scope surface the extension service validates (`patch` payloads):
+ *  the whitelist entry set plus the closed direction vocabulary. */
+export { INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, sanitizeSyncScope } from '../core/instance-config.js'
+export type { InstanceSyncScope, SyncEntryDirection } from '../core/remote-instance.js'
+
 export { createInstanceProxy } from '../core/remote-instance-proxy.js'
 export type { InstanceProxy } from '../core/remote-instance-proxy.js'
 

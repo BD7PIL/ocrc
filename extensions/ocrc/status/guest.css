@@ -390,6 +390,11 @@ html, body {
    as such). */
 .oc-diff-row { padding: calc(4rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
 .oc-diff-path { display: inline-flex; align-items: center; gap: calc(6rem / 14); min-width: 0; }
+/* The sync scope's per-entry a11y group is a fieldset (the semantic group
+   primitive); the browser's default fieldset chrome (border / margins /
+   padding / min-inline-size) is stripped so it reads as the plain stacked
+   row the .oc-col layout already gives it. */
+fieldset.oc-scope-entry { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
 /* Tree row text = RM row tier 12px sans; directory rows de-emphasized as a
    whole (official directory rows are muted, not bold); label ellipsis keeps
    long paths from stretching the row taller. */

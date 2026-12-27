@@ -29,7 +29,7 @@ import { gunzipSync } from 'node:zlib'
 import { dirname, join, relative, sep } from 'node:path'
 import { parseConfig, stripJsonc } from '../utils/jsonc.js'
 import { hasChanges, mergeSticky, stripLiteralSecrets } from './config-merge.js'
-import { instancePaths } from './remote-instance.js'
+import { instancePaths, type InstanceSyncScope, type SyncEntryDirection } from './remote-instance.js'
 // Module cycle with components.ts (it statically imports this module's
 // readLocalEffectiveConfig): both sides only call each other at function-call
 // time, never during module evaluation, so the ESM cycle is safe.
@@ -93,6 +93,79 @@ export function syncEntrySources(): Array<{ entry: string; root: string }> {
   return INSTANCE_SYNC_ENTRIES
     .filter((e) => e.localSource !== undefined)
     .map((e) => ({ entry: e.entry, root: expandTilde(e.localSource!) }))
+}
+
+// ── Per-entry sync scope ("Sync scope" card) ────────────────────────────────
+// The standing default for every sync that carries no explicit selection: the
+// CLI's `sync-config` without `--only`, a service payload without `only`, and
+// a panel sync whose tree was left untouched. An explicit selection always
+// overrides the scope — the scope never overrules a tree the caller named.
+//
+// The scope operates ONLY over the existing whitelist above. It is not a way
+// to grow the sync surface: unknown entry names are dropped at normalize time
+// (the same closed-set discipline as `egress`/`bind`), so a hand-edited record
+// cannot smuggle in a file the whitelist does not own.
+
+/** The closed direction vocabulary (unknown values equal unset = both). */
+export const SYNC_ENTRY_DIRECTIONS: readonly SyncEntryDirection[] = ['push', 'pull', 'skip']
+
+/** Direction of one whitelist entry under a scope; absent entry/field = both
+ *  (the behavior every sync had before this field existed). */
+export function syncScopeDirection(scope: InstanceSyncScope | undefined, entry: string): 'both' | SyncEntryDirection {
+  const d = scope?.[entry]
+  return d === 'push' || d === 'pull' || d === 'skip' ? d : 'both'
+}
+
+/** Push participation: `pull` (pull-only) and `skip` never travel on a push. */
+export function scopeAllowsPush(d: 'both' | SyncEntryDirection): boolean {
+  return d === 'both' || d === 'push'
+}
+
+/** Pull participation: `push` (push-only) and `skip` never travel on a pull. */
+export function scopeAllowsPull(d: 'both' | SyncEntryDirection): boolean {
+  return d === 'both' || d === 'pull'
+}
+
+/** Drop everything the whitelist does not own: unknown names, unknown values,
+ *  non-object shapes. `undefined` when nothing survives (and for garbage
+ *  input) — "no scope" and "empty scope" are the same state: every entry
+ *  participates in both directions. */
+export function sanitizeSyncScope(raw: unknown): InstanceSyncScope | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: InstanceSyncScope = {}
+  for (const [entry, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!INSTANCE_SYNC_ENTRIES.some((e) => e.entry === entry)) continue
+    if (value !== 'push' && value !== 'pull' && value !== 'skip') continue
+    out[entry] = value
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/** How many entries carry a non-default direction (the panel's summary count). */
+export function syncScopeCustomizedCount(scope: InstanceSyncScope | undefined): number {
+  return scope ? Object.keys(scope).length : 0
+}
+
+/** File filter a scope implies for a DEFAULT push: a path travels when its
+ *  covering entry participates. Paths outside the whitelist are not governed
+ *  by the scope and pass. `undefined` = no narrowing (scope absent/empty). */
+export function pushScopeFileFilter(scope: InstanceSyncScope | undefined): ((rel: string) => boolean) | undefined {
+  const clean = sanitizeSyncScope(scope)
+  if (!clean) return undefined
+  return (rel: string) => {
+    const entry = syncEntryCovering(rel)
+    return !entry || scopeAllowsPush(syncScopeDirection(clean, entry.entry))
+  }
+}
+
+/** One-line English description for terminal output (`config-diff`): the
+ *  standing default must be visible where the sync is planned, or the CLI
+ *  default and the panel's card would silently disagree. */
+export function formatSyncScope(scope: InstanceSyncScope | undefined): string {
+  const clean = sanitizeSyncScope(scope)
+  if (!clean) return 'default (every entry takes part in both directions)'
+  const parts = Object.entries(clean).map(([entry, d]) => `${entry}=${d}`)
+  return `${parts.length} customized: ${parts.join(', ')}`
 }
 
 const CONFIG_CANDIDATES = ['opencode.json', 'opencode.jsonc'] as const

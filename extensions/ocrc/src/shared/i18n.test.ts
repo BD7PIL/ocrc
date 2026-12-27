@@ -20,7 +20,17 @@ describe('resolveUiLocale — classification matrix', () => {
 
   it('falls back to navigator.language when the host published nothing', () => {
     // Node (>=21) and jsdom both expose a navigator whose language follows the
-    // host OS/locale, so the stub decides the fallback in this test.
+    // host OS/locale, so the stub decides the fallback in this test. Node 20
+    // has no global navigator: define a minimal stub there so the fallback
+    // contract is exercised on every leg of the test matrix.
+    const hadNavigator = typeof globalThis.navigator !== 'undefined'
+    if (!hadNavigator) {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { language: 'en-US' } as unknown,
+        configurable: true,
+        writable: true,
+      })
+    }
     const nav = globalThis.navigator as { language?: string }
     const original = nav.language
     Object.defineProperty(nav, 'language', { value: 'zh-CN', configurable: true })
@@ -32,6 +42,9 @@ describe('resolveUiLocale — classification matrix', () => {
       expect(resolveUiLocale(null)).toBe('en')
     } finally {
       Object.defineProperty(nav, 'language', { value: original, configurable: true })
+      if (!hadNavigator) {
+        delete (globalThis as { navigator?: unknown }).navigator
+      }
     }
   })
 })

@@ -63,6 +63,10 @@ const world = vi.hoisted(() => ({
   provisionEngineRequests: [] as (string | undefined)[],
   /** true = emulate the real provisionOffline contract "install the requested version" (echo); false = the old canned 2.6.4. */
   provisionEchoEngine: false,
+  /** Answer of the engine-candidate probe (`for c in …`). Default = our own
+   *  healthy v2 engine in place; tests override it to face the code with a
+   *  v1-only peer (the realistic 0.12-era shape). */
+  engineProbe: '$HOME/.ocrc/remote/engine/opencode\topencode v2.6.4\n',
   /** Every ssh command received this round (evidence that no old slot was ever deleted lives here). */
   commands: [] as string[],
 }))
@@ -81,7 +85,7 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
         return ok('UNAME=Linux x86_64\nLDD=ldd (GNU libc) 2.17\nHOME=/home/demo\nIPS=\n')
       }
       if (command.includes('for c in')) {
-        return ok('$HOME/.ocrc/remote/engine/opencode\topencode v2.6.4\n')
+        return ok(world.engineProbe)
       }
       if (command.includes("path:'/health'")) return ok(`${world.health}\n`) // live /health probe
       if (command.includes("require('net')")) return ok(`${world.peerPort}\n`) // peer port probe (up's relayLive)
@@ -174,6 +178,7 @@ beforeEach(() => {
   world.stops = 0
   world.provisionEngineRequests = []
   world.provisionEchoEngine = false
+  world.engineProbe = '$HOME/.ocrc/remote/engine/opencode\topencode v2.6.4\n'
   world.commands = []
 })
 
@@ -261,6 +266,193 @@ describe('version slot pure functions', () => {
     // other version slot is affected).
     expect(rms).toHaveLength(3)
     expect(rms.every((l) => l.includes('"$S"') || l.includes('"$P.ocrc-bak"'))).toBe(true)
+  })
+})
+
+describe('upgrade traversal across the 0.12 flat-layout boundary', () => {
+  /**
+   * The 0.12 legacy layout (stated assumption — reconstruction): the recreated
+   * history and the E3 investigation archive both pin the 0.13+ layout (each
+   * app version owns its own `~/.ocrc/remote/openchamber/<version>` directory,
+   * instancePaths' versioned prefix) but predate the flat era, so the exact
+   * 0.12 shape is not pinned anywhere in this repository. The fixture
+   * reconstructs the only flat shape consistent with both sources: the app
+   * tree sits directly at `~/.ocrc/remote/openchamber` (no version segment —
+   * dropping the version axis from instancePaths), carrying the pack's
+   * normalized npm prefix shape (entry `lib/node_modules/@openchamber/web/bin/cli.js`,
+   * npm metadata at the top level). The tests below assert the CURRENT code's
+   * contract facing such a peer — not a verified historical transcript.
+   *
+   * `ls -1` of that directory lists the tree's own entries, none of them
+   * version-shaped — which is the whole boundary: the slot mechanism
+   * (`APP_SLOT_NAME = /^\d+\.\d+\.\d+(\.ocrc-bak)?$/`) cannot see the flat
+   * generation at all.
+   */
+  const FLAT_OPENCHAMBER_LS = ['lib', 'package.json', 'package-lock.json']
+
+  it('a 0.12 flat tree lists no version-shaped names: invisible to the slot parser, never a rollback target, never a prune victim', () => {
+    const flat = parseAppSlots(FLAT_OPENCHAMBER_LS.join('\n'))
+    expect(flat).toEqual([])
+    expect(pickRollbackTarget(flat, '2.3.3')).toBeUndefined()
+    expect(pruneVictims(flat, '2.3.3')).toEqual([])
+  })
+
+  it('the push script lands the new version in its own slot beside a flat tree: only the target version prefix is written, the flat tree is never named', () => {
+    const script = buildAppPushScript('2.11.0', 'ZGVhZGJlZWY=')
+    // The versioned prefix (what makes the 0.13+ layout) plus the parent
+    // creation that is a no-op on a peer where `openchamber/` already exists
+    // as the flat tree.
+    expect(script).toContain('P="$HOME/.ocrc/remote/openchamber/2.11.0"')
+    expect(script).toContain('mkdir -p "$R/openchamber"')
+    // The flat generation is never named: the script's only deletions are its
+    // own staging area and this version's repair backup (same-version re-push).
+    expect(script).not.toContain('openchamber/lib')
+    const rms = script.split('\n').filter((l) => l.includes('rm -rf'))
+    expect(rms.every((l) => l.includes('"$S"') || l.includes('"$P.ocrc-bak"'))).toBe(true)
+  })
+
+  it('plan over a 0.12 flat install says the stale engine record is superseded, and the versioned probe cannot see the flat tree', async () => {
+    const { m, store, id } = tempManager('2.3.3')
+    store.update(id, { engineVersion: '2.2.4' }) // the 0.12-era deployment record
+    world.engineProbe = '$HOME/.ocrc/remote/engine/opencode\topencode v1.18.32\n' // a v1-only peer (the realistic flat-era shape)
+    world.slots = [...FLAT_OPENCHAMBER_LS]
+    try {
+      const derived = resolveEnginePinWithSource().version
+      expect(derived).not.toBe('2.2.4') // precondition: the old record really deviates from today's derivation
+      const p = await m.plan(id)
+      expect(p.reachable).toBe(true)
+      // Layout gap made visible: the flat tree holds 2.3.3, but the probe asks
+      // the versioned path openchamber/2.3.3/… — MISSING even though the peer
+      // "has" the pinned version in flat form.
+      expect(p.app).toBeUndefined()
+      // The record supersession is announced before anything is pushed
+      // (the plan-level half of "derivation wins; the record is written back").
+      const install = p.actions.find((a) => a.includes('install the pinned OpenCode'))
+      expect(install, p.actions.join('\n')).toBeTruthy()
+      expect(install).toContain('the previous deployment record 2.2.4 will be superseded and written back')
+    } finally { m.dispose() }
+  })
+
+  it('drive: upgrading a 0.12 flat install migrates the pin and the engine record into the per-version layout; the sweep deletes only version slots', async () => {
+    const { m, store, id } = tempManager('2.3.3')
+    store.update(id, { engineVersion: '2.2.4' }) // the 0.12-era deployment record
+    world.slots = [...FLAT_OPENCHAMBER_LS]
+    // world.health stays '000' → the instance was offline, so the upgrade
+    // pushes and sweeps without a restart.
+    try {
+      const r = await m.upgrade(id, { to: '2.11.0' })
+      expect(r.ok, r.detail).toBe(true)
+      // (a) The record now names a per-version slot; the push (script asserted
+      // above) landed the new tree at openchamber/2.11.0 beside the flat tree.
+      expect(store.get(id)?.appVersion).toBe('2.11.0')
+      // (d) The engine record migrated with the upgrade: the stale 0.12-era
+      // record 2.2.4 is superseded by the channel follow (max(2.2.4, 2.6.4))
+      // and apply writes the actually deployed version back into the record.
+      expect(store.get(id)?.engineVersion).toBe('2.6.4')
+      // (b) The default sweep ran — and found no version-shaped victims: the
+      // flat entries are not slots, so nothing was deleted and the flat tree
+      // is still exactly where it was.
+      expect(r.detail).toContain('sweep')
+      expect(world.slots).toEqual(FLAT_OPENCHAMBER_LS)
+      expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
+    } finally { m.dispose() }
+  })
+
+  it('drive: --keep-old retains the boundary-era version slot (and the flat residue) for rollback', async () => {
+    const { m, store, id, localPort } = tempManager('2.5.3')
+    // A peer that already crossed the boundary once: flat residue plus the
+    // 0.13+ slot the previous upgrade created.
+    world.slots = [...FLAT_OPENCHAMBER_LS, '2.5.3']
+    world.appVersions.set('2.5.3', '2.5.3')
+    world.appVersions.set('2.11.0', '2.11.0')
+    world.health = '200' // online before the upgrade
+    world.nextServeHealth = '200'
+    simulator = await startPeerSimulator(localPort, '2.11.0')
+    try {
+      const r = await m.upgrade(id, { to: '2.11.0', keepOld: true })
+      expect(r.ok, r.detail).toBe(true)
+      expect(r.detail).toContain('--keep-old')
+      expect(store.get(id)?.appVersion).toBe('2.11.0')
+      // (c) The old version slot is kept (rollback/prune stay available) and
+      // the flat residue is untouched: not a single rm was sent.
+      expect(world.slots).toEqual([...FLAT_OPENCHAMBER_LS, '2.5.3'])
+      expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
+    } finally { m.dispose() }
+  })
+
+  it('drive: the default sweep after a successful upgrade removes the boundary-era slot but never the flat residue', async () => {
+    const { m, store, id, localPort } = tempManager('2.5.3')
+    world.slots = [...FLAT_OPENCHAMBER_LS, '2.5.3']
+    world.appVersions.set('2.5.3', '2.5.3')
+    world.appVersions.set('2.11.0', '2.11.0')
+    world.health = '200'
+    world.nextServeHealth = '200'
+    simulator = await startPeerSimulator(localPort, '2.11.0')
+    try {
+      const r = await m.upgrade(id, { to: '2.11.0' })
+      expect(r.ok, r.detail).toBe(true)
+      // (b) The old version slot was swept in place once the health check
+      // passed; the flat generation is not the sweep's business.
+      expect(r.detail).toContain('sweep')
+      expect(world.slots).toEqual(FLAT_OPENCHAMBER_LS)
+      const rmCmd = world.commands.find((c) => c.includes('rm -rf'))
+      expect(rmCmd).toBeDefined()
+      expect(rmCmd).toContain('openchamber/2.5.3"')
+      expect(rmCmd).not.toContain('openchamber/lib')
+      expect(store.get(id)?.appVersion).toBe('2.11.0')
+    } finally { m.dispose() }
+  })
+
+  /**
+   * Contract boundary (stated explicitly): rollback's promised scope is the
+   * 0.13+ per-version slot layout — "the highest strictly-older version-shaped
+   * slot that probes its own version". A cross-generation rollback from a
+   * 0.13+ slot back into a 0.12 flat layout is NOT part of the contract and is
+   * deliberately not invented here: the flat tree has no version-shaped name
+   * (the slot parser never sees it) and cannot be verified by the probe
+   * (buildAppProbeCommand always embeds the version segment), so the
+   * verify-then-flip contract cannot consume it. Returning to a flat-era
+   * install is a manual matter (reinstall via apply), and this suite asserts
+   * only the refusal the code actually promises.
+   */
+  it('rollback boundary: a 0.12 flat tree is not a rollback target — the contract promises version slots only', async () => {
+    const { m, store, id } = tempManager('2.11.0')
+    // Post-boundary world after a default-swept upgrade: only the flat residue
+    // remains beside the running version; no older version slot exists.
+    world.slots = [...FLAT_OPENCHAMBER_LS]
+    try {
+      const rb = await m.rollback(id)
+      expect(rb.ok).toBe(false)
+      expect(rb.changed).toBe(false)
+      expect(rb.detail).toContain('no rollback target')
+      // The flat entries are not merely rejected — the slot parser never saw
+      // them, so the peer's kept list reports "(empty)".
+      expect(rb.detail).toContain('(empty)')
+      expect(store.get(id)?.appVersion).toBe('2.11.0') // pin untouched
+      expect(world.stops).toBe(0)
+      expect(world.serveStarts).toBe(0)
+      expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
+    } finally { m.dispose() }
+  })
+
+  it('rollback on the 0.13+ layout beside flat residue: the highest strictly-older slot wins; the flat generation is neither target nor casualty', async () => {
+    const { m, store, id } = tempManager('2.11.0')
+    world.slots = [...FLAT_OPENCHAMBER_LS, '2.5.3', '2.11.0']
+    world.appVersions.set('2.5.3', '2.5.3')
+    world.appVersions.set('2.11.0', '2.11.0')
+    try {
+      const rb = await m.rollback(id)
+      expect(rb.ok, rb.detail).toBe(true)
+      expect(rb.from).toBe('2.11.0')
+      expect(rb.to).toBe('2.5.3')
+      expect(store.get(id)?.appVersion).toBe('2.5.3')
+      // Rollback deletes nothing: slots and flat residue are all still there,
+      // and the offline instance was not restarted (pin flip only).
+      expect(world.slots).toEqual([...FLAT_OPENCHAMBER_LS, '2.5.3', '2.11.0'])
+      expect(world.commands.filter((c) => c.includes('rm -rf'))).toEqual([])
+      expect(world.stops).toBe(0)
+      expect(world.serveStarts).toBe(0)
+    } finally { m.dispose() }
   })
 })
 

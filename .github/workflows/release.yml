@@ -1,0 +1,1518 @@
+# release — the unified release pipeline (one stable release: the same source
+# S, the same vX.Y.Z tag, one pipeline delivering both the npm package
+# @bd7pil/ocrc and the OpenChamber extension ocrc at the same version).
+#
+# Continues release-request (this file on the protected default branch picks
+# up the entry run via `workflow_run: completed`; no `branches` filter on
+# purpose — the entry runs on the pushed tag ref, and tags have no branch).
+# The entry is triggered by pushing a tag (the single user action); manual
+# events are refused by the gate.
+#
+# Structure:
+#   gate           read-only gate (scripts/release/gate.mjs): entry workflow
+#                  ID and full path, this repo and head repo, original actor
+#                  numeric ID, push event, success conclusion, exact tag, no
+#                  same-name branch ambiguity, unique dereference to S with
+#                  S == the entry run's head_sha (an annotated tag's head_sha
+#                  is the immutable tag object itself — an equivalent
+#                  binding); production additionally verifies that S is
+#                  reachable from protected main, postdates the recorded
+#                  baseline commit, and that the test (20)/(24) legs of the
+#                  matching main-push ci.yml run reported success via the
+#                  baseline's pinned CI app (not borrowed from a same-named PR
+#                  check). While the policy file
+#                  .github/ocrc-release-policy.json is closed it refuses
+#                  everything; upstream inputs cannot open it. Fail-closed: a
+#                  DENY goes red and no later job runs.
+#   build          no publish credentials: rebuilds from the explicit S (bare
+#                  checkout refused), builds + runs npm pack exactly once,
+#                  verifies the tarball entries and manifests; the extension
+#                  zip is packed in install shape and its root manifest is
+#                  verified with the OpenChamber SDK; artifacts + the
+#                  verification summary travel with the same trusted run.
+#   npm-publish    production only: publishes the verified .tgz (the only
+#                  id-token: write job).
+#   release-fixed  production only: the vX.Y.Z Release (notes from the
+#                  published version's CHANGELOG section) + the fixed zip.
+#   mirror         shared by production and smoke: mirrors the extension
+#                  subtree to the literal refs/heads/ocrc or
+#                  refs/heads/ocrc-guard-smoke (no free-form targets); the
+#                  pushed root tree is read back before anything advances.
+#                  The default token stays read-only; writes use only the
+#                  short-lived token minted from the dedicated release App
+#                  (main-gated environment + the official action pinned to a
+#                  full SHA; the App credentials are provided via the
+#                  ocrc-release environment).
+#   channel-latest production only: advances the ocrc-latest zip only after
+#                  the mirror read-back passes.
+#   verify-public  production only: public read-back of the npm tarball, the
+#                  fixed zip, the latest zip, the mirror, and previous-version
+#                  discovery, each with an explicit status; the pipeline is
+#                  done only when both sides are green.
+#
+# Credential discipline: reauthorize before any write (policy still open +
+# trusted checkout == frozen D + tag still pinned to S + no downgrade); the
+# mirror push uses only the release App's short-lived token (gh credential
+# helper, values passed via env, token never in a URL or printed); the
+# default token has no write fallback; npm uses OIDC (the only id-token job);
+# every third-party action is pinned to a full SHA; checkouts always set
+# persist-credentials: false.
+#
+# Closed by default: with the policy file's production and smoke switches
+# off, the gate DENYs and this pipeline produces no public writes. The policy
+# file on the protected default branch is the only switch; no step here can
+# open it, and its enablement prerequisites are owned outside this file.
+
+name: release
+
+# Accepted-risk trigger: `workflow_run` is intrinsically a powerful
+# surface, and zizmor's `dangerous-triggers` audit flags it permanently. This
+# is the designed second stage of the two-part release line; it stays because
+# the entry workflow runs on the pushed tag ref (a tag has no branch), which
+# `branches` filtering cannot express. Compensating controls:
+#   1. release-request (the entry) is read-only and tag-push-only — pushing a
+#      tag is the single user action; manual events are refused by its gate.
+#   2. This pipeline carries no untrusted inputs into a privileged context:
+#      the gate job re-derives everything server-side (frozen SHA == this
+#      run's head_sha, entry run identity, tag->S dereference binding) and
+#      DENY is fail-closed; the production gate additionally requires the CI
+#      test legs to have reported success from the protected default branch.
+#   3. All public writes happen only after a fresh reauthorize, use a
+#      dedicated short-lived release App token scoped to this repo's Contents
+#      in a main-gated environment, and the default token has no write role.
+#   4. Repo rulesets constrain tag/branch pushes so only maintainers can
+#      create release tags.
+on:
+  workflow_run:
+    workflows: [release-request]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline
+  # Serial release group: never cancel a run that may be writing.
+  cancel-in-progress: false
+
+jobs:
+  # ===========================================================================
+  # 1. Read-only gate
+  # ===========================================================================
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Read-only scopes declared per actual call: run/workflow/job listing
+      # and details (actions: read), check runs/suites (checks: read). Not
+      # widened to workflow level; no write scope introduced.
+      actions: read
+      checks: read
+    outputs:
+      proceed: ${{ steps.export.outputs.proceed }}
+      mode: ${{ steps.export.outputs.mode }}
+      tag: ${{ steps.export.outputs.tag }}
+      version: ${{ steps.export.outputs.version }}
+      s: ${{ steps.export.outputs.s }}
+      d: ${{ steps.export.outputs.d }}
+      actor_id: ${{ steps.export.outputs.actor_id }}
+      default_branch: ${{ steps.d.outputs.default_branch }}
+    steps:
+      - id: d
+        name: Fix D — the downstream run's frozen GITHUB_SHA (never the live main tip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          FROZEN_SHA: ${{ github.sha }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # Provenance constraint: D = the GITHUB_SHA the downstream
+          # workflow_run froze at trigger time. This step must not consult the
+          # live main ref (git/ref/heads) to "refresh" D — main moving after
+          # the trigger is irrelevant to D. This run is verified server-side:
+          # its head_sha equals the frozen value byte for byte, and it is a
+          # release workflow_run on this repo's default branch; any mismatch
+          # goes red — no downgrade, no manual path.
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP_DIR/this-run.json"
+          gh api "repos/$GH_REPO" > "$RUNNER_TEMP_DIR/repo.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const run = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/this-run.json`, 'utf8'))
+          const repo = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP_DIR}/repo.json`, 'utf8'))
+          const must = (c, w) => { if (!c) { console.error(`D: ${w}`); process.exit(1) } }
+          const frozen = process.env.FROZEN_SHA
+          must(typeof frozen === 'string' && /^[0-9a-f]{40}$/.test(frozen), `frozen GITHUB_SHA malformed: ${JSON.stringify(frozen)}`)
+          must(run.head_sha === frozen, `downstream run head_sha ${run.head_sha} != the frozen GITHUB_SHA ${frozen}`)
+          must(run.event === 'workflow_run', `downstream run event is ${JSON.stringify(run.event)}, not workflow_run`)
+          must(run.path === '.github/workflows/release.yml', `downstream run path ${JSON.stringify(run.path)} is not release.yml`)
+          must(run.repository?.full_name === process.env.GH_REPO, `downstream run repository ${JSON.stringify(run.repository?.full_name)} != ${process.env.GH_REPO}`)
+          must(run.head_branch === repo.default_branch, `downstream run head_branch ${JSON.stringify(run.head_branch)} is not the default branch`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `default_branch=${repo.default_branch}\n`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `d=${frozen}\n`)
+          console.log(`D=${frozen} (frozen at trigger; server-verified as this run's head_sha; live main tip deliberately not consulted)`)
+          NODE
+
+      - name: Checkout D (trusted gate/scripts; explicit, no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.d.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run the read-only gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECTED_D: ${{ steps.d.outputs.d }}
+          THIS_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          node scripts/release/gate.mjs \
+            --event-file "$GITHUB_EVENT_PATH" \
+            --expect-d "$EXPECTED_D" \
+            --this-run-id "$THIS_RUN_ID" \
+            --out "$RUNNER_TEMP/ocrc-gate-verdict.json"
+
+      - id: export
+        name: Export gate verdict
+        if: always()
+        env:
+          VERDICT: ${{ runner.temp }}/ocrc-gate-verdict.json
+        run: |
+          set -euo pipefail
+          if [ ! -f "$VERDICT" ]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "no verdict — gate did not complete"
+            exit 0
+          fi
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const v = JSON.parse(readFileSync(process.env.VERDICT, 'utf8'))
+          const out = process.env.GITHUB_OUTPUT
+          const put = (k, val) => appendFileSync(out, `${k}=${val ?? ''}\n`)
+          put('proceed', v.allowed === true ? 'true' : 'false')
+          put('mode', v.mode ?? '')
+          put('tag', v.tag ?? '')
+          put('version', v.version ?? '')
+          put('s', v.s ?? '')
+          put('d', v.d ?? '')
+          put('actor_id', v.actorId ?? '')
+          if (v.allowed !== true) {
+            console.log('gate DENY — downstream jobs will not run:')
+            for (const r of v.reasons ?? []) console.log(`  - ${r}`)
+          }
+          NODE
+
+  # ===========================================================================
+  # 2. Credential-free rebuild (from explicit S)
+  # ===========================================================================
+  build:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      # actions: read scoped to the actual call: listing this run's artifacts (candidate probe)
+      actions: read
+    # The candidate artifact id of this run (the download input for every
+    # later consumer): the first pass takes upload's artifact-id output, the
+    # cache-resume pass takes upload-reused's, and an artifact resume after
+    # cache eviction falls back to the id already verified by
+    # artifact-decision — all three paths yield the same candidate.
+    outputs:
+      artifact_id: ${{ steps.upload-candidate.outputs.artifact-id || steps.upload-reused.outputs.artifact-id || steps.artifact-check.outputs.artifact_id }}
+    steps:
+      - name: Checkout S (explicit product source — never a bare checkout)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-s
+
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      # GitHub's Re-run all jobs wipes this run's artifacts
+      # (actions/upload-artifact#323); the original candidate is therefore
+      # also kept in actions/cache (not wiped by a re-run): attempt >= 2
+      # restores it here under the same-run key.
+      - id: cache-restore
+        name: Restore the original candidate of this run from the actions cache (survives Re-run all jobs)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/rel
+          key: ocrc-candidate-${{ github.run_id }}-${{ needs.gate.outputs.tag }}
+
+      # Same-trusted-run resume (same run/tag/S/D): a cache-restore hit means
+      # this is attempt >= 2 of Re-run all jobs — the artifact decision is
+      # skipped (GitHub has already wiped the run's artifacts, so the decision
+      # would fail) and the cache re-verify + re-upload below runs instead.
+      # When the cache misses but the run still carries the original candidate
+      # artifacts (produced and verified by an earlier attempt), a later
+      # attempt may only read them back and re-verify — never re-pack or
+      # upload a replacement. Both the artifact name and the cache key embed
+      # the run_id, so another run cannot pose as this run's resume;
+      # upload-artifact v4's non-overwrite behavior is the second guard.
+      - id: artifact-check
+        name: Decide build vs same-run reuse (attempt + artifact matrix, executable)
+        if: steps.cache-restore.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          NAME: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Executable decision (attempt x artifact matrix): attempt = 1 with
+          # no artifacts -> build; attempt >= 2 must show exactly one unexpired
+          # original artifact -> reuse; no artifacts, duplicates, all expired,
+          # API unknown, or a malformed listing (missing id, missing expired,
+          # truncated, unexpected names) -> fail (never falls back to pack).
+          node src-d/scripts/release/artifacts.mjs artifact-decision \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --attempt "$RUN_ATTEMPT" \
+            --name "$NAME" \
+            --out "$RUNNER_TEMP/artifact-decision.json"
+          REUSE="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).reuse")"
+          # The resume download accepts only the positive integer artifact id
+          # verified by this decision; a missing or non-positive id hard-stops
+          # here.
+          ARTIFACT_ID="$(node -p "String(JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/artifact-decision.json','utf8')).artifact?.id ?? '')")"
+          if [ "$REUSE" = 'true' ]; then
+            case "$ARTIFACT_ID" in
+              ''|*[!0-9]*|0) echo "::error::reuse decision without a concrete positive artifact id — refusing to resume"; exit 1 ;;
+            esac
+          fi
+          {
+            echo "reuse=$REUSE"
+            echo "artifact_id=$ARTIFACT_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo "artifact decision: reuse=$REUSE artifact_id=${ARTIFACT_ID:-<none>}"
+
+      - name: Rerun reuse — read back the original candidate artifacts of this run
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          # Download only the exact artifact id verified by the decision (the
+          # action degrades to download-everything on an empty artifact-ids
+          # value and throws on an unknown id — neither may happen);
+          # merge-multiple keeps the single id landing at the rel-original
+          # root, matching the first-pass upload layout.
+          artifact-ids: ${{ steps.artifact-check.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel-original
+
+      # Re-run reuse path (cache evicted, artifacts still present): re-verify,
+      # then carry the verified tarball name as a step output. No later step on
+      # this path consumes it — the value is exported for the wiring parity the
+      # other build paths have (no environment-file exports anywhere in this
+      # workflow — step outputs only).
+      - id: reuse-verify
+        name: Rerun reuse — fresh byte/identity verification of the original candidate (no fallback to re-pack)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse == 'true'
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel-original/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::original verify-summary missing — cannot resume without the original candidate"; exit 1; }
+          # Verify item by item: provenance (same run, original attempt),
+          # tag/version/S/D, the actual bytes of the package and zip, and the
+          # sidecar; any absence, ambiguity, or summary/provenance mismatch
+          # fails — there is no fallback to re-packing.
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary "$SUMMARY" \
+            --tgz "rel-original/$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")" \
+            --zip rel-original/ocrc.zip \
+            --sidecar rel-original/ocrc.zip.sha256 \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+          mkdir -p "$RUNNER_TEMP/rel"
+          cp rel-original/* "$RUNNER_TEMP/rel/"
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")"
+          echo "tgz=$TGZ" >> "$GITHUB_OUTPUT"
+          echo "reused the original verified candidate of run $RUN_ID (original attempt recorded in verify-summary)"
+
+      # Cache-resume path (Re-run all jobs): re-verify the restored original
+      # candidate the same way — a missing summary fails honestly, no fallback
+      # to re-packing; only a passing re-verify is re-uploaded as this
+      # attempt's artifact. The verified tarball name rides as a step output
+      # (informational on this path — no later step consumes it before the
+      # re-upload).
+      - id: cache-verify
+        name: Cache reuse — fresh byte/identity verification of the cached original candidate (no fallback to re-pack)
+        if: steps.cache-restore.outputs.cache-hit == 'true'
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          SUMMARY="$RUNNER_TEMP/rel/verify-summary.json"
+          test -f "$SUMMARY" || { echo "::error::cached verify-summary missing — cannot resume without the original candidate"; exit 1; }
+          # Verify item by item: provenance (same run, original attempt),
+          # tag/version/S/D, the actual bytes of the package and zip, and the
+          # sidecar; any absence, ambiguity, or summary/provenance mismatch
+          # fails — there is no fallback to re-packing.
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary "$SUMMARY" \
+            --tgz "$RUNNER_TEMP/rel/$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")" \
+            --zip "$RUNNER_TEMP/rel/ocrc.zip" \
+            --sidecar "$RUNNER_TEMP/rel/ocrc.zip.sha256" \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmFile")"
+          echo "tgz=$TGZ" >> "$GITHUB_OUTPUT"
+          echo "reused the original verified candidate of run $RUN_ID from the actions cache (original attempt recorded in verify-summary)"
+
+      # Re-run all jobs wiped this run's artifacts -> re-upload the same
+      # candidate; downstream keeps downloading by id (wiring unchanged).
+      - id: upload-reused
+        name: Re-upload the cached original candidate as this attempt's artifact (non-overwrite; cache-resume only)
+        if: steps.cache-restore.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/rel/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        with:
+          node-version: 24
+
+      - name: Install (from S lockfiles only — no publish credentials)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          npm ci --prefix src-s
+          npm ci --prefix src-s/extensions/ocrc
+
+      - name: Verify the candidate at S (six-point sync + version identity)
+        env:
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs six-point \
+            --root src-s \
+            --expect-version "$EXPECT_VERSION"
+
+      - name: Build the cli from S (dist the tarball ships)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        run: npm run build --prefix src-s
+
+      - id: pack
+        name: Pack the npm tarball (exactly once, first attempt only)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rel"
+          ( cd src-s && npm pack --json --pack-destination "$RUNNER_TEMP/rel" ) > "$RUNNER_TEMP/pack.json"
+          TGZ="$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP+"/pack.json","utf8"));const a=Array.isArray(j)?j:[j];console.log(a[0].filename)')"
+          echo "tgz=$TGZ" >> "$GITHUB_OUTPUT"
+          echo "tarball: $TGZ"
+
+      - name: Verify tarball entries
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          set -euo pipefail
+          tar -tzf "$RUNNER_TEMP/rel/$TGZ" | node src-d/scripts/release/artifacts.mjs verify-tarball
+
+      - name: Pack the extension zip (install shape, deterministic)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          EXT_DIR="src-s/extensions/ocrc"
+          STAGE="$RUNNER_TEMP/zipstage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/ocrc"
+          cp "$EXT_DIR/package.json" "$STAGE/ocrc/"
+          cp src-s/LICENSE "$STAGE/ocrc/LICENSE"
+          node src-d/scripts/release/artifacts.mjs zip-payload-dirs --manifest "$EXT_DIR/package.json" > "$RUNNER_TEMP/dirs.txt"
+          while IFS= read -r d; do
+            test -n "$d"
+            cp -r "$EXT_DIR/$d" "$STAGE/ocrc/"
+          done < "$RUNNER_TEMP/dirs.txt"
+          echo "payload dirs: $(tr '\n' ' ' < "$RUNNER_TEMP/dirs.txt")"
+          find "$STAGE" -exec touch -t 198001010000 {} +
+          ( cd "$STAGE" && find ocrc -type f | LC_ALL=C sort | zip -qX "$RUNNER_TEMP/rel/ocrc.zip" -@ )
+          # The sidecar carries the bare file name (no runner-absolute path),
+          # so `sha256sum -c ocrc.zip.sha256` works directly in the download directory
+          ( cd "$RUNNER_TEMP/rel" && sha256sum ocrc.zip > ocrc.zip.sha256 )
+          cat "$RUNNER_TEMP/rel/ocrc.zip.sha256"
+
+      - name: Verify zip shape (single top-level ocrc/)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        run: |
+          set -euo pipefail
+          unzip -Z1 "$RUNNER_TEMP/rel/ocrc.zip" | node src-d/scripts/release/artifacts.mjs verify-zip --ext ocrc
+
+      - name: Verify the extension root manifest with the OpenChamber SDK
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        env:
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          TREE="$(cd "$RUNNER_TEMP/zipstage" && find ocrc -type f | LC_ALL=C sort | tr '\n' ',')"
+          TREE="${TREE%,}"
+          node src-d/scripts/release/artifacts.mjs verify-manifest-sdk \
+            --sdk-base src-s/extensions/ocrc \
+            --manifest src-s/extensions/ocrc/package.json \
+            --expect-id ocrc \
+            --expect-version "$EXPECT_VERSION" \
+            --tree-files "$TREE"
+
+      - name: Verification summary (digests + provenance ride the same trusted run)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs summarize \
+            --dir "$RUNNER_TEMP/rel" \
+            --tgz "$TGZ" \
+            --zip ocrc.zip \
+            --tag "$EXPECT_TAG" \
+            --version "$EXPECT_VERSION" \
+            --s "$EXPECT_S" \
+            --d "$EXPECT_D" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --out "$RUNNER_TEMP/rel/verify-summary.json"
+
+      - id: upload-candidate
+        name: Upload artifacts for the write jobs of this run (non-overwrite; first attempt only)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ocrc-release-${{ needs.gate.outputs.tag }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/rel/*
+          if-no-files-found: error
+          retention-days: 3
+
+      # The same candidate is stored verbatim into actions/cache: after
+      # Re-run all jobs wipes artifacts (actions/upload-artifact#323),
+      # attempt >= 2 resumes from cache-restore with this original candidate.
+      # The key embeds the run_id, so it cannot be impersonated across runs;
+      # an attempt on the cache-hit or artifact-reuse path does not save again
+      # (the key is constant, and save refuses to overwrite an existing key).
+      - name: Save the verified candidate into the actions cache (survives Re-run all jobs)
+        if: steps.cache-restore.outputs.cache-hit != 'true' && steps.artifact-check.outputs.reuse != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/rel
+          key: ocrc-candidate-${{ github.run_id }}-${{ needs.gate.outputs.tag }}
+
+  # ===========================================================================
+  # 2b. Common pre-write reconciliation (read-only): npm-publish /
+  #     release-fixed / mirror all depend on its success.
+  #
+  #     Reconciles the same run's verified candidate against the actual public
+  #     state — the npm registry, the candidate tag's source (its dereference
+  #     equals the approved S), the fixed zip and its sidecar. A same-version
+  #     different-bytes npm package, or any unknown/conflict (including an
+  #     existing release that does not match the tag/approved S), turns this
+  #     job red and none of the three write jobs proceed. Completed items
+  #     count as skip only when proven to be the same source and bytes. This
+  #     job has no write path; when re-run it performs a fresh read-only
+  #     reconciliation against the original package.
+  # ===========================================================================
+  reconcile:
+    needs: [gate, build]
+    if: needs.gate.outputs.proceed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # Approval facts (bound to this attempt / the same run / the approved
+    # tag·S·D / the same candidate digests) — checked item by item before the
+    # public operations of npm, the fixed Release, the mirror, and latest.
+    # Approval facts left by a stale attempt (from re-run failed jobs) are
+    # refused at the write entry points; the supported resume path is
+    # Re-run all jobs.
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      run_id: ${{ github.run_id }}
+      tag: ${{ needs.gate.outputs.tag }}
+      s: ${{ needs.gate.outputs.s }}
+      d: ${{ needs.gate.outputs.d }}
+      npm_sha256: ${{ steps.plan.outputs.npm_sha256 }}
+      zip_sha256: ${{ steps.plan.outputs.zip_sha256 }}
+      mirror_action: ${{ steps.plan.outputs.mirror_action }}
+      mirror_ref: ${{ steps.plan.outputs.mirror_ref }}
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        env:
+          CANDIDATE_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          # Empty or non-positive-integer ids hard-stop here: an empty
+          # artifact-ids string makes download-artifact degrade to downloading
+          # every artifact of this run — exactly the forbidden fallback — so
+          # the refusal happens before the download step.
+          case "$CANDIDATE_ID" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: $CANDIDATE_ID" ;;
+          esac
+
+      - name: Fetch the verified candidate artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          # Download this run's same candidate by the exact artifact id the
+          # build job verified (no by-name fallback, no download-everything);
+          # merge-multiple lets the single id land at the rel root, matching
+          # the by-name layout (verify-summary.json at the root).
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - id: plan
+        name: Common pre-write reconciliation (npm + release source + fixed zip + sidecar + mirror)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+        run: |
+          set -euo pipefail
+          SUMMARY='rel/verify-summary.json'
+          test -f "$SUMMARY" || { echo "::error::no verified candidate summary — nothing may be written"; exit 1; }
+          node src-d/scripts/release/artifacts.mjs plan \
+            --mode "$MODE" \
+            --version "$VERSION" \
+            --package @bd7pil/ocrc \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --expect-s "$EXPECT_S" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/reconcile.json"
+          PLAN_JSON="$(cat "$RUNNER_TEMP/reconcile.json")"
+          RECONCILE_JSON="$RUNNER_TEMP/reconcile.json"
+          {
+            echo "npm_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")"
+            echo "zip_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")"
+            echo "mirror_action=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).steps.find(s=>s.target==='mirror').action")"
+            echo "mirror_ref=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).mirror.ref ?? ''")"
+          } >> "$GITHUB_OUTPUT"
+
+  # ===========================================================================
+  # 3. npm (the only id-token: write job; publishes only the verified .tgz)
+  # ===========================================================================
+  npm-publish:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm provenance — the only grant of its kind in this pipeline
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ needs.gate.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "$EXPECT_TAG" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --checkout-dir src-d \
+            --repo "$REPO" \
+            --live-default-branch "$DEFAULT_BRANCH"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        env:
+          CANDIDATE_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_ID" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: $CANDIDATE_ID" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - id: reverify
+        name: Re-verify the artifact bytes against the summary
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TGZ="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")"
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$TGZ" \
+            --zip rel/ocrc.zip \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+          # The publish step consumes the verified tarball path via the step
+          # output below (no environment-file writes in this workflow).
+          echo "tgz=rel/$TGZ" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - id: plan-gate
+        name: Pre-write state gate — npm + fixed zip + sidecar (publish only after the common plan passes)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+        run: |
+          set -euo pipefail
+          # The common reconcile has approved; this step takes npm's targeted
+          # action (publish / skip). A same-version different-bytes npm
+          # package fails globally at the common reconciliation and never
+          # reaches here; any non-publish/skip action is still refused.
+          node src-d/scripts/release/artifacts.mjs plan \
+            --version "$VERSION" \
+            --package @bd7pil/ocrc \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --expect-s "$EXPECT_S" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/plan.json"
+          PUBLISH="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan.json','utf8')).steps.find(s=>s.target==='npm').action")"
+          # The three gated steps below consume this decision via the step
+          # output (previously an environment-file write).
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" != 'publish' ] && [ "$PUBLISH" != 'skip' ]; then
+            echo "::error::npm plan produced $PUBLISH — refusing"
+            exit 1
+          fi
+
+      - name: Use Node.js 24 + npm >= 11.5.1 (Trusted Publishing floor)
+        if: steps.plan-gate.outputs.publish == 'publish'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Upgrade npm to the pinned Trusted Publishing version
+        if: steps.plan-gate.outputs.publish == 'publish'
+        run: |
+          set -euo pipefail
+          # Ad-hoc package install, deliberately pinned: npm >= 11.5.1 is the
+          # minimum that supports OIDC Trusted Publishing (provenance) for this
+          # pipeline. The exact pin (not a range) keeps the publishing surface
+          # reproducible and audited; bump it only together with the
+          # candidate.mjs floor check on the next line.
+          npm install -g npm@11.5.1
+          node src-d/scripts/release/candidate.mjs 11.5.1 "$(npm -v)"
+
+      - name: Publish the verified tarball (provenance, latest — no rebuild here)
+        if: steps.plan-gate.outputs.publish == 'publish'
+        env:
+          NODE_AUTH_TOKEN: '' # empty string forces the OIDC fallback
+          TGZ: ${{ steps.reverify.outputs.tgz }}
+        run: |
+          set -euo pipefail
+          npm publish "$TGZ" --ignore-scripts --provenance --access public --tag latest
+
+  # ===========================================================================
+  # 4. vX.Y.Z Release + fixed zip (same name and version as the npm package)
+  # ===========================================================================
+  release-fixed:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.gate.outputs.mode == 'production' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Release and asset upload (reauthorize before any write)
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Checkout S (product CHANGELOG for the notes)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-s
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ needs.gate.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "$EXPECT_TAG" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --checkout-dir src-d \
+            --repo "$REPO" \
+            --live-default-branch "$DEFAULT_BRANCH"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        env:
+          CANDIDATE_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_ID" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: $CANDIDATE_ID" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Re-verify the artifact bytes against the summary
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")" \
+            --zip rel/ocrc.zip \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - name: Release notes from the CHANGELOG section of the published version
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs notes \
+            --changelog src-s/CHANGELOG.md \
+            --version "$VERSION" \
+            --out "$RUNNER_TEMP/notes.md"
+
+      - name: Create or reuse the vX.Y.Z release (verify-tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="$EXPECT_TAG"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --latest \
+              --title "ocrc $VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: "Attach the fixed zip + sidecar (per-plan: fill gaps, never overwrite)"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+        run: |
+          set -euo pipefail
+          # Before the first public write, reconcile the state of both products
+          # and the fixed assets (npm + fixed zip + sidecar); any conflict ->
+          # plan.ok=false -> this step (and the parallel npm job's same plan)
+          # goes red.
+          node src-d/scripts/release/artifacts.mjs plan \
+            --version "$VERSION" \
+            --package @bd7pil/ocrc \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --expect-s "$EXPECT_S" \
+            --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")" \
+            --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")" \
+            --out "$RUNNER_TEMP/plan-fixed.json"
+          ACTION="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/plan-fixed.json','utf8')).steps.find(s=>s.target==='fixedZip').action")"
+          case "$ACTION" in
+            skip)
+              echo "fixed zip + sidecar both on the release and verified against the candidate — skip"
+              ;;
+            upload)
+              gh release upload "$TAG" rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "attached the fixed ocrc.zip + ocrc.zip.sha256 to $TAG"
+              ;;
+            repair-sidecar)
+              gh release upload "$TAG" rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY"
+              echo "zip verified byte-identical; repaired the missing ocrc.zip.sha256 on $TAG"
+              ;;
+            repair-zip)
+              gh release upload "$TAG" rel/ocrc.zip -R "$GITHUB_REPOSITORY"
+              echo "sidecar verified against the candidate; repaired the missing ocrc.zip on $TAG"
+              ;;
+            *)
+              echo "::error::fixed-zip plan produced $ACTION — refusing"
+              exit 1
+              ;;
+          esac
+
+  # ===========================================================================
+  # 5. Mirror (shared by production and smoke; the pushed root tree is read
+  #    back before anything else advances)
+  #
+  #    Write credentials: the default token stays read-only (contents: read is
+  #    enough for checkout/queries); the mirror push uses only the short-lived
+  #    token minted from the dedicated release App — after every gate passes
+  #    and the target ref and mode are verified, the official
+  #    actions/create-github-app-token at a pinned full SHA exchanges it, in
+  #    the main-gated release environment, for an installation token scoped to
+  #    Contents write on this repo only (revoked when the job ends). The
+  #    credential helper receives values via env; the token never lands in a
+  #    URL or output; the default token has no write fallback. The App's
+  #    client id / private key are provided as ocrc-release environment
+  #    variables/secrets.
+  # ===========================================================================
+  mirror:
+    needs: [gate, build, reconcile]
+    if: needs.gate.outputs.proceed == 'true' && needs.reconcile.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Main-gated release environment (main-only protection rules; App
+    # credentials provided at environment scope).
+    # While the policy switches are off, this job never runs and the
+    # environment is never implicitly created.
+    environment: ocrc-release
+    permissions:
+      contents: read # default token is read-only: checkout/queries only, no write fallback
+    outputs:
+      mirror_ok: ${{ steps.readback.outputs.mirror_ok }}
+      mirror_ref: ${{ steps.ref.outputs.ref }}
+      pre_push_mirror_version: ${{ steps.pre.outputs.version }}
+      mirror_tree: ${{ steps.readback.outputs.mirror_tree }}
+      source_tree: ${{ steps.readback.outputs.source_tree }}
+    steps:
+      - name: Checkout S (full history — the subtree split needs it)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.s }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: src-s
+
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists (default token, read-only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.gate.outputs.mode }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ needs.gate.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode "$MODE" \
+            --tag "$EXPECT_TAG" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --checkout-dir src-d \
+            --repo "$REPO" \
+            --live-default-branch "$DEFAULT_BRANCH"
+
+      - id: repo
+        name: Resolve the repository name (App token is scoped to this repo only)
+        run: |
+          set -euo pipefail
+          echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      - id: ref
+        name: Map the mode to the literal mirror ref (allowlist asserted twice)
+        env:
+          MODE: ${{ needs.gate.outputs.mode }}
+        run: |
+          set -euo pipefail
+          REF="$(node src-d/scripts/release/candidate.mjs --print-mirror-ref "$MODE")"
+          case "$REF" in
+            refs/heads/ocrc | refs/heads/ocrc-guard-smoke) ;;
+            *) echo "::error::mirror ref $REF is not in the allowlist"; exit 1 ;;
+          esac
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "mirror target: $REF"
+
+      - id: pre
+        name: Read the currently published mirror version (pre-push, for discovery)
+        working-directory: src-s
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          VERSION=""
+          if git fetch --depth 1 origin "$REF" 2>/dev/null; then
+            VERSION="$(node --input-type=module <<'NODE'
+            import { execFileSync } from 'node:child_process'
+            try {
+              const raw = execFileSync('git', ['show', 'FETCH_HEAD:package.json'], { encoding: 'utf8' })
+              console.log(JSON.parse(raw).version ?? '')
+            } catch {
+              console.log('')
+            }
+          NODE
+            )"
+            echo "current mirror version: ${VERSION:-<none>}"
+          else
+            echo "mirror branch $REF does not exist yet"
+          fi
+          {
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          # Digest binding does not apply here (the mirror is bound to
+          # S:extensions/ocrc by tree identity); attempt/run/tag/S/D must
+          # still bind to this attempt — approval facts left by a stale
+          # attempt (from re-run failed jobs) are refused here.
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: null, zipSha256: null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID}`)
+          NODE
+
+      - name: Guard — the reconciled mirror action must be a known literal
+        env:
+          MIRROR_ACTION: ${{ needs.reconcile.outputs.mirror_action }}
+        run: |
+          set -euo pipefail
+          case "$MIRROR_ACTION" in
+            push-mirror) echo "reconcile approved: push the verified subtree" ;;
+            skip-mirror) echo "reconcile approved: skip the mirror write (read-only re-verification only)" ;;
+            *) echo "::error::unexpected mirror_action '$MIRROR_ACTION' — refusing"; exit 1 ;;
+          esac
+
+      - id: split
+        name: Split the verified subtree and bind it to S:extensions/ocrc (before any credential exists)
+        working-directory: src-s
+        env:
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+        run: |
+          set -euo pipefail
+          git config user.name "ocrc-release"
+          git config user.email "ocrc-release@users.noreply.github.com"
+          git subtree split --prefix="extensions/ocrc" -b split-ocrc "$EXPECT_S" >/dev/null
+          MIRROR_TREE="$(git rev-parse 'split-ocrc^{tree}')"
+          SOURCE_TREE="$(git rev-parse "$EXPECT_S:extensions/ocrc")"
+          echo "split root tree:   $MIRROR_TREE"
+          echo "S:extensions/ocrc:  $SOURCE_TREE"
+          test -n "$MIRROR_TREE" && test -n "$SOURCE_TREE"
+          if [ "$MIRROR_TREE" != "$SOURCE_TREE" ]; then
+            echo "::error::subtree split tree != S:extensions/ocrc — refusing to mint credentials or push"
+            exit 1
+          fi
+          {
+            echo "mirror_tree=$MIRROR_TREE"
+            echo "source_tree=$SOURCE_TREE"
+          } >> "$GITHUB_OUTPUT"
+
+      # No candidate-lifecycle script runs in this job (SDK verification stays
+      # with the credential-free build job); the candidate / S-subtree /
+      # emitted-tree bindings are verified above before the App's short-lived
+      # token is minted. App credentials are provided by the ocrc-release
+      # environment. When reconcile decides skip-mirror: no App token is
+      # minted and nothing is written — only the read-only tree-identity and
+      # manifest re-verification below runs; if it finds drift (tree/manifest
+      # mismatch) the job fails, never silently converting into a write.
+      - id: app-token
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
+        name: Mint the short-lived mirror-write token (dedicated release App)
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.OCRC_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OCRC_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-contents: write # Contents write on this repo only; the token is revoked when the job ends
+
+      - name: Push the extension subtree (App token only — no default-token fallback)
+        if: needs.reconcile.outputs.mirror_action == 'push-mirror'
+        working-directory: src-s
+        env:
+          # The only write-credential source: the App token step output above
+          # (env-passed; the token never lands in a URL or output).
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          case "$REF" in
+            refs/heads/ocrc | refs/heads/ocrc-guard-smoke) ;;
+            *) echo "::error::refusing to push: $REF is not in the allowlist"; exit 1 ;;
+          esac
+          test -n "$GH_TOKEN"
+          gh auth setup-git # registers the credential helper backed by the App token (env-passed)
+          # Push only the split-ocrc ref whose tree identity was verified
+          # before any credential was minted; no new objects are created here.
+          git push --force origin "refs/heads/split-ocrc:$REF"
+          echo "pushed subtree to $REF"
+
+      - id: readback
+        name: Read back the mirror root tree before anything else advances
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          INSTALLED_VERSION: ${{ steps.pre.outputs.version }}
+        run: |
+          set -euo pipefail
+          git -C src-s fetch --depth 1 origin "$REF" --force
+          # Mirror root-tree identity (checked server-side and locally): the
+          # subtree split's root tree must equal, byte for byte, the tree
+          # object of the verified source at S:extensions/ocrc
+          MIRROR_TREE="$(git -C src-s rev-parse 'FETCH_HEAD^{tree}')"
+          SOURCE_TREE="$(git -C src-s rev-parse "$EXPECT_S:extensions/ocrc")"
+          echo "mirror root tree:  $MIRROR_TREE"
+          echo "S:extensions/ocrc:  $SOURCE_TREE"
+          test -n "$MIRROR_TREE" && test -n "$SOURCE_TREE"
+          if [ "$MIRROR_TREE" != "$SOURCE_TREE" ]; then
+            echo "::error::mirror root tree != S:extensions/ocrc — the pushed mirror is not the verified source subtree"
+            exit 1
+          fi
+          # Lay out the directory as the mirror root actually shapes it, and
+          # reuse the same verifier for manifest/entry/version/previous-version
+          # checks (SDK-level parsing was verified by the credential-free build
+          # job; this candidate is already bound by tree identity)
+          rm -rf "$RUNNER_TEMP/mirror-root"
+          mkdir -p "$RUNNER_TEMP/mirror-root/panel" "$RUNNER_TEMP/mirror-root/status" "$RUNNER_TEMP/mirror-root/service"
+          git -C src-s show "FETCH_HEAD:package.json" > "$RUNNER_TEMP/mirror-root/package.json"
+          git -C src-s show "FETCH_HEAD:panel/index.html" > "$RUNNER_TEMP/mirror-root/panel/index.html"
+          git -C src-s show "FETCH_HEAD:status/index.html" > "$RUNNER_TEMP/mirror-root/status/index.html"
+          git -C src-s show "FETCH_HEAD:service/main.js" > "$RUNNER_TEMP/mirror-root/service/main.js"
+          node "$GITHUB_WORKSPACE/src-d/scripts/release/artifacts.mjs" verify-mirror-root \
+            --root "$RUNNER_TEMP/mirror-root" \
+            --expect-id ocrc \
+            --expect-version "$VERSION" \
+            --installed-version "$INSTALLED_VERSION" \
+            --out "$RUNNER_TEMP/mirror-verdict.json"
+          {
+            echo "mirror_tree=$MIRROR_TREE"
+            echo "source_tree=$SOURCE_TREE"
+          } >> "$GITHUB_OUTPUT"
+          echo "mirror_ok=true" >> "$GITHUB_OUTPUT"
+
+  # ===========================================================================
+  # 6. ocrc-latest channel (moving channel): advances only when npm, the fixed
+  #    zip, and the verified mirror have all succeeded
+  # ===========================================================================
+  channel-latest:
+    needs: [gate, build, reconcile, npm-publish, release-fixed, mirror]
+    if: >-
+      needs.gate.outputs.proceed == 'true' &&
+      needs.gate.outputs.mode == 'production' &&
+      needs.reconcile.result == 'success' &&
+      needs.mirror.outputs.mirror_ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Authorize before any write capability exists
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ needs.gate.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/gate.mjs --reauthorize \
+            --mode production \
+            --tag "$EXPECT_TAG" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --checkout-dir src-d \
+            --repo "$REPO" \
+            --live-default-branch "$DEFAULT_BRANCH"
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        env:
+          CANDIDATE_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_ID" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: $CANDIDATE_ID" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Re-verify the artifact bytes against the summary
+        env:
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          node src-d/scripts/release/artifacts.mjs reverify \
+            --summary rel/verify-summary.json \
+            --tgz "rel/$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmFile")" \
+            --zip rel/ocrc.zip \
+            --expect-tag "$EXPECT_TAG" \
+            --expect-version "$EXPECT_VERSION" \
+            --expect-s "$EXPECT_S" \
+            --expect-d "$EXPECT_D" \
+            --sidecar rel/ocrc.zip.sha256 \
+            --expect-run-id "$RUN_ID" \
+            --expect-attempt 1
+
+      - name: Verify the current-attempt reconciliation approval (stale attempts stop here)
+        env:
+          APPROVAL_ATTEMPT: ${{ needs.reconcile.outputs.attempt }}
+          APPROVAL_RUN_ID: ${{ needs.reconcile.outputs.run_id }}
+          APPROVAL_TAG: ${{ needs.reconcile.outputs.tag }}
+          APPROVAL_S: ${{ needs.reconcile.outputs.s }}
+          APPROVAL_D: ${{ needs.reconcile.outputs.d }}
+          APPROVAL_NPM: ${{ needs.reconcile.outputs.npm_sha256 }}
+          APPROVAL_ZIP: ${{ needs.reconcile.outputs.zip_sha256 }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          EXPECT_D: ${{ needs.gate.outputs.d }}
+        run: |
+          set -euo pipefail
+          NPM_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          ZIP_SHA="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          export NPM_SHA ZIP_SHA
+          node --input-type=module <<'NODE'
+          import { judgeReconcileApproval } from './src-d/scripts/release/artifacts.mjs'
+          const e = process.env
+          const r = judgeReconcileApproval(
+            { attempt: e.APPROVAL_ATTEMPT, runId: e.APPROVAL_RUN_ID, tag: e.APPROVAL_TAG, s: e.APPROVAL_S, d: e.APPROVAL_D, npmSha256: e.APPROVAL_NPM, zipSha256: e.APPROVAL_ZIP },
+            { attempt: e.CURRENT_ATTEMPT, runId: e.RUN_ID, tag: e.EXPECT_TAG, s: e.EXPECT_S, d: e.EXPECT_D, npmSha256: e.NPM_SHA ?? null, zipSha256: e.ZIP_SHA ?? null },
+          )
+          if (!r.ok) {
+            for (const x of r.reasons) console.error(`approval: ${x}`)
+            process.exit(1)
+          }
+          console.log(`reconcile approval bound to attempt ${e.CURRENT_ATTEMPT} of run ${e.RUN_ID} with the same candidate digests`)
+          NODE
+
+      - name: Ensure the ocrc-latest channel release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view ocrc-latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "channel ocrc-latest exists"
+          else
+            gh release create ocrc-latest -R "$GITHUB_REPOSITORY" \
+              --title "ocrc (latest)" --latest=false \
+              --notes "Channel pointer: always the newest ocrc bundle. Stable install URL https://github.com/$GITHUB_REPOSITORY/releases/download/ocrc-latest/ocrc.zip"
+          fi
+
+      - name: Refresh the channel zip (our verified bytes, clobber by design)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release upload ocrc-latest rel/ocrc.zip rel/ocrc.zip.sha256 -R "$GITHUB_REPOSITORY" --clobber
+          echo "channel ocrc-latest now serves $VERSION"
+
+  # ===========================================================================
+  # 7. Public read-back (explicit status per channel; the pipeline is done
+  #    only when both sides are green)
+  #
+  #    Key property: even when a publish job fails (partial completion), this
+  #    job still runs and reports each channel's observed state — a missing
+  #    channel is recorded as FAIL, never reported all green; this job is
+  #    read-only and writes nothing.
+  # ===========================================================================
+  verify-public:
+    needs: [gate, build, reconcile, npm-publish, release-fixed, mirror, channel-latest]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.gate.outputs.proceed == 'true' &&
+      needs.gate.outputs.mode == 'production' &&
+      needs.gate.result == 'success' &&
+      needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout D (trusted scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.d }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src-d
+
+      - name: Guard — refuse to fetch without the build-verified candidate artifact id
+        env:
+          CANDIDATE_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE_ID" in
+            ''|*[!0-9]*|0) echo "::error::no verified candidate artifact id from the build job — refusing to download"; exit 1 ;;
+            *) echo "candidate artifact id: $CANDIDATE_ID" ;;
+          esac
+
+      - name: Fetch the artifacts of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: rel
+
+      - name: Upstream write-job results (partial-failure context, no write)
+        env:
+          RECONCILE_RESULT: ${{ needs.reconcile.result }}
+          NPM_PUBLISH_RESULT: ${{ needs.npm-publish.result }}
+          RELEASE_FIXED_RESULT: ${{ needs.release-fixed.result }}
+          MIRROR_RESULT: ${{ needs.mirror.result }}
+          MIRROR_OK: ${{ needs.mirror.outputs.mirror_ok }}
+          CHANNEL_LATEST_RESULT: ${{ needs.channel-latest.result }}
+        run: |
+          {
+            echo "### Release pipeline results (candidate entered; read-back below)"
+            echo ""
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| reconcile | $RECONCILE_RESULT (common pre-write reconciliation) |"
+            echo "| npm-publish | $NPM_PUBLISH_RESULT |"
+            echo "| release-fixed | $RELEASE_FIXED_RESULT |"
+            echo "| mirror | $MIRROR_RESULT (mirror_ok=$MIRROR_OK) |"
+            echo "| channel-latest | $CHANNEL_LATEST_RESULT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "$RECONCILE_RESULT" "$NPM_PUBLISH_RESULT" "$RELEASE_FIXED_RESULT" "$MIRROR_RESULT" "$CHANNEL_LATEST_RESULT"; do
+            if [ "$r" != 'success' ]; then
+              echo "::warning::at least one write job did not succeed ($r) — the read-back below must NOT be all green unless every channel verifies"
+            fi
+          done
+
+      - name: Public read-back (registry + releases + mirror + tree identity, explicit statuses)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EXPECT_TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          EXPECT_S: ${{ needs.gate.outputs.s }}
+          SOURCE_TREE: ${{ needs.mirror.outputs.source_tree }}
+        run: |
+          set -euo pipefail
+          WANT_NPM="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).npmSha256")"
+          WANT_ZIP="$(node -p "JSON.parse(require('fs').readFileSync('rel/verify-summary.json','utf8')).zipSha256")"
+          node src-d/scripts/release/artifacts.mjs readback \
+            --repo "$REPO" \
+            --tag "$EXPECT_TAG" \
+            --version "$VERSION" \
+            --package @bd7pil/ocrc \
+            --npm-sha "$WANT_NPM" \
+            --zip-sha "$WANT_ZIP" \
+            --expect-id ocrc \
+            --s "$EXPECT_S" \
+            --expect-tree "$SOURCE_TREE" \
+            --out "$RUNNER_TEMP/readback.json" | tee "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach the verdict JSON to the run summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/readback.json" ]; then
+            cat "$RUNNER_TEMP/readback.json" >> "$GITHUB_STEP_SUMMARY"
+          fi

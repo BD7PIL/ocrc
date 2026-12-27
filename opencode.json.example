@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // The `plugins` array is the component source ocrc reads with
+  // `--with-components` — ocrc itself is the single writer of this array
+  // (union merge); components never edit it.
+  // - An npm spec string pins an EXACT version: the engine auto-upgrades
+  //   `@latest`/range specs, so ranges defeat pinning.
+  // - An entry whose package bytes carry a provision.json (engine plugin,
+  //   optional artifacts, console extension) is fetched, pushed and installed
+  //   on the peer as a package; its peer-side config entry becomes the
+  //   installed directory entry.
+  // - An npm spec without a provision.json is only synced as an entry for the
+  //   peer's engine to self-install.
+  // - Control-side local paths and URLs are never written to the peer.
+  "plugins": [
+    "example-component@1.2.3",
+    {
+      "package": "@example/another-component@2.0.1",
+      "options": {
+        "exampleOption": true
+      }
+    }
+  ]
+}

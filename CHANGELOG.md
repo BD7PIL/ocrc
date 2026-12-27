@@ -1,0 +1,223 @@
+# Changelog
+
+All notable changes to OCRC are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> **Earlier history.** This project started as opencode-remote-control (Telegram remote
+> control, v0.1.0–v0.26.x) followed by a short-lived "cockpit" generation
+> (2.0.0-alpha.1–alpha.7); on 2026-10-19 both were removed from the repository and the project
+> converged into OCRC: provisioning and driving remote openchamber instances. The extension was
+> renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
+> uninstalled and reinstalled. Early-version details remain in git history only.
+
+## [0.27.0] - 2026-12-26
+
+### Added
+
+- Unified release line: pushing a stable `vX.Y.Z` tag publishes npm `@bd7pil/ocrc` and the extension `ocrc` together at the same version, with the fixed extension ZIP attached to the same GitHub Release (`#ocrc` and `ocrc-latest` preserved).
+- Pre-write reconciliation: npm, fixed-ZIP and mirror writes proceed only after verified candidates match public state; any mismatch blocks all writes, and failed runs reuse their original artifacts on retry instead of rebuilding.
+
+### Changed
+
+- Publishing stays off by default via a strict policy file until release identity and baseline are configured; npm `next` still points at 2.0.0-alpha.26.
+- Renamed the daily pack workflow and the engine-follow workflow to `app-pack.yml` and `engine-pin.yml` with no behavior change; releases are now marked as latest explicitly.
+
+### Removed
+
+- The old release workflows: a tag-push npm-publish workflow and a manual-dispatch extension-ZIP workflow, both disabled by id and removed from the repository.
+- 63 stale releases, 146 tags, 14 PRs and 17 branches from the remote (the `ocrc-latest`, `ocrc-0.13.0` and pack anchors were kept).
+
+## [0.13.0] - 2026-12-25
+
+### Added
+
+- `sync-auth` reports one of six explicit states (verified / preset pending verification / partially applied / sync failed / not synced / cannot confirm); unknown outcomes stay informational instead of faking success or failure.
+- One automatic read-only verification per healthy machine page, and running instances can be read-only verified against their pinned upstream contracts (provider and default-model definitions included).
+
+### Fixed
+
+- Nine locator and verification bugs that made real machines report false "credentials inconsistent" or "binary unmanaged" conclusions (multi-digit locator arguments, hex port padding, transcript truncation, trailing newlines in exe/bin projection, definition alignment, delayed provider list re-reads).
+- `sync-auth` no longer leaves half-executed dead-letter states, and auth-sync payloads go through ssh stdin to respect the win32 argument limit.
+- Tool-written engine pin records no longer override on-site inference, and win32-shaped engine paths are assembled correctly on Linux/CI hosts.
+- The panel's config-diff tree now actually sends checked deletions; the request previously read a stale prefix, so deletions never went out.
+
+### Changed
+
+- The config-diff card became a table layout with segmented switches instead of dropdowns, and the panel was re-aligned: collapsible subcards, one action badge per header, structured one-fact-per-row fields, three-part forms, and masked passwords and pairing links.
+
+## [2.0.0-alpha.26] - 2026-12-24
+
+### Added
+
+- `ocrc remote bootstrap` auto-opens the one-time pairing link in the desktop app via the OS protocol handler (`--no-open-pairlink` disables this); if launching fails the manual link path still works.
+- `ocrc remote up` auto-provisions missing prerequisites (runtime, target OpenChamber slot, engine gate) through the same path as `apply`: interactive runs confirm the list first, non-interactive runs without `--yes` exit 2, and `--no-provision` skips provisioning.
+- Successful upgrades prune old version slots unless `--keep-old` is passed, with a matching switch on the panel's upgrade confirmation.
+- The panel shows a consent card listing the components to be pushed when `up` must provision first.
+
+### Fixed
+
+- Startup failures report the first error line of the remote log tail instead of closing noise lines.
+- Terminal detection finds hoisted `node-pty` installs, `plan` only probes installed trees, boolean flags no longer swallow values (`up --yes <id>` works), tar extraction works with Windows bsdtar, and the default engine pin follows the controller's own opencode version.
+
+## [2.0.0-alpha.25] - 2026-12-23
+
+### Added
+
+- `ocrc remote set --enabled true|false` disables an instance as a producer: nothing is ssh'd into or probed while disabled.
+- Panel overhaul (extension 0.12.0): failed runs refresh state and disable their button with the reason, three primary actions per card with the rest in a menu, required fields first with the rest under "Advanced (optional)", status skeleton/retry/empty states, and the host design system with a reduced-motion switch.
+
+### Changed
+
+- Terminology was unified across CLI and panel (remote machine, locked version), and non-interactive writes to remote machines now require `--yes`.
+- Passwords and pairing tokens are masked by default with reveal toggles, LAN exposure is called out, and firewalld changes get a confirmation block.
+
+### Fixed
+
+- Credential conclusions survive probe-result merges, and background log polling no longer skips the end-of-run refresh.
+
+## [2.0.0-alpha.24] - 2026-12-21
+
+### Added
+
+- New `ocrc remote rollback <id>` (roll the pinned OpenChamber back to the newest strictly older installed version, then restart and health-check) and `ocrc remote prune <id> [--dry-run]` (delete old version slots only; the running version and repair backups are never touched).
+- Upgrades keep old version directories until the health check passes; a failed check names `rollback` and deletes nothing.
+
+### Changed
+
+- `--with-components` reads bundled components from the controller's `opencode.json(c)` `plugins` array: entries with a `provision.json` install on the remote, plain npm entries only sync (the engine self-installs when online), and fetch failures are fatal for `apply`/`prepare`/`bootstrap` but informational elsewhere.
+- Each component keeps exactly one `plugins` entry on the remote, coalescing same-package entries into the deployed directory entry with options deep-merged.
+- The sync whitelist shrank from twelve to six entries with explicit local sources: skills read directly from `~/.agents/skills`, missing sources are reported in `plan` notes, and `config-pull` refuses to write back source-mapped entries.
+
+## [2.0.0-alpha.23] - 2026-11-26
+
+### Changed
+
+- Bundled reeve updated to 0.4.1 (stricter done criteria, output validation for declared steps, step data via `{{outputs.<stepId>}}`, TypeScript script frontend).
+
+## [2.0.0-alpha.22] - 2026-11-16
+
+### Fixed
+
+- Panel-driven `remote apply` no longer wipes deployment-fact keys (such as `gate.port`) — options deep-merge had only existed in the CLI.
+- The engine-pin follow pipeline recovered from an eleven-day outage (a force-push error and an off-by-one version comparison), and the pinned engine moved to 2.2.4 as upstream requires.
+
+### Changed
+
+- The mirror branch and the `ocrc-latest` ZIP are published by one workflow, so installs and self-updates always get the service that matches `main`.
+
+## [2.0.0-alpha.21] - 2026-10-29
+
+### Added
+
+- Online instances show an "Upgrade to X" action in the panel; upgrading no longer requires stopping the instance first.
+- `provision.json` can declare `pluginOptions`, letting ocrc upgrade remote plugin entries in place (for example reeve's `agents.hideBuiltins`).
+
+### Removed
+
+- The `ocrc-omo-view` extension was removed with its retired engine-side data source; hosts that installed it should uninstall it.
+
+## [2.0.0-alpha.20] - 2026-10-24
+
+Covers the extension 0.10.0–0.11.4 releases shipped in quick succession on this date.
+
+### Added
+
+- LAN direct access: `ocrc remote laninfo <id>` lists remote addresses with reachability probes, `ocrc remote pairlink <id> --lan <address>` generates a direct pairing link, and ocrc can open the instance port in firewalld/ufw itself (the sudo password is asked once and fed over ssh stdin, never stored).
+- Per-instance `bind` setting (`loopback` by default, opt-in `lan`): `lan` serves on `0.0.0.0` for direct LAN access and requires a UI password; `ocrc remote set <id>` changes it, and binding back to loopback offers `ocrc remote lan-close <id>` to withdraw the firewall rule.
+- `ocrc remote config-pull <id> <path>...` pulls remote-only and differing files back to the controller (differing files are snapshotted under `~/.ocrc/pull-backup-<timestamp>/<id>/` first; malformed or path-escaping archives are rejected outright), with a unified diff tree, directory-level checkboxes and per-row push/pull direction.
+- Per-instance `ignorePaths` (gitignore-style) filters noise such as `__pycache__` out of diff, push and pull alike.
+- A live operation console in the panel for `plan`/`apply`/`upgrade`/`up`/`down` with per-stage status and a collapsible log stream, plus the actually running version shown next to the pinned one.
+
+### Changed
+
+- Upgrades follow the release channels: `ocrc remote upgrade <id> [--to <version>]` installs the newest published pack, the engine follows its own channel upward only, and the panel's "check for updates" now really upgrades.
+- `sync-auth` writes credentials to both `auth.json` and the engine credential store, takes effect without a restart, and drift detection compares engine-side fingerprints (hashes only).
+- Credential drift is visible via a panel warning badge and a line in `ocrc remote status`.
+- Panel cards are owned per server: cards coexist across machines, removing a server clears its cards, and operation consoles belong to the machine that triggered them.
+- Config-diff probing batches hashes instead of spawning one process per file (roughly 49s to 11s for ~14k files on EL7), and freshly started services proactively probe enabled instances.
+
+### Fixed
+
+- An unconditional `OPENCHAMBER_RELAY_HOST=off` injection broke the official relay for online remotes; it is now injected only when no egress is confirmed.
+- Pairing links no longer auto-pick the remote's first IP address; the address is always chosen explicitly.
+
+## [2.0.0-alpha.19] - 2026-10-24
+
+### Changed
+
+- Bundled reeve updated to 0.2.4 (reasoning-effort variants low/medium/high/xhigh/max; panel wording "Free lane" changed to "Free pool").
+- Packaged defaults dropped two never-triggering `chain_for_model` provider aliases; provider removal is now full-field deletion instead of `disabled_providers`.
+
+## [2.0.0-alpha.18] - 2026-10-23
+
+### Fixed
+
+- Bundled reeve updated to 0.2.3 (skill descriptions are no longer replaced by a folded `>` character), deep-memory at 0.16.5.
+
+## [2.0.0-alpha.17] - 2026-10-23
+
+### Changed
+
+- Bundled reeve updated to 0.2.2 (its panel follows the host language en / zh-CN), deep-memory at 0.16.5.
+
+## [2.0.0-alpha.16] - 2026-10-23
+
+### Changed
+
+- Bundled reeve updated to 0.2.1 (English tier display names, card layout for its panel), deep-memory at 0.16.5.
+
+## [2.0.0-alpha.15] - 2026-10-23
+
+### Added
+
+- Config sync understands opencode v2's plural `providers` shape: `providers.<id>` participates in peer-only reports and `--delete-key` (`providers:x`), and `--provider-baseurl` rewrites both the new and the legacy shape.
+- A new `npm run check:links` validates documentation links in CI and `preflight`, fixing the stale links it found.
+
+### Changed
+
+- Bundled reeve updated to 0.2.0.
+
+## [2.0.0-alpha.14] - 2026-10-23
+
+### Changed
+
+- `LICENSE` is now canonical MIT with the Telegram attribution moved to `NOTICE` (which ships in the npm tarball), and bundled pins moved to reeve 0.1.15 / deep-memory 0.16.5.
+- Open-source release hygiene: README and install docs refreshed, issue templates fixed, CI hardened (permissions, concurrency, timeouts, retries); extension and pack releases no longer take over the repository's Latest release.
+- The extension service (0.9.4) was rebuilt so config sync follows symlinked directories, and its ZIP now includes `LICENSE` and a sha256 checksum.
+
+## [2.0.0-alpha.13] - 2026-10-20
+
+### Changed
+
+- Bundled component pins moved to published releases (reeve 0.1.3, deep-memory 0.16.4), so `--with-components` fetches real packages by default.
+
+## [2.0.0-alpha.12] - 2026-10-20
+
+### Added
+
+- `ocrc remote bootstrap` chains record → plan → apply → sync-auth → sync-config → up → pairlink into one command: fatal steps (`plan`/`apply`/`up`) exit 1, the rest warn and continue; `--dry-run` only rehearses; non-interactive runs need `--yes`; re-runs keep explicitly passed fields and never touch an adopted remote engine.
+
+### Fixed
+
+- Config sync strips the controller's bundled-component plugin entries before merging, since package-name entries cannot load on air-gapped remotes (only directory entries can).
+
+## [2.0.0-alpha.11] - 2026-10-20
+
+### Added
+
+- `OCRC_INSTANCE_ENV=NAME[,NAME]` forwards selected controller environment variables into the remote instance's serve command, so remote config resolves `{env:NAME}` while secrets stay on the controller.
+
+## [2.0.0-alpha.10] - 2026-10-20
+
+First release of the converged OCRC line (see Earlier history).
+
+### Added
+
+- Component provisioning: `ocrc remote apply --component <dir|tgz|spec>` and `--with-components` push, verify and unpack component tarballs under `~/.ocrc/components/<name>/`, register them as v2 `plugins` directory entries (usable on air-gapped remotes) and install their OpenChamber extensions; versions are pinned in `ops/components.json` with `OCRC_<NAME>_PIN` overrides.
+- Config sync keeps the remote's `plugins` document as the union of peer, local and component entries instead of dropping it, and pairing links are copied for import in the desktop app instead of being opened in-app (the host only accepts http(s) URLs).
+
+### Changed
+
+- The engine pin moved to opencode 2.0.32; npm packages declare types correctly, publish validates tag/version/tarball, prereleases publish under `next`, and internal addresses and personal paths were removed from the public tree.

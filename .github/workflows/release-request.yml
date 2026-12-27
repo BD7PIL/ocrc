@@ -1,0 +1,203 @@
+# release-request — release entry (the single request gate): a constrained
+# tag push starts it.
+#
+# Design (paired with release.yml):
+#   · Single user action = pushing a tag: stable releases push `vX.Y.Z`, smoke
+#     runs push `ocrc-guard-smoke-<suffix>`. No workflow_dispatch and no
+#     manual fallback — the entry accepts push events only (the downstream
+#     gate refuses every manual event).
+#   · Coarse tag syntax filtering happens in the `on.push.tags` filter
+#     (v[0-9]+.[0-9]+.[0-9]+ / ocrc-guard-smoke-*); strict validation happens
+#     in the steps: exact tag name, ref type must be tag, stable versions
+#     carry no leading zeros and no prerelease, and the smoke suffix is
+#     constrained to differ from the smoke branch name `ocrc-guard-smoke`.
+#   · This workflow is read-only: no checkout, no publishing credentials (the
+#     default token only performs GETs), no artifacts, no remote writes. A
+#     validation failure fails the run, so the downstream workflow_run gate
+#     sees the failed conclusion and refuses as well.
+#   · Whether writes may actually proceed is decided by
+#     .github/ocrc-release-policy.json on the protected default branch (its
+#     production/smoke switches; upstream inputs cannot open them).
+#
+# Note: a push-triggered run executes this file as it exists on the pushed
+# commit; the authoritative validation is redone server-side by release.yml on
+# the default branch (this repo and head repo, entry workflow ID and full
+# path, actor, event, conclusion, tag->S dereference).
+
+name: release-request
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'ocrc-guard-smoke-*'
+
+permissions:
+  contents: read
+
+run-name: release-request ${{ github.ref_name }}
+
+concurrency:
+  group: release-request-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # --------------------------------------------------------- coarse filter
+      - name: Coarse filter — the pushed ref must be a constrained release tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          node --input-type=module <<'NODE'
+          const ok = (cond, why) => { if (!cond) { console.error(`coarse: ${why}`); process.exit(1) } }
+          const STABLE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          const SMOKE = /^ocrc-guard-smoke-[a-z0-9][a-z0-9-]*$/
+          const name = process.env.REF_NAME ?? ''
+          ok(process.env.REF_TYPE === 'tag', `pushed ref type is ${JSON.stringify(process.env.REF_TYPE)}, not a tag`)
+          ok(process.env.REF === `refs/tags/${name}`, `pushed ref ${JSON.stringify(process.env.REF)} is not refs/tags/${JSON.stringify(name)}`)
+          ok(name !== 'ocrc-guard-smoke', 'the bare ocrc-guard-smoke name belongs to the smoke branch — tags must use ocrc-guard-smoke-<suffix>')
+          const stable = STABLE.test(name)
+          const smoke = SMOKE.test(name)
+          ok(stable || smoke, `tag ${JSON.stringify(name)} is neither stable vX.Y.Z (no leading zeros, no prerelease) nor ocrc-guard-smoke-<suffix>`)
+          console.log(`coarse OK: tag=${name} mode=${stable ? 'production' : 'smoke'}`)
+          NODE
+
+      # --------------------------------------------- strict validation (read-only)
+      # A 404 is conclusive absence; other API errors (auth/network/rate
+      # limit) never masquerade as 404 — surface them and fail the run so the
+      # downstream gate refuses on inconclusive facts.
+      - name: Strict validation — tag identity, peel to S, no same-name branch, manifests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          node --input-type=module <<'NODE'
+          const must = (cond, why) => { if (!cond) { console.error(`strict: ${why}`); process.exit(1) } }
+          const api = async (path, { raw = false } = {}) => {
+            const headers = { 'user-agent': 'ocrc-release-request', accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json' }
+            if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+            const res = await fetch(`https://api.github.com${path}`, { headers })
+            if (res.status === 404) return { status: 404 }
+            if (!res.ok) {
+              // auth/rate-limit/network errors are not 404: fail loudly, never claim absence
+              console.error(`strict: API error (HTTP ${res.status}) on ${path} — refusing, not treating it as absence`)
+              process.exit(1)
+            }
+            return { status: res.status, body: raw ? await res.text() : await res.json() }
+          }
+          const tag = process.env.REF_NAME
+          const repo = process.env.REPO
+
+          // the exact tag ref must exist
+          const ref = await api(`/repos/${repo}/git/ref/tags/${encodeURIComponent(tag)}`)
+          must(ref.status !== 404, `exact tag ${tag} does not exist (vanished between push and validation?)`)
+          const refSha = ref.body?.object?.sha ?? null
+          must(refSha, 'tag ref carries no object sha')
+
+          // peel to the commit (a lightweight tag ref is the commit itself; an
+          // annotated tag adds one tag-object layer)
+          let peeled = refSha
+          let tagObjectType = 'commit'
+          const obj = await api(`/repos/${repo}/git/tags/${refSha}`)
+          if (obj.status !== 404) {
+            tagObjectType = obj.body?.object?.type ?? 'commit'
+            peeled = tagObjectType === 'commit' ? obj.body.object.sha : obj.body?.object?.sha ?? peeled
+            if (tagObjectType === 'tag') {
+              const inner = await api(`/repos/${repo}/git/tags/${obj.body.object.sha}`)
+              if (inner.status !== 404 && inner.body?.object?.type === 'commit') peeled = inner.body.object.sha
+            }
+          }
+
+          // This run's sha: a lightweight tag yields the commit itself; an
+          // annotated tag may surface the immutable tag object as the Actions
+          // sha (known GitHub behavior). That object peels uniquely to the
+          // commit above, so matching either value proves the binding; any
+          // other mismatch is refused.
+          const runSha = process.env.RUN_SHA
+          must(runSha === peeled || runSha === refSha,
+            `tag ${tag} peels to ${peeled} (ref sha ${refSha}) but this run ran at ${runSha}`)
+
+          // same-name branch ambiguity: refused in both modes (smoke tags and
+          // the smoke branch differ by contract)
+          const branch = await api(`/repos/${repo}/git/ref/heads/${encodeURIComponent(tag)}`)
+          if (branch.status !== 404) {
+            must(false, `a branch named ${tag} exists — ambiguous with the pushed tag`)
+          }
+
+          // the commit body at S must be fetchable (the single full source snapshot)
+          const commit = await api(`/repos/${repo}/commits/${peeled}`)
+          must(commit.status !== 404 && commit.body?.sha === peeled, 'commit S could not be fetched back')
+
+          // the two manifests at the tag must agree: stable equals vX.Y.Z;
+          // smoke requires the two manifests to match each other
+          const manifestVersion = async (path) => {
+            const r = await api(`/repos/${repo}/contents/${path}?ref=${encodeURIComponent(tag)}`, { raw: true })
+            must(r.status !== 404, `${path} missing at the tag ref`)
+            try {
+              const v = JSON.parse(r.body).version
+              must(typeof v === 'string' && v.length > 0, `${path} has no version at the tag ref`)
+              return v
+            } catch (e) {
+              must(false, `${path} is not readable JSON at the tag ref (${e?.message ?? e})`)
+            }
+          }
+          const STABLE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+          const rootV = await manifestVersion('package.json')
+          const extV = await manifestVersion('extensions/ocrc/package.json')
+          if (STABLE.test(tag)) {
+            const want = tag.slice(1)
+            must(rootV === want, `package.json version ${rootV} != tag ${tag} at the tag ref`)
+            must(extV === want, `extensions/ocrc/package.json version ${extV} != tag ${tag} at the tag ref`)
+          } else {
+            must(rootV === extV, `smoke tree manifests disagree: package.json ${rootV} vs extension ${extV}`)
+          }
+          console.log(`strict OK: tag=${tag} S=${peeled}`)
+          NODE
+
+      # ------------------------------------- policy state (informational, read-only)
+      - name: Report policy state (informational — the downstream gate enforces it)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          const api = async (path) => {
+            const res = await fetch(`https://api.github.com${path}`, {
+              headers: {
+                'user-agent': 'ocrc-release-request',
+                accept: 'application/vnd.github.raw',
+                ...(process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+              },
+            })
+            return { status: res.status, text: res.ok ? await res.text() : '' }
+          }
+          let defaultBranch = null
+          try {
+            const r0 = await api(`/repos/${process.env.REPO}`)
+            defaultBranch = r0.status === 200 ? JSON.parse(r0.text).default_branch ?? null : null
+          } catch { defaultBranch = null }
+          if (!defaultBranch) {
+            console.log('policy file not read (default branch unknown) — downstream gate enforces')
+            process.exit(0)
+          }
+          const r = await api(`/repos/${process.env.REPO}/contents/.github/ocrc-release-policy.json?ref=${encodeURIComponent(defaultBranch)}`)
+          if (r.status !== 200) {
+            console.log(`policy file unreadable from ${defaultBranch} (HTTP ${r.status}) — downstream gate enforces`)
+            process.exit(0)
+          }
+          try {
+            const p = JSON.parse(r.text)
+            console.log(`policy state: production=${p.production} smoke=${p.smoke}` +
+              (p.production || p.smoke ? '' : ' — the release pipeline stays closed; nothing will be written'))
+          } catch (e) {
+            console.log(`policy file on ${defaultBranch} is not valid JSON: ${e?.message ?? e}`)
+          }
+          process.exit(0)
+          NODE

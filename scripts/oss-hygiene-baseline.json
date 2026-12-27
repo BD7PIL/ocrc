@@ -1,0 +1,30 @@
+{
+  "schema": "ocrc-oss-hygiene-baseline/1",
+  "policy": "The gate compares scan findings against this set with exact semantics: a finding outside this set fails, a count drift fails, and an entry whose finding disappeared fails too (update this file then). Entries are limited to generated registry metadata and verified library-level false positives; every entry carries its reason. Do not add prose or real-value exemptions here.",
+  "exceptions": [
+    {
+      "path": "extensions/ocrc/panel/main.js",
+      "category": "cjk/cjk-run",
+      "count": 2,
+      "reason": "react-dom's bundled identifier-start RegExp source carries CJK range endpoint characters (an ideographic punctuation endpoint and a compatibility-ideograph endpoint) in its own character classes; they are library code, not UI strings, and are absent from the zh-CN word list. Generated bundle bytes: rebuilds from src, never hand-edited."
+    },
+    {
+      "path": "extensions/ocrc/status/main.js",
+      "category": "cjk/cjk-run",
+      "count": 2,
+      "reason": "same react-dom library-level RegExp range endpoint characters as the panel bundle; generated bundle bytes"
+    },
+    {
+      "path": "extensions/ocrc/panel/main.js",
+      "category": "process-terms/internal-codename",
+      "count": 2,
+      "reason": "react-dom minifier-assigned letter+digit function identifiers word-bound exactly like the banned internal-codename shape; generated bundle bytes, upstream-owned names"
+    },
+    {
+      "path": "extensions/ocrc/package-lock.json",
+      "category": "process-terms/internal-codename",
+      "count": 1,
+      "reason": "an npm-generated integrity hash happens to contain a letter+digit substring that word-bounds like the internal-codename shape; lockfiles are registry metadata and must not be hand-edited"
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+.vitest-cache/
+# opencode workspace config (local model selection + plugin secrets)
+config.json
+.opencode/
+# runtime persisted state (sessionId / agent / model selection)
+data/
+# deno lock file (project uses Node.js, not Deno)
+deno.lock
+
+# code-analysis tool cache — never commit
+.understand-anything/
+
+# internal planning/design docs — keep local, don't publish
+docs/PRD.md
+docs/PRODUCT_STATUS.md
+docs/COMPARISON_IM_HUB.md
+docs/WEB_DESIGN.md
+docs/reviews/
+docs/superpowers/
+.agent/
+
+# TypeScript incremental build cache — never commit
+tsconfig.tsbuildinfo
+
+# brainstorming visual-companion cache
+.superpowers/
+.pact/
+.env.acp
+
+.pact/orchestrate/
+
+# ===== ^ Everything above is synced from .gitignore (the sync-from-.gitignore action rewrites only the part above) =====
+.git/
+.hg/
+.svn/
+bower_components/
+jspm_packages/
+__pycache__/
+site-packages/
+venv/
+coverage/
+htmlcov/
+lcov-report/
+cmakefiles/
+cmake-build-*/
+bazel-*/
+pods/
+deriveddata/
+storybook-static/
+playwright-report/
+test-results/
+allure-results/
+allure-report/
+cdk.out/
+*.egg-info/
+*.dist-info/
+eggs/
+pip-wheel-metadata/
+wheels/
+# ----- ^ ZCode default exclude rules above (custom rules go below this line; sync/restore never touches them) -----
+# Custom rules go below (this hint line may be deleted)

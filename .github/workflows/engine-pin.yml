@@ -1,0 +1,316 @@
+# engine-pin — keep the controlled hosts' opencode V2 pin aligned with upstream.
+#
+# Purpose: Two decoupled version lines:
+#   line 1 — openchamber panel (Win/Mac hosts, self-updating via upstream)
+#   line 2 — opencode V2 pin on controlled hosts (offline SSH push, our cache)
+#   (basis: the panel moves fast upstream and self-updates; the controlled
+#    hosts' pin only ever moves when upstream's MINIMUM_OPENCODE_VERSION
+#    crosses it — see docs/ARCHITECTURE.md §8.4)
+#
+# Iron rule: the PANEL moves first; this workflow checks that a new
+# openchamber release's MINIMUM_OPENCODE_VERSION does not cross our pin
+# before producing offline bundles. If it does, the bump-pin job raises the
+# OCRC_V2_PIN repo variable (no PR, no in-repo file — the pin lives only as
+# a GitHub Actions variable; the runtime chain reads the bin-cache's own
+# manifest.json, which nothing in this repo produces).
+#
+# Trigger: daily cron 03:17 UTC (off the top of the hour) + manual
+#   workflow_dispatch (no inputs — the pin source is the OCRC_V2_PIN repo
+#   variable). Smoke tests run on GitHub runners (a RHEL/CentOS 7 environment
+#   cannot host Node 24 — resource-constrained, no Docker).
+#
+# Permissions: workflow-level is read-only (`contents: read`). Only the
+#   bump-pin job elevates to `actions: write` — its `gh variable set` bumps the
+#   OCRC_V2_PIN repo variable; nothing here pushes commits or opens PRs.
+#
+# Gate: fail-closed on ANY unknown (compatibility file missing, or found but the
+#   constant is not extractable) — an unknown probe must stay red, never
+#   silently green. Equality satisfies the minimum: crossed iff MIN > PIN
+#   strictly (MIN == PIN is NOT crossed — counting equality as crossed would
+#   skip the bundle job forever once the pin catches up). The OCRC_V2_PIN repo
+#   variable must be set (the guard step names the command); a failed variable
+#   write is a HARD failure, not a warning.
+#
+# Artifacts and consumers: (1) repo variable OCRC_V2_PIN — the CI-line pin, bumped in place
+#   by bump-pin when upstream MIN crosses it; (2) artifact
+#   `ocrc-offline-bundle-<pin>` (7 days: `cli-<target>-<pin>.tgz` per target +
+#   manifest.json carrying per-file digests) — consumed offline by
+#   src/core/bin-cache.ts via the OCRC_BUNDLE_DIR env var (lookup order:
+#   cache → bundle → registry; a bundle file without a verified digest is
+#   ignored).
+#
+# Retention: bundle artifacts 7 days; runs are not pruned here (no cleanup job);
+#   the pin itself has no in-repo footprint to prune.
+
+name: engine-pin
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # daily, off the top of the hour
+  workflow_dispatch:
+
+# Read-only at the workflow level; only bump-pin elevates (Actions variable
+# write). Nothing here pushes commits or opens PRs.
+permissions:
+  contents: read
+
+env:
+  # CI line only: the pin lives solely as this GitHub Actions repo variable.
+  # (The runtime line reads <OCRC_HOME>/bin-cache/manifest.json — see
+  # src/core/bin-cache.ts readManifest() — and nothing in this repo produces
+  # it.) No fallback literal: an empty variable must fail loudly, and the
+  # guard step in upstream-check names the command to set it.
+  OCRC_V2_PIN: ${{ vars.OCRC_V2_PIN }}
+
+jobs:
+  upstream-check:
+    runs-on: ubuntu-latest
+    outputs:
+      openchamber_latest: ${{ steps.upstream.outputs.latest }}
+      min_engine: ${{ steps.compatibility.outputs.min_engine }}
+      min_engine_crossed: ${{ steps.compatibility.outputs.crossed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Guard — the OCRC_V2_PIN repo variable must be set
+        run: |
+          if [ -z "$OCRC_V2_PIN" ]; then
+            echo "::error::repo variable OCRC_V2_PIN is empty — the pin gate cannot evaluate. Set it, then re-run this workflow:"
+            echo "::error::gh variable set OCRC_V2_PIN --body <engine-version> --repo ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          echo "pin (repo variable): $OCRC_V2_PIN"
+
+      - name: Resolve upstream openchamber latest
+        id: upstream
+        run: |
+          LATEST=$(gh api repos/openchamber/openchamber/releases/latest --jq .tag_name)
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "openchamber latest: $LATEST"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Diff MINIMUM_OPENCODE_VERSION
+        id: compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Upstream's compatibility gate is public source under
+          # packages/web/server/lib/opencode/. The FILE NAME is not stable:
+          # upstream has converted that directory to TypeScript before
+          # (compatibility.js -> compatibility.ts), which breaks a hardcoded
+          # raw URL. Discover the file instead: take compatibility.ts or
+          # compatibility.js, never *.test.* (the dir also carries
+          # compatibility.test.js).
+          FILE=$(gh api repos/openchamber/openchamber/contents/packages/web/server/lib/opencode \
+            --jq '.[].name' 2>/dev/null \
+            | grep -v '\.test\.' | grep -E '^compatibility\.(ts|js)$' | head -1)
+          if [ -z "$FILE" ]; then
+            echo "min_engine=" >> "$GITHUB_OUTPUT"
+            echo "crossed=unknown" >> "$GITHUB_OUTPUT"
+            {
+              echo "| pin (OCRC_V2_PIN) | upstream MIN | crossed |"
+              echo "|---|---|---|"
+              echo "| $OCRC_V2_PIN | not found (listing failed or layout changed) | unknown |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::no compatibility.ts/.js found via contents API (upstream layout changed or listing failed) — probe fails closed: no bump, no bundle, run stays red. Manual check: gh api repos/openchamber/openchamber/contents/packages/web/server/lib/opencode"
+            exit 1
+          fi
+          echo "probe file: $FILE"
+          curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/web/server/lib/opencode/$FILE" -o "$FILE"
+          MIN=$(grep -oE "MINIMUM_OPENCODE_VERSION = '[0-9.]+'" "$FILE" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "")
+          PIN="$OCRC_V2_PIN"
+          if [ -z "$MIN" ]; then
+            CROSSED=unknown
+          elif [ "$(printf '%s\n%s\n' "$MIN" "$PIN" | sort -V | head -1)" = "$PIN" ] && [ "$MIN" != "$PIN" ]; then
+            # crossed iff MIN > PIN strictly. Equality satisfies the minimum —
+            # counting MIN == PIN as crossed would skip the bundle job forever
+            # once the pin catches up.
+            CROSSED=true
+          else
+            CROSSED=false
+          fi
+          echo "min_engine=$MIN" >> "$GITHUB_OUTPUT"
+          echo "crossed=$CROSSED" >> "$GITHUB_OUTPUT"
+          {
+            echo "| pin (OCRC_V2_PIN) | upstream MIN | crossed |"
+            echo "|---|---|---|"
+            echo "| $PIN | ${MIN:-not found} | $CROSSED |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CROSSED" = unknown ]; then
+            # Fail-closed on ANY unknown (file missing, or file found but the
+            # constant is not extractable): same gate semantics as the bundle
+            # job below — an unknown probe must stay red, never silently green.
+            echo "::error::MINIMUM_OPENCODE_VERSION not extractable from $FILE — probe unknown, run stays red (fail-closed). Manual review required"
+            exit 1
+          elif [ "$CROSSED" = true ]; then
+            echo "::error::upstream MINIMUM_OPENCODE_VERSION ($MIN) exceeds our pin ($PIN) — bump the pin before the next panel update"
+          else
+            echo "pin $PIN satisfies upstream minimum $MIN"
+          fi
+
+  # Two upstream facts we depend on, checked on every run so we learn about a
+  # change from CI rather than from a broken install. Neither is an error — the
+  # whole point is to notice early and adapt (or drop our own workaround).
+  upstream-asks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Is uploadBundleOverSsh implemented yet?
+        run: |
+          # Our push path exists because upstream's managed mode installs on the
+          # PEER (bun/npm + registry), which an air-gapped host cannot do, and its
+          # `uploadBundleOverSsh` was declared but unimplemented. If that changes,
+          # our provisioning layer becomes a convenience rather than a necessity.
+          set +e
+          body=$(curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/electron/ssh-manager.mjs" 2>/dev/null)
+          code=$?
+          if [ $code -ne 0 ]; then
+            echo "::warning::could not fetch ssh-manager.mjs — upstream tracking skipped this run"
+            exit 0
+          fi
+          if printf '%s' "$body" | grep -q 'uploadBundleOverSsh'; then
+            if printf '%s' "$body" | grep -A 20 'uploadBundleOverSsh' | grep -qE 'not implemented|TODO|throw new Error'; then
+              echo "uploadBundleOverSsh: still declared-but-unimplemented (our push path remains necessary)"
+            else
+              echo "::warning::uploadBundleOverSsh looks implemented upstream — re-evaluate our offline push layer (it exists only because upstream cannot install on the peer itself)"
+            fi
+          else
+            echo "uploadBundleOverSsh: gone from upstream (check whether managed mode changed shape)"
+          fi
+
+      - name: Can the models.dev URL be overridden (our relay-only ask)?
+        run: |
+          # The provider/model catalogue comes from the SERVER's models.dev
+          # fetch, whose URL is hardcoded with no env override — so a peer
+          # without egress needs the proxy on the *server*, and panel terminals
+          # inherit it. An override would let us hang the proxy on the engine
+          # only (asked upstream; no override exists as of this writing).
+          # This check tells us if it landed.
+          set +e
+          body=$(curl -fsSL "https://raw.githubusercontent.com/openchamber/openchamber/main/packages/web/server/lib/package-manager.js" 2>/dev/null) || true
+          if [ -z "$body" ]; then
+            echo "::warning::could not fetch package-manager.js — upstream tracking skipped this run"
+            exit 0
+          fi
+          if printf '%s' "$body" | grep -qE 'MODELS_DEV_API_URL|MODELS_DEV_URL'; then
+            echo "::warning::a models.dev URL symbol now exists upstream — check whether it is env-overridable (would let the proxy sit on the engine only)"
+          else
+            echo "models.dev URL: still hardcoded (relay-on-server remains our only option for offline peers)"
+          fi
+
+  bump-pin:
+    needs: upstream-check
+    if: needs.upstream-check.outputs.min_engine_crossed == 'true'
+    runs-on: ubuntu-latest
+    # The only writer in this workflow: the Actions-variable bump.
+    permissions:
+      actions: write
+    steps:
+      # No branch, no commit, no PR: the pin has no in-repo footprint to move,
+      # so the whole bump is this one variable write (the run-log line below is
+      # the only audit trail of old -> new).
+      - name: Raise the OCRC_V2_PIN repo variable to the upstream minimum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN: ${{ needs.upstream-check.outputs.min_engine }}
+        run: |
+          # A failed write is a HARD failure: the variable gates the offline
+          # bundle line, and "green run with the gate stuck shut" is exactly
+          # the blind window this workflow exists to prevent. GitHub sends
+          # failure notices for the red run; the error names the manual
+          # command to clear the state (transition-state alarm, not a silent
+          # warning).
+          if ! gh variable set OCRC_V2_PIN --body "$MIN"; then
+            echo "::error::gh variable set OCRC_V2_PIN failed — repo variable still gates the bundle line at its old value. Set it by hand, then re-run this workflow:"
+            echo "::error::gh variable set OCRC_V2_PIN --body $MIN --repo ${GITHUB_REPOSITORY}"
+            exit 1
+          fi
+          echo "OCRC_V2_PIN $OCRC_V2_PIN -> $MIN"
+
+  bundle:
+    needs: upstream-check
+    # Fail-closed: only produce a bundle when the compatibility check
+    # POSITIVELY succeeded. `unknown` (upstream source layout changed,
+    # MINIMUM_OPENCODE_VERSION not found) must NOT silently produce bundles —
+    # the /api/* surface has no contract (release-following §7), so this gate
+    # is the only automated defense.
+    if: needs.upstream-check.outputs.min_engine_crossed == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Fetch pinned opencode artifacts (all controlled-host targets)
+        env:
+          MIN_ENGINE: ${{ needs.upstream-check.outputs.min_engine }}
+          OPENCHAMBER_LATEST: ${{ needs.upstream-check.outputs.openchamber_latest }}
+        run: |
+          mkdir -p bundle
+          node --input-type=module -e '
+            import { createHash } from "node:crypto";
+            import { writeFileSync } from "node:fs";
+            const REGISTRY = "https://registry.npmjs.org";
+            const pin = process.env.OCRC_V2_PIN;
+            const targets = ["linux-x64", "linux-arm64"];
+            const digests = {};
+            for (const target of targets) {
+              const meta = await (await fetch(`${REGISTRY}/@opencode%2Fcli-${target}`)).json();
+              const { integrity, tarball } = meta.versions[pin].dist;
+              console.log(`fetching cli-${target}@${pin}`);
+              const buf = Buffer.from(await (await fetch(tarball)).arrayBuffer());
+              const actual = createHash("sha512").update(buf).digest("base64");
+              if (actual !== integrity.slice(7)) throw new Error(`integrity mismatch for ${target}`);
+              writeFileSync(`bundle/cli-${target}-${pin}.tgz`, buf);
+              // The consumer (bin-cache.takeBundleArtifact) refuses a bundle file
+              // it cannot verify, so the digests have to be in the manifest —
+              // without them the bundle is dead weight on the control side.
+              digests[target] = {
+                sha512: `sha512-${actual}`,
+                sha256: createHash("sha256").update(buf).digest("hex"),
+                bytes: buf.length,
+              };
+            }
+            writeFileSync("bundle/manifest.json", JSON.stringify({
+              opencodePin: pin,
+              minOpenCodeVersion: process.env.MIN_ENGINE,
+              openchamber: process.env.OPENCHAMBER_LATEST,
+              integrity: Object.fromEntries(targets.map(t => [t, "registry-verified"])),
+              digests,
+              createdAt: new Date().toISOString(),
+            }, null, 2));
+          '
+
+      - name: Build ocrc CLI tarball
+        run: |
+          npm ci
+          npm run build
+          npm pack --pack-destination bundle
+
+      - name: Smoke — pinned engine boots and the CLI tarball is complete
+        run: |
+          # The engine half of the promise: the pinned binary starts.
+          mkdir -p smoke && tar xzf bundle/cli-linux-x64-*.tgz -C smoke
+          ./smoke/package/bin/opencode --version
+          echo "smoke 1/2: engine boots at pin $OCRC_V2_PIN"
+
+          # The CLI half: what npm would publish actually contains the entry
+          # point and the declarations the `exports.types` claim points at.
+          TARBALL=$(ls bundle/bd7pil-ocrc-*.tgz | head -1)
+          mkdir -p smoke-ocrc && tar xzf "$TARBALL" -C smoke-ocrc --strip-components=1
+          for f in dist/index.js dist/index.d.ts dist/cli/index.js; do
+            [ -f "smoke-ocrc/$f" ] || { echo "::error::ocrc tarball missing $f"; exit 1; }
+          done
+          echo "smoke 2/2: CLI tarball complete (index + declarations + bin)"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ocrc-offline-bundle-${{ env.OCRC_V2_PIN }}
+          path: bundle/
+          retention-days: 7

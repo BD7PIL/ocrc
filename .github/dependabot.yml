@@ -1,0 +1,67 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Hold version updates back for a week so fresh releases get bake time
+    # before Dependabot proposes them (security updates are not delayed).
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+    # Major bumps are opt-in: Dependabot skips semver-major for every
+    # dependency; a human applies majors deliberately (review breaking
+    # changes, update code, then bump). Security updates are unaffected
+    # by `ignore`.
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+  - package-ecosystem: "npm"
+    directory: "/extensions/ocrc"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    # Version-update PRs are disabled on purpose:
+    # runner-side action bumps are applied by hand so every change to
+    # pinned third-party actions is reviewed against the pin-to-full-SHA
+    # policy. Per GitHub docs, open-pull-requests-limit: 0 stops version
+    # updates only — security updates are not subject to this limit.
+    open-pull-requests-limit: 0
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(ci)"
+      include: "scope"

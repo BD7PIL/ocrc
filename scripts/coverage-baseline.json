@@ -1,0 +1,9 @@
+{
+  "_comment": "Coverage hard floor. check-coverage.mjs exits 1 when any metric lands below this file. Floors only move up, and raising one must land together with the tests that justify it. Regenerate the summary with npm run test:coverage; numbers are computed on Node 24 (the Node 20 leg is an engines floor only and does not anchor coverage).",
+  "_generated": "2026-10-24",
+  "global": { "statements": 66, "branches": 79, "functions": 64 },
+  "paths": {
+    "src/cli/": { "statements": 39, "branches": 58, "functions": 35 },
+    "src/core/remote-instance-bootstrap.ts": { "statements": 93, "branches": 86, "functions": 100 }
+  }
+}

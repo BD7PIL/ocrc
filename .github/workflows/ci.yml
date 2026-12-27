@@ -1,0 +1,223 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  # Weekly full-history pass: gitleaks sweeps the whole tree (the PR path
+  # scans only the delta), and the full CI matrix re-runs on main.
+  schedule:
+    - cron: "23 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        # 24 = mainline (the dev machines and the packaged peer runtime both
+        # run Node 24; the peer pin is node-v24.22.0); 20 = engines floor
+        # compatibility leg (package.json engines >=20), unit tests only, no
+        # coverage anchoring.
+        node-version: [20, 24]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        # CI never pushes; keep the checkout credential-free.
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install (cli + extensions)
+        run: |
+          npm ci
+          npm --prefix extensions/ocrc ci
+
+      - name: Lint (biome, lint-only — formatting is not enforced)
+        run: npm run lint
+
+      - name: Public docs links
+        run: npm run check:links
+
+      - name: Typecheck (cli)
+        run: npm run typecheck
+
+      - name: Typecheck (tests — the test tree is typechecked too)
+        run: npm run typecheck:tests
+
+      # `dist/` before the tests: a fresh clone has no dist until tsc runs.
+      - name: Build (cli)
+        run: npm run build
+
+      - name: Test (cli)
+        run: npm test
+
+      # The release gate's real logic (gate/candidate/artifacts modules): pure
+      # node --test, zero dependencies — these are the exports the release
+      # workflow calls. Runs on both legs (20/24) alongside the CLI tests.
+      - name: Test (release gate logic)
+        run: node --test tests/release/ocrc-release.test.mjs
+
+      # Coverage + hard floor on the main line (node 24) only — the numbers are
+      # version-sensitive (v8 instrumentation differs across node lines) and the
+      # baseline is anchored to what node 24 reports: the same line the dev
+      # machine and the packaged peer runtime run, so local measurements and CI
+      # agree. The floor leg (20) stays test-only.
+      - name: Coverage gate (node 24)
+        if: matrix.node-version == 24
+        run: npm run test:coverage && npm run check:coverage
+
+      - name: Typecheck + test + build (extensions)
+        run: |
+          npm --prefix extensions/ocrc run typecheck
+          npm --prefix extensions/ocrc test
+          npm --prefix extensions/ocrc run build
+
+      # Style-token gate: raw colors/px, motion constants, and the staged guest.css
+      # copies (panel/status) must be byte-identical to src/shared/guest.css.
+      - name: Style token gate (tokens + staged guest.css copies)
+        run: node scripts/check-style-tokens.mjs
+
+      # The extensions' install artifacts (panel/ status/ service/ shared/) are
+      # committed for zero-build folder installs — CI rebuilds from src and
+      # fails if the committed shape drifted from source.
+      - name: Extension dist consistency (staged artifacts match src)
+        run: |
+          git diff --exit-code -- extensions/ocrc/panel extensions/ocrc/status extensions/ocrc/service extensions/ocrc/shared
+          echo "extension artifacts in sync with src"
+
+      # What a unit test cannot see: these bundles run inside a sandboxed frame
+      # with no Node globals and no modals, and one shared guest layer copied
+      # into two extensions. Pins past regression classes: env leakage into
+      # bundles, a missing theme bridge, and staged guest.css copies drifting
+      # from the shared source.
+      - name: Guest bundle invariants (no process.env, theme bridge, no prompts)
+        run: node scripts/check-guest-bundles.mjs
+
+  # ---------------------------------------------------------------------------
+  # Publication hygiene gates. The first enforces the public-tree content
+  # rules (count-only scan, checked-in baseline as the only tolerated set);
+  # the other three are the standard OSS scanners, pinned to released
+  # binaries verified against known SHA-256 digests. Every context value
+  # reaches a run block through step env only (no template expansion).
+  # ---------------------------------------------------------------------------
+
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        # CI never pushes; keep the checkout credential-free.
+        with:
+          persist-credentials: false
+
+      # In-memory rule controls first (synthetic positives/negatives per
+      # family), then the tree scan against the checked-in baseline.
+      - name: OSS hygiene rule self-test
+        run: node scripts/check-oss-hygiene.mjs --self-test
+
+      - name: OSS hygiene gate (findings must equal the baseline exactly)
+        run: node scripts/check-oss-hygiene.mjs --baseline scripts/oss-hygiene-baseline.json
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Full history: the weekly schedule scans everything, and the
+          # pull-request delta walks the merge commit's ancestry.
+          fetch-depth: 0
+
+      - name: Install gitleaks 8.30.1 (pinned tarball, checksum-verified)
+        run: |
+          curl -fsSL -o gitleaks.tar.gz "$GITLEAKS_URL"
+          echo "$GITLEAKS_SHA256  gitleaks.tar.gz" | sha256sum --check --strict -
+          tar -xzf gitleaks.tar.gz gitleaks
+        env:
+          GITLEAKS_URL: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+      - name: Scan secrets (pull-request delta; full history on push and schedule)
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            echo "scan mode: pull-request delta"
+            ./gitleaks detect --no-banner --redact --exit-code 1 --log-opts="--no-merges ${BASE_SHA}..HEAD"
+          else
+            echo "scan mode: full history"
+            ./gitleaks detect --no-banner --redact --exit-code 1
+          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint 1.7.12 (pinned tarball, checksum-verified)
+        run: |
+          curl -fsSL -o actionlint.tar.gz "$ACTIONLINT_URL"
+          echo "$ACTIONLINT_SHA256  actionlint.tar.gz" | sha256sum --check --strict -
+          tar -xzf actionlint.tar.gz actionlint
+        env:
+          ACTIONLINT_URL: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+
+      - name: Lint every workflow file
+        run: ./actionlint
+
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor 1.33.1 (pinned tarball, checksum-verified)
+        run: |
+          curl -fsSL -o zizmor.tar.gz "$ZIZMOR_URL"
+          echo "$ZIZMOR_SHA256  zizmor.tar.gz" | sha256sum --check --strict -
+          tar -xzf zizmor.tar.gz zizmor
+        env:
+          ZIZMOR_URL: https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+
+      # Acceptance set = the two recorded risks documented in CONTRIBUTING.md
+      # ("Hard gates"): the two-stage release line's workflow_run trigger, and
+      # the deliberately pinned ad-hoc npm upgrade in the publish job. Any
+      # other ident fails the job; a disappeared accepted finding is fine.
+      - name: Audit every workflow file (accepts only the two recorded findings)
+        run: |
+          ./zizmor --offline --no-progress --no-exit-codes --format json .github/workflows > zizmor-findings.json
+          node -e '
+            const fs = require("fs");
+            const findings = JSON.parse(fs.readFileSync("zizmor-findings.json", "utf8"));
+            const accepted = new Set(["dangerous-triggers", "adhoc-packages"]);
+            const rejected = findings.filter((f) => !accepted.has(f.ident));
+            for (const f of rejected) {
+              const where = (f.locations && f.locations[0] && f.locations[0].symbolic && f.locations[0].symbolic.key && f.locations[0].symbolic.key.Local && f.locations[0].symbolic.key.Local.verbatim_path) || "?";
+              console.log("zizmor: UNACCEPTED " + f.ident + ": " + f.desc + " (" + where + ")");
+            }
+            const acceptedSeen = [...new Set(findings.map((f) => f.ident).filter((i) => accepted.has(i)))].sort();
+            console.log("zizmor: " + rejected.length + " unaccepted finding(s); accepted: " + (acceptedSeen.join(", ") || "none"));
+            if (rejected.length > 0) process.exit(1);
+          '

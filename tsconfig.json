@@ -13,7 +13,13 @@
     "skipLibCheck": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "types": ["vite/client"]
+    // "node" must be listed explicitly: this leg compiles the transitively
+    // imported host src/core and src/utils chain, which uses node globals
+    // (process / Buffer) and node: module imports. Vitest <= 3 pulled
+    // @types/node in through its own d.ts chain, so the omission went
+    // unnoticed; vitest >= 4 no longer does, and the automatic @types/*
+    // inclusion is already disabled by the explicit `types` array here.
+    "types": ["vite/client", "node"]
   },
   "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

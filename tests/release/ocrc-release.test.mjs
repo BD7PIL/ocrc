@@ -1995,7 +1995,7 @@ test('wiring: the converted environment-file write points ride step outputs end 
   assert.match(npm, /- id: reverify\s*\n\s+name: Re-verify the artifact bytes/, 'the npm re-verify step is addressable by id')
   assert.match(npm, /echo "tgz=rel\/\$TGZ" >> "\$GITHUB_OUTPUT"/, 'the re-verify exports the tarball path as an output')
   assert.match(npm, /TGZ:\s*\$\{\{ steps\.reverify\.outputs\.tgz \}\}/, 'the publish step consumes steps.reverify.outputs.tgz')
-  assert.match(npm, /npm publish "\$TGZ"/, 'npm publish consumes the verified tarball path')
+  assert.match(npm, /npm publish "\.\/\$TGZ"/, 'npm publish consumes the verified tarball path as an explicit local file')
   assert.match(npm, /- id: plan-gate\s*\n\s+name: Pre-write state gate/, 'the state-gate step is addressable by id')
   assert.match(npm, /echo "publish=\$PUBLISH" >> "\$GITHUB_OUTPUT"/, 'the state gate exports the publish decision as an output')
   const gatedIfs = npm.match(/if: steps\.plan-gate\.outputs\.publish == 'publish'/g) || []

@@ -414,6 +414,24 @@ export const zhCN: Wordlist = {
   pullOverwriteTail: (n: number) => '（覆盖本机 ' + String(n) + ' 个，先快照）',
   pullBtn: (n: number) => '拉回所选（' + String(n) + '）',
 
+  // 同步范围（常设的逐条目默认值，位于配置差异卡内）
+  scopeSectionTitle: '同步范围',
+  scopeSummary: (n: number) => n === 0
+    ? '默认 — 全部条目双向同步'
+    : String(n) + ' 个条目已自定义方向',
+  scopeHint: '不携带显式选择的同步的常设默认范围：CLI 不带 --only 的 sync-config、以及面板上未动过上方勾选树的同步，都按它执行。上方勾选树仍是单次同步的临时覆盖。',
+  scopeApplyNote: '改动在下次使用默认范围的同步时生效（不带 --only 的 CLI sync-config、未动过勾选树的面板同步）；拉回方向遵循同一套方向设置。',
+  scopeResetBtn: '恢复默认',
+  scopeEntryAriaLabel: (name: string) => '同步范围条目：' + name,
+  scopeDirectionAriaLabel: (name: string) => name + ' 的同步方向',
+  scopeGroupEngineSettings: '引擎配置条目（~/.config/opencode）',
+  scopeDirBoth: '双向',
+  scopeDirPush: '仅推送',
+  scopeDirPull: '仅拉回',
+  scopeDirSkip: '不参与',
+  scopeBadge: '同步范围已自定义',
+  busyScope: '正在保存同步范围',
+
   // 日志卡
   logsTitle: '日志（三处）',
   logSummaryController: (line: string) => '控制端：' + line,

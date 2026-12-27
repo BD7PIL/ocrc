@@ -48,10 +48,12 @@ import {
   judgeInstanceBinding, parseAuthSyncRun, parsePeerConfigRead, parsePullFailures, parsePullSize,
   resolveManagedPaths,
   diffConfig, discardStaging, planConfigSync, readLocalConfig, stageConfigFiles, MAX_PULL_BYTES,
-  syncEntryCovering, syncEntrySources,
+  pushScopeFileFilter, sanitizeSyncScope, syncEntryCovering, syncEntrySources,
+  scopeAllowsPull, scopeAllowsPush, syncScopeDirection, INSTANCE_SYNC_ENTRIES,
   type AuthSyncState, type LocalConfigState, type PeerConfigState, type ConfigFileState,
   type AuthSyncRunView, type EngineCredView, type ProviderProbeView,
 } from './instance-config.js'
+import type { InstanceSyncScope } from './remote-instance.js'
 import { compileIgnoreMatcher, DEFAULT_IGNORE_PATHS } from '../utils/ignore-patterns.js'
 import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, pluginEntryFor, registerPeerPlugins, resolveComponentSources } from './components.js'
 import type { ComponentSourceResolution } from './components.js'
@@ -65,11 +67,12 @@ const log = createLogger('remote-instance')
 
 /** Guardrail for the config-document side of sync-config: besides the file
  *  count, the detail must state where opencode.json(c) landed — merged and
- *  written, or unchanged and not rewritten. When the local side has no config
- *  layer at all there is nothing to compare, so say nothing (planConfigSync
- *  already reports that separately). */
-function configDocNote(plan: { configChanged: boolean; basename: string }, local?: { layers: ConfigFileState[] }): string {
+ *  written, unchanged and not rewritten, or held back by the sync scope. When
+ *  the local side has no config layer at all there is nothing to compare, so
+ *  say nothing (planConfigSync already reports that separately). */
+function configDocNote(plan: { configChanged: boolean; basename: string }, local?: { layers: ConfigFileState[] }, scopeGated = false): string {
   if (plan.configChanged) return `; config document merged and written to ${plan.basename}`
+  if (scopeGated) return '; config document not rewritten (outside the default push scope)'
   if (local && local.layers.length === 0) return ''
   return '; config document unchanged (provider and other keys already match the control side on the remote machine; not rewritten)'
 }
@@ -191,6 +194,11 @@ export interface InstanceConfigDiff {
   auth: { local: boolean; peer: boolean }
   /** The ignore table this diff was computed under (same caliber as sync/pull). */
   ignore: { patterns: string[]; filtered: number }
+  /** The per-entry sync scope surface: the whitelist entry names the panel's
+   *  "Sync scope" card configures (always the existing entry set — the scope
+   *  never grows the sync surface) and this record's current scope. */
+  syncEntries: string[]
+  syncScope?: InstanceSyncScope
   /** What one sync would do right now (the same plan the apply step uses). */
   plan: {
     basename: string
@@ -3199,6 +3207,8 @@ async probe(id) {
         unknown: diff.unknown.filter(notConfig),
         auth: diff.auth,
         ignore,
+        syncEntries: INSTANCE_SYNC_ENTRIES.map((e) => e.entry),
+        syncScope: sanitizeSyncScope(instance.syncScope),
         plan: {
           basename: plan.basename,
           configChanged: plan.configChanged,
@@ -3257,13 +3267,57 @@ async probe(id) {
       // checked). The merged config doc is not a selectable file — when the
       // merge changed, it travels. `only` present but empty is a real choice
       // ("push nothing but the merged doc"), distinct from absent.
+      let scopeExcluded = 0
+      let scopeDocGated = false
       if (syncOpts.only !== undefined) {
         const only = syncOpts.only.filter(isSafeConfigRel)
         const covered = (rel: string) => only.some((entry) => rel === entry || rel.startsWith(`${entry}/`))
         plan.files = plan.files.filter((rel) => rel === plan.basename || covered(rel))
+      } else {
+        // No explicit selection: the record's syncScope is the standing
+        // default (the panel's "Sync scope" card; `sync-config` without
+        // `--only` and the bootstrap's sync step land here too). An explicit
+        // selection above always wins — the scope never overrules a tree the
+        // caller named.
+        const scope = sanitizeSyncScope(instance.syncScope)
+        if (scope) {
+          const filter = pushScopeFileFilter(scope)
+          if (filter) {
+            const before = plan.files.length
+            plan.files = plan.files.filter(filter)
+            scopeExcluded = before - plan.files.length
+            if (scopeExcluded > 0) {
+              const note = `sync scope: ${scopeExcluded} file(s) are outside the default push scope and were not staged (an explicit --only overrides the scope)`
+              plan.notes.push(note)
+              notes.push(note)
+            }
+          }
+          // The config document obeys the scope like any entry: when the
+          // target layer's entry is push-excluded, the merged document is not
+          // written either — otherwise the card's "excluded" promise would be
+          // broken by the one file that is not a tree leaf.
+          const docEntry = syncEntryCovering(plan.basename)?.entry
+          if (docEntry && !scopeAllowsPush(syncScopeDirection(scope, docEntry))) {
+            plan.merged = undefined
+            plan.configChanged = false
+            scopeDocGated = true
+            const note = `sync scope: ${docEntry} is outside the default push scope — the config document was left untouched`
+            plan.notes.push(note)
+            notes.push(note)
+          }
+        }
       }
+      const scopeSuppressed = scopeExcluded > 0 || scopeDocGated
       const nothing = plan.files.length === 0 && plan.deletes.length === 0
       if (nothing) {
+        // "No differences" must stay truthful under the scope: when the scope
+        // is what removed the last actions, the differences still exist — they
+        // are just outside the default push scope.
+        if (scopeSuppressed) {
+          pushLog(id, 'sync-config: every difference is outside the default push scope, nothing written to the remote machine')
+          for (const note of notes) pushLog(id, note)
+          return { ok: true, detail: withNotes('sync scope: every difference is outside the default push scope — nothing written (an explicit --only overrides the scope)') }
+        }
         pushLog(id, 'sync-config: no differences, nothing written to the remote machine')
         for (const note of notes) pushLog(id, note)
         return { ok: true, detail: withNotes('no differences: the remote machine already matches local (no file written)') }
@@ -3271,7 +3325,7 @@ async probe(id) {
       if (syncOpts.dryRun) {
         return {
           ok: true,
-          detail: `dry run: would write ${plan.files.length} file(s)${plan.deletes.length ? `, delete ${plan.deletes.length}` : ''}${configDocNote(plan, local)}; ${plan.notes.join('; ')}`,
+          detail: `dry run: would write ${plan.files.length} file(s)${plan.deletes.length ? `, delete ${plan.deletes.length}` : ''}${configDocNote(plan, local, scopeDocGated)}; ${plan.notes.join('; ')}`,
         }
       }
       // Staging, not a copy of the local dir: the peer's config file must receive
@@ -3311,7 +3365,7 @@ async probe(id) {
         // reads "providers/openchamber were not synced". The config-document
         // side's verdict must be named: merged and written, or no differences
         // and not rewritten.
-        const detail = withNotes(`synced ${written} file(s)${backedUp ? ` (${backedUp} old file(s) backed up first)` : ''}${deleted ? `, deleted ${deleted} (also backed up before deletion)` : ''}${configDocNote(plan, local)}`
+        const detail = withNotes(`synced ${written} file(s)${backedUp ? ` (${backedUp} old file(s) backed up first)` : ''}${deleted ? `, deleted ${deleted} (also backed up before deletion)` : ''}${configDocNote(plan, local, scopeDocGated)}`
           + (plan.droppedManagedKeys.length ? `; skipped ${plan.droppedManagedKeys.join('/')} (the remote machine's own plugin layer)` : ''))
         pushLog(id, detail)
         for (const note of notes) pushLog(id, note)
@@ -3335,6 +3389,23 @@ async probe(id) {
         const detail = `skills are control-authoritative; these entries are not pulled back: ${sourceMapped.join(', ')} (the control-side entities live in ~/.agents/skills) — edit the control side and sync down`
         pushLog(id, detail)
         return { ok: false, detail }
+      }
+      // The scope's direction governs pulls too: a push-only (or excluded)
+      // entry never travels peer → control side, whatever the pull list names
+      // — that is what "push only" means. Paths outside the whitelist are not
+      // governed by the scope. Refusing (not filtering) keeps the two-stage
+      // arm→confirm flow honest: a dry run reports the refusal before the real
+      // pull would run.
+      const scope = sanitizeSyncScope(instance.syncScope)
+      if (scope) {
+        const blocked = [...new Set(paths
+          .map((p) => syncEntryCovering(p)?.entry)
+          .filter((e): e is string => e !== undefined && !scopeAllowsPull(syncScopeDirection(scope, e))))]
+        if (blocked.length > 0) {
+          const detail = `sync scope: these entries do not take part in pulls (push-only or excluded): ${blocked.join(', ')} — adjust the scope in the panel's Sync scope card or pull entries that participate`
+          pushLog(id, detail)
+          return { ok: false, detail }
+        }
       }
       const local = readLocalConfig({ dir: opts.localConfigDir, authPath: opts.localAuthPath })
       // The pull list has to come from a live diff: only "remote-only" (zero

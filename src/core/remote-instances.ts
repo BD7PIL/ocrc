@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { createLogger } from '../utils/logger.js'
 import { generateSecret } from '../utils/secret.js'
 import { DEFAULT_IGNORE_PATHS, sanitizeIgnorePaths } from '../utils/ignore-patterns.js'
+import { sanitizeSyncScope } from './instance-config.js'
 import {
   DEFAULT_APP_VERSION, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, PROXY_DEFAULTS, RECONNECT_DEFAULTS,
   instanceIdFor, redactInstance, type RedactedInstance, type RemoteInstance,
@@ -143,6 +144,11 @@ export function createRemoteInstancesStore(path: string, opts: { flushOnExit?: b
       // undefined → the default seed; [] is a user's explicit clear and must be
       // preserved as-is.
       ignorePaths: sanitizeIgnorePaths(i.ignorePaths ?? DEFAULT_IGNORE_PATHS),
+      // The per-entry sync scope: closed-set discipline — unknown entry names
+      // and unknown direction values are dropped here, and an empty/garbage
+      // scope reads back as undefined (= every entry participates, the
+      // behavior before the field existed).
+      syncScope: sanitizeSyncScope(i.syncScope),
       proxy: {
         enabled: i.proxy?.enabled ?? PROXY_DEFAULTS.enabled,
         localPort: i.proxy?.localPort && i.proxy.localPort > 0 ? i.proxy.localPort : PROXY_DEFAULTS.localPort,

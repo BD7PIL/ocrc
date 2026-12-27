@@ -54,6 +54,23 @@ describe('StatusMain — read-only readings', () => {
     expect(await screen.findByText('OpenChamber 2.3.3 · direct')).toBeTruthy()
   })
 
+  it('a customized sync scope shows the read-only badge (bilingual); a default record shows none', async () => {
+    const { en } = await import('../shared/locales/en.js')
+    instanceRoute([
+      INSTANCE({ syncScope: { skills: 'skip', 'AGENTS.md': 'pull' } }),
+      INSTANCE({ id: 'ubuntu@203.0.113.77', name: 'Ubuntu 26.04', status: { state: 'offline', app: '2.3.3' } }),
+    ])
+    const { StatusMain } = await import('./main.js')
+    render(<StatusMain />)
+    expect(await screen.findByText('EL7 box')).toBeTruthy()
+    // Exactly one badge: the customized record only (an empty/absent scope is
+    // the default and stays unbadged).
+    expect(screen.getAllByText(en.scopeBadge)).toHaveLength(1)
+    await act(async () => { held.host.emitLocale('zh-CN') })
+    expect(screen.getAllByText(zhCN.scopeBadge)).toHaveLength(1)
+    await act(async () => { held.host.emitLocale('en') })
+  })
+
   it('never probed reads "not probed"; no version reads "unknown"', async () => {
     instanceRoute([INSTANCE({ status: { state: 'unknown' } })])
     const { StatusMain } = await import('./main.js')

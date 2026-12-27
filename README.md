@@ -233,3 +233,17 @@ Project links: [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md
 [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) ·
 [AGENTS.md](AGENTS.md) · [docs/PRODUCT.md](docs/PRODUCT.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
 [docs/OPS.md](docs/OPS.md).
+
+## History replacement notice
+
+This repository was deleted and recreated under the same name on 2026-12-28
+with a clean, audited tree. ALL prior git history, pull-request refs and
+workflow-run history were removed together with the old repository; stars,
+issues and pull-request conversations were not migrated. Former cloners must
+treat any retained copy of the earlier repository as containing personal
+infrastructure details.
+
+The release face (Releases, tags and the `ocrc` install-channel branch) is
+being rebuilt from this clean tree. Nothing in the current tree carries
+credentials or private values; if you believe you found residual material,
+report it via private vulnerability reporting.

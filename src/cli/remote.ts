@@ -3,6 +3,7 @@ import { ocrcHome } from '../utils/paths.js'
 import { join } from 'node:path'
 import { createRemoteInstancesStore, redactInstance, remoteInstancesPath } from '../core/remote-instances.js'
 import { createRemoteInstanceManager, cleanSshNoise, proxyConfig, type InstanceStatus } from '../core/remote-instance-bridge.js'
+import { formatSyncScope } from '../core/instance-config.js'
 import { DEFAULT_APP_VERSION, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, PROXY_DEFAULTS, RECONNECT_DEFAULTS, buildDesktopHandoff, instanceIdFor, type RemoteInstance } from '../core/remote-instance.js'
 import { appPayloadPath, buildOfflineGuardExports, ensureAppPayload, ensureEngineBinary, ensureRuntimePayload, runtimePayloadPath, sha512Base64, sha256Hex, appTreeDir } from '../core/remote-instance-push.js'
 import { resolveComponentSources } from '../core/components.js'
@@ -119,7 +120,9 @@ USAGE:
                                    push the whitelisted config (merge opencode.json keeping peer-only keys, push diffs only, back up the old file first)
                                    --delete: peer-only files are deleted explicitly (backed up first too)
                                    --delete-key: delete peer-only config keys (providers:x / provider:x / mcp.servers:y)
-                                   --only: push only the named files (terminal form of the panel tree; the config doc is unaffected)
+                                   --only: push only the named files (terminal form of the panel tree; the config doc is unaffected).
+                                   when absent, the record's per-entry sync scope is the default (the panel's "Sync scope" card,
+                                   stored in ~/.ocrc/remote-instances.json; an explicit --only always overrides it)
                                    --prefer-commented-target: allow rewriting a commented peer config (comments are lost; default writes opencode.json)
   ocrc remote config-pull <id> <path>... [--dry-run]
                                    pull peer paths back to the control side (peerOnly is conflict-free; "differs on both sides" snapshots to
@@ -977,6 +980,9 @@ export async function main(argv: string[]): Promise<void> {
     show('peer fingerprint unknown (not treated as identical)', d.unknown)
     if (d.ignore.patterns.length > 0) console.log(`  ignore list (${d.ignore.filtered} file(s) filtered this run): ${d.ignore.patterns.join(', ')}`)
     console.log(`  credentials auth.json: control side ${d.auth.local ? 'yes' : 'no'}, peer ${d.auth.peer ? 'yes' : 'no'}`)
+    // The standing default must be visible where a sync is planned: the scope
+    // card's state is what `sync-config` without --only follows.
+    console.log(`  sync scope: ${formatSyncScope(d.syncScope)}`)
     console.log(`  one sync would: write ${d.plan.files.length} file(s)${d.plan.deletes.length ? `, delete ${d.plan.deletes.length}` : ''}; config ${d.plan.configChanged ? `would change (write ${d.plan.basename})` : 'unchanged'}`)
     if (d.plan.keyDeleteCandidates.length > 0) {
       console.log(`  peer-only config keys (delete with --delete-key): ${d.plan.keyDeleteCandidates.map((c) => (c.collection ? `${c.collection}:${c.key}` : c.key)).join(', ')}`)

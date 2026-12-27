@@ -252,6 +252,7 @@ jobs:
           OPENCHAMBER_LATEST: ${{ needs.upstream-check.outputs.openchamber_latest }}
         run: |
           mkdir -p bundle
+          # shellcheck disable=SC2016  # ${...} are JavaScript template literals, not shell expansions
           node --input-type=module -e '
             import { createHash } from "node:crypto";
             import { writeFileSync } from "node:fs";
@@ -301,6 +302,7 @@ jobs:
 
           # The CLI half: what npm would publish actually contains the entry
           # point and the declarations the `exports.types` claim points at.
+          # shellcheck disable=SC2012  # ls over a fixed glob is fine here; find adds nothing
           TARBALL=$(ls bundle/bd7pil-ocrc-*.tgz | head -1)
           mkdir -p smoke-ocrc && tar xzf "$TARBALL" -C smoke-ocrc --strip-components=1
           for f in dist/index.js dist/index.d.ts dist/cli/index.js; do

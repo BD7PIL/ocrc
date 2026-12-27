@@ -1,6 +1,6 @@
 {
   "schema": "ocrc-release-policy/1",
-  "production": false,
+  "production": true,
   "smoke": true,
   "identity": {
     "repository": "BD7PIL/ocrc",

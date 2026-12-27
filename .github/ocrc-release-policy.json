@@ -9,7 +9,7 @@
   },
   "baseline": {
     "default_branch": "main",
-    "baseline_commit": "2a9627aa20f52b77513dbd86d175c9b4fa673d21",
+    "baseline_commit": "7c8189aec455b6efa9d6d908a4006cda46851fb4",
     "ci_app_id": 15368,
     "ci_check_names": ["test (20)", "test (24)"],
     "npm_package": "@bd7pil/ocrc",

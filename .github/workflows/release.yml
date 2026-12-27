@@ -630,7 +630,8 @@ jobs:
             --npm-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")" \
             --zip-digest "$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")" \
             --out "$RUNNER_TEMP/reconcile.json"
-          RECONCILE_JSON="$RUNNER_TEMP/reconcile.json"          {
+          RECONCILE_JSON="$RUNNER_TEMP/reconcile.json"
+          {
             echo "npm_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).npmSha256")"
             echo "zip_sha256=$(node -p "JSON.parse(require('fs').readFileSync('$SUMMARY','utf8')).zipSha256")"
             echo "mirror_action=$(node -p "JSON.parse(require('fs').readFileSync('$RECONCILE_JSON','utf8')).steps.find(s=>s.target==='mirror').action")"

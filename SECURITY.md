@@ -52,11 +52,11 @@ deliberate, documented exception:
 
 ## History replacement notice
 
-This repository's git history was rewritten as a clean, audited tree: the
-project was re-published from a whitelisted set of files after a security and
-privacy review, and older commit SHAs are no longer reachable through refs.
-Platform mechanics mean some remnants may persist outside the repository
-(read-only `refs/pull/*` references and platform-side caches can still resolve
-old SHAs by hash). Nothing in the rewritten tree carries credentials or
-private values; if you believe you found residual material in the new history,
-please report it via private vulnerability reporting.
+This repository was deleted and recreated under the same name on 2026-12-28
+with a clean, audited tree; ALL prior git history, pull-request refs and
+workflow-run history were removed together with the old repository, and stars,
+issues and pull-request conversations were not migrated. Former cloners must
+treat any retained copy of the earlier repository as containing personal
+infrastructure details. Nothing in the current tree carries credentials or
+private values; if you believe you found residual material in the current
+history, please report it via private vulnerability reporting.

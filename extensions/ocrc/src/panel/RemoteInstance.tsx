@@ -210,6 +210,11 @@ interface ConfigDiff {
   auth: { local: boolean; peer: boolean }
   /** The ignore table this diff applied (same rules for push/pull/CLI). */
   ignore: { patterns: string[]; filtered: number }
+  /** The per-entry sync scope surface: the whitelist entry names the "Sync
+   *  scope" card configures (always the existing entry set) + this record's
+   *  current scope (entry name → direction; absent = both ways). */
+  syncEntries?: string[]
+  syncScope?: Record<string, string>
   plan: {
     basename: string
     configChanged: boolean
@@ -376,6 +381,10 @@ const WRITE_BUSY_WORDS: Record<string, (w: Wordlist) => string> = {
   // write lock as well, so they cannot re-enter while another write job runs
   // and wipe that job's error when it finishes.
   ignore: (w) => w.busyIgnoreAdd, unignore: (w) => w.busyIgnoreRemove,
+  // The scope card's save/reset is a patch (a store write; configdiff is not
+  // re-read — the reply's scope lands in card state directly), so it joins the
+  // write lock like every other store write.
+  scope: (w) => w.busyScope,
   patch: (w) => w.busyPatch, save: (w) => w.busySave,
 }
 function busyReason(key: string | undefined, locale: UiLocale): string {
@@ -1711,15 +1720,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // Terminal shape of tree checks: `only` uses the minimal cover (whole
     // checked directories are sent as directories, the bridge expands by
     // prefix). An empty array is a valid choice (push only the merged config
-    // document).
+    // document). An UNTOUCHED tree names no explicit selection: the payload
+    // omits `only` and the record's sync scope decides (no scope = every
+    // entry, byte-identical to always sending the full set). Any tree
+    // interaction makes the selection explicit and overrides the scope.
     const views = cfgViews(c0)
     const only = views ? views.push : []
+    const treeTouched = Object.keys(c0.tree.checkedPush).length > 0
+      || Object.keys(c0.tree.checkedPull).length > 0
+      || Object.keys(c0.tree.directions).length > 0
     // When op throws (job error / initial POST failure / poll interruption)
     // the config card's previous syncResult (an old OK or another action's OK)
     // must be cleared — otherwise an old OK and the card-level error banner
     // share the screen.
     try {
-      const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only, dryRun } }, { id, label: dryRun ? words.busyDryRun : words.busySyncConfig }, actx)
+      const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only: treeTouched ? only : undefined, dryRun } }, { id, label: dryRun ? words.busyDryRun : words.busySyncConfig }, actx)
       const diff = await op<ConfigDiff>({ op: 'configdiff', id })
       patchCard(id, { syncResult: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail), config: { diff, gen: card(id).config?.gen ?? nextGen() } })
     } catch (err) {
@@ -1755,6 +1770,28 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     const diff = await op<ConfigDiff>({ op: 'configdiff', id })
     patchCard(id, { config: { diff, gen: card(id).config?.gen ?? nextGen() } })
   }, id)
+
+  /** The Sync scope card's write (the ignore table's immediate-write pattern:
+   *  one op per change, no apply button). The patch reply's record — already
+   *  normalize-sanitized — is the truth that lands in card state; no
+   *  configdiff round trip is spent on it. An empty map is the explicit "back
+   *  to default" shape and reads back as undefined (no scope = every entry
+   *  both ways). */
+  const applyScope = (id: string, next: Record<string, string> | undefined) => run(`scope:${id}`, async () => {
+    const body = next && Object.keys(next).length > 0 ? next : {}
+    const r = await op<{ instance?: { syncScope?: Record<string, string> } }>({ op: 'patch', id, payload: { syncScope: body } })
+    patchCard(id, (c) => (c.config ? { config: { ...c.config, diff: { ...c.config.diff, syncScope: r.instance?.syncScope } } } : {}))
+  }, id)
+
+  const setScopeDirection = (id: string, entry: string, direction: string) => {
+    const current = card(id).config?.diff.syncScope ?? {}
+    const next = { ...current }
+    if (direction === 'push' || direction === 'pull' || direction === 'skip') next[entry] = direction
+    else delete next[entry]
+    return applyScope(id, next)
+  }
+
+  const resetScope = (id: string) => applyScope(id, undefined)
 
   const syncAuthNow = (id: string) => run(`syncauth:${id}`, async (actx) => {
     // On failure (including op throws: job error / poll interruption / initial
@@ -2903,7 +2940,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   c.config.diff.plan.configChanged ? words.configDocTail : '',
                   cfg.pull.length,
                   c.config.diff.auth.local && c.config.diff.auth.peer ? words.authBoth : c.config.diff.auth.local ? words.authLocalOnly : c.config.diff.auth.peer ? words.authPeerOnly : words.authNone,
-                )}
+                ) + (Object.keys(c.config.diff.syncScope ?? {}).length > 0
+                  ? ' · ' + words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)
+                  : '')}
                 defaultOpen
               >
                 {/* Summary pill strip (direction A): the first row of status
@@ -3179,6 +3218,59 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       ))}
                     </div>
                   </>
+                ) : null}
+
+                {/* Sync scope (SubCard, default collapsed): the standing
+                    per-entry default for syncs that carry no explicit
+                    selection. Entries render from the diff's syncEntries —
+                    the whitelist order, so the card can never offer an entry
+                    the whitelist does not own (the scope never grows the sync
+                    surface). A direction flip patches the record at once
+                    (ignore-table pattern) and takes effect on the next
+                    default-scope sync; the tree above stays the per-run
+                    override. */}
+                {c.config.diff.syncEntries ? (
+                  <SubCard
+                    title={words.scopeSectionTitle}
+                    summary={words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)}
+                  >
+                    <div className="oc-xs oc-muted">{words.scopeHint}</div>
+                    <div className="oc-xs oc-muted">{words.scopeGroupEngineSettings}</div>
+                    <div className="oc-col">
+                      {c.config.diff.syncEntries.map((entry) => (
+                        // fieldset IS the a11y group primitive (biome's
+                        // useSemanticElements rule); the UA chrome is stripped
+                        // back by .oc-scope-entry.
+                        <fieldset key={entry} className="oc-col oc-scope-entry" aria-label={words.scopeEntryAriaLabel(entry)}>
+                          <span className="oc-xs oc-sdk-mono">{entry}</span>
+                          <KitSegmented
+                            size="xs"
+                            label={words.scopeDirectionAriaLabel(entry)}
+                            value={c.config!.diff.syncScope?.[entry] ?? 'both'}
+                            options={[
+                              { id: 'both', label: words.scopeDirBoth },
+                              { id: 'push', label: words.scopeDirPush },
+                              { id: 'pull', label: words.scopeDirPull },
+                              { id: 'skip', label: words.scopeDirSkip },
+                            ]}
+                            onChange={(dir) => void setScopeDirection(row.id, entry, dir)}
+                          />
+                        </fieldset>
+                      ))}
+                    </div>
+                    <div className="oc-xs oc-muted">{words.scopeApplyNote}</div>
+                    <div className="oc-row">
+                      <KitButton
+                        size="sm"
+                        variant="outline"
+                        label={words.scopeResetBtn}
+                        disabled={Object.keys(c.config.diff.syncScope ?? {}).length === 0 || writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `scope:${row.id}`)}
+                        onClick={() => void resetScope(row.id)}
+                      />
+                    </div>
+                  </SubCard>
                 ) : null}
                 <KitSeparator label={words.actionsHead} />
                 {/* The result line uses body sans: syncResult is a prose

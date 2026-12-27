@@ -811,7 +811,9 @@ jobs:
           TGZ: ${{ steps.reverify.outputs.tgz }}
         run: |
           set -euo pipefail
-          npm publish "$TGZ" --ignore-scripts --provenance --access public --tag latest
+          # "./" makes npm parse the arg as a local file, never as an owner/repo
+          # hosted-git shorthand (a bare rel/... path misparses on npm 11.5.1)
+          npm publish "./$TGZ" --ignore-scripts --provenance --access public --tag latest
 
   # ===========================================================================
   # 4. vX.Y.Z Release + fixed zip (same name and version as the npm package)

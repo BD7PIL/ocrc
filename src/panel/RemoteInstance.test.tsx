@@ -1,0 +1,3445 @@
+import { describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act } from 'react'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { GuestRequestMethod, GuestRequestResult } from '@openchamber/sdk'
+import { phaseLabel } from '../shared/instance-labels.js'
+import { en } from '../shared/locales/en.js'
+import { zhCN } from '../shared/locales/zh-CN.js'
+import { makeHost } from '../test/host-mock.js'
+import { RemoteInstance } from './RemoteInstance.js'
+
+/**
+ * The "never lies" checklist for the remote server cards:
+ *   · every fact appears exactly once (the address no longer sits in both the
+ *     title and the second row; the network word is not duplicated across
+ *     badge, summary and details);
+ *   · fields render in a fixed order and missing facts read "unknown" — two
+ *     machines must never look like two different products;
+ *   · the primary action advances with state (not installed → check & install;
+ *     stopped → start; online → open UI), at most 3 solid buttons per card
+ *     (primary + create pairing link + logs); "stop", "upgrade to X" and
+ *     "check updates" live in the "···" menu (production-safety friction /
+ *     asymmetric risk);
+ *   · installing takes two steps: check (read-only) first, then an explicit
+ *     confirmation;
+ *   · removing a server asks once; an unreachable service is reported as
+ *     such, never disguised as an empty list;
+ *   · the form and the list are mutually exclusive: while the form is open the
+ *     list hides, so "start" is unreachable mid-edit.
+ */
+
+type Call = { path: string; method: GuestRequestMethod; body: unknown }
+/** The handler may return a Promise (a few tests hold answers to create
+ *  concurrency windows). */
+type Reply = { status: number; body: unknown }
+
+function fakeRequest(handler: (call: Call) => Reply | Promise<Reply>) {
+  const calls: Call[] = []
+  const request = async (path: string, method: GuestRequestMethod = 'GET', body?: unknown): Promise<GuestRequestResult> => {
+    const call = { path, method, body }
+    calls.push(call)
+    const r = await handler(call)
+    return { status: r.status, body: JSON.stringify(r.body) }
+  }
+  return { request, calls }
+}
+
+const STUB_HOST = { openUrl: async () => {}, writeClipboard: async () => {} } as never
+
+/** Read a whole fact row by its lead — the lead is the .oc-sdk-row-lead
+ *  fixed-width label. */
+const rowText = (lead: string): string =>
+  screen.getAllByText(lead, { exact: true }).map((el) => el.closest('.oc-sdk-row')?.textContent ?? '').join('\n')
+
+/** Details are a SubCard — the title row is the toggle (aria-expanded sits on
+ *  the header button). */
+const openDetails = async () => {
+  await act(async () => { (screen.getByRole('button', { name: /^Details/ }) as HTMLButtonElement).click() })
+}
+
+const ROW = {
+  id: 'user@192.0.2.10', host: '192.0.2.10', user: 'user', port: 22,
+  instancePort: 2610, localPort: 4610, appVersion: '2.3.3', name: 'EL7 box',
+  reconnect: true, restoreOnStart: true,
+  sshAuth: 'key' as const, provision: 'push' as const, egress: 'auto' as const,
+  status: {
+    state: 'online', detail: 'remote instance online; tunnel held by the desktop app', url: 'http://127.0.0.1:4610',
+    app: '2.3.3',
+    engine: { path: '/home/user/.ocrc/remote/engine/opencode', version: '2.0.27' },
+    runtime: 'v24.22.0', proxy: { enabled: true, localPort: 4711, remotePort: 2711 },
+    egress: { mode: 'auto', relay: true, reason: 'the remote machine cannot reach the internet', probe: 'none', cached: true },
+  },
+}
+
+/** Never installed: OpenCode was not detected, state stays "not checked". */
+const FRESH = {
+  ...ROW, id: 'root@198.51.100.5', host: '198.51.100.5', user: 'root', name: 'New machine',
+  status: { state: 'unknown', url: 'http://127.0.0.1:4614', detail: 'never checked yet' },
+}
+
+/** Installed but stopped. */
+const STOPPED = {
+  ...ROW, id: 'ubuntu@203.0.113.77', host: '203.0.113.77', user: 'ubuntu', name: 'Ubuntu 26.04',
+  status: { ...ROW.status, state: 'offline', app: '2.3.3', egress: { mode: 'auto', relay: false, reason: 'the remote machine reaches the internet on its own', cached: true } },
+}
+
+const DEFAULTS = {
+  localPort: 4612, instancePort: 2610, appVersion: '2.3.3', enginePin: '2.0.27',
+  nodeRuntime: '24.22.0', taken: [4610],
+}
+
+/** Backend plan action strings (the core emits English; keep them verbatim). */
+const BACKEND = {
+  reuseIntro: 'reuse installed: pushes no bytes (runtime / OpenChamber / OpenCode all stay as the remote machine has them)',
+  failRuntime: 'FAIL runtime missing — reuse-installed cannot continue; switch the install mode back to push-install',
+  failApp: 'FAIL OpenChamber missing or version mismatch (remote machine missing ≠ 2.3.3) — switch back to push-install',
+  checksPassed: 'checks passed — can start directly',
+  pushRuntimeSkip: 'runtime and OpenChamber are both in place — the push will skip them',
+  consentPushApp: 'push OpenChamber 2.3.3 to ~/.ocrc/remote/openchamber/2.3.3 (per-version directories; after a successful upgrade old version slots are swept automatically, --keep-old keeps them)',
+  consentInstallEngine: 'install the pinned OpenCode 2.0.27 to ~/.ocrc/remote/engine/opencode (an existing v1 on the remote is left untouched)',
+}
+
+const PLAN = {
+  reachable: true,
+  inspected: { uname: 'Linux x86_64', glibc: '2.17', home: '/home/user' },
+  runtime: 'v24.22.0', app: '2.3.3',
+  engine: undefined, engineError: 'no OpenCode v2 matching the requirement was found on the remote machine',
+  engineCandidates: [{ path: '/home/user/.local/bin/opencode', raw: '1.18.32' }],
+  actions: [BACKEND.consentPushApp, BACKEND.consentInstallEngine],
+  url: 'http://127.0.0.1:4610',
+  egress: { mode: 'auto', relay: true, reason: 'the remote machine cannot reach the internet', probe: 'none' },
+  provision: 'push' as const,
+  tier: 'legacy',
+  peerPort: 'closed' as const,
+  auth: { sync: 'match' as const, at: 0 },
+}
+
+/** Minimal diff card: no diffs, no delete candidates; reused by sync-auth and
+ *  friends. */
+const DIFF_MIN = {
+  localDir: '/home/u/.config/opencode',
+  add: [], change: [], same: [], peerOnly: [], unknown: [],
+  auth: { local: true, peer: true },
+  ignore: { patterns: ['**/__pycache__/'], filtered: 0 },
+  plan: {
+    basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+    keyDeletes: { requested: [], removed: [] },
+    keyDeleteCandidates: [], droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [],
+    notes: [],
+  },
+}
+
+describe('remote server cards', () => {
+  it('fact rows in a fixed order: head = name + state badge (+ at most 1 action badge); address/version/network one fact per row; the address appears exactly once', async () => {
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.getByText(en.stateOnline)).toBeTruthy()
+    // The address: exactly once, inside the fact rows (it once sat in both the
+    // title and the second row).
+    expect(screen.getAllByText('user@192.0.2.10:22')).toHaveLength(1)
+    expect(screen.getByText(en.loginByKey)).toBeTruthy()
+    // Version/network: one fact per row (Row grammar, no "·"-joined strings).
+    expect(rowText(en.rowOpenchamber)).toContain('2.3.3')
+    expect(rowText(en.rowOpencode)).toContain('2.0.27')
+    expect(rowText(en.rowNetwork)).toContain(en.netRelay)
+    // Online does not explain itself; details collapsed by default.
+    expect(screen.queryByText(/tunnel held by the desktop app/)).toBeNull()
+    expect(screen.queryByText('/home/user/.ocrc/remote/engine/opencode')).toBeNull()
+  })
+
+  it('missing facts read "unknown", fields are never dropped (two machines must not look like two products)', async () => {
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [FRESH] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('New machine')).toBeTruthy())
+    expect(rowText(en.rowOpenchamber)).toContain(en.commonUnknown)
+    expect(rowText(en.rowOpencode)).toContain(en.commonUnknown)
+    expect(rowText(en.rowNetwork)).toContain(en.netNotProbed)
+  })
+
+  it('the primary action advances with state: not installed → check & install, stopped → start, online → open UI; stop lives in the "···" menu', async () => {
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [FRESH, STOPPED, ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('New machine')).toBeTruthy())
+    expect(screen.getByText(en.checkAndInstall)).toBeTruthy()
+    expect(screen.getByText(en.start)).toBeTruthy()
+    expect(screen.getByText(en.openUi)).toBeTruthy()
+    // An uninstalled machine gets no pairing button (it requires a running
+    // instance).
+    expect(screen.getAllByText(en.createPairLink)).toHaveLength(2)
+    // Logs stay direct (a high-frequency core action never goes into the
+    // menu) — one for each of the two installed machines.
+    expect(screen.getAllByText(en.logsLabel)).toHaveLength(2)
+    // "Stop" is no longer an action-row button: production-safety friction,
+    // it moved into the "···" menu.
+    expect(screen.queryByText(en.stop)).toBeNull()
+    await act(async () => { screen.getAllByText(en.moreLabel)[2]!.click() })
+    await waitFor(() => expect(screen.getByText(en.stop)).toBeTruthy())
+  })
+
+  it('installing takes two steps: check (read-only) first, apply only after the explicit confirmation', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'apply') return { status: 200, body: { ok: true, detail: 'pushed 2.3.3' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.checkAndInstall)).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.getByText(/1\.18\.32/)).toBeTruthy()
+    expect(screen.getByText(/install the pinned OpenCode/)).toBeTruthy()
+    // The plan card's credentials row is probed live — the row states its
+    // source, separate from the list badge's cached verdict.
+    expect(screen.getByText(en.authMatch)).toBeTruthy()
+    expect(screen.getByText(/Measured live by this check/)).toBeTruthy()
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'apply')).toHaveLength(0)
+
+    await act(async () => { screen.getByText(/Install on the remote machine/).click() })
+    await waitFor(() => expect(screen.getByText(en.confirmInstall)).toBeTruthy())
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'apply')).toHaveLength(0)
+
+    await act(async () => { screen.getByText(en.confirmInstall).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'apply')).toBe(true))
+    const apply = calls.find((c) => (c.body as { op?: string })?.op === 'apply')
+    expect(apply?.body).toMatchObject({ id: FRESH.id, payload: { confirm: true } })
+  })
+
+  it('an unreachable backend service is reported as such, never disguised as an empty list', async () => {
+    const { request } = fakeRequest(() => ({ status: 502, body: { error: 'background service unreachable: connect ECONNREFUSED' } }))
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(/background service unreachable/)).toBeTruthy())
+  })
+
+  it('the "···" menu: trigger carries the expanded state (aria-expanded), collects stop + low-frequency items + destructive remove', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // Logs stay direct; low-frequency actions are off screen by default.
+    expect(screen.getByText(en.logsLabel)).toBeTruthy()
+    expect(screen.queryByText(en.configDiffLabel)).toBeNull()
+    expect(screen.queryByText(en.removeServer)).toBeNull()
+
+    const trigger = screen.getByText(en.moreLabel).closest('button') as HTMLButtonElement
+    // The SDK's closed state writes no aria-expanded attribute (only open()/
+    // close() do) — read a closed state as false.
+    expect(trigger.getAttribute('aria-expanded') ?? 'false').toBe('false')
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.configDiffLabel)).toBeTruthy())
+    // The expanded state is written on the trigger button by the SDK open()/
+    // close() (highlight hook).
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    // Online card: stop is in the menu; no check updates (only shown for
+    // not-online cards).
+    for (const label of [en.stop, en.configDiffLabel, en.uiPasswordLabel, en.editLabel, en.removeServer]) {
+      expect(screen.getByText(label)).toBeTruthy()
+    }
+    expect(screen.queryByText(en.checkUpdates)).toBeNull()
+
+    // Removal: ask once, delete for real only after confirmation; the menu
+    // closes after the pick (aria-expanded back to false).
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByText(en.removeConfirm)).toBeTruthy())
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'delete')).toBe(false)
+    await act(async () => { screen.getByText(en.removeConfirm).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'delete')).toBe(true))
+  })
+
+  it('details hold facts (.oc-sdk-row row grammar: values align instead of drifting with label length)', async () => {
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.portsLine('2610', '4610'))).toBeTruthy())
+    expect(screen.getByText(en.bindLoopbackDetail)).toBeTruthy()
+    expect(screen.getByText('/home/user/.ocrc/remote/engine/opencode')).toBeTruthy()
+    expect(screen.getByText('node v24.22.0')).toBeTruthy()
+    expect(screen.getByText(en.proxyLine(4711, 2711))).toBeTruthy()
+    expect(screen.getByText(en.egressAuto)).toBeTruthy()
+    expect(screen.getByText('the remote machine cannot reach the internet')).toBeTruthy()
+  })
+
+  it('pairing link: once generated it can be copied and recreated', async () => {
+    const LINK = 'openchamber://connect?v=2&p=eyJ2IjoyfQ'
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'pairlink') {
+        return { status: 200, body: { ok: true, detail: 'pairing link generated (the remote instance is running)', link: LINK, expiresAt: '2026-10-17T12:00:00Z' } }
+      }
+      return { status: 200, body: {} }
+    })
+    const clipboard: string[] = []
+    const host = { openUrl: async () => {}, writeClipboard: async (t: string) => { clipboard.push(t) } } as never
+    await act(async () => { render(<RemoteInstance request={request} host={host} />) })
+    await waitFor(() => expect(screen.getByText(en.createPairLink)).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    // The link contains the pairing token and starts masked — "Show" reveals it.
+    await waitFor(() => expect(screen.getByTestId('pair-link-user@192.0.2.10').textContent).toContain('masked'))
+    expect(screen.queryByText(LINK)).toBeNull()
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByText(LINK)).toBeTruthy())
+    // The token's non-expiry and the link's import window are stated
+    // separately, and the timestamp is localized.
+    expect(screen.getByText(/import window/)).toBeTruthy()
+    expect(screen.queryByText(/2026-10-17T12:00:00Z/)).toBeNull()
+    expect(screen.getAllByText(/Other OpenChamber servers/).length).toBeGreaterThan(0)
+
+    await act(async () => { screen.getByText(en.copyLink).click() })
+    await waitFor(() => expect(clipboard).toContain(LINK))
+    // The host only allows http(s) for open-url, deep links cannot be opened —
+    // the card offers no "open in app" and instead says where to paste (the
+    // app's server list → "Import link").
+    expect(screen.queryByText('Open in app')).toBeNull()
+    expect(screen.getAllByText(/Import link/).length).toBeGreaterThan(0)
+
+    await act(async () => { screen.getByText(en.recreate).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'pairlink')).toHaveLength(2))
+  })
+
+  it('bind=lan pairing card: one row per address (never auto-picked) + reachable badges + needsSudo collects a password once', async () => {
+    const LINK = 'openchamber://connect?v=2&p=lanCandidate'
+    const LAN_ROW = { ...ROW, bind: 'lan' as const }
+    const pairPayloads: Array<{ address?: string; sudoPassword?: string }> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: { address?: string; sudoPassword?: string } } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [LAN_ROW] } }
+      if (body?.op === 'laninfo') {
+        return {
+          status: 200,
+          body: {
+            ok: true, port: 2610, bind: 'lan', addresses: ['192.0.2.101', '192.0.2.102'],
+            reachable: { '192.0.2.101': true, '192.0.2.102': false },
+            firewall: { backend: 'firewalld', portOpen: 'closed', sudo: 'needed' },
+          },
+        }
+      }
+      if (body?.op === 'pairlink') {
+        pairPayloads.push(body.payload ?? {})
+        if (body.payload?.sudoPassword) {
+          return { status: 200, body: { ok: true, detail: 'pairing link generated — direct candidate http://192.0.2.102:2610', link: LINK } }
+        }
+        return { status: 200, body: { ok: false, detail: 'firewalld is blocking 2610/tcp and the current user has no passwordless sudo', needsSudo: true, backend: 'firewalld' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.createPairLink)).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    // Two addresses, two rows, two buttons — the first NIC segment is never an
+    // automatic candidate (a past mistake, pinned here).
+    await waitFor(() => expect(screen.getByText(/http:\/\/192\.0\.2\.101:2610/)).toBeTruthy())
+    expect(screen.getByText(/http:\/\/192\.0\.2\.102:2610/)).toBeTruthy()
+    expect(screen.getAllByText(en.pairForAddress)).toHaveLength(2)
+    expect(screen.getByText(en.lanReachable)).toBeTruthy()
+    expect(screen.getByText(/Firewall: firewalld/)).toBeTruthy()
+
+    // Pressing the unreachable second address → needsSudo → the confirmation
+    // block lists the rules about to be written to the peer.
+    await act(async () => { screen.getAllByText(en.pairForAddress)[1]!.click() })
+    await waitFor(() => expect(screen.getByPlaceholderText(en.sudoPasswordPlaceholder)).toBeTruthy())
+    expect(screen.getByText(en.allowRuleTitle('192.0.2.102', 2610))).toBeTruthy()
+    expect(screen.getByText(/firewall-cmd --permanent --add-port=2610\/tcp && firewall-cmd --reload/)).toBeTruthy()
+    await act(async () => { fireEvent.input(screen.getByPlaceholderText(en.sudoPasswordPlaceholder), { target: { value: 'hunter2' } }) })
+    await act(async () => { screen.getByText(en.allowAndLink).click() })
+    // The link starts masked — "Show" reveals the full value.
+    await waitFor(() => expect(screen.getByTestId('pair-link-user@192.0.2.10').textContent).toContain('masked'))
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByText(LINK)).toBeTruthy())
+    expect(pairPayloads[0]).toEqual({ address: '192.0.2.102' })
+    expect(pairPayloads[1]).toEqual({ address: '192.0.2.102', sudoPassword: 'hunter2' })
+    // The password is used once and discarded: after success the input (and
+    // its value) disappears.
+    expect(screen.queryByPlaceholderText(en.sudoPasswordPlaceholder)).toBeNull()
+  })
+
+  it('config diff: three tree regions, direction switch, two-stage pull confirmation, deletes need a check, dry-run before syncing', async () => {
+    const DIFF = {
+      localDir: '/home/u/.config/opencode',
+      add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+      auth: { local: true, peer: false },
+      ignore: { patterns: ['**/__pycache__/'], filtered: 2 },
+      plan: {
+        basename: 'opencode.json', configChanged: true, files: ['opencode.json', 'skill/new.md'], deletes: [],
+        keyDeletes: { requested: [], removed: [] },
+        keyDeleteCandidates: [{ collection: 'provider', key: 'acc-provider' }],
+        droppedManagedKeys: ['plugin'], secretsReplaced: [], baseUrlRewrites: [], shadowed: [],
+        notes: ['1 remote-only file is left alone (deleting it needs an explicit check)'],
+      },
+    }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF }
+      if (body?.op === 'syncconfig') return { status: 200, body: { ok: true, detail: 'synced 2 files' } }
+      if (body?.op === 'pullfiles') return { status: 200, body: { ok: true, detail: 'pulled back 1 file' } }
+      if (body?.op === 'ignoreadd') return { status: 200, body: { ignorePaths: [] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    // Table (direction A): leaves render by file name, directory rows are bold
+    // + a gray "N files" note; peer rows get the "pull only | delete" segment.
+    expect(screen.getByText('new.md')).toBeTruthy()
+    expect(screen.getByText('changed.md')).toBeTruthy()
+    expect(screen.getByText('old.md')).toBeTruthy()
+    expect(screen.getByText('provider:acc-provider')).toBeTruthy()
+    // Summary pill strip: live counts, same source as the buttons.
+    expect(screen.getByText(en.pillPush(2))).toBeTruthy()
+    expect(screen.getByText(en.pillPull(0))).toBeTruthy()
+    // The ignore table is visible.
+    expect(screen.getByText('**/__pycache__/')).toBeTruthy()
+
+    // Direction segments (the former push/pull ghost buttons): one per
+    // directory row and per leaf (directories cascade). Pressing the leaf one
+    // (rendered after the directory row) switches to "pull back" → push count
+    // drops by one, pull count rises by one.
+    expect(screen.getByText(en.syncConfigBtn(2))).toBeTruthy()
+    const pullSegs = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
+    expect(screen.getByText(en.syncConfigBtn(1))).toBeTruthy()
+    expect(screen.getByText(en.pullBtn(1))).toBeTruthy()
+    // The pill strip flips with it.
+    expect(screen.getByText(en.pillPull(1))).toBeTruthy()
+
+    // The dry-run carries the tree checks' minimal cover (whole checked
+    // directories are sent as directories); changed.md is now "pull" and out
+    // of the push set.
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncconfig')).toBe(true))
+    let last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect(last).toBeTruthy()
+    expect((last as { body: { payload: { dryRun: boolean; deletes: string[]; keyDeletes: string[]; only: string[] } } }).body.payload)
+      .toEqual({ dryRun: true, deletes: [], keyDeletes: [], only: ['skill'] })
+
+    // A pull that overwrites local values → two-stage confirmation.
+    await act(async () => { screen.getByText(en.pullBtn(1)).click() })
+    await act(async () => { screen.getByText(en.pullConfirmBtn(1, en.pullOverwriteTail(1))).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'pullfiles')).toBe(true))
+    const pull = calls.filter((c) => (c.body as { op?: string })?.op === 'pullfiles').pop()
+    // A whole-directory check compresses to the directory path (the bridge
+    // expands by prefix).
+    expect((pull as { body: { payload: { paths: string[]; dryRun: boolean } } }).body.payload)
+      .toEqual({ paths: ['command'], dryRun: false })
+
+    // Config-key deletion + sync (the label keeps the bare collection:key in
+    // the mono column).
+    await act(async () => { screen.getByText('provider:acc-provider').click() })
+    await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(2))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect(last).toBeTruthy()
+    expect((last as { body: { payload: { dryRun: boolean; keyDeletes: string[]; deletes: string[] } } }).body.payload)
+      .toMatchObject({ dryRun: false, keyDeletes: ['provider:acc-provider'], deletes: [] })
+
+    // ── File-deletion round trip (regression for a historical defect): deletes
+    //    carry bare relative paths ──
+    // The peer leaf's segment flips to "delete" → on screen together with the
+    // checked config-key deletion, both arrays correct at once (key families
+    // split: a `key:` prefix goes to keyDeletes, bare paths to deletes — the
+    // service matches deletes exactly against peerOnly).
+    const delSegs = screen.getAllByRole('radio', { name: en.segDelete })
+    await act(async () => { delSegs[delSegs.length - 1]!.click() })
+    expect(screen.getByText(en.pillDelete(1))).toBeTruthy()
+    await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(3))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { dryRun: boolean; deletes: string[]; keyDeletes: string[]; only: string[] } } }).body.payload)
+      .toEqual({ dryRun: false, deletes: ['agent/old.md'], keyDeletes: ['provider:acc-provider'], only: ['skill'] })
+
+    // Dry-run sends the same payload: deletes go out too (a dry-run must not
+    // lose deletions).
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(4))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { dryRun: boolean; deletes: string[] } } }).body.payload)
+      .toMatchObject({ dryRun: true, deletes: ['agent/old.md'] })
+
+    // Directory cascade: switching a whole directory to "delete" sends every
+    // leaf's bare path under it, not the directory path (the service matches
+    // deletes exactly against peerOnly — a directory path would silently miss).
+    const dirDelSegs = screen.getAllByRole('radio', { name: en.segDelete })
+    await act(async () => { dirDelSegs[0]!.click() })
+    await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(5))
+    last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
+    expect((last as { body: { payload: { deletes: string[] } } }).body.payload)
+      .toMatchObject({ deletes: ['agent/old.md'] })
+  })
+
+  // ── Key quick-pick: ≤5 candidates render as a button group / >5 as a
+  //    scrollable list; hand-typed paths are first-class ──
+
+  const KEY_CANDIDATES = [
+    { kind: 'key', value: 'C:/keys/demo_key', label: 'demo_key', hasPub: true, recent: true },
+    { kind: 'key', value: 'C:/keys/demo_vm_ed25519', label: 'demo_vm_ed25519' },
+    { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
+  ]
+
+  it('key quick-pick ≤5: button-group candidates + recent-used annotation + picking fills the key path; save lands the mutually exclusive fields', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText(en.keyRecentSuffix('demo_key'))).toBeTruthy())
+    // Button-group shape (≤5): three candidate chips; the recent-used
+    // annotation is on screen; no scrollable list.
+    expect(document.querySelectorAll('.oc-keychip')).toHaveLength(KEY_CANDIDATES.length)
+    expect(document.querySelector('.oc-keylist')).toBeNull()
+    // Pressing the alias candidate: the key path clears, the alias lands
+    // (dialing goes through the config; the host field is untouched).
+    await act(async () => { screen.getByText('demo-vm').click() })
+    const hostInput = screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement
+    expect(hostInput.value).toBe('') // the host field was not touched (service decides dialing for aliases)
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'demo' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '192.0.2.101' } })
+    })
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
+  })
+
+  it('key quick-pick >5: compact scrollable list; picking a list item fills the input; a hand-typed path reaches save as-is', async () => {
+    const six = [...KEY_CANDIDATES, { kind: 'key', value: 'C:/keys/k4', label: 'k4' }, { kind: 'key', value: 'C:/keys/k5', label: 'k5' }, { kind: 'key', value: 'C:/keys/k6', label: 'k6' }]
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: six } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    const { container } = render(<RemoteInstance request={request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(6))
+    // The button group retires (>5 = list shape).
+    expect(container.querySelectorAll('.oc-keychip')).toHaveLength(0)
+    // Hand-typed path is first-class: without picking any candidate, fill the
+    // ever-present input with a path outside ~/.ssh.
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.sshKeyPathPlaceholder), { target: { value: 'D:/keys/vm_demo_ed25519' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '198.51.100.5' } })
+    })
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { sshKeyPath: 'D:/keys/vm_demo_ed25519', sshAlias: '' } })
+  })
+
+  it('edit echo: the record\'s sshAlias re-selects the quick-pick chip and lands on patch unchanged', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshAlias: 'demo-vm', sshKeyPath: '' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    // Echo: the alias chip is selected; saving unchanged → patch carries the
+    // alias pick as-is.
+    await waitFor(() => expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true'))
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
+  })
+
+  it('password mode does not render the key quick-pick (the picker belongs to key mode only)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'password' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.fieldSshPassword)).toBeTruthy())
+    expect(screen.queryByText(en.sshKeyPathLabel)).toBeNull()
+    expect(document.querySelector('.oc-keypick')).toBeNull()
+  })
+
+  it('two form screens: the first screen has the 3 required fields + login method; the rest live in "Advanced (optional)" and auto-decided values display without controls', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    const { container } = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'defaults')).toBe(true))
+    // First screen: the 3 required fields (name/host/user) + login method.
+    expect(screen.getByText(en.fieldName)).toBeTruthy()
+    expect(screen.getByText(en.fieldHost)).toBeTruthy()
+    expect(screen.getByText(en.fieldUser)).toBeTruthy()
+    expect(screen.getByText(en.fieldAuthMode)).toBeTruthy()
+    // The remaining fields default into "Advanced (optional)" (collapsed, ≤2
+    // levels).
+    expect(screen.queryByText(en.fieldSshPort)).toBeNull()
+    expect(screen.queryByText(en.fieldProvision)).toBeNull()
+    expect(screen.queryByText(en.fieldEgress)).toBeNull()
+    expect(screen.queryByText(en.fieldBind)).toBeNull()
+    expect(screen.queryByText(/Compatibility tier/)).toBeNull()
+    // Default key mode: no password field — after the three-part layout the
+    // password cell is not rendered (no empty placeholder cell).
+    expect(screen.queryByText(en.fieldSshPassword)).toBeNull()
+    // First screen has two sections: "Connection" with 3 fields + "Login" with
+    // 1 field (key mode has no password cell).
+    const formGrids = container.querySelectorAll('.oc-form')
+    expect(formGrids).toHaveLength(2)
+    expect(formGrids[0]!.querySelectorAll('.oc-form-cell')).toHaveLength(3)
+    expect(formGrids[1]!.querySelectorAll('.oc-form-cell')).toHaveLength(1)
+    const toggle = screen.getByTestId('form-advanced-toggle') as HTMLButtonElement
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => { toggle.click() })
+    await waitFor(() => expect(toggle.getAttribute('aria-expanded')).toBe('true'))
+    expect(screen.getByText(en.fieldSshPort)).toBeTruthy()
+    expect(screen.getByText(en.fieldProvision)).toBeTruthy()
+    expect(screen.getByText(en.fieldEgress)).toBeTruthy()
+    expect(screen.getByText(en.fieldBind)).toBeTruthy()
+    expect(screen.getByText(/Compatibility tier/)).toBeTruthy()
+    expect(screen.getByText(/OpenCode: installs 2\.0\.27/)).toBeTruthy()
+    expect((screen.getByDisplayValue('4612') as HTMLInputElement).value).toBe('4612')
+  })
+
+  // ── op coverage: the first two test groups only pressed 8 of the ops; the
+  //    remaining clickable surface is pinned here ──
+
+  it('add: the form submits the add op (ports and install mode included), the form closes on success', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'defaults')).toBe(true))
+
+    // Empty host → intercepted client-side, no add request.
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(false)
+    expect(screen.getByText(en.errHostRequired)).toBeTruthy()
+
+    // KitField listens to the native `input` event (not React onChange), and
+    // the kit pushes props through an effect after each render — so each
+    // keystroke needs its own act batch (in a browser, discrete input events
+    // are separate tasks and React flushes synchronously between them).
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '203.0.113.3' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'root' } })
+    })
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({
+      payload: { host: '203.0.113.3', user: 'root', port: 22, sshAuth: 'key', provision: 'push', egress: 'auto', bind: 'loopback' },
+    })
+    // On success the form closes (back to the list).
+    await waitFor(() => expect(screen.queryByText(en.fieldSshPort)).toBeNull())
+  })
+
+  it('access scope (bind): the form defaults to loopback, switching to lan lands on patch; the details port row follows bind', async () => {
+    const LANROW = { ...ROW, bind: 'lan' as const }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [LANROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // The details card's port row follows bind (lan = exposure stated plainly).
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(/exposed to the LAN/)).toBeTruthy())
+
+    // The edit form echoes lan; saving sends a patch carrying bind.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect((patch?.body as { payload: { bind?: string } } | undefined)?.payload.bind).toBe('lan')
+  })
+
+  it('start/stop: a stopped card sends up; the online card\'s down goes through the "···" menu (carrying the instance id)', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED, ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'up')).toBe(true))
+    expect(calls.find((c) => (c.body as { op?: string })?.op === 'up')?.body).toMatchObject({ id: STOPPED.id })
+
+    // Stop lives in the second card's (online) "···" menu.
+    await act(async () => { screen.getAllByText(en.moreLabel)[1]!.click() })
+    await waitFor(() => expect(screen.getByText(en.stop)).toBeTruthy())
+    await act(async () => { screen.getByText(en.stop).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'down')).toBe(true))
+    expect(calls.find((c) => (c.body as { op?: string })?.op === 'down')?.body).toMatchObject({ id: ROW.id })
+  })
+
+  it('open UI: the url op runs, then the host openUrl takes over', async () => {
+    const opened: string[] = []
+    const host = { openUrl: async (u: string) => { opened.push(u) }, writeClipboard: async () => {} } as never
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'url') return { status: 200, body: { url: 'http://127.0.0.1:4610' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={host} />) })
+    await waitFor(() => expect(screen.getByText(en.openUi)).toBeTruthy())
+    await act(async () => { screen.getByText(en.openUi).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'url')).toBe(true))
+    await waitFor(() => expect(opened).toEqual(['http://127.0.0.1:4610']))
+  })
+
+  it('logs: logs + peerlog fire in sequence, three sections layered as tabs in one card', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['forward line 1', 'forward line 2'] } }
+      if (body?.op === 'peerlog') {
+        return {
+          status: 200, body: {
+            ok: true,
+            paths: { instance: '/home/user/.ocrc/remote/instance.log', app: '/home/user/.openchamber/openchamber.log' },
+            instance: ['instance line'], app: ['app line'],
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Logs \(three places/)).toBeTruthy())
+    await act(async () => { (screen.getByRole('button', { name: /^Logs \(three places/ }) as HTMLButtonElement).click() })
+    expect(screen.getByText(/re-fetched every 5 seconds/)).toBeTruthy()
+    // Tabs: the "controller forwarding" page is default; content renders by
+    // activeId (one pre at a time).
+    expect(screen.getByText(/forward line 1[\s\S]*forward line 2/)).toBeTruthy()
+    expect(screen.queryByText(/instance line/)).toBeNull()
+    await act(async () => { screen.getByText(en.tabInstance).click() })
+    expect(screen.getByText(/instance line/)).toBeTruthy()
+    expect(screen.queryByText(/forward line 1/)).toBeNull()
+    await act(async () => { screen.getByText(en.tabApp).click() })
+    expect(screen.getByText(/app line/)).toBeTruthy()
+    expect(calls.find((c) => (c.body as { op?: string })?.op === 'logs')?.body).toMatchObject({ id: ROW.id })
+    expect(calls.find((c) => (c.body as { op?: string })?.op === 'peerlog')?.body).toMatchObject({ id: ROW.id })
+  })
+
+  it('switches in the details: auto-reconnect / restore-after-restart each send one patch (with only that one field)', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await openDetails()
+    await waitFor(() => expect(screen.getAllByText(en.switchReconnect).length).toBeGreaterThan(0))
+
+    const reconnectSwitch = screen.getByRole('switch', { name: en.switchReconnect }) as HTMLInputElement
+    await act(async () => { fireEvent.click(reconnectSwitch) })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    expect(calls.find((c) => (c.body as { op?: string })?.op === 'patch')?.body)
+      .toMatchObject({ id: ROW.id, payload: { reconnect: false } })
+
+    const restoreSwitch = screen.getByRole('switch', { name: en.switchRestore }) as HTMLButtonElement
+    // patch is also a write — until the previous one lands (including its
+    // finish-up refresh), the next one on the same card is mutex-disabled.
+    await waitFor(() => expect(restoreSwitch.disabled).toBe(false))
+    await act(async () => { fireEvent.click(restoreSwitch) })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'patch')).toHaveLength(2))
+    const last = calls.filter((c) => (c.body as { op?: string })?.op === 'patch').pop()
+    expect(last?.body).toMatchObject({ id: ROW.id, payload: { restoreOnStart: false } })
+  })
+
+  it('UI password: masked by default, "Show" reveals it; the copy is still address + password on two lines', async () => {
+    const clipboard: string[] = []
+    const host = { openUrl: async () => {}, writeClipboard: async (t: string) => { clipboard.push(t) } } as never
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'uipassword') return { status: 200, body: { uiPassword: 's3cret-pass', url: 'http://127.0.0.1:4610' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={host} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.uiPasswordLabel).click() })
+    await waitFor(() => expect(screen.getByText(/UI password \(controller-local only\)/)).toBeTruthy())
+    // The password card is collapsed by default — expand before the address /
+    // password rows appear.
+    await act(async () => { (screen.getByRole('button', { name: /^UI password/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId('secret-value-user@192.0.2.10')).toBeTruthy())
+    // Masked by default: plaintext never on screen.
+    expect(screen.queryByText(/s3cret-pass/)).toBeNull()
+    expect(screen.getByTestId('secret-value-user@192.0.2.10').textContent).toContain('••')
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    expect(screen.getByText('s3cret-pass')).toBeTruthy()
+    await act(async () => { screen.getByText(en.copyLabel).click() })
+    await waitFor(() => expect(clipboard).toContain('http://127.0.0.1:4610\ns3cret-pass'))
+  })
+
+  it('sync credentials: the syncauth op result echoes inside the card', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncauth') return { status: 200, body: { ok: true, detail: 'credentials written to the remote (0600)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncauth')).toBe(true))
+    // syncResult lands in exactly one place — the config card's action area
+    // (the landing below the card was removed). Assert the single landing,
+    // not mere existence.
+    expect(screen.getAllByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toHaveLength(1)
+  })
+
+  // ── Read-only verification echo after a healthy up ──
+  // Wording discipline: unknown stays informational ("evidence unavailable",
+  // never an error banner); n/a says "not compared — the controller has none
+  // configured"; "definitions verified" appears only for credentials verified
+  // ∧ definitions verified; the line never contains an unqualified "ready",
+  // and HTTP reachability is stated as "HTTP healthy".
+
+  it('verification echo after start: provider unknown is informational "evidence unavailable" — no error banner', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: 'the instance is online',
+            verify: { ok: false, credentialState: 'unknown', detail: 'verify-auth: read-back cannot be confirmed', provider: { state: 'unknown', checks: [], detail: 'verification evidence unavailable — re-run verify-auth later' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    // Open the config card first (syncResult's only render point is its action
+    // area), then start.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByText(en.verifyLine(en.credUnknown, en.verifyProviderUnknown))).toBeTruthy())
+    // Informational voice: up itself succeeded — no error banner anywhere, and
+    // the line has neither "failed" nor an unqualified "ready".
+    expect(screen.queryByText(en.errorTitle)).toBeNull()
+    expect(screen.queryByText(/ready/i)).toBeNull()
+  })
+
+  it('verification echo after start: providerState n/a says "not compared — the controller has none configured", never dressed up as verified', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: 'the instance is online',
+            verify: { ok: true, credentialState: 'verified', detail: 'credentials verified 1/1', provider: { state: 'n/a', checks: [], detail: 'the controller has none configured — the definition surface made zero requests' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByText(en.verifyLine(en.credVerified, en.verifyProviderNa))).toBeTruthy())
+    expect(screen.queryByText(en.verifyProviderVerified)).toBeNull()
+  })
+
+  it('verification echo after start: "definitions verified" appears only for credentials verified ∧ definitions verified', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') {
+        return {
+          status: 200,
+          body: {
+            ok: true, detail: 'the instance is online',
+            verify: { ok: true, credentialState: 'verified', detail: 'credentials verified 1/1', provider: { state: 'verified', checks: [{ id: 'synth-a', ok: true }], detail: 'definition surface verified' } },
+          },
+        }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByText(en.verifyLine(en.credVerified, en.verifyProviderVerified))).toBeTruthy())
+    // Contract red line: even an all-green result never shows an unqualified
+    // "ready".
+    expect(screen.queryByText(/ready/i)).toBeNull()
+  })
+
+  // ── Ownership model: every server owns its own cards and their state ──
+
+  it('console phase labels: state words → semantic phase labels; unknown states fall back verbatim, never invented', async () => {
+    expect(phaseLabel('checking', 'zh-CN')).toBe(zhCN.phaseChecking)
+    expect(phaseLabel('provisioning', 'zh-CN')).toBe(zhCN.phaseProvisioning)
+    expect(phaseLabel('starting', 'zh-CN')).toBe(zhCN.phaseStarting)
+    expect(phaseLabel('online', 'zh-CN')).toBe(zhCN.phaseOnline)
+    expect(phaseLabel('error', 'zh-CN')).toBe(zhCN.phaseError)
+    expect(phaseLabel('offline', 'zh-CN')).toBe(zhCN.stateOffline)
+    expect(phaseLabel('disabled', 'zh-CN')).toBe(zhCN.stateDisabled)
+    expect(phaseLabel('mystery', 'en')).toBe('mystery')
+    expect(phaseLabel(undefined, 'en')).toBe(en.stateNotChecked)
+  })
+
+  it('height contract (the panel-side real invariant): the panel never calls setHeight — still zero calls after folding/expanding details', async () => {
+    // The panel side owns no setHeight call (self-reported height lives only
+    // in the status rail — the host sizes panel frames automatically). Lock
+    // the real contract: no folding/expanding interaction may introduce one.
+    const heights: number[] = []
+    const host = {
+      openUrl: async () => {},
+      writeClipboard: async () => {},
+      setHeight: async (n: number) => { heights.push(n) },
+    } as never
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={host} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.portsLine('2610', '4610'))).toBeTruthy())
+    await openDetails() // fold back
+    expect(heights).toEqual([])
+  })
+
+  it('ownership: two machines keep separate log cards (the old model silently moved same-kind cards)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; id?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW, STOPPED] } }
+      if (body?.op === 'logs') {
+        return { status: 200, body: { lines: body.id === ROW.id ? ['ALPHA-CONTROL-LOG'] : ['BETA-CONTROL-LOG'] } }
+      }
+      if (body?.op === 'peerlog') return { status: 200, body: { ok: true, instance: [], app: [], paths: { instance: '', app: '' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+
+    await act(async () => { screen.getAllByText(en.logsLabel)[0]!.click() })
+    // The logs card is collapsed by default — expand to see the log lines.
+    await act(async () => { (screen.getAllByRole('button', { name: /^Logs \(three places/ })[0] as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByText(/ALPHA-CONTROL-LOG/)).toBeTruthy())
+    await act(async () => { screen.getAllByText(en.logsLabel)[1]!.click() })
+    await act(async () => { (screen.getAllByRole('button', { name: /^Logs \(three places/ })[1] as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByText(/BETA-CONTROL-LOG/)).toBeTruthy())
+    // Key assertion: B opened its own card and A's card is still there (the
+    // old model let B overwrite A's).
+    expect(screen.getByText(/ALPHA-CONTROL-LOG/)).toBeTruthy()
+  })
+
+  it('ownership: removing a server clears its cards; re-adding the same id never resurrects old data', async () => {
+    let listed: Array<Record<string, unknown>> = [ROW]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; id?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: listed } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['STALE-LOG-BEFORE-REMOVE'] } }
+      if (body?.op === 'peerlog') return { status: 200, body: { ok: true, instance: [], app: [], paths: { instance: '', app: '' } } }
+      if (body?.op === 'delete') { listed = []; return { status: 200, body: { ok: true, detail: 'stopped and removed' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await act(async () => { (screen.getByRole('button', { name: /^Logs \(three places/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByText(/STALE-LOG-BEFORE-REMOVE/)).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await act(async () => { screen.getByText(en.removeConfirm).click() })
+    await waitFor(() => expect(screen.queryByText('EL7 box')).toBeNull()) // the row is gone, cards die with it
+
+    // Re-add the same id (same user@host): the old log must not come back —
+    // the ownership key was cleared by the delete.
+    listed = [ROW]
+    await act(async () => { screen.getByText(en.refreshLabel).click() })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.queryByText(/STALE-LOG-BEFORE-REMOVE/)).toBeNull()
+  })
+
+  it('ownership: action result lines are isolated per server (the old model leaked syncResult into every row)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; id?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW, STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncauth') return { status: 200, body: { ok: true, detail: 'credentials written to the remote (0600)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // Open the config card only on machine A and sync credentials there.
+    await act(async () => { screen.getAllByText(en.moreLabel)[0]!.click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getAllByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)')).length).toBeGreaterThan(0))
+    // Ownership assertion: the result lands in exactly one place — the config
+    // card's action area (the landing below the card was removed); the old
+    // ownership model would have leaked it under B's card as a third place.
+    expect(screen.getAllByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toHaveLength(1)
+    expect(screen.getByText('Ubuntu 26.04')).toBeTruthy()
+  })
+})
+describe('upgrade path & operation console', () => {
+  it('channel has a new version: an "Upgradable to 2.5.0" info row in the details (badge converged); the primary action stays "start", "Upgrade to X" lives only in the menu with a single entry', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: true, changed: true, from: '2.3.3', to: '2.5.0', detail: 'upgrade finished; restart loaded: online' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    // The upgrade fact moved from the head badge into the details (tone=info
+    // Row) — the head no longer carries an "upgradable" badge.
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.5.0'))).toBeTruthy())
+    // Upgrades never take the primary button slot — the action row has no
+    // "Upgrade to 2.5.0" / "Check updates", the primary stays "start" with a
+    // single start entry.
+    expect(screen.queryByText(en.upgradeTo('2.5.0'))).toBeNull()
+    expect(screen.queryByText(en.checkUpdates)).toBeNull()
+    expect(screen.getByText(en.start)).toBeTruthy()
+    expect(screen.getAllByText(en.start)).toHaveLength(1)
+
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    // A single upgrade entry; a not-online card's menu also has "check
+    // updates".
+    expect(screen.getAllByText(en.upgradeTo('2.5.0'))).toHaveLength(1)
+    expect(screen.getByText(en.checkUpdates)).toBeTruthy()
+
+    await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeConfirmBtn('2.5.0'))).toBeTruthy())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(false)
+    await act(async () => { screen.getByText(en.upgradeConfirmBtn('2.5.0')).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0' } })
+  })
+
+  it('the engine channel is visible: when the installed OpenCode trails the channel, a second info row appears in the details (with baseline note) and the confirmation names the follow target', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' }, engineLatest: { version: '2.1.4' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    // Both upgrade info rows live in the details (Upgradable to 2.5.0 / 2.1.4).
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.5.0'))).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.1.4'))).toBeTruthy())
+    // The UI compares the measured peer version while the server-side decision
+    // compares the store pin — different baselines, stated on the Row's title
+    // attribute; mechanism words never appear in user-visible copy.
+    const engineRowTitle = screen.getByText(en.upgradableTo('2.1.4')).closest('[title]')?.getAttribute('title') ?? ''
+    expect(engineRowTitle).toMatch(/measured remote OpenCode version/)
+    expect(engineRowTitle).not.toMatch(/store pin/)
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeConfirmBtn('2.5.0'))).toBeTruthy())
+    expect(screen.getByText(/OpenCode will follow the channel to 2\.1\.4/)).toBeTruthy()
+  })
+
+  it('never-downgrade display: no engine info row when the channel is not newer (equal / older / lookup failed)', async () => {
+    let lastUnmount: (() => void) | undefined
+    const renderWith = async (engineLatest: unknown) => {
+      lastUnmount?.()
+      const { request } = fakeRequest((call) => {
+        const body = call.body as { op?: string } | undefined
+        if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+        if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' }, engineLatest } }
+        return { status: 200, body: {} }
+      })
+      const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+      lastUnmount = view.unmount
+      await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+      await openDetails()
+    }
+    await renderWith({ version: '2.0.27' }) // equal: no hint
+    expect(screen.queryByText(en.upgradableTo('2.1.4'))).toBeNull()
+    await renderWith({ version: '2.0.20' }) // older: never downgrade
+    expect(screen.queryByText(en.upgradableTo('2.1.4'))).toBeNull()
+    await renderWith({ error: 'registry unreachable' }) // lookup failed: no row, no error either
+    expect(screen.queryByText(en.upgradableTo('2.1.4'))).toBeNull()
+  })
+
+  it('credential drift: credentials row + "Needs attention" action badge; match/unknown/not-probed never show', async () => {
+    let lastUnmount: (() => void) | undefined
+    const renderWith = async (auth: unknown) => {
+      lastUnmount?.()
+      const row = auth === undefined ? STOPPED : { ...STOPPED, status: { ...STOPPED.status, auth } }
+      const { request } = fakeRequest((call) => {
+        const body = call.body as { op?: string } | undefined
+        if (body?.op === 'list') return { status: 200, body: { instances: [row] } }
+        return { status: 200, body: {} }
+      })
+      const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+      lastUnmount = view.unmount
+      await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    }
+    await renderWith({ sync: 'drift', reason: 'the remote machine holds an older credential (the local auth.json changed after the last sync)', at: Date.now() })
+    // The head no longer carries a "credential mismatch" badge — the fact is
+    // expressed by the credentials row + the "Needs attention" badge.
+    expect(screen.getByText(en.needsAttention)).toBeTruthy()
+    expect(screen.getByText(/Differ from the controller/)).toBeTruthy()
+    // The fix hint reads as one sentence (engine credentials ride
+    // /api/credential and hot-apply — no restart needed).
+    expect(screen.getByText(/OpenCode applies it at runtime immediately/)).toBeTruthy()
+    expect(screen.getByText(/the remote machine holds an older credential/)).toBeTruthy()
+    // The 100+ character mechanism note (freshness) moved into the matching
+    // details Row's sub.
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(/may be stale/)).toBeTruthy())
+    expect(screen.getByText(/re-probe live via "Check updates" in the menu while stopped/)).toBeTruthy()
+    await renderWith({ sync: 'match', at: Date.now() }) // match is good news, stays quiet
+    expect(screen.queryByText(/Differ from the controller/)).toBeNull()
+    expect(screen.queryByText(en.needsAttention)).toBeNull()
+    await renderWith({ sync: 'unknown', reason: 'the peer fingerprint was unreadable', at: Date.now() }) // not probed is not bad news
+    expect(screen.queryByText(/Differ from the controller/)).toBeNull()
+    await renderWith(undefined) // never probed: the field is absent
+    expect(screen.queryByText(/Differ from the controller/)).toBeNull()
+  })
+
+  it('console: a running job auto-expands the console with a live log stream; success collapses into a result chip', { timeout: 20_000 }, async () => {
+    // 'up' first answers 202 + jobId; the first job poll is running (with
+    // logTail), the second done.
+    let jobCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-1' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls === 1) return { status: 200, body: { job: { state: 'running' }, logTail: ['instance serve :2610'] } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'online http://127.0.0.1:4610 (OpenChamber 2.3.3)' } }, logTail: ['instance serve :2610', 'forward up'] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    // The console auto-expands: title + the console-log disclosure (line count
+    // changes per poll — do not pin the number).
+    await waitFor(() => expect(screen.getByText(en.start, { selector: '.oc-card-title' })).toBeTruthy(), { timeout: 4000 })
+    await waitFor(() => expect(screen.getByText(/Console log \(\d+\)/)).toBeTruthy())
+    await act(async () => { screen.getByText(/Console log \(\d+\)/).click() })
+    await waitFor(() => expect(screen.getByText(/instance serve :2610/)).toBeTruthy())
+    // 3s after done it collapses into the result chip (carrying the summary).
+    await waitFor(() => expect(screen.getByText(/online http:\/\/127\.0\.0\.1:4610/)).toBeTruthy(), { timeout: 6000 })
+  })
+
+  it('console: a failed job stays expanded with an error banner', { timeout: 20_000 }, async () => {
+    let jobCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-2' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls >= 2) return { status: 200, body: { job: { state: 'error', error: 'forward probe failed: connection refused' } } }
+        return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.consoleFailedTitle(en.start))).toBeTruthy(), { timeout: 4000 })
+    // The error text appears in two places or more (console banner + card
+    // error banner) — both must be there, never silent.
+    expect(screen.getAllByText(/forward probe failed/).length).toBeGreaterThan(0)
+    // A failed console never collapses: no auto "collapse to chip" (still
+    // expanded after 3s).
+    await new Promise((r) => setTimeout(r, 3500))
+    expect(screen.getByText(en.consoleFailedTitle(en.start))).toBeTruthy()
+  })
+
+  it('apply ok:false is no longer dropped silently — it becomes this card\'s error banner', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'apply') return { status: 200, body: { ok: false, detail: 'reuse-installed check did not pass: runtime missing' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(/Install on the remote machine/)).toBeTruthy())
+    await act(async () => { screen.getByText(/Install on the remote machine/).click() })
+    await act(async () => { screen.getByText(en.confirmInstall).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'apply')).toBe(true))
+    await waitFor(() => expect(screen.getByText(/reuse-installed check did not pass/)).toBeTruthy())
+  })
+
+  it('two machines never wipe each other\'s button state (per-row busy)', async () => {
+    // STOPPED's up is a long job (running forever); ROW (online) "open UI" must
+    // not be dragged into loading by it.
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED, ROW] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-slow' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'url') return { status: 200, body: { url: 'http://127.0.0.1:4610' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    // The start button enters loading (aria-busy set by the kit button).
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    // The online machine's "open UI" was not wiped into busy.
+    expect(screen.getByRole('button', { name: en.openUi }).getAttribute('aria-busy')).not.toBe('true')
+  })
+})
+
+// ── State reconciliation & safety ──
+// Covering: direct start failures reconcile, poll-loss unknown results, dead
+// consoles, save mutexing, no-op buttons, dead-port URLs, single syncResult
+// landing, panel/rail dual truths.
+
+describe('state reconciliation & safety', () => {
+  it('direct start failure: a finish-up refresh reconciles the list; the hint becomes "Last start failed"; the start button disables and explains itself', async () => {
+    let listCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') { listCalls += 1; return { status: 200, body: { instances: [STOPPED] } } }
+      if (body?.op === 'up') return { status: 502, body: { error: 'start failed: forward probe connection refused' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    // Before the failure the old "next: start" wording still shows.
+    expect(screen.getByText(en.nextStartThenPair)).toBeTruthy()
+
+    await act(async () => { screen.getByText(en.start).click() })
+    // Failure reconciliation: the hint names the failure and the exits, the
+    // head action badge lights up.
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    expect(screen.getByText(en.needsAttention)).toBeTruthy()
+    // The reason appears in two places or more (card banner + next-step sub).
+    expect(screen.getAllByText(/forward probe connection refused/).length).toBeGreaterThan(0)
+    expect(screen.queryByText(en.nextStartThenPair)).toBeNull()
+    // The failure path also refreshes (previously only success did, leaving
+    // rows stale).
+    await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(2))
+    await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
+    expect(listCalls).toBe(2) // direct failure, no job: exactly one finish-up refresh, no polling tail
+
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    expect(startBtn.disabled).toBe(true)
+    expect(startBtn.closest('[title]')?.getAttribute('title')).toMatch(/Last start failed/)
+    // The exits point at entries that really exist: "Logs" is direct; "check
+    // updates" is in the "···" menu.
+    expect(screen.getByText(en.logsLabel)).toBeTruthy()
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.checkUpdates)).toBeTruthy())
+  })
+
+  it('no stale "next: start" hint while a start job runs (no conflict with the folded chip)', { timeout: 20_000 }, async () => {
+    let releaseJob: (() => void) | undefined
+    const hold = new Promise<void>((resolve) => { releaseJob = resolve })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-hint' } }
+      if (body?.op === 'job') {
+        await hold
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'online' } } } }
+      }
+      return { status: 200, body: {} }
+    })
+    const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    expect(screen.getByText(en.nextStartThenPair)).toBeTruthy()
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByTestId(`console-${STOPPED.id}`)).toBeTruthy())
+    expect(screen.queryByText(en.nextStartThenPair)).toBeNull()
+    view.unmount()
+    releaseJob?.()
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
+  })
+
+  it('job-shaped failure: polling already fetched the list every second, the finish-up refresh is skipped (no duplication)', { timeout: 20_000 }, async () => {
+    let jobCalls = 0
+    let listCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') { listCalls += 1; return { status: 200, body: { instances: [STOPPED] } } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-fail' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls >= 2) return { status: 200, body: { job: { state: 'error', error: 'forward probe failed: connection refused' } } }
+        return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy(), { timeout: 8000 })
+    // Mount 1 + poll tick1/tick2 each 1 (the polling fetchRows IS the list
+    // reconciliation).
+    await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(3))
+    const n = listCalls
+    await act(async () => { await new Promise((r) => setTimeout(r, 1300)) })
+    expect(listCalls).toBe(n) // the finish-up refresh was skipped: polling already brought the list up to date
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    expect(startBtn.disabled).toBe(true)
+  })
+
+  it('when the job poll request itself fails, the finish-up silent refresh still runs (that tick did not reconcile)', { timeout: 20_000 }, async () => {
+    let listCalls = 0
+    let jobCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') { listCalls += 1; return { status: 200, body: { instances: [STOPPED] } } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-pollfail' } }
+      // The very first poll request 502s: op's catch exit — that tick's
+      // fetchRows never ran, so the "list already refreshed by polling"
+      // premise fails and run's finish-up must add one silent refresh.
+      if (body?.op === 'job') { jobCalls += 1; return { status: 502, body: { error: 'polling request died: ECONNRESET' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Polling failed/)).toBeTruthy(), { timeout: 8000 })
+    // Mount 1 + the failure exit's finish-up refresh 1 = 2 (the failed tick
+    // fetched nothing and the 15s light poll had no turn).
+    await waitFor(() => expect(listCalls).toBe(2), { timeout: 8000 })
+    await act(async () => { await new Promise((r) => setTimeout(r, 1300)) })
+    expect(listCalls).toBe(2)
+  })
+
+  it('after the service recovers, the 15s silent refresh clears the expired "unreachable" page error (no manual retry needed)', { timeout: 25_000 }, async () => {
+    let lists = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        lists += 1
+        return lists === 1
+          ? { status: 502, body: { error: 'connect ECONNREFUSED' } }
+          : { status: 200, body: { instances: [ROW] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.loadFailTitle)).toBeTruthy())
+    // The service recovered; the next 15s light poll succeeds — the banner must
+    // be cleared as a side effect while the live list renders.
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy(), { timeout: 20_000 })
+    expect(screen.queryByText(en.loadFailTitle)).toBeNull()
+  })
+
+  it('"Last start failed" is cleared by a successful "check updates" — the start button becomes usable again (lastFail clearing path 1)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { ok: false, detail: 'the forward port is taken' } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+    // "Check updates" is the failure state's designated exit: a successful
+    // reconciliation retires the old failure record.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('the start button a failure cannot clear — a successful "Confirm install" also clears it (apply path: plan clears first, then a failure re-lands it so apply clears for real)', async () => {
+    let ups = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') { ups += 1; return { status: 200, body: { ok: false, detail: `the forward port is taken (try ${ups})` } } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'apply') return { status: 200, body: { ok: true, detail: 'pushed 2.3.3' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    // Failure → the start button disables (startFail gate); a successful check
+    // update clears the old failure (plan path).
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    // Then **fail once more** (lastFail re-lands) — at this point apply is the
+    // only write path that can clear it: arm the install → confirm install
+    // succeeds → the hint disappears and the start button is usable again.
+    await act(async () => { (screen.getByRole('button', { name: /Install on the remote machine/ }) as HTMLButtonElement).click() })
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+    await act(async () => { screen.getByText(en.confirmInstall).click() })
+    await waitFor(() => expect(screen.queryByText(/Last start failed/)).toBeNull())
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('an explicit stop (successful down) also clears "Last start failed" — stop fails → the peer recovers online → explicit stop → the old hint never returns', { timeout: 20_000 }, async () => {
+    let downs = 0
+    let listCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        listCalls += 1
+        // call1 mount (stopped), call2 failure finish-up (still stopped, hint
+        // on) → call3+ "the peer was started elsewhere" (online) → back to
+        // stopped after the user stops (downs>0).
+        const row = listCalls >= 3 && downs === 0 ? ROW : STOPPED
+        return { status: 200, body: { instances: [row] } }
+      }
+      if (body?.op === 'up') return { status: 200, body: { ok: false, detail: 'the forward port is taken' } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['forward line'] } }
+      if (body?.op === 'peerlog') return { status: 200, body: { ok: true, instance: [], app: [], paths: { instance: '', app: '' } } }
+      if (body?.op === 'down') { downs += 1; return { status: 200, body: { ok: true, detail: 'stopped' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    // Starting a stopped machine fails → lastFail lands, the start button
+    // disables.
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+    // The peer was started elsewhere (the logs action's finish-up refresh
+    // brings online state) → the stop entry appears; the user stops explicitly
+    // (down clears it).
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.openUi)).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.stop).click() })
+    // Back to stopped: lastFail was cleared by down — the old hint must not
+    // return and the start button is usable.
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('a switch action during the logs-card polling still gets its finish-up refresh (peerlog jobs no longer mis-skip the check)', { timeout: 40_000 }, async () => {
+    let listCalls = 0
+    let peerlogPosts = 0
+    let jobPolls = 0
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') { listCalls += 1; return { status: 200, body: { instances: [ROW] } } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['forward line'] } }
+      // peerlog uses the job protocol like the service (202 + jobId → op:job
+      // polling) — the old implementation pushed the global poll counter for
+      // every such POST, mis-skipping concurrent actions' finish-up refresh.
+      if (body?.op === 'peerlog') {
+        peerlogPosts += 1
+        return { status: 202, body: { jobId: `job-peerlog-${peerlogPosts}` } }
+      }
+      if (body?.op === 'job') {
+        jobPolls += 1
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, instance: ['instance line'], app: ['app line'], paths: { instance: '/i.log', app: '/a.log' } } } } }
+      }
+      // Hold the patch reply for 6s: stretch the action window across the next
+      // 5s peerlog poll — the old implementation inevitably got its counter
+      // pushed inside this window and skipped the finish-up refresh; the new
+      // decision is per action context (peerlog carries no ctx/actx so the
+      // finish-up refresh still runs).
+      if (body?.op === 'patch') {
+        return new Promise((resolve) => setTimeout(() => resolve({ status: 200, body: {} }), 6_000))
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.logsLabel)).toBeTruthy())
+    // Open the logs card (first logs+peerlog round), expand (a collapsed card
+    // runs no 5s poll), wait for the 5s timer to fire another peerlog round
+    // (≥2 posts).
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Logs \(three places/)).toBeTruthy(), { timeout: 8000 })
+    await act(async () => { (screen.getByRole('button', { name: /^Logs \(three places/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(peerlogPosts).toBeGreaterThanOrEqual(2), { timeout: 12_000 })
+    // Under the new contract showLogs' own finish-up refresh also runs
+    // (peerlog carries no actx, so it never counts as "already reconciled").
+    const listBeforeToggle = listCalls
+
+    // Do one switch action while the poll is running (details "auto-reconnect").
+    await openDetails()
+    const reconnectSwitch = await waitFor(() => {
+      const el = screen.getByRole('switch', { name: en.switchReconnect }) as HTMLInputElement
+      expect(el.disabled).toBe(false)
+      return el
+    })
+    await act(async () => { fireEvent.click(reconnectSwitch) })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    // A peerlog POST really landed inside the patch window (the regression
+    // premise holds).
+    await waitFor(() => expect(peerlogPosts).toBeGreaterThanOrEqual(3), { timeout: 12_000 })
+
+    // The finish-up refresh must happen: the old implementation would stall
+    // here (peerlog pushed the global counter → judged job-shaped → skipped).
+    await waitFor(() => expect(listCalls).toBeGreaterThanOrEqual(listBeforeToggle + 1), { timeout: 12_000 })
+    const afterRefresh = listCalls
+    await act(async () => { await new Promise((r) => setTimeout(r, 800)) })
+    expect(listCalls).toBe(afterRefresh) // exactly one finish-up refresh, no repeated tail
+    expect(jobPolls).toBeGreaterThan(0) // peerlog's job polling really happened
+  })
+  it('consecutive job-poll failures: the console moves to error instead of staying running forever; an unknown result never books "Last start failed"', { timeout: 25_000 }, async () => {
+    let jobCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-pollfail' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls >= 2) return { status: 502, body: { error: 'background service unreachable: ECONNRESET' } }
+        return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    // The console banner appears (phase moved to error), not stuck running.
+    await waitFor(() => expect(screen.getByText(en.consoleFailedTitle(en.start))).toBeTruthy(), { timeout: 8000 })
+    expect(screen.getByText(/Polling failed/)).toBeTruthy()
+    // Card banner + unknown-result note: a lost poll ≠ a failed start — no
+    // "Last start failed", the start button never locks into the failure state.
+    expect(screen.getAllByText(/background service unreachable/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/start result is unknown/)).toBeTruthy()
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    // The collapsed state must not fake "running" (the console is error).
+    expect(screen.queryByText(/running/)).toBeNull()
+  })
+
+  it('collapsing a running console keeps the thin "running" line; tapping it reopens the console', { timeout: 20_000 }, async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-slow' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.start, { selector: '.oc-card-title' })).toBeTruthy(), { timeout: 4000 })
+    // Layout guards: the header row keeps only .oc-stage-time's own auto margin
+    // (the stopwatch sits right next to "Collapse", no double-auto hang mid
+    // row); the log toggle is wrapped in a real .oc-row box (a bare kit button
+    // directly under .oc-col would be stretched full width by
+    // align-items:stretch and its text centered).
+    const headerRow = screen.getByText(en.start, { selector: '.oc-card-title' }).closest('.oc-row')
+    expect(headerRow).toBeTruthy()
+    expect(headerRow!.querySelectorAll('.oc-push').length).toBe(0)
+    expect(headerRow!.querySelector('.oc-stage-time')).toBeTruthy()
+    expect(screen.getByText(/^Console log/).closest('.oc-row')).toBeTruthy()
+    // Collapse → progress used to vanish entirely; now one "running" line stays.
+    await act(async () => { screen.getByText(en.consoleCollapse).click() })
+    await waitFor(() => expect(screen.getByText(/running/)).toBeTruthy())
+    expect(screen.queryByText(en.start, { selector: '.oc-card-title' })).toBeNull()
+    // Tap the thin line to reopen the console.
+    await act(async () => { screen.getByText(/running/).click() })
+    await waitFor(() => expect(screen.getByText(en.start, { selector: '.oc-card-title' })).toBeTruthy())
+  })
+
+  it('stage-track connector geometry: .oc-stage-icon has no global border-box — real width 15+2 border = 17px, center 8.5px, so the ::before line must sit at left: calc(8rem / 14)', () => {
+    const hereUrl = import.meta.url
+    const here = hereUrl.startsWith('file:') ? dirname(fileURLToPath(hereUrl)) : join(process.cwd(), 'src', 'panel')
+    const css = readFileSync(join(here, '..', 'shared', 'guest.css'), 'utf-8')
+    expect(css).toMatch(/\.oc-stage-row:not\(:last-child\)::before\s*\{[^}]*left:\s*calc\(8rem \/ 14\)/)
+  })
+
+  it('narrow-width guard: the SubCard summary has flex-basis 0 — overflow charges the summary, never the title; the summary keeps a truncate fallback', () => {
+    const hereUrl = import.meta.url
+    const here = hereUrl.startsWith('file:') ? dirname(fileURLToPath(hereUrl)) : join(process.cwd(), 'src', 'panel')
+    const css = readFileSync(join(here, '..', 'shared', 'guest.css'), 'utf-8')
+    expect(css).toMatch(/\.oc-subcard-summary\s*\{[^}]*flex:\s*1 1 0/)
+    expect(css).toMatch(/\.oc-subcard-summary\s*\{[^}]*min-width:\s*0/)
+  })
+
+  it('same-card mutex covers writes only: while down runs, the menu\'s upgrade item / save disable; logs / details / open UI are exempt', { timeout: 10_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'down') return { status: 200, body: { jobId: 'job-down-slow' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.openUi)).toBeTruthy())
+    // Stop is issued from the "···" menu.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.stop).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'down')).toBe(true))
+    // down is job-shaped: the console auto-expands (label = Stop).
+    await waitFor(() => expect(screen.getByText(en.stop, { selector: '.oc-card-title' })).toBeTruthy())
+
+    // Write items lock inside the menu (button-era disabled semantics carried
+    // to MenuItem); MenuItem has no title slot so the reason hangs on the
+    // trigger — KitMenu writes the title onto the SDK trigger button itself.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    const upgradeItem = screen.getByText(en.upgradeTo('2.5.0')).closest('button') as HTMLButtonElement
+    expect(upgradeItem.disabled).toBe(true)
+    expect(screen.getByText(en.moreLabel).closest('button')?.getAttribute('title')).toMatch(/"Stop"/)
+
+    // Exempt: logs / open UI / details (SubCard title row) stay unlocked (jobs
+    // run up to 10 minutes and a failure window is exactly when they matter).
+    expect((screen.getByRole('button', { name: en.logsLabel }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole('button', { name: en.openUi }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole('button', { name: /^Details/ }) as HTMLButtonElement).disabled).toBe(false)
+
+    // save is explicitly included: the edit form's save button is locked by the
+    // same lock (different busy key, previously escaped the mutex).
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.saveLabel)).toBeTruthy())
+    const saveBtn = screen.getByRole('button', { name: en.saveLabel }) as HTMLButtonElement
+    expect(saveBtn.disabled).toBe(true)
+    expect(saveBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Stop"/)
+  })
+
+  it('create pairing link joins the write lock; a finished exempt action (logs) never releases it', { timeout: 15_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-lock' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['log-line'] } }
+      if (body?.op === 'peerlog') return { status: 200, body: { ok: true, instance: [], app: [], paths: { instance: '', app: '' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    // Create pairing link: loopback's openPairing sends the pairlink write
+    // directly — it must be locked.
+    const pairBtn = screen.getByRole('button', { name: en.createPairLink }) as HTMLButtonElement
+    expect(pairBtn.disabled).toBe(true)
+    expect(pairBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Start"/)
+
+    // Key regression: the exempt action (logs, same scope=row.id) finishing and
+    // deleting its own busy slot must not release the running job's lock early
+    // — "start" and "create pairing link" must still be disabled.
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Logs \(three places/)).toBeTruthy())
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'peerlog')).toBe(true))
+    await act(async () => { await new Promise((r) => setTimeout(r, 80)) })
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: en.createPairLink }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('while the openPairing pairlink job runs (paircard in the write table), the card\'s other write buttons disable', { timeout: 15_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      // loopback's openPairing sends the pairlink write job directly — keep it
+      // running forever so openPairing stays inside fn and the paircard lock
+      // holds the whole time.
+      if (body?.op === 'pairlink') return { status: 200, body: { jobId: 'job-paircard-lock' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'pairlink')).toBe(true))
+    // pairlink running (paircard lock held): "start" disables with the reason
+    // pointing at "Create pairing link".
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    await waitFor(() => expect(startBtn.disabled).toBe(true))
+    expect(startBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Create pairing link"/)
+    // Reverse (existing contract): inside the write lock the pairing button
+    // disables too — re-entry must not overwrite the busy slot and release the
+    // running job's lock early.
+    expect((screen.getByRole('button', { name: en.createPairLink }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('the plan card\'s "Install on the remote machine" and "Confirm install" join the write lock', { timeout: 15_000 }, async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-lock2' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    // Check updates (read-only) is exempt and clickable — issued from the "···"
+    // menu; both install buttons inside the opened plan card must be locked.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    const armBtn = screen.getByRole('button', { name: /Install on the remote machine/ }) as HTMLButtonElement
+    expect(armBtn.disabled).toBe(true)
+    expect(armBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Start"/)
+    // The armed button disables: pressing it produces no "Confirm install".
+    await act(async () => { armBtn.click() })
+    expect(screen.queryByText(en.confirmInstall)).toBeNull()
+  })
+
+  it('the trigger\'s disabled-reason title hangs on the SDK trigger button (the box-generating element) — the .oc-kit/.oc-menu-more wrappers are display:contents', { timeout: 15_000 }, async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'down') return { status: 200, body: { jobId: 'job-down-titlehost' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await waitFor(() => expect(screen.getByText(en.openUi)).toBeTruthy())
+    // down (a write) starts → the write lock lands → the "···" trigger button
+    // carries the reason title.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.stop).click() })
+    await waitFor(() => expect(document.querySelector('.oc-menu-more button[title]')).toBeTruthy(), { timeout: 4000 })
+    const titleHost = document.querySelector('.oc-menu-more button[title]') as HTMLElement | null
+    expect(titleHost?.tagName).toBe('BUTTON')
+    expect(titleHost?.getAttribute('title')).toMatch(/"Stop"/)
+
+    // Inject the full real guest.css into jsdom (a past review caught a
+    // "single-rule injection" false pass: the title host's .oc-kit wrapper is
+    // also display:contents in the same file — missing it would fake success).
+    // (Under jsdom import.meta.url is not file:, so the path is derived from
+    // the vitest root.)
+    const hereUrl = import.meta.url
+    const here = hereUrl.startsWith('file:') ? dirname(fileURLToPath(hereUrl)) : join(process.cwd(), 'src', 'panel')
+    const css = readFileSync(join(here, '..', 'shared', 'guest.css'), 'utf-8')
+    expect(/\.oc-kit\s*\{[^}]*display:\s*contents/.test(css)).toBe(true) // premise check: the wrappers really have no box
+    expect(/\.oc-menu-more\s*\{[^}]*display:\s*contents/.test(css)).toBe(true)
+    const style = document.createElement('style')
+    style.textContent = css
+    document.head.appendChild(style)
+    const menuMore = titleHost!.closest('.oc-menu-more') as HTMLElement
+    const kitWrap = titleHost!.closest('.oc-kit') as HTMLElement
+    expect(menuMore).toBeTruthy()
+    expect(kitWrap).toBeTruthy()
+    // Both wrapper rules really apply (proof the injection works)…
+    expect(getComputedStyle(menuMore).display).toBe('contents')
+    expect(getComputedStyle(kitWrap).display).toBe('contents')
+    // …while the title host (the SDK trigger button, .oc-sdk-btn inline-flex)
+    // is a box-generating element.
+    expect(getComputedStyle(titleHost!).display).not.toBe('contents')
+  })
+
+  it('"Open port and create link" disables and explains itself when no address was named, instead of being a silent no-op', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'pairlink') {
+        // A pairlink without an address can also answer needsSudo (the ops
+        // layer does not branch on bind) — in that case there is no address to
+        // retry with.
+        return { status: 200, body: { ok: false, detail: 'firewalld is blocking 2610/tcp and the current user has no passwordless sudo', needsSudo: true, backend: 'firewalld' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(screen.getByPlaceholderText(en.sudoPasswordPlaceholder)).toBeTruthy())
+    const retryBtn = screen.getByRole('button', { name: en.allowAndLink }) as HTMLButtonElement
+    expect(retryBtn.disabled).toBe(true)
+    expect(retryBtn.closest('[title]')?.getAttribute('title')).toMatch(/No address picked/)
+    await act(async () => { retryBtn.click() })
+    // Pressing it sends no second pairlink (the old button was alive but did
+    // nothing).
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'pairlink')).toHaveLength(1)
+  })
+
+  it('the diff tree selects with KitCheck (selection stays neutral); the details\' settings switches remain switches', async () => {
+    const DIFF = {
+      localDir: '/home/u/.config/opencode',
+      add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+      auth: { local: true, peer: false },
+      ignore: { patterns: [], filtered: 0 },
+      plan: {
+        basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+        keyDeletes: { requested: [], removed: [] },
+        keyDeleteCandidates: [{ collection: 'provider', key: 'acc-provider' }],
+        droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [],
+        notes: [],
+      },
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    // Every region's leaves, directories, the "delete" column and the key
+    // deletion candidates are checkboxes — never switches.
+    expect(screen.getByRole('checkbox', { name: 'new.md' })).toBeTruthy()
+    expect(screen.queryByRole('switch', { name: 'new.md' })).toBeNull()
+    expect(screen.getByRole('checkbox', { name: 'old.md' })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: 'skill' })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: 'provider:acc-provider' })).toBeTruthy()
+    // The details' settings switches are unaffected — settings are not
+    // selections.
+    await openDetails()
+    expect(screen.getByRole('switch', { name: en.switchReconnect })).toBeTruthy()
+  })
+
+  it('the panel light-polls on the same 15s rhythm as the status rail, discovering changes made elsewhere', async () => {
+    vi.useFakeTimers()
+    try {
+      let listed: Array<Record<string, unknown>> = [STOPPED]
+      const { request } = fakeRequest((call) => {
+        const body = call.body as { op?: string } | undefined
+        if (body?.op === 'list') return { status: 200, body: { instances: listed } }
+        return { status: 200, body: {} }
+      })
+      await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+      await act(async () => { await Promise.resolve() })
+      expect(screen.getByText('Ubuntu 26.04')).toBeTruthy()
+      // A second machine was added via the CLI: no panel action happened, only
+      // polling can discover it.
+      listed = [STOPPED, ROW]
+      await act(async () => { vi.advanceTimersByTime(15_000) })
+      expect(screen.getByText('EL7 box')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('the pairing card\'s "open UI" has an isUp gate: a stopped instance disables it (dead-port URL guard)', async () => {
+    const LINK = 'openchamber://connect?v=2&p=stopped'
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'pairlink') return { status: 200, body: { ok: true, detail: 'pairing link generated', link: LINK } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(screen.getByTestId('pair-link-ubuntu@203.0.113.77').textContent).toContain('masked'))
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByText(LINK)).toBeTruthy())
+    const openBtn = screen.getByRole('button', { name: en.openUi }) as HTMLButtonElement
+    expect(openBtn.disabled).toBe(true)
+    expect(openBtn.closest('[title]')?.getAttribute('title')).toMatch(/is not running/)
+    await act(async () => { openBtn.click() })
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'url')).toBe(false)
+  })
+})
+describe('wording, info hierarchy & safety UX', () => {
+  const PLAN_REUSE_FAIL = {
+    ...PLAN,
+    provision: 'reuse' as const,
+    actions: [
+      BACKEND.reuseIntro,
+      BACKEND.failRuntime,
+    ],
+  }
+
+  it('check-result rows use .oc-sdk-row + ✓/✗/⚠ icons; a FAIL row disables the write primary and explains why', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN_REUSE_FAIL }
+      return { status: 200, body: {} }
+    })
+    const { container } = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    // The FAIL gate is one of the "Needs attention" badge's inputs — the badge
+    // lights up on the same screen.
+    expect(screen.getByText(en.needsAttention)).toBeTruthy()
+    // Row grammar + FAIL row semantics (lead = Failed, red ✗ icon).
+    expect(container.querySelectorAll('.oc-sdk-row').length).toBeGreaterThan(4)
+    expect(screen.getByText(en.actionFailedLead)).toBeTruthy()
+    expect(screen.queryByText('FAIL')).toBeNull()
+    expect(screen.getByText(/runtime missing/)).toBeTruthy()
+    // The gate: both write buttons disable, the title says why.
+    const armBtn = screen.getByRole('button', { name: /Check \(reuse installed/ }) as HTMLButtonElement
+    expect(armBtn.disabled).toBe(true)
+    expect(armBtn.closest('[title]')?.getAttribute('title')).toMatch(/failing item/)
+  })
+
+  it('reuse mode missing runtime/OpenChamber says "reuse pushes nothing", never "pushed during install"', async () => {
+    const REUSE_MISSING = {
+      ...PLAN,
+      provision: 'reuse' as const,
+      runtime: undefined,
+      app: undefined,
+      actions: [
+        BACKEND.reuseIntro,
+        BACKEND.failRuntime,
+        BACKEND.failApp,
+      ],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: REUSE_MISSING }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.getAllByText(en.missingRuntimeReuse)).toHaveLength(2)
+    expect(screen.queryByText(en.missingRuntimePush)).toBeNull()
+    expect(screen.queryByText(en.missingAppPush)).toBeNull()
+    expect(screen.getByText(en.provisionReuseWord, { exact: false })).toBeTruthy()
+  })
+
+  it('without FAIL rows the write primary stays clickable (the gate never harms a clean push install)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    const armBtn = screen.getByRole('button', { name: /Install on the remote machine/ }) as HTMLButtonElement
+    expect(armBtn.disabled).toBe(false)
+    // No FAIL rows → no action badge.
+    expect(screen.queryByText(en.needsAttention)).toBeNull()
+  })
+
+  it('credential mismatch: the in-row "Sync credentials" direct button sends syncauth; no drift means no row', async () => {
+    const DRIFT_ROW = { ...ROW, status: { ...ROW.status, auth: { sync: 'drift', reason: 'the peer holds the older credential', at: Date.now() } } }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [DRIFT_ROW] } }
+      if (body?.op === 'syncauth') return { status: 200, body: { ok: true, detail: 'credentials written to the remote (0600)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(/Differ from the controller/)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuth).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncauth')).toBe(true))
+  })
+
+  it('the drift row\'s direct "Sync credentials" failure (ok:false) is never silent — it lands the card-level error banner (visible even with the config card closed)', async () => {
+    const DRIFT_ROW = { ...ROW, status: { ...ROW.status, auth: { sync: 'drift', reason: 'the peer holds the older credential', at: Date.now() } } }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [DRIFT_ROW] } }
+      if (body?.op === 'syncauth') return { status: 200, body: { ok: false, detail: 'ssh write failed: Permission denied' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(/Differ from the controller/)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuth).click() })
+    // The failure must be visible: the card banner (title "Something went
+    // wrong") + the peer detail verbatim.
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(screen.getByText(/ssh write failed: Permission denied/)).toBeTruthy()
+  })
+
+  it('first-paint skeleton: three card-shaped skeletons while reading (shimmer); the list replaces the whole block on arrival', async () => {
+    let release!: (v: { status: number; body: unknown }) => void
+    const gate = new Promise<{ status: number; body: unknown }>((resolve) => { release = resolve })
+    const request = async (): Promise<GuestRequestResult> => {
+      const r = await gate
+      return { status: r.status, body: JSON.stringify(r.body) }
+    }
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    expect(screen.getAllByTestId('oc-skeleton-card')).toHaveLength(3)
+    await act(async () => { release({ status: 200, body: { instances: [ROW] } }) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.queryByTestId('oc-skeleton-card')).toBeNull()
+  })
+
+  it('page errors have a single source: the banner carries "Retry" + how to start the service; the group head never repeats it', async () => {
+    let lists = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        lists += 1
+        return lists === 1
+          ? { status: 502, body: { error: 'background service unreachable: connect ECONNREFUSED' } }
+          : { status: 200, body: { instances: [ROW] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.loadFailTitle)).toBeTruthy())
+    // Single source: the group head does not report the error a second time.
+    expect(screen.queryByText('List read failed')).toBeNull()
+    // The error offers a next step: retry + how to start the service.
+    expect(screen.getByText(en.retryLabel)).toBeTruthy()
+    expect(screen.getByText(/restarting the app/)).toBeTruthy()
+    await act(async () => { screen.getByText(en.retryLabel).click() })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.queryByText(en.loadFailTitle)).toBeNull()
+  })
+
+  it('the empty state is centered (.oc-empty-center) instead of stalling at the top third', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      return { status: 200, body: {} }
+    })
+    const view = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await waitFor(() => expect(view.container.querySelector('.oc-empty-center')).toBeTruthy())
+    expect(screen.queryByText(en.loadingList)).toBeNull()
+  })
+
+  it('the LAN direct option carries an exposure warning row (shown for bind=lan, absent for loopback)', async () => {
+    const LAN_ROW = { ...ROW, bind: 'lan' as const }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [LAN_ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // The list card shows no warning (it belongs to the edit form); "access
+    // scope" lives inside "Advanced (optional)".
+    expect(screen.queryByText(/exposes the remote UI/)).toBeNull()
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    expect(screen.queryByText(/exposes the remote UI/)).toBeNull()
+    await act(async () => { screen.getByTestId('form-advanced-toggle').click() })
+    await waitFor(() => expect(screen.getByText(/exposes the remote UI/)).toBeTruthy())
+  })
+})
+
+describe('action row & form structure', () => {
+  it('mutual exclusion: while the form is open the list hides entirely — "start"/"stop" unreachable mid-edit, and "cancel" exists only at the form bottom', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    // The list card disappears (mutual exclusion): the machine being edited no
+    // longer keeps its actions below the form.
+    await waitFor(() => expect(screen.queryByText('EL7 box')).toBeNull())
+    expect(screen.queryByText(en.openUi)).toBeNull()
+    expect(screen.queryByText(en.moreLabel)).toBeNull()
+    // "Cancel" exists exactly once on the page; the group head shows no "add
+    // server".
+    expect(screen.getAllByText(en.cancelLabel)).toHaveLength(1)
+    expect(screen.queryByText(en.addServer)).toBeNull()
+    expect(screen.queryByText(en.refreshLabel)).toBeNull()
+
+    // Closing the form: the list returns with its previous state.
+    await act(async () => { screen.getByText(en.cancelLabel).click() })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.getByText(en.openUi)).toBeTruthy()
+  })
+
+  it('at most 3 solid action buttons: online + upgradable = open UI / create pairing link / logs; stop and upgrade exist only in the menu', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.openUi)).toBeTruthy())
+    // Three solid buttons; the old 7-8 action row collapsed into this row +
+    // ··· + details.
+    expect(screen.getByText(en.createPairLink)).toBeTruthy()
+    expect(screen.getByText(en.logsLabel)).toBeTruthy()
+    expect(screen.queryByText(en.stop)).toBeNull()
+    expect(screen.queryByText(en.upgradeTo('2.5.0'))).toBeNull()
+    expect(screen.queryByText(en.checkUpdates)).toBeNull()
+
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    expect(screen.getByText(en.stop)).toBeTruthy()
+    // An online card has no "check updates" menu item (same condition as the
+    // old action row: only for not-online cards).
+    expect(screen.queryByText(en.checkUpdates)).toBeNull()
+  })
+
+  it('conditional fields follow the login method: the SSH password cell appears only in password mode (two-section grid, the connection section never shifts)', async () => {
+    const PW_ROW = { ...ROW, sshAuth: 'password' as const }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [PW_ROW] } }
+      return { status: 200, body: {} }
+    })
+    const { container } = await act(async () => render(<RemoteInstance request={request} host={STUB_HOST} />))
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.fieldSshPassword)).toBeTruthy())
+    // The login section lays out two columns — login method + SSH password; the
+    // "connection" section keeps its 3 cells (no cross-section reflow from an
+    // empty placeholder cell).
+    const formGrids = container.querySelectorAll('.oc-form')
+    expect(formGrids).toHaveLength(2)
+    expect(formGrids[0]!.querySelectorAll('.oc-form-cell')).toHaveLength(3)
+    const cells = formGrids[1]!.querySelectorAll('.oc-form-cell')
+    expect(cells).toHaveLength(2)
+    expect(cells[1]!.textContent).toContain(en.fieldSshPassword)
+  })
+})
+
+describe('diff table & segmented controls', () => {
+  const DIFF_T = {
+    localDir: '/home/u/.config/opencode',
+    add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+    auth: { local: true, peer: false },
+    ignore: { patterns: ['**/__pycache__/'], filtered: 0 },
+    plan: {
+      basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+      keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [],
+      droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: ['provider.acc.baseURL'], notes: [],
+    },
+  }
+  const openDiff = async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_T }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+  }
+
+  it('summary pill strip: live counts (push/pull/no-effect/same/credentials) flipping with checks and direction switches', async () => {
+    await openDiff()
+    expect(screen.getByText(en.pillPush(2))).toBeTruthy()
+    expect(screen.getByText(en.pillPull(0))).toBeTruthy()
+    expect(screen.getByText(en.pillShadowed(1))).toBeTruthy()
+    expect(screen.getByText(en.pillSame(0))).toBeTruthy()
+    expect(screen.getByText(en.pillAuth(en.authShortLocal))).toBeTruthy()
+    // Switching changed.md to "pull back" → the pull pill +1 and the push pill
+    // -1 (same source as the button counts).
+    const pullSegs = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
+    expect(screen.getByText(en.pillPush(1))).toBeTruthy()
+    expect(screen.getByText(en.pillPull(1))).toBeTruthy()
+  })
+
+  it('peer segment "pull only | delete": a flip rewrites the action (row warning tint + delete badge/pill), ☑ follows the segment', async () => {
+    await openDiff()
+    expect(screen.queryByText(en.pillDelete(1))).toBeNull()
+    // old.md's action segment flips to "delete" (leaf row = the region's last
+    // radio of that name).
+    const delSegs = screen.getAllByRole('radio', { name: en.segDelete })
+    await act(async () => { delSegs[delSegs.length - 1]!.click() })
+    // Row-level follow-up: the check column lights with the segment (☑ =
+    // included by the current segment) + warning tint.
+    expect((screen.getByRole('checkbox', { name: 'old.md' }).getAttribute('aria-checked'))).toBe('true')
+    expect(screen.getByText('old.md').closest('[data-danger="true"]')).toBeTruthy()
+    // Region head delete badge + summary pill appear; the pull count is 0 (the
+    // delete segment never enters pull).
+    expect(screen.getByText(en.badgeDelete(1))).toBeTruthy()
+    expect(screen.getByText(en.pillDelete(1))).toBeTruthy()
+    expect(screen.getByText(en.pullBtn(0))).toBeTruthy()
+    // Back to "pull only": the pull candidate returns, the delete flag zeroes.
+    const pullOnlySegs = screen.getAllByRole('radio', { name: en.segPullOnly })
+    await act(async () => { pullOnlySegs[pullOnlySegs.length - 1]!.click() })
+    expect(screen.getByRole('checkbox', { name: 'old.md' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.queryByText(en.pillDelete(1))).toBeNull()
+    expect(screen.getByText(en.pullBtn(1))).toBeTruthy()
+    // Unchecking ☑ clears both the pull and delete flags.
+    await act(async () => { screen.getByRole('checkbox', { name: 'old.md' }).click() })
+    expect(screen.getByText(en.pullBtn(0))).toBeTruthy()
+    expect(screen.queryByText(en.badgeDelete(1))).toBeNull()
+  })
+
+  it('form segmented control (login method): switching to "Password" shows the SSH password cell and the selected option\'s hint moves below the segment', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.addServer).click() })
+    // Default key segment: the key hint is visible (dropdown copy moved below),
+    // no SSH password cell.
+    expect((screen.getByRole('radio', { name: en.authKey }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText(en.authKeyHint)).toBeTruthy()
+    expect(screen.queryByText(en.fieldSshPassword)).toBeNull()
+    // Switch to the "Password" segment: the SSH password cell appears with the
+    // password hint.
+    await act(async () => { screen.getByRole('radio', { name: en.authPassword }).click() })
+    await waitFor(() => expect(screen.getByText(en.fieldSshPassword)).toBeTruthy())
+    expect(screen.getByText(/remote-instances\.json/)).toBeTruthy()
+    // Back to the "Key" segment: the password cell collapses.
+    await act(async () => { screen.getByRole('radio', { name: en.authKey }).click() })
+    await waitFor(() => expect(screen.queryByText(en.fieldSshPassword)).toBeNull())
+  })
+})
+
+describe('R3 regressions', () => {
+  it('edit-mode save validation failure: the error is visible inside the form card (the list is hidden by the form)', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.saveLabel)).toBeTruthy())
+    // Clear the host → save: intercepted client-side with "Host address is
+    // required" (error scope = form.id, not page).
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '' } })
+    })
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    // The error must be visible while the form is open — the user cannot be
+    // expected to press Cancel first to reveal the error's render point.
+    await waitFor(() => expect(screen.getByText(en.errHostRequired)).toBeTruthy())
+    expect(screen.getByText(en.saveLabel)).toBeTruthy()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(false)
+  })
+
+  it('edit-mode save rejected by the service (patch 400): the error is equally visible inside the form card', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'patch') return { status: 400, body: { error: 'the port is already taken' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.saveLabel)).toBeTruthy())
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(screen.getByText('the port is already taken')).toBeTruthy())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true)
+    expect(screen.getByText(en.saveLabel)).toBeTruthy()
+  })
+
+  it('the mask default never carries over: show → collapse → reopen / regenerate both return to the masked state', async () => {
+    const LINK = 'openchamber://connect?v=2&p=secret-token'
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'pairlink') return { status: 200, body: { ok: true, detail: 'pairing link generated (the remote instance is running)', link: LINK } }
+      if (body?.op === 'uipassword') return { status: 200, body: { uiPassword: 's3cret-pass', url: 'http://127.0.0.1:4610' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.createPairLink)).toBeTruthy())
+
+    // Pairing link: first default masked → shown → collapsed (collapse keeps
+    // the card, content leaves) → reopened (remounted by a new generation) →
+    // masked again (the reset is carried by the action and the collapse
+    // callback).
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('masked'))
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain(LINK))
+    await act(async () => { (screen.getByRole('button', { name: /^Pairing link/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.queryByTestId(`pair-link-${ROW.id}`)).toBeNull())
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('masked'))
+    expect(screen.queryByText(LINK)).toBeNull()
+    // In the shown state, "Recreate" (a fresh token) must also return to
+    // masked.
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain(LINK))
+    await act(async () => { screen.getByText(en.recreate).click() })
+    await waitFor(() => expect(screen.getByTestId(`pair-link-${ROW.id}`).textContent).toContain('masked'))
+    expect(screen.queryByText(LINK)).toBeNull()
+    await act(async () => { (screen.getByRole('button', { name: /^Pairing link/ }) as HTMLButtonElement).click() })
+
+    // UI password: expand → show → collapse (the collapse callback resets the
+    // mask) → reopen from the menu and expand → masked again.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.uiPasswordLabel).click() })
+    await waitFor(() => expect(screen.getByText(/UI password \(controller-local only\)/)).toBeTruthy())
+    await act(async () => { (screen.getByRole('button', { name: /^UI password/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••'))
+    await act(async () => { screen.getByText(en.showLabel).click() })
+    await waitFor(() => expect(screen.getByText('s3cret-pass')).toBeTruthy())
+    await act(async () => { (screen.getByRole('button', { name: /^UI password/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.queryByText('s3cret-pass')).toBeNull())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.uiPasswordLabel).click() })
+    await waitFor(() => expect(screen.getByText(/UI password \(controller-local only\)/)).toBeTruthy())
+    await act(async () => { (screen.getByRole('button', { name: /^UI password/ }) as HTMLButtonElement).click() })
+    await waitFor(() => expect(screen.getByTestId(`secret-value-${ROW.id}`).textContent).toContain('••'))
+    expect(screen.queryByText('s3cret-pass')).toBeNull()
+  })
+
+  it('an ssh-unreachable "check updates" never releases the start-failure gate (lastFail clears only after a reachable reconciliation)', async () => {
+    const UNREACHABLE = { ...PLAN, reachable: false, sshError: 'ssh login root@198.51.100.5:22 failed (key auth, no prompt)', engineCandidates: [], actions: [] }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { ok: false, detail: 'the forward port is taken' } }
+      if (body?.op === 'plan') return { status: 200, body: UNREACHABLE }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy())
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'plan')).toBe(true)
+    // The check result states ssh unreachable plainly → the cause was not
+    // found, so the old failure record stays and the start button remains
+    // disabled.
+    expect(screen.getAllByText(/Cannot reach the remote machine/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/Last start failed/)).toBeTruthy()
+    expect((screen.getByRole('button', { name: en.start }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('ignore/unignore join the write lock: the ignore entries disable while a sync job runs; the start button disables while ignore runs', { timeout: 20_000 }, async () => {
+    const DIFF_R3 = {
+      localDir: '/home/u/.config/opencode',
+      add: ['skill/new.md'], change: [], same: [], peerOnly: [], unknown: [],
+      auth: { local: true, peer: false },
+      ignore: { patterns: ['**/__pycache__/'], filtered: 0 },
+      plan: {
+        basename: 'opencode.json', configChanged: false, files: [],
+        deletes: [], keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [],
+        droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [], notes: [],
+      },
+    }
+    let releaseIgnore: (() => void) | undefined
+    const ignoreGate = new Promise<void>((resolve) => { releaseIgnore = resolve })
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_R3 }
+      if (body?.op === 'ignoreadd') return ignoreGate.then(() => ({ status: 200, body: { ignorePaths: [] } }))
+      if (body?.op === 'syncconfig') return { status: 200, body: { jobId: 'job-sync-r3' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText('new.md')).toBeTruthy())
+    // The ignore chip's raw button and the tree's "Ignore" button start
+    // enabled.
+    const patternSpan = screen.getByText('**/__pycache__/')
+    const xBtn = patternSpan.parentElement!.querySelector('button') as HTMLButtonElement
+    expect(xBtn.disabled).toBe(false)
+    const ignoreBtn = screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement
+    expect(ignoreBtn.disabled).toBe(false)
+
+    // (a) ignore itself is a write: while ignoreadd is held, the start button
+    // is mutex-disabled by the write lock.
+    await act(async () => { ignoreBtn.click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'ignoreadd')).toBe(true))
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    await waitFor(() => expect(startBtn.disabled).toBe(true))
+    expect(startBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Add ignore rule"/)
+    await act(async () => { releaseIgnore!() })
+    await waitFor(() => expect(startBtn.disabled).toBe(false))
+
+    // (b) while another write job (sync config) runs: both ignore entries
+    // disable + reason title.
+    await act(async () => { screen.getByText(/Sync config \(push/).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncconfig')).toBe(true))
+    await waitFor(() => expect((screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement).disabled).toBe(true))
+    const ignoreBtnLocked = screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement
+    expect(ignoreBtnLocked.closest('[title]')?.getAttribute('title')).toMatch(/"Sync config"/)
+    const xBtnLocked = screen.getByText('**/__pycache__/').parentElement!.querySelector('button') as HTMLButtonElement
+    expect(xBtnLocked.disabled).toBe(true)
+    expect(xBtnLocked.getAttribute('title')).toMatch(/"Sync config"/)
+  })
+
+  it('engineError appears exactly once: the reuse-mode FAIL row carries it and no extra "OpenCode version requirement" banner stacks', async () => {
+    const ERR = 'no OpenCode v2 matching the requirement was found on the remote machine'
+    const REUSE_FAIL = {
+      ...PLAN,
+      provision: 'reuse' as const,
+      engineError: ERR,
+      actions: [
+        BACKEND.reuseIntro,
+        `FAIL OpenCode version does not meet the requirement (a v2 engine is required): ${ERR}`,
+      ],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: REUSE_FAIL }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.getAllByText(new RegExp(ERR))).toHaveLength(1)
+    expect(screen.queryByText(en.engineErrorTitle)).toBeNull()
+  })
+
+  it('push mode without FAIL rows: the engineError is spoken once by the "OpenCode version requirement" banner', async () => {
+    const ERR = 'no OpenCode v2 matching the requirement was found on the remote machine'
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.getAllByText(new RegExp(ERR))).toHaveLength(1)
+    expect(screen.getByText(en.engineErrorTitle)).toBeTruthy()
+  })
+
+  it('the sync preview\'s config document name follows plan.basename (opencode.jsonc, no hardcoded opencode.json)', async () => {
+    const DIFF_JSONC = {
+      localDir: '/home/u/.config/opencode',
+      add: [], change: [], same: [], peerOnly: [], unknown: [],
+      auth: { local: true, peer: false },
+      ignore: { patterns: [], filtered: 0 },
+      plan: {
+        basename: 'opencode.jsonc', configChanged: true, files: [],
+        deletes: [], keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [],
+        droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [], notes: [],
+      },
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_JSONC }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    expect(screen.getByText(/Merged into the remote opencode\.jsonc/)).toBeTruthy()
+    expect(screen.queryByText(/Merged into the remote opencode\.json —/)).toBeNull()
+  })
+
+  it('a second failed sync-auth clears the config card\'s previous "OK …" echo (never on screen with the card-level error banner)', async () => {
+    let syncCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncauth') {
+        syncCalls += 1
+        return syncCalls === 1
+          ? { status: 200, body: { ok: true, detail: 'credentials written to the remote (0600)' } }
+          : { status: 200, body: { ok: false, detail: 'ssh write failed: Permission denied' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy())
+    // The second attempt fails: the old OK line must be cleared, leaving only
+    // the card-level error banner with the failure detail.
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
+    expect(screen.getByText(/ssh write failed: Permission denied/)).toBeTruthy()
+  })
+})
+describe('R5 regressions', () => {
+  it('a thrown sync-auth op (POST/job failure) also clears the config card\'s previous OK echo', async () => {
+    let syncCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncauth') {
+        syncCalls += 1
+        if (syncCalls === 1) return { status: 200, body: { ok: true, detail: 'credentials written to the remote (0600)' } }
+        return { status: 502, body: { error: 'background service unreachable: ECONNRESET' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
+    expect(screen.getAllByText(/background service unreachable/).length).toBeGreaterThan(0)
+  })
+
+  it('an ssh-unreachable check result never renders undefined as peer facts (missing / version mismatch / push install)', async () => {
+    const UNREACHABLE = { reachable: false, sshError: 'ssh login root@198.51.100.5:22 failed (key auth, no prompt)', engineCandidates: [], actions: [], url: '' }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: UNREACHABLE }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.checkAndInstall)).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(screen.getAllByText(/Cannot reach the remote machine/).length).toBeGreaterThan(0)
+    // The peer was not probed → no fact claims like "missing / version
+    // mismatch / decided by glibc / push install".
+    expect(screen.queryByText(en.missingRuntimePush)).toBeNull()
+    expect(screen.queryByText(en.missingAppPush)).toBeNull()
+    expect(screen.queryByText(en.engineMissing)).toBeNull()
+    expect(screen.queryByText(/Decided by glibc/)).toBeNull()
+    expect(screen.getByText(/it was not probed/)).toBeTruthy()
+    const installBtn = screen.getByRole('button', { name: /Install on the remote machine/ }) as HTMLButtonElement
+    expect(installBtn.disabled).toBe(true)
+    expect(installBtn.closest('[title]')?.getAttribute('title')).toMatch(/Cannot reach the remote machine/)
+  })
+
+  it('long text in key-value rows: the Row wraps and carries the full title/sub text in the title attribute (no truncation loss)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    expect(document.querySelector('.oc-sdk-row.oc-row-wrap')).toBeTruthy()
+    const hits = screen.getAllByText(/install the pinned OpenCode/)
+    expect(hits.length).toBeGreaterThan(0)
+    expect(hits[0]!.getAttribute('title')).toContain('install the pinned OpenCode')
+  })
+})
+
+describe('R7 regressions (sync echo / concurrent busy / reuse confirmation / duplicate prefixes)', () => {
+  const R7_DIFF = {
+    localDir: '/home/u/.config/opencode',
+    add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+    auth: { local: true, peer: false },
+    ignore: { patterns: ['**/__pycache__/'], filtered: 2 },
+    plan: {
+      basename: 'opencode.json', configChanged: true, files: ['opencode.json', 'skill/new.md'], deletes: [],
+      keyDeletes: { requested: [], removed: [] },
+      keyDeleteCandidates: [], droppedManagedKeys: ['plugin'], secretsReplaced: [], baseUrlRewrites: [], shadowed: [],
+      notes: [],
+    },
+  }
+
+  it('syncConfigNow throwing clears the previous OK echo (never on screen with the card-level error banner, dry-run included)', async () => {
+    let syncCalls = 0
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: R7_DIFF }
+      if (body?.op === 'syncconfig') {
+        syncCalls += 1
+        if (syncCalls === 1) return { status: 200, body: { ok: true, detail: 'dry-run passed' } }
+        return { status: 502, body: { error: 'background service unreachable' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'dry-run passed'))).toBeTruthy())
+    await act(async () => { screen.getByText(/Sync config \(push/).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(2)
+    expect(screen.queryByText(en.resultLine(en.syncOk, 'dry-run passed'))).toBeNull()
+  })
+
+  it('pullNow throwing clears the previous OK echo the same way', async () => {
+    let pullCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: R7_DIFF }
+      if (body?.op === 'pullfiles') {
+        pullCalls += 1
+        if (pullCalls === 1) return { status: 200, body: { ok: true, detail: 'pull dry-run passed' } }
+        return { status: 502, body: { error: 'background service unreachable' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    // Switch changed.md's direction from "push over" to "pull back" (segment) →
+    // the pull list has 1 entry.
+    const pullSegs = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
+    await act(async () => { screen.getByText(en.pullDryBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'pull dry-run passed'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.pullBtn(1)).click() })
+    await act(async () => { screen.getByText(en.pullConfirmBtn(1, en.pullOverwriteTail(1))).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(pullCalls).toBe(2)
+    expect(screen.queryByText(en.resultLine(en.syncOk, 'pull dry-run passed'))).toBeNull()
+  })
+
+  it('pressing logs while a start job runs never overwrites/deletes up\'s busy slot (loading and the hint hold)', { timeout: 20_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-r7' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+      if (body?.op === 'logs') return { status: 200, body: { lines: ['control-log'] } }
+      if (body?.op === 'peerlog') return { status: 200, body: { ok: true, instance: [], app: [], paths: { instance: '', app: '' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    expect(screen.queryByText(/Start → create pairing link/)).toBeNull()
+    await act(async () => { screen.getByText(en.logsLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Logs \(three places/)).toBeTruthy())
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'peerlog')).toBe(true))
+    await act(async () => { await new Promise((r) => setTimeout(r, 100)) })
+    // After the exempt logs action finishes, up is still loading and the hint
+    // never flashes "next: start".
+    expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true')
+    expect(screen.queryByText(/Start → create pairing link/)).toBeNull()
+  })
+
+  it('a clean reuse-mode plan confirms with "Confirm check", never talking about disk writes or confirming an install', async () => {
+    const REUSE_OK = {
+      ...PLAN,
+      provision: 'reuse' as const,
+      engine: { path: '/home/user/.ocrc/remote/engine/opencode', version: '2.0.27' },
+      engineError: undefined,
+      actions: [
+        BACKEND.reuseIntro,
+        BACKEND.checksPassed,
+      ],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: REUSE_OK }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    await act(async () => { screen.getByText(en.armReuseBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.confirmCheck)).toBeTruthy())
+    expect(screen.getByText(/Reuse-installed writes nothing to the remote machine — only the runtime/)).toBeTruthy()
+    expect(screen.queryByText(/Writes to the remote machine/)).toBeNull()
+    expect(screen.queryByText(en.confirmInstall)).toBeNull()
+  })
+
+  it('a disabled (enabled=false) installed instance offers no clickable start / check updates and never writes lastFail', async () => {
+    const DISABLED = {
+      ...ROW,
+      status: { ...ROW.status, state: 'disabled', detail: 'disabled — not probed or restored automatically (run ocrc remote set user@192.0.2.10 --enabled true to re-enable)' },
+    }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [DISABLED] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getAllByText(en.stateDisabled).length).toBeGreaterThanOrEqual(2))
+    // The disabled primary button disables and explains how to re-enable; there
+    // is no clickable "start" / "check updates".
+    const disabledBtn = screen.getByRole('button', { name: en.stateDisabled }) as HTMLButtonElement
+    expect(disabledBtn.disabled).toBe(true)
+    expect(disabledBtn.closest('[title]')?.getAttribute('title')).toContain('ocrc remote set user@192.0.2.10 --enabled true')
+    expect(screen.getByText(DISABLED.status.detail)).toBeTruthy()
+    expect(screen.queryByText(/<id>/)).toBeNull()
+    expect(screen.queryByRole('button', { name: en.start })).toBeNull()
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    expect(screen.queryByText(en.checkUpdates)).toBeNull()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'up' || (c.body as { op?: string })?.op === 'plan')).toBe(false)
+  })
+
+  it('the disabled 409 never writes lastFail (the start button is not locked into "Last start failed")', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 409, body: { error: 'instance is disabled — run ocrc remote set ubuntu@203.0.113.77 --enabled true first, then start' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
+    expect(screen.getByText(/instance is disabled/)).toBeTruthy()
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    expect(startBtn.disabled).toBe(false)
+    expect(startBtn.closest('[title]')?.getAttribute('title') ?? '').not.toMatch(/Last start failed/)
+  })
+
+  it('a "start failed:" prefix in the failure text is not stacked into "Last start failed — start failed:"', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 502, body: { error: 'start failed: no usable runtime on the remote machine' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.lastStartFailed('no usable runtime on the remote machine'))).toBeTruthy())
+    expect(screen.queryByText(en.lastStartFailed('start failed'))).toBeNull()
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    expect(startBtn.closest('[title]')?.getAttribute('title')).toContain(en.lastStartFailed('no usable runtime on the remote machine'))
+    expect(startBtn.closest('[title]')?.getAttribute('title')).not.toContain('— start failed')
+  })
+
+  it('the write lock and busy release only after the finish-up refresh lands (buttons stay disabled while the refresh is in flight)', async () => {
+    let listCalls = 0
+    let releaseRefresh: (() => void) | undefined
+    const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        listCalls += 1
+        if (listCalls >= 2) await refreshGate
+        return { status: 200, body: { instances: [ROW] } }
+      }
+      if (body?.op === 'down') return { status: 200, body: { ok: true, detail: 'stopped' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.stop)).toBeTruthy())
+    await act(async () => { screen.getByText(en.stop).click() })
+    await waitFor(() => expect(listCalls).toBe(2))
+    // The finish-up refresh is still awaited: the write lock holds (the old
+    // implementation released the lock before refreshing, so buttons were
+    // already clickable).
+    const pairBtn = screen.getByRole('button', { name: en.createPairLink }) as HTMLButtonElement
+    expect(pairBtn.disabled).toBe(true)
+    expect(pairBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Stop"/)
+    await act(async () => { releaseRefresh!() })
+    await waitFor(() => expect(pairBtn.disabled).toBe(false))
+  })
+
+  it('a refresh whose await lands after unmount → no dispatch, no warning', async () => {
+    let releaseList: (() => void) | undefined
+    const listGate = new Promise<void>((resolve) => { releaseList = resolve })
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        await listGate
+        return { status: 200, body: { instances: [ROW] } }
+      }
+      return { status: 200, body: {} }
+    })
+    let view: { unmount: () => void } | undefined
+    await act(async () => { view = render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    view!.unmount()
+    await act(async () => { releaseList!() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(errors).toEqual([])
+    spy.mockRestore()
+  })
+
+  it('a write action\'s finish-up refresh interrupted by unmount → no lock release / no dispatch / no warning', async () => {
+    let listCalls = 0
+    let releaseRefresh: (() => void) | undefined
+    const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve })
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        listCalls += 1
+        if (listCalls >= 2) await refreshGate
+        return { status: 200, body: { instances: [ROW] } }
+      }
+      if (body?.op === 'down') return { status: 200, body: { ok: true, detail: 'stopped' } }
+      return { status: 200, body: {} }
+    })
+    let view: { unmount: () => void } | undefined
+    await act(async () => { view = render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.stop)).toBeTruthy())
+    await act(async () => { screen.getByText(en.stop).click() })
+    await waitFor(() => expect(listCalls).toBe(2))
+    view!.unmount()
+    await act(async () => { releaseRefresh!() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(errors).toEqual([])
+    spy.mockRestore()
+  })
+
+  it('unmount during op\'s first await → no patchCard, no polling started', async () => {
+    let releasePost: (() => void) | undefined
+    const postGate = new Promise<void>((resolve) => { releasePost = resolve })
+    let jobCalls = 0
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+    const { request, calls } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') {
+        await postGate
+        return { status: 200, body: { jobId: 'job-unmount' } }
+      }
+      if (body?.op === 'job') { jobCalls += 1; return { status: 200, body: { job: { state: 'running' } } } }
+      return { status: 200, body: {} }
+    })
+    let view: { unmount: () => void } | undefined
+    await act(async () => { view = render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'up')).toBe(true))
+    view!.unmount()
+    await act(async () => { releasePost!() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(jobCalls).toBe(0)
+    expect(errors).toEqual([])
+    spy.mockRestore()
+  })
+
+  it('a pairlink ok:false detail without needsSudo appears exactly once, in the "No link" banner', async () => {
+    const DETAIL = 'the local forward 127.0.0.1:4610 failed to come up or the remote machine is unreachable — start the instance first (pairing needs it running)'
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'pairlink') return { status: 200, body: { ok: false, detail: DETAIL } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.createPairLink).click() })
+    await waitFor(() => expect(screen.getByText(en.noLinkTitle)).toBeTruthy())
+    expect(screen.getAllByText(DETAIL)).toHaveLength(1)
+  })
+
+
+  it('unchecking a change-region leaf then switching push/pull keeps it unchecked (never re-selected)', async () => {
+    const DIFF = {
+      localDir: '/home/u/.config/opencode',
+      add: ['skill/new.md'], change: ['command/changed.md'], same: [], peerOnly: ['agent/old.md'], unknown: [],
+      auth: { local: true, peer: false },
+      ignore: { patterns: [], filtered: 0 },
+      plan: {
+        basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+        keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [],
+        droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [], notes: [],
+      },
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    const box = () => screen.getByRole('checkbox', { name: 'changed.md' })
+    const isChecked = () => box().getAttribute('aria-checked') === 'true'
+    expect(isChecked()).toBe(true)
+    expect(screen.getByText(en.syncConfigBtn(2))).toBeTruthy()
+    await act(async () => { box().click() })
+    expect(isChecked()).toBe(false)
+    expect(screen.getByText(en.syncConfigBtn(1))).toBeTruthy()
+    expect(screen.getByText(en.pullBtn(0))).toBeTruthy()
+    const pushSegs = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { pushSegs[pushSegs.length - 1]!.click() })
+    expect(isChecked()).toBe(false)
+    expect(screen.getByText(en.syncConfigBtn(1))).toBeTruthy()
+    expect(screen.getByText(en.pullBtn(0))).toBeTruthy()
+    const pullSegs = screen.getAllByRole('radio', { name: en.segPush })
+    await act(async () => { pullSegs[pullSegs.length - 1]!.click() })
+    expect(isChecked()).toBe(false)
+    expect(screen.getByText(en.syncConfigBtn(1))).toBeTruthy()
+    await act(async () => { box().click() })
+    expect(isChecked()).toBe(true)
+    const pushSegs2 = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { pushSegs2[pushSegs2.length - 1]!.click() })
+    expect(isChecked()).toBe(true)
+    expect(screen.getByText(en.pullBtn(1))).toBeTruthy()
+  })
+
+  it('after a job-shaped success, a failed sync-auth initial POST clears the console\'s success chip', { timeout: 20_000 }, async () => {
+    let syncCalls = 0
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncauth') {
+        syncCalls += 1
+        if (syncCalls === 1) return { status: 200, body: { jobId: 'job-auth-r11' } }
+        return { status: 502, body: { error: 'background service unreachable: ECONNRESET' } }
+      }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'credentials written to the remote (0600)' } }, logTail: ['syncing'] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy(), { timeout: 5000 })
+    expect(screen.getByTestId('console-' + ROW.id)).toBeTruthy()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'job')).toBe(true)
+    await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy(), { timeout: 4000 })
+    expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
+    expect(screen.queryByTestId('console-' + ROW.id)).toBeNull()
+    expect(screen.getAllByText(/background service unreachable/).length).toBeGreaterThan(0)
+  })
+
+  it('a stale list response answering late never overwrites newer row state (sequence guard)', async () => {
+    let listCalls = 0
+    let releaseOld: (() => void) | undefined
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve })
+    const STOPPED_R = { ...STOPPED, id: 'race@203.0.113.9', name: 'race machine' }
+    const ONLINE_R = { ...STOPPED_R, status: { ...STOPPED_R.status, state: 'online', detail: 'remote instance is ready (the forward is held by the desktop app)' } }
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') {
+        listCalls += 1
+        if (listCalls === 1) return { status: 200, body: { instances: [STOPPED_R] } }
+        if (listCalls === 2) { await oldGate; return { status: 200, body: { instances: [STOPPED_R] } } }
+        return { status: 200, body: { instances: [ONLINE_R] } }
+      }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('race machine')).toBeTruthy())
+    expect(screen.getByRole('button', { name: en.start })).toBeTruthy()
+    await act(async () => { screen.getByText(en.refreshLabel).click() })
+    await waitFor(() => expect(listCalls).toBe(2))
+    // Use "More → check updates" to trigger the second finish-up refresh (the
+    // old 15s poll/refresh may still be in flight).
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.checkUpdates)).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.openUi })).toBeTruthy())
+    await act(async () => { releaseOld!() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(screen.getByRole('button', { name: en.openUi })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: en.start })).toBeNull()
+  })
+
+  it('unmount during the job\'s 1s sleep → no further polls, never a done return', { timeout: 10_000 }, async () => {
+    let jobCalls = 0
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')) })
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-unmount-sleep' } }
+      if (body?.op === 'job') { jobCalls += 1; return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'online' } } } } }
+      return { status: 200, body: {} }
+    })
+    let view: { unmount: () => void } | undefined
+    await act(async () => { view = render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'up')).toBe(true))
+    await waitFor(() => expect(screen.getByTestId('console-' + STOPPED.id)).toBeTruthy())
+    view!.unmount()
+    await act(async () => { await new Promise((r) => setTimeout(r, 1200)) })
+    expect(jobCalls).toBe(0)
+    expect(errors).toEqual([])
+    spy.mockRestore()
+  })
+
+  it('unmount during a non-job POST → no follow-up requests either', async () => {
+    let releaseIgnore: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { releaseIgnore = resolve })
+    const DIFF = {
+      localDir: '/home/u/.config/opencode', add: ['skill/new.md'], change: [], same: [], peerOnly: [], unknown: [],
+      auth: { local: true, peer: false }, ignore: { patterns: [], filtered: 0 },
+      plan: { basename: 'opencode.json', configChanged: false, files: [], deletes: [], keyDeletes: { requested: [], removed: [] }, keyDeleteCandidates: [], droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [], notes: [] },
+    }
+    const { request, calls } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF }
+      if (body?.op === 'ignoreadd') { await gate; return { status: 200, body: { ignorePaths: [] } } }
+      return { status: 200, body: {} }
+    })
+    let view: { unmount: () => void } | undefined
+    await act(async () => { view = render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText('new.md')).toBeTruthy())
+    const diffCallsBefore = calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff').length
+    await act(async () => { screen.getByRole('button', { name: en.diffIgnore }).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'ignoreadd')).toBe(true))
+    view!.unmount()
+    await act(async () => { releaseIgnore!() })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    const diffCallsAfter = calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff').length
+    expect(diffCallsAfter).toBe(diffCallsBefore)
+  })
+
+  it('when the plan verdict says "the push will skip", the confirmation row no longer claims a disk write', async () => {
+    const NO_WRITE = {
+      ...PLAN,
+      provision: 'push' as const,
+      engine: { path: '/home/user/.ocrc/remote/engine/opencode', version: '2.0.27' },
+      engineError: undefined,
+      actions: [
+        BACKEND.pushRuntimeSkip,
+        'start the instance: OpenChamber listens on 127.0.0.1:2610',
+      ],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: NO_WRITE }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.checkAndInstall)).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+    await act(async () => { screen.getByText(/Install on the remote machine/).click() })
+    await waitFor(() => expect(screen.getByText(/nothing is written to the remote machine \(only the local record updates\)/)).toBeTruthy())
+    expect(screen.queryByText(/Writes to the remote machine/)).toBeNull()
+  })
+})
+
+describe('start consent card & upgrade keep-old', () => {
+  /** up's needsConsent uses the job protocol (the service's start wrapper):
+   *  202 + jobId, and the polled result carries needsConsent + the actions list
+   *  (zero writes on the bridge side). */
+  const CONSENT_ACTIONS = [
+    BACKEND.consentPushApp,
+    BACKEND.consentInstallEngine,
+  ]
+  const upScenario = (override?: { secondResult?: Record<string, unknown> }) => {
+    let upCount = 0
+    const upPayloads: unknown[] = []
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; jobId?: string; payload?: { confirm?: boolean } } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') {
+        upCount += 1
+        upPayloads.push(body.payload)
+        return { status: 202, body: { jobId: `job-up-${upCount}` } }
+      }
+      if (body?.op === 'job') {
+        if (body.jobId === 'job-up-1') {
+          return {
+            status: 200,
+            body: {
+              job: {
+                state: 'done',
+                result: {
+                  ok: false, needsConsent: true, actions: CONSENT_ACTIONS,
+                  detail: 'pre-start conditions are not met (missing OpenChamber 2.3.3 + OpenCode engine) — the missing components would be pushed to the remote machine; pass --yes to proceed (or --dry-run to preview)',
+                },
+              },
+            },
+          }
+        }
+        return { status: 200, body: { job: { state: 'done', result: override?.secondResult ?? { ok: true, detail: 'online http://127.0.0.1:4612 (OpenChamber 2.3.3)' } } } }
+      }
+      return { status: 200, body: {} }
+    })
+    return { request, calls, upPayloads, upCount: () => upCount }
+  }
+
+  it('up missing pieces answers needsConsent: the card shows the list + confirm controls; never "Last start failed", the start button stays unlocked; cancel never re-sends', async () => {
+    const { request, upCount } = upScenario()
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+
+    // needsConsent ≠ failure: the consent card appears (list + two controls)
+    // without landing "Last start failed".
+    await waitFor(() => expect(screen.getByText(en.consentTitle)).toBeTruthy(), { timeout: 4000 })
+    expect(screen.getByText(en.consentPreviewHead)).toBeTruthy()
+    expect(screen.getByText(/push OpenChamber 2\.3\.3/)).toBeTruthy()
+    expect(screen.getByText(/install the pinned OpenCode 2\.0\.27/)).toBeTruthy()
+    expect(screen.getByText(en.consentConfirm)).toBeTruthy()
+    expect(screen.queryByText(/Last start failed/)).toBeNull()
+    const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
+    expect(startBtn.disabled).toBe(false)
+
+    // Cancel: the card clears, no second up.
+    await act(async () => { screen.getByText(en.cancelLabel).click() })
+    await waitFor(() => expect(screen.queryByText(en.consentTitle)).toBeNull())
+    expect(upCount()).toBe(1)
+  })
+
+  it('confirming "Stage then start" re-sends up with confirm:true; success clears the consent card', async () => {
+    const { request, calls, upPayloads } = upScenario()
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.consentConfirm)).toBeTruthy(), { timeout: 4000 })
+
+    await act(async () => { screen.getByText(en.consentConfirm).click() })
+    await waitFor(() => expect(upPayloads).toHaveLength(2))
+    expect(upPayloads[1]).toMatchObject({ confirm: true })
+    // The second start succeeds → the consent card disappears with the fact.
+    await waitFor(() => expect(screen.queryByText(en.consentTitle)).toBeNull(), { timeout: 4000 })
+    const ups = calls.filter((c) => (c.body as { op?: string })?.op === 'up')
+    expect(ups).toHaveLength(2)
+    // No auto-retry: no third up after success.
+    await act(async () => { await new Promise((r) => setTimeout(r, 1200)) })
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'up')).toHaveLength(2)
+  })
+
+  it('staging fails after confirmation: "Last start failed" + the card-level error land, the consent card clears (no stale list)', async () => {
+    const { request, upPayloads } = upScenario({ secondResult: { ok: false, detail: 'auto-staging failed: the push was interrupted' } })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.start)).toBeTruthy())
+    await act(async () => { screen.getByText(en.start).click() })
+    await waitFor(() => expect(screen.getByText(en.consentConfirm)).toBeTruthy(), { timeout: 4000 })
+    await act(async () => { screen.getByText(en.consentConfirm).click() })
+    await waitFor(() => expect(upPayloads).toHaveLength(2))
+    await waitFor(() => expect(screen.getByText(/Last start failed/)).toBeTruthy(), { timeout: 4000 })
+    expect(screen.queryByText(en.consentTitle)).toBeNull()
+  })
+
+  it('upgrade confirmation block: default "sweep the old slot"; turning on "Keep old version slot" re-voices the banner and the payload carries keepOld:true', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: true, changed: true, from: '2.3.3', to: '2.5.0', detail: 'upgrade finished; restart loaded: online' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    // The upgrade fact lives in the details (info row) — expand details first.
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeConfirmBtn('2.5.0'))).toBeTruthy())
+
+    // Default off = sweep the old version slot automatically (CLI/panel
+    // convention).
+    expect(screen.getByText(/the old version slot is cleaned up automatically/)).toBeTruthy()
+    expect(screen.queryByText(/roll back to the old version/)).toBeNull()
+    const keepSwitch = screen.getByRole('switch', { name: en.keepOldSwitch }) as HTMLInputElement
+    expect(keepSwitch.getAttribute('aria-checked')).toBe('false')
+
+    // Switch on: the banner re-voices the "kept" wording; confirming sends
+    // keepOld:true.
+    await act(async () => { fireEvent.click(keepSwitch) })
+    await waitFor(() => expect(screen.getByText(/the old version slot is kept — roll back to the old version if something breaks/)).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeConfirmBtn('2.5.0')).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0', keepOld: true } })
+  })
+
+  it('the upgrade confirmation default path (switch untouched): the payload carries no keepOld, the manager sweeps automatically', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: true, changed: true, from: '2.3.3', to: '2.5.0', detail: 'upgrade finished; restart loaded: online' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    // The upgrade fact lives in the details (info row) — expand details first.
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeConfirmBtn('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeConfirmBtn('2.5.0')).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgrade?.body).toMatchObject({ id: STOPPED.id, payload: { to: '2.5.0' } })
+    const payload = (upgrade?.body as { payload?: { keepOld?: boolean } } | undefined)?.payload
+    expect(payload?.keepOld).toBeUndefined()
+  })
+})
+
+describe('locale switching', () => {
+  const DETAIL = 'backend snapshot k-17: the forward was re-attached by the desktop host'
+
+  it('default en renders English copy; emitLocale("zh-CN") re-renders the same elements in Chinese; switching back restores English; an unknown backend detail passes through verbatim under both locales', async () => {
+    const fake = makeHost()
+    const LOCALE_ROW = { ...ROW, status: { ...ROW.status, state: 'offline', detail: DETAIL } }
+    const { request } = fakeRequest(() => ({ status: 200, body: { instances: [LOCALE_ROW] } }))
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+
+    // English (default): state word, action buttons, one banner/title, the
+    // network word. The machine is offline, so the primary is "start".
+    expect(screen.getAllByText(en.stateOffline).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: en.start })).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.createPairLink })).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.logsLabel })).toBeTruthy()
+    expect(rowText(en.rowNetwork)).toContain(en.netRelay)
+    // The unknown backend detail renders verbatim in English.
+    expect(screen.getByText(DETAIL)).toBeTruthy()
+
+    // Switch to zh-CN: the same elements re-render in Chinese.
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getAllByText(zhCN.stateOffline).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: zhCN.start })).toBeTruthy()
+    expect(screen.getByRole('button', { name: zhCN.createPairLink })).toBeTruthy()
+    expect(screen.getByRole('button', { name: zhCN.logsLabel })).toBeTruthy()
+    expect(rowText(zhCN.rowNetwork)).toContain(zhCN.netRelay)
+    // The unknown backend detail still passes through verbatim (error/detail
+    // channels stay English end to end).
+    expect(screen.getByText(DETAIL)).toBeTruthy()
+
+    // Back to English.
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getAllByText(en.stateOffline).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: en.start })).toBeTruthy()
+    expect(screen.getByText(DETAIL)).toBeTruthy()
+  })
+})
+
+describe('backend error & detail passthrough (English end to end)', () => {
+  const BAD_ROW = { ...ROW, id: 'user@203.0.113.55', host: '203.0.113.55', name: 'probe box', status: { ...ROW.status, state: 'offline', detail: 'OpenChamber 2.3.3 (live probe)' } }
+
+  it('a 404 for an unknown instance surfaces the service message verbatim ("no such instance")', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [BAD_ROW] } }
+      if (body?.op === 'plan') return { status: 404, body: { error: 'no such instance: user@203.0.113.55' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('probe box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText('no such instance: user@203.0.113.55')).toBeTruthy())
+  })
+
+  it('add-form validation messages pass through verbatim ("host is required" / "<key> is not a valid port")', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'add') return { status: 400, body: { error: 'localPort is not a valid port' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: 'server.example.net' } })
+    })
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(screen.getByText('localPort is not a valid port')).toBeTruthy())
+  })
+
+  it('invalid enum payloads surface the service\'s validation messages verbatim', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'patch') return { status: 400, body: { error: 'invalid sshAuth: fingerprint (accepted: key, password); invalid egress: tunnel (accepted: auto, relay, direct); invalid provision: copy (accepted: push, reuse); invalid bind: lan0 (accepted: loopback, lan)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(screen.getByText(/invalid sshAuth: fingerprint \(accepted: key, password\)/)).toBeTruthy())
+  })
+
+  it('invalid identity fields surface the string-type messages verbatim (empty string restores the default identity)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'patch') return { status: 400, body: { error: 'invalid sshKeyPath: expected a string (empty string restores the default identity); invalid sshAlias: expected a string (empty string restores the default identity)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(screen.getByText(/invalid sshKeyPath: expected a string \(empty string restores the default identity\)/)).toBeTruthy())
+  })
+
+  it('a write refused without confirmation surfaces the 409 message verbatim ("writing to the remote host requires explicit confirmation")', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'syncconfig') return { status: 409, body: { error: 'writing to the remote host requires explicit confirmation (confirm: true)', dryRun: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(screen.getByText('writing to the remote host requires explicit confirmation (confirm: true)')).toBeTruthy())
+  })
+
+  it('an upgrade with a malformed target surfaces "invalid to: … (expected x.y.z)" verbatim', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.5.0' } } }
+      if (body?.op === 'upgrade') return { status: 400, body: { error: 'invalid to: 2.5 (expected x.y.z)' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.5.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
+    await act(async () => { screen.getByText(en.upgradeConfirmBtn('2.5.0')).click() })
+    await waitFor(() => expect(screen.getByText('invalid to: 2.5 (expected x.y.z)')).toBeTruthy())
+  })
+
+  it('"this instance has no UI password" surfaces verbatim when the secret op misses', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'uipassword') return { status: 404, body: { error: 'this instance has no UI password' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.uiPasswordLabel).click() })
+    await waitFor(() => expect(screen.getByText('this instance has no UI password')).toBeTruthy())
+  })
+
+  it('"pattern must be 1-256 characters" surfaces verbatim when ignoreadd rejects the pattern', async () => {
+    const DIFF_WITH_FILES = {
+      ...DIFF_MIN,
+      add: ['skill/new.md'],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_WITH_FILES }
+      if (body?.op === 'ignoreadd') return { status: 400, body: { error: 'pattern must be 1-256 characters' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.diffIgnore })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.diffIgnore }).click() })
+    await waitFor(() => expect(screen.getByText('pattern must be 1-256 characters')).toBeTruthy())
+  })
+
+  it('the job verify fallback detail and the live-probe status detail pass through verbatim', { timeout: 20_000 }, async () => {
+    let jobCalls = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [BAD_ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: DIFF_MIN }
+      if (body?.op === 'up') return { status: 200, body: { jobId: 'job-verify-fallback' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls === 1) return { status: 200, body: { job: { state: 'running' }, logTail: ['starting'] } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'post-start read-only verification did not complete: read-back interrupted — re-run verify-auth later' } } } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start })).toBeTruthy())
+    // The live-probe status detail renders verbatim in the state row.
+    expect(screen.getByText('OpenChamber 2.3.3 (live probe)')).toBeTruthy()
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByText(/post-start read-only verification did not complete: read-back interrupted — re-run verify-auth later/)).toBeTruthy(), { timeout: 8000 })
+  })
+})

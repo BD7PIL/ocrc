@@ -1,0 +1,816 @@
+/* Guest chrome only — layout skeleton; every value rides the host contract.
+ *
+ * Tokens actually usable inside the guest frame = SDK-injected + kit-internal
+ * quantities (scripts/check-style-tokens.mjs derives the whitelist at runtime
+ * from the installed @openchamber/sdk dist artifacts; this file keeps no
+ * second list):
+ *   Injected (applyHostReady)  --surface-{background,elevated,subtle,muted,foreground,
+ *          muted-foreground,elevated-foreground}, --interactive-*, --status-*,
+ *          --primary*, --{success,warning,error,info}-text, --font-sans/mono,
+ *          --radius, and every --oc-* alias
+ *   Kit-internal               --oc-sdk-* (GUEST_UI_LOOK_CSS), --oc-scrollbar-*
+ *   Missing in guest           --text-* (type scale), --font-weight-*, --border, --foreground,
+ *                              --muted-foreground, --background, --radius-sm/md/xl,
+ *                              --oc-motion-* — referencing them only makes the fallback
+ *                              win forever, so none are used
+ *
+ * Rules (each one enforced by the v2 gate):
+ *   Color  only as fallbacks of whitelisted tokens, and the fallback value = the
+ *        default light theme's actual value (--status-*: error #b7493f /
+ *        warning #886914 / success #517734 / info #2c6ebd, from the host's
+ *        THEME/themes/openchamber-light.json). A fallback is a single value and
+ *        cannot cover both themes — on the normal path the host injects the real
+ *        token values, and the fallback only applies when detached from the host
+ *        (light is pinned as the detached mode).
+ *   Type scale — the baseline is the Resource-Monitor density tier: html,body
+ *        pinned to absolute 12px/1.4 (not host font-size tokens); card/region
+ *        titles 13px/600; notes/labels/footnotes/quiet 11px; rows 12px;
+ *        member detail mono 11px; chips/buttons 11-12px. px literals are
+ *        allowed only in these tiers (font-size whitelist in
+ *        scripts/check-style-tokens.mjs); spacing/sizing still scale via
+ *        rem/len() with the host font. Rationale and per-element mapping:
+ *        docs/design/panel-tokens-2026-10-24.md (§6).
+ *   Spacing  also rides len()/rem so boxes scale with the host font size
+ *        (prevents text growing while boxes stay put and overflowing);
+ *        hairline (1px edge lines) does not scale, same as host/kit.
+ *   Surfaces  card = --surface-elevated surface + low-alpha hairline + --radius;
+ *        nested layers (log blocks, result chips) = --surface-muted. */
+
+html, body {
+  margin: 0;
+  min-height: 100%;
+  /* The shell paints behind the frame; the frame must not paint its own plane. */
+  background: transparent;
+  /* Type-scale baseline = the RM density tier 12px/1.4 (RM style.ts:4
+     `font: 12px/1.4 var(--oc-font)`). Absolute px; does not consume host
+     font-size tokens. The host's applyHostReady sets **inline**
+     font-size/line-height on html (theme.js:78-79), which cannot win against
+     body-level rules — same shape as RM: all body content inherits 12px/1.4
+     from here; the html inline style only remains as the rem baseline and for
+     html's direct children. */
+  font-family: var(--oc-font, system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+#root { min-height: 100%; }
+
+/* A kit wrapper must not become a layout box of its own. */
+.oc-kit { display: contents; }
+
+/* Local base classes: these three used to be provided incidentally by the
+   host's style copy (.oc-stack/.oc-muted/.oc-sdk-mono) — an uncommitted
+   dependency; now defined locally as equivalents with fully tokenized values. */
+.oc-stack { display: flex; flex-direction: column; gap: calc(10rem / 14); min-width: 0; }
+.oc-muted { color: var(--surface-muted-foreground, inherit); }
+.oc-sdk-mono, .oc-mono { font-family: var(--font-mono, ui-monospace, monospace); }
+
+.oc-page {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  /* RM spacing density tier: #root gap 14px (RM style.ts:31). */
+  gap: calc(14rem / 14);
+  min-height: 100%;
+  padding: calc(12rem / 14);
+}
+
+.oc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(8rem / 14);
+  min-width: 0;
+}
+
+.oc-row-nowrap { flex-wrap: nowrap; }
+
+/* A row spread to both ends (description left, actions right). */
+.oc-row-between { justify-content: space-between; }
+
+.oc-col {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6rem / 14);
+  min-width: 0;
+}
+
+.oc-grow { flex: 1 1 auto; min-width: 0; }
+.oc-push { margin-left: auto; }
+
+.oc-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Type scale (RM density tier, 2026-12-25; replaces the earlier 12.5px/14px
+   tiers of the previous "official core page" scale):
+   baseline 12px/1.4 (see html,body); card titles/region heads 13px/600
+   (RM host-name/group-head); rows/body 12px; notes·labels·footnotes·quiet·
+   counts 11px (RM .sub/.label/.footnote/.cols); mono details/logs 11px/1.35
+   (RM .pdetail). Per-element mapping table:
+   docs/design/panel-tokens-2026-10-24.md (§6). */
+.oc-xs { font-size: 11px; }
+.oc-sm { font-size: 12px; }
+.oc-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.oc-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: calc(6rem / 14);
+  font-size: 13px;
+  font-weight: 600;
+}
+.oc-group-count { font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
+
+/* Card = the host Card's surface language: --surface-elevated plane + low-alpha
+   hairline + --radius; the radius offset matches the kit's controlRadius
+   formula (calc(radius - 2px)).
+   RM spacing density tier: card padding 12px, in-card gap 8px (RM style.ts:41). */
+.oc-card {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8rem / 14);
+  min-width: 0;
+  padding: calc(12rem / 14);
+  background: var(--surface-elevated, transparent);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: var(--radius, 9px);
+}
+
+/* Zero-gap stack for the row family (mirrors RM .list, style.ts:62
+   `.list { display:flex; flex-direction: column }` with no gap): rows are
+   separated only by their own vertical padding (the 4px 2px of the SDK row
+   override block at the bottom of this file), and the container no longer
+   stacks gap on top — previously field/detail/check-result rows lived
+   directly in .oc-card/.oc-col and took the container gap on top of their
+   row padding, giving a 36.8px pitch for single lines and 50.2px across two
+   rows (measured via CDP, before the row-spacing fix) — the main cause of
+   the "row spacing is huge" symptom. */
+
+/* Card head may wrap: at narrow widths several badges (upgradable + engine
+   upgradable) would squeeze the host name to zero width (observed at the
+   354px acceptance width) — the name must always stay visible, so badges
+   wrap to the next line. */
+.oc-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: calc(8rem / 14); min-width: 0; }
+
+/* Zero-gap stack for the row family (RM .list): see the comment above .oc-card. */
+.oc-rows { display: flex; flex-direction: column; min-width: 0; }
+
+/* Pill/chip row: RM .ports gap 4px (style.ts:150) — summary pill rows and ignore-list chip rows. */
+.oc-chip-row { gap: calc(4rem / 14); }
+
+/* In-card section separators (between action rows / details / console): hairline; no component cards nested inside cards. */
+.oc-card-rule { border: 0; border-top: 1px solid var(--interactive-border, transparent); margin: calc(2rem / 14) 0; }
+
+/* Nested layer (log block) = --surface-muted (nested layers step down one
+   tier, not elevated).
+   mono tier = RM member-detail .pdetail 11px/1.35 (the RM mono tier is 11px
+   across the board). */
+.oc-pre {
+  margin: 0;
+  max-height: calc(220rem / 14);
+  overflow: auto;
+  padding: calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Diff tree: directory rows = caret + checkbox + count; leaf rows = checkbox
+   + name. Indentation comes from DiffTree's per-depth padding-left. The
+   caret/remove buttons are bare buttons colored via currentColor.
+   Row grid: the name column flexes and truncates inline; the
+   direction/ignore/remove columns are fixed width (the buttons themselves
+   are nowrap and may not shrink) — long file names (relay.md) no longer
+   squeeze button text into vertical stacking or wrapping. */
+.oc-tree-caret {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: calc(18rem / 14); height: calc(18rem / 14); padding: 0; border: 0; background: none;
+  color: inherit; opacity: 0.65; cursor: pointer; flex: none;
+}
+.oc-tree-caret:hover { opacity: 1; }
+
+/* Sync preview block: "what the sync will do" is folded into one nested-layer
+   box (surface = --surface-muted; nested layers step down one tier), which
+   lists the push/pull-back/credentials facts as three .oc-sdk-row lines. */
+.oc-preview {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  padding: calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  min-width: 0;
+}
+.oc-preview-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--surface-muted-foreground, inherit);
+}
+
+/* SubCard (kit.tsx): in-card collapsible-section primitive. Head row =
+   chevron + title + collapsed-state summary; the chevron rotates 150ms
+   ease-out (control-state transition tier, same as .oc-form-advanced); no
+   self-drawn colors — everything inherits host tokens; geometry rides the
+   same len() formula. Expanded children play .oc-in. */
+.oc-subcard { display: flex; flex-direction: column; min-width: 0; }
+.oc-subcard-head {
+  display: flex;
+  align-items: center;
+  gap: calc(6rem / 14);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.oc-subcard-head .oc-icon { transition: transform 150ms ease-out; }
+.oc-subcard-head[aria-expanded='true'] .oc-icon { transform: rotate(180deg); }
+.oc-subcard-summary { flex: 1 1 0; min-width: 0; }
+/* Narrow-width guard (a regression where the summary collapsed to a truncated
+   stub): the summary gets flex-basis 0 — when the row does not overflow, the
+   summary still grows to fill the remaining width (visually equivalent to
+   1 1 auto); when the row overflows, the excess is charged entirely to the
+   basis-0 summary head while the title keeps its full content width, so
+   truncation happens only on the summary (.oc-truncate ellipsis). Only when
+   the title alone exceeds the whole line does the title's own truncate take
+   over as the fallback. */
+.oc-subcard-body { padding-top: calc(2rem / 14); }
+
+/* Config-diff region head: region name (13px/600 = RM region-head tier
+   host-name/group-head) + kit count badges (push/pull = info, delete =
+   warning — colors injected by the kit's badge tokens; font size follows the
+   11px chip tier of the SDK override block below). Geometry rides the same
+   len() formula (gap 6 matches the tree rows/preview block; no new spacing
+   tier introduced). */
+.oc-region-head {
+  display: flex;
+  align-items: center;
+  gap: calc(6rem / 14);
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* ── Segmented control (global-options principle: ≤5 mutually exclusive options
+   get a visible control, not a dropdown) ──────────────
+   A real radio input (native keyboard/grouping semantics) + label forms each
+   segment: the selected segment's solid fill = --interactive-selection +
+   --interactive-selection-foreground (same tokens as the kit trigger, driven
+   by :has(:checked)); unselected segments are de-emphasized =
+   --surface-muted-foreground; border/radius = --interactive-border/--radius
+   (radius offset calc(radius-2px), same as kit controlRadius). Switching is
+   instant, no transition (zero entries outside the motion table). */
+.oc-seg { display: flex; flex-direction: column; gap: calc(4rem / 14); min-width: 0; }
+.oc-seg-label { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
+.oc-seg-track {
+  display: inline-flex;
+  align-self: flex-start;
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  overflow: hidden;
+}
+.oc-seg-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  font: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: calc(4rem / 14) calc(12rem / 14);
+  color: var(--surface-muted-foreground, inherit);
+  white-space: nowrap;
+}
+.oc-seg-btn + .oc-seg-btn { border-left: 1px solid var(--interactive-border, transparent); }
+.oc-seg-btn:has(.oc-seg-input:checked) {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-seg-btn:has(.oc-seg-input:not(:checked)):hover { background: var(--interactive-hover, transparent); }
+/* Keyboard focus: outline is not reset — the browser's default focus ring stays visible as-is on label:focus-within. */
+.oc-seg-hint { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
+/* Inline compact tier (diff-table control column). The input is visually
+   hidden (still focusable/reachable by screen readers) and the segment text
+   is carried by the label; no offsets are applied — the absolutely positioned
+   input just sits in place (clicks go through the label). */
+.oc-seg-xs .oc-seg-btn { font-size: 11px; padding: calc(2rem / 14) calc(8rem / 14); }
+.oc-seg-input { position: absolute; opacity: 0; pointer-events: none; margin: 0; }
+
+/* ── Key quick-pick (form, 2026-12-25) ───────────────────────────────────
+   Candidates = private-key candidates + config aliases + recently used paths;
+   ≤5 → button group, >5 → scrolling list (global-options principle); manual
+   path entry is a first-class citizen (the input stays visible). Zero
+   self-drawn colors — all interactive tokens; font size = RM chip/row tier. */
+.oc-keypick { display: flex; flex-direction: column; gap: calc(4rem / 14); min-width: 0; }
+.oc-keychips { row-gap: calc(4rem / 14); }
+.oc-keychip {
+  display: inline-flex;
+  align-items: center;
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  color: var(--surface-muted-foreground, inherit);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.oc-keychip[data-on='true'] {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-keychip:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
+.oc-keylist {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  overflow: auto;
+  max-height: calc(160rem / 14);
+}
+.oc-keyitem {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1rem / 14);
+  align-items: stretch;
+  margin: 0;
+  padding: calc(4rem / 14) calc(8rem / 14);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.oc-keyitem + .oc-keyitem { border-top: 1px solid var(--interactive-border, transparent); }
+.oc-keyitem:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
+.oc-keyitem[data-on='true'] {
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+}
+.oc-keypath { display: flex; flex-direction: column; min-width: 0; }
+
+/* ── Diff table (type scale switched to the RM density tier on 2026-12-25) ─────
+   Official precedent = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx
+   (the Git tracked-tree rows): row text sans, directory rows muted (no bold,
+   no mono), in-row action buttons ghosted muted, adjacent rows of the same
+   group separated by a hairline, no separate header row. Font size first
+   followed the official meta 12.5 — on 2026-12-25 the whole panel switched
+   to the RM density tier: tree rows = RM row tier 12px, type column =
+   note tier 11px, key-name mono = RM .pdetail tier 11px, footnote =
+   RM .footnote tier 11px/1.4.
+   The type-scale decision record: docs/design/panel-tokens-2026-10-24.md (§6). */
+.oc-diff-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(56rem / 14) auto;
+  gap: calc(8rem / 14);
+  align-items: center;
+  min-width: 0;
+}
+.oc-diff-row.oc-diff-cols-add { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(72rem / 14); }
+.oc-diff-row.oc-diff-cols-change { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(184rem / 14); }
+.oc-diff-row.oc-diff-cols-peer { grid-template-columns: minmax(0, 1fr) calc(56rem / 14) calc(168rem / 14); }
+/* Row = 1.45 line-height + 4px top/bottom (the padding equivalent of the
+   official blockSize max(1lh,1rem)+0.5rem); separator hairline between
+   adjacent rows of the same group (the official border-edge de-emphasis tier
+   has no matching token in guest, so --interactive-border is used and noted
+   as such). */
+.oc-diff-row { padding: calc(4rem / 14) 0; border-bottom: 1px solid var(--interactive-border, transparent); }
+.oc-diff-path { display: inline-flex; align-items: center; gap: calc(6rem / 14); min-width: 0; }
+/* Tree row text = RM row tier 12px sans; directory rows de-emphasized as a
+   whole (official directory rows are muted, not bold); label ellipsis keeps
+   long paths from stretching the row taller. */
+.oc-diff-row .oc-sdk-check { flex: none; width: auto; min-width: 0; }
+.oc-diff-row .oc-sdk-check-label { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-diff-row[data-dir='true'] .oc-sdk-check-label { color: var(--surface-muted-foreground, inherit); }
+/* Key names (config-entry deletion area) = RM mono detail tier .pdetail 11px mono (monospace only for code/key-name contexts). */
+.oc-diff-row[data-code='true'] .oc-sdk-check-label {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+.oc-diff-type { font-size: 11px; color: var(--surface-muted-foreground, inherit); }
+/* Control column = the official ActionLane shape: right-aligned at row end;
+   "ignore" follows the official ghosted action-button convention (muted,
+   revealed on hover/focus; 150ms ease-out is inside the motion table). */
+.oc-diff-ctl { display: inline-flex; align-items: center; justify-content: flex-end; gap: calc(6rem / 14); }
+.oc-diff-ctl > * { flex: none; }
+.oc-diff-ignore { opacity: 0; transition: opacity 150ms ease-out; }
+.oc-diff-row:hover .oc-diff-ignore, .oc-diff-row:focus-within .oc-diff-ignore { opacity: 1; }
+.oc-diff-row[data-danger='true'] { color: var(--status-warning, #886914); }
+/* Diff-section footnote (usage hint) = RM .footnote tier: 11px/400/1.4 (line height follows the RM baseline 1.4). */
+.oc-diff-note { font-size: 11px; color: var(--surface-muted-foreground, inherit); line-height: 1.4; }
+
+/* Summary bar (the pill row above the diff table): surface = --surface-muted
+   (nested-layer tier, same as .oc-result-chip); semantic colors reuse
+   .oc-ok/.oc-info/.oc-warn (--status-* tokens, inside the LIGHT fallback
+   whitelist); numbers align via tabular-nums (same convention as the kit's
+   .oc-stage-time). The official chip's 10% tint background (agent-badge uses
+   the relative-color function rgb(from …)) is a forbidden color function
+   under the guest gate — degraded to a muted surface + semantically colored
+   text. Font size = RM chip tier 11px (RM .port/.stop). */
+.oc-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* First-paint skeleton: placeholder blocks mirror the real card (same
+   title/badge/two info lines/divider/action layout) and are replaced
+   wholesale on arrival; the shimmer is a pseudo-element gradient swept
+   left→right via translateX (slow and steady). The host's own Skeleton has
+   no animation (KIT/skeleton.tsx), so the shimmer here follows the motion
+   research guidance (60% preferred "slow and steady"); 1.4s linear is the
+   slow tier within the researched range, not a host-read value — the host
+   has no shimmer anchor, noted as such.
+   Shimmer color = elevated painted over a muted base; the contrast in both
+   light and dark is unverified against a real host (same open item: the
+   surface lightness ordering on dark has no pinned evidence) — check again
+   when the audit screenshots are re-taken. */
+.oc-skel {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  background: var(--surface-muted, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+}
+.oc-skel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  animation: oc-shimmer 1.4s linear infinite;
+  background: linear-gradient(90deg, transparent, var(--surface-elevated, transparent), transparent);
+}
+@keyframes oc-shimmer { to { transform: translateX(100%); } }
+/* reduced-motion is handled uniformly by the global kill switch at the end of this file — the shimmer stops sweeping. */
+.oc-skel-title { width: calc(110rem / 14); height: calc(14rem / 14); }
+.oc-skel-badge { width: calc(44rem / 14); height: calc(18rem / 14); }
+.oc-skel-line { width: 100%; height: calc(12rem / 14); }
+.oc-skel-line-60 { width: 60%; }
+.oc-skel-line-40 { width: 40%; }
+.oc-skel-btn { width: calc(76rem / 14); height: calc(28rem / 14); }
+
+/* ── Minimal motion set (docs/motion-design.md v2) ─────────────────────────
+   Baseline = the host motion fingerprint (every value has a direct-read
+   anchor in the SDK dist):
+     entrance fade+rise 150ms cubic-bezier(.4,0,.2,1) — control-state curve
+       (style.ts:217…)
+     height transition 0.2s ease-out — kit progress-bar tier (style.ts:187);
+       the only layout-type exception
+     icon crossfade 120ms ease-out — kit list-row tier (style.ts:290)
+   Only transform/opacity animate; only freshly mounted elements play the
+   entrance (no cascading, no delay); already-mounted elements get zero
+   animation. The duration/easing whitelist lives in MOTION_TABLE in
+   scripts/check-style-tokens.mjs; anything outside it is rejected. */
+
+/* Entrance of nested cards / banners / confirm blocks / result chips
+   (`.oc-in`): plays once, only when the element is **freshly mounted** —
+   React reusing a DOM node does not replay it, nor does a polling
+   re-render. The initial state lives only in the keyframe's `from`, so when
+   the kill switch kills the animation the content is directly visible
+   (degradation = jump to the final state). */
+@keyframes oc-in {
+  from { opacity: 0; transform: translateY(calc(2rem / 14)); }
+}
+.oc-in { animation: oc-in 150ms cubic-bezier(0.4, 0, 0.2, 1); }
+
+/* Log block expand/collapse: a grid 0fr↔1fr height transition — content
+   stays mounted (no more conditional unmount), the collapsed state is 0
+   height, focus is blocked by the TSX setting inert; auto-expand on failure
+   rides the same transition. This is the only layout-type animation in the
+   guest; 0.2s = the kit progress-bar tier, recorded in the frame-budget
+   section (motion-design v2). */
+.oc-log-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  min-width: 0;
+  transition: grid-template-rows 0.2s ease-out;
+}
+.oc-log-wrap[data-open='true'] { grid-template-rows: 1fr; }
+.oc-log-clip { overflow: hidden; min-height: 0; min-width: 0; }
+
+/* Empty-state centering: the empty-state block fills the panel's remaining
+   height and then centers horizontally and vertically, instead of getting
+   stuck in the top third. `.oc-page` is already a min-height:100% column
+   layout; letting the content stack take the remaining space is enough. */
+.oc-page > .oc-stack { flex: 1 1 auto; }
+.oc-empty-center { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; min-width: 0; }
+
+/* Form grid: field column widths are decided here.
+   The span wrapping each kit component is `display: contents`, and the kit's
+   props (e.g. `TextFieldProps`) carry no width/grow — "make two fields the
+   same width" is only possible by wrapping each field in a real box and
+   letting the grid constrain it. */
+.oc-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* RM density tier: field row spacing tightened moderately (8/10 → 6/8) so the two-column grid does not feel cramped. */
+  gap: calc(6rem / 14) calc(8rem / 14);
+  align-items: start;
+}
+
+.oc-form-cell { min-width: 0; }
+.oc-form-cell-wide { grid-column: 1 / -1; }
+
+/* "···" menu trigger. The SDK mountMenu trigger is the imperative
+   mountButton (menu.js), which has no icon slot — the icon hangs off the
+   outer .oc-menu-more via ::before, masking the official Remixicon more-line
+   path (@remixicon/react RiMoreLine, the same icon system as kit.tsx
+   ICON_PATHS; no second visual language introduced). */
+.oc-menu-more { display: contents; }
+.oc-menu-more .oc-sdk-btn::before {
+  content: "";
+  flex: none;
+  width: calc(14rem / 14);
+  height: calc(14rem / 14);
+  background-color: currentColor;
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4.5,10.5C3.675,10.5,3,11.175,3,12C3,12.825,3.675,13.5,4.5,13.5C5.325,13.5,6,12.825,6,12C6,11.175,5.325,10.5,4.5,10.5ZM19.5,10.5C18.675,10.5,18,11.175,18,12C18,12.825,18.675,13.5,19.5,13.5C20.325,13.5,21,12.825,21,12C21,11.175,20.325,10.5,19.5,10.5ZM12,10.5C11.175,10.5,10.5,11.175,10.5,12C10.5,12.825,11.175,13.5,12,13.5C12.825,13.5,13.5,12.825,13.5,12C13.5,11.175,12.825,10.5,12,10.5Z'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2024%2024'%3E%3Cpath%20d='M4.5,10.5C3.675,10.5,3,11.175,3,12C3,12.825,3.675,13.5,4.5,13.5C5.325,13.5,6,12.825,6,12C6,11.175,5.325,10.5,4.5,10.5ZM19.5,10.5C18.675,10.5,18,11.175,18,12C18,12.825,18.675,13.5,19.5,13.5C20.325,13.5,21,12.825,21,12C21,11.175,20.325,10.5,19.5,10.5ZM12,10.5C11.175,10.5,10.5,11.175,10.5,12C10.5,12.825,11.175,13.5,12,13.5C12.825,13.5,13.5,12.825,13.5,12C13.5,11.175,12.825,10.5,12,10.5Z'/%3E%3C/svg%3E");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+/* Expanded-state highlight: aria-expanded is written onto the trigger button
+   by the SDK's open()/close() (menu.js); the highlight reuses the host's own
+   trigger idiom (UI_CSS: `.oc-sdk-trigger [aria-expanded="true"]` = a layer
+   of interactive-active). */
+.oc-menu-more .oc-sdk-btn[aria-expanded='true'] {
+  background-image: linear-gradient(var(--interactive-active, transparent), var(--interactive-active, transparent));
+}
+
+/* "Advanced (optional)" disclosure button — the SDK has no collapsible
+   primitive, so this is a local disclosure (the same bare-button pattern as
+   .oc-tree-caret), at most 2 levels (no collapse inside a collapse). The
+   chevron rotation animates transform only, 150ms ease-out = the host's
+   control-state transition fingerprint. */
+.oc-form-advanced {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 500;
+  color: var(--surface-muted-foreground, inherit);
+  cursor: pointer;
+}
+.oc-form-advanced:hover { color: var(--surface-foreground, inherit); }
+.oc-form-advanced .oc-icon { transition: transform 150ms ease-out; }
+.oc-form-advanced[aria-expanded='true'] .oc-icon { transform: rotate(180deg); }
+
+@media (max-width: 460px) {
+  .oc-form { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ── Operations console (zcode timing × host materials) ─────────────────────────────────── */
+
+/* Stage track: rows + left icon rings + connector lines between rows. All data is measured (state transitions observed while polling the job). */
+.oc-stage-track { display: flex; flex-direction: column; min-width: 0; }
+.oc-stage-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: calc(8rem / 14);
+  padding: calc(3rem / 14) 0;
+  font-size: 12px;
+  min-width: 0;
+}
+.oc-stage-row:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  /* Connector centering: guest.css has no global border-box (the SDK only
+     manages its own subtree), so .oc-stage-icon's width is content-box → the
+     icon box is really 15 + 2 border = 17px wide with its center at 8.5px;
+     the 1px connector must land in [8,9] to pass through the center (the old
+     left:7px sat ~1px off center, located by CDP measurement).
+     top 22px follows the same accounting = row padding 3 + icon margin-top 2
+     + icon box height 17. */
+  left: calc(8rem / 14);
+  top: calc(22rem / 14);
+  bottom: calc(-4rem / 14);
+  border-left: 1px solid var(--interactive-border, transparent);
+}
+.oc-stage-icon {
+  position: relative;
+  flex: 0 0 auto;
+  width: calc(15rem / 14);
+  height: calc(15rem / 14);
+  margin-top: calc(2rem / 14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--interactive-border, transparent);
+  color: var(--surface-muted-foreground, inherit);
+  background: var(--surface-elevated, transparent);
+}
+
+/* Stage-row icon three-state swap: the ⟳/✓/✗ faces stay stacked permanently
+   and a kind flip only flips opacity (120ms crossfade, kit list-row tier) —
+   no more "unmount old, mount new"; motion-design v2 rule 5 swaps in place.
+   Inactive faces keep opacity:0 in the same spot and take no part in layout. */
+.oc-stage-face {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+.oc-stage-face[data-on='true'] { opacity: 1; }
+.oc-stage-row[data-kind="done"] .oc-stage-icon {
+  border-color: var(--status-success, #517734);
+  color: var(--status-success, #517734);
+}
+.oc-stage-row[data-kind="active"] .oc-stage-icon {
+  border-color: var(--status-info, #2c6ebd);
+  color: var(--status-info, #2c6ebd);
+}
+.oc-stage-row[data-kind="failed"] .oc-stage-icon {
+  border-color: var(--status-error, #b7493f);
+  color: var(--status-error, #b7493f);
+}
+.oc-stage-time {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding-left: calc(8rem / 14);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--surface-muted-foreground, inherit);
+}
+
+/* Result chip: 3 seconds after the console succeeds it collapses into this
+   row; clicking it replays the whole run.
+   Nested layer = --surface-muted; radius matches the kit's controlRadius
+   formula; font size = RM chip tier 11px. */
+.oc-result-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6rem / 14);
+  max-width: 100%;
+  padding: calc(3rem / 14) calc(9rem / 14);
+  border: 0;
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  color: var(--surface-foreground, inherit);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.oc-result-chip[data-ok="true"] { color: var(--status-success, #517734); }
+.oc-result-chip[data-ok="false"] { color: var(--status-error, #b7493f); }
+/* Minimal progress row kept after collapsing a running console — same row syntax, info color while running. */
+.oc-result-chip[data-ok="running"] { color: var(--status-info, #2c6ebd); }
+.oc-result-chip .oc-truncate { flex: 1 1 auto; }
+
+/* Icon slot. */
+.oc-icon { display: inline-flex; flex: 0 0 auto; align-items: center; }
+
+/* Status-rail readouts: two rows per server (name + state / version +
+   network). The host allows this column only one row of width, so it holds
+   facts only, no controls. */
+.oc-rail {
+  display: flex;
+  flex-direction: column;
+  /* RM spacing density tier: status rail #root gap 6px (RM STATUS_STYLE style.ts:144). */
+  gap: calc(6rem / 14);
+  min-width: 0;
+  padding: calc(8rem / 14) calc(12rem / 14);
+}
+
+.oc-rail-peer {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1rem / 14);
+  min-width: 0;
+}
+
+.oc-rail-state {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5rem / 14);
+  white-space: nowrap;
+}
+
+.oc-dot {
+  flex: 0 0 auto;
+  width: calc(7rem / 14);
+  height: calc(7rem / 14);
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.oc-ok { color: var(--status-success, #517734); }
+.oc-info { color: var(--status-info, #2c6ebd); }
+.oc-warn { color: var(--status-warning, #886914); }
+.oc-err { color: var(--status-error, #b7493f); }
+.oc-off { color: var(--surface-muted-foreground, currentColor); }
+
+/* The panel's key-value rows (Row) do not clip long text: the SDK's
+   .oc-sdk-row-title / .oc-sdk-row-sub are nowrap+ellipsis, so long
+   errors/notes get truncated to "…" with no way to see the full text;
+   this component's .oc-row-wrap switches to wrapping (overridden only within
+   this component's scope; other kit usages are untouched). */
+.oc-row-wrap .oc-sdk-row-title,
+.oc-row-wrap .oc-sdk-row-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+/* ── RM-tier overrides for SDK inline text (body prefix raises specificity) ─────
+   On first mount the kit appends the SDK stylesheet (oc-sdk-ui-style) to
+   head **after guest.css**, and at equal specificity the later sheet wins —
+   so wherever SDK text classes are visible in the panel they are pinned to
+   the RM tier with a `body ` prefix (0,1,1 beats the 0,1,0 of the .oc-sdk
+   container class; RM style.ts measured: baseline 12px/1.4, buttons/chips
+   11-12px, notes 11px, mono details 11px):
+     containers/banners/empty states/field labels/triggers/options/tabs/check
+     rows = 12px (RM row tier);
+     sm/xs buttons, field notes, option hints, tab counts, row
+     lead(mono)/sub/meta, separator labels = 11px (RM notes·quiet·mono
+     detail tier);
+     badges untouched — the kit's .oc-sdk-badge is already len(11)=11px =
+     the RM chip tier;
+     the row lead's mono and muted colors stay governed by the SDK's own
+     rules; only the font size is pinned here. */
+body .oc-sdk { font-size: 12px; line-height: 1.4; }
+body .oc-sdk-btn { font-size: 12px; }
+body .oc-sdk-btn[data-size='sm'], body .oc-sdk-btn[data-size='xs'] { font-size: 11px; }
+/* Badge/spinner must compete with the body .oc-sdk rule above on the same
+   elements (SDK primitive roots carry both oc-sdk and their own class);
+   without re-pinning, the container's 12px would override the SDK's own
+   11px. */
+body .oc-sdk-badge, body .oc-sdk-spinner { font-size: 11px; }
+body .oc-sdk-field-label { font-size: 12px; }
+body .oc-sdk-field-note { font-size: 11px; }
+body .oc-sdk-trigger { font-size: 12px; }
+body .oc-sdk-option { font-size: 12px; }
+body .oc-sdk-option-hint { font-size: 11px; }
+body .oc-sdk-check-label { font-size: 12px; }
+body .oc-sdk-tab { font-size: 12px; }
+body .oc-sdk-tab-count { font-size: 11px; }
+body .oc-sdk-row-lead { font-size: 11px; }
+body .oc-sdk-row-sub { font-size: 11px; }
+body .oc-sdk-row-meta { font-size: 11px; }
+/* RM spacing density tier (rhythm): the row family's vertical padding = 4px,
+   one tier below RM's 5px for rows inside a group (RM's top-level rows are
+   7px; panel rows live inside cards, so they tighten to the within-group
+   tier — at 12px font size a single-line row pitch is 24.8px ≈ 2× the font
+   size); horizontal 2px = the RM .row convention; no container gap stacked
+   between rows (the .oc-rows zero-gap stack). The title/sub hierarchy inside
+   a row is untouched (the SDK row-main has no extra gap; the line height
+   separates naturally). */
+body .oc-sdk-row { padding: calc(4rem / 14) calc(2rem / 14); }
+body .oc-sdk-banner-title, body .oc-sdk-banner-body { font-size: 12px; }
+body .oc-sdk-empty-title, body .oc-sdk-empty-body { font-size: 12px; }
+body .oc-sdk-separator { font-size: 11px; }
+/* Inputs are pinned to the RM row tier 12px only on desktop (pointer: fine);
+   coarse touch is not overridden — the SDK's own `font-size: max(16px,
+   0.875rem)` iOS focus-zoom guard (style.js @media pointer:coarse) stays in
+   effect untouched. Popup search boxes (menu/option filter inputs) follow
+   the same rule. */
+@media (pointer: fine) {
+  body .oc-sdk-input, body .oc-sdk-popup-search .oc-sdk-input { font-size: 12px; }
+}
+
+/* ── reduced-motion: guest-side global kill switch (motion-design v2 rule 6) ─
+   The host popup's built-in degradation (DS/:918-922 — only opacity is left)
+   does not reach the guest's own CSS.
+   The semantics are **jump to the final state**, not slow down: entrance
+   animations do not play = content is directly visible (.oc-in's initial
+   state lives only in the keyframe `from`), the shimmer stops sweeping,
+   height transitions open/close instantly, the kit spinner stops spinning.
+   `transition: none` is more thorough than the .01ms trick, and the gate's
+   duration table needs no exception carved out for it. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -8,8 +8,8 @@ import { createRemoteInstancesStore, remoteInstancesPath } from '../../src/core/
 import { ocrcHome } from '../../src/utils/paths.js'
 
 /**
- * CLI default alignment (同源): `sync-config` WITHOUT `--only` follows the
- * record's per-entry sync scope (the panel's "Sync scope" card, persisted in
+ * CLI default alignment: `sync-config` WITHOUT `--only` follows the record's
+ * per-entry sync scope (the panel's "Sync scope" card, persisted in
  * ~/.ocrc/remote-instances.json), and an explicit `--only` still overrides it.
  * The real bridge runs here — only the ssh transport is intercepted — so the
  * command layer, the store and the scope default are exercised end to end.

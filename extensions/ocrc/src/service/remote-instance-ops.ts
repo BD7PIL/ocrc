@@ -12,7 +12,8 @@ import net from 'node:net'
 import { basename } from 'node:path'
 import {
   DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
-  enumerateSshIdentities, latestEngineVersion, latestPublishedPack, redactInstance, resolveEnginePin, sanitizeIgnorePaths,
+  INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, enumerateSshIdentities, latestEngineVersion, latestPublishedPack,
+  redactInstance, resolveEnginePin, sanitizeIgnorePaths,
   type InstanceStatus, type RemoteInstance, type RemoteInstanceManager, type RemoteInstancesStore,
   type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
@@ -82,7 +83,10 @@ export type RemoteInstanceOp =
   /** Push the whitelisted config. A job: two ssh round trips plus a tar
    *  stream, and the peer may be slow. `deletes` are peer-only files the user
    *  explicitly chose — never implied by the diff. `only` narrows the push to
-   *  the tree's checkbox selection (file paths exact, directory paths cover). */
+   *  the tree's checkbox selection (file paths exact, directory paths cover);
+   *  `only` absent means the record's per-entry sync scope is the default
+   *  (the panel's "Sync scope" card — the same default the CLI's `--only`
+   *  absence follows). */
   | { op: 'syncconfig'; id: string; payload?: { deletes?: string[]; keyDeletes?: string[]; only?: string[]; dryRun?: boolean } }
   /** Pull from the peer (peer → control side): peerOnly paths land
    *  zero-conflict; paths that differ on both sides overwrite after a
@@ -157,6 +161,25 @@ export function validateInstancePayload(payload: Partial<RemoteInstance> | undef
   const alias = payload?.sshAlias
   if (alias !== undefined && alias !== null && typeof alias !== 'string') {
     return 'invalid sshAlias: expected a string (empty string restores the default identity)'
+  }
+  // The sync scope is a closed set on both axes: only whitelist entry names
+  // with a known direction survive. `{}` is the explicit "reset to default"
+  // shape the panel's reset button sends; unknown names/values are refused
+  // here (the store's normalize would silently drop them, and a silent drop
+  // is how a typo'd scope looks like it works).
+  const scope = payload?.syncScope
+  if (scope !== undefined && scope !== null) {
+    if (typeof scope !== 'object' || Array.isArray(scope)) {
+      return 'invalid syncScope: expected an object (entry name → push/pull/skip; {} resets to the default)'
+    }
+    for (const [entry, direction] of Object.entries(scope)) {
+      if (!INSTANCE_SYNC_ENTRIES.some((e) => e.entry === entry)) {
+        return `invalid syncScope entry: ${entry} (accepted: ${INSTANCE_SYNC_ENTRIES.map((e) => e.entry).join(', ')})`
+      }
+      if (!SYNC_ENTRY_DIRECTIONS.includes(direction as never)) {
+        return `invalid syncScope direction for ${entry}: ${String(direction)} (accepted: ${SYNC_ENTRY_DIRECTIONS.join(', ')})`
+      }
+    }
   }
   return undefined
 }

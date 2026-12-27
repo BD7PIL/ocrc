@@ -28,6 +28,9 @@ import { post, type RequestFn } from '../shared/service-client.js'
 interface InstanceRow {
   id: string
   name?: string
+  /** Per-entry sync scope (the panel's "Sync scope" card): present and
+   *  non-empty = this record's default scope is customized. */
+  syncScope?: Record<string, string>
   status: {
     state: string
     app?: string
@@ -112,6 +115,12 @@ export function StatusMain() {
                 <span className="oc-dot" aria-hidden="true" />
                 {state.label}
               </span>
+              {/* Read-only pointer, not a control: a customized sync scope is
+                  a fact about this record (the card in the panel owns the
+                  setting itself). */}
+              {Object.keys(row.syncScope ?? {}).length > 0 ? (
+                <span className="oc-xs oc-off oc-row-nowrap">{words.scopeBadge}</span>
+              ) : null}
             </div>
             <span className="oc-xs oc-off oc-truncate">
               {`OpenChamber ${row.status?.app ?? words.commonUnknown} · ${networkLabel(row.status?.egress, locale)}`}

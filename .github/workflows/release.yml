@@ -807,10 +807,15 @@ jobs:
       - name: Publish the verified tarball (provenance, latest — no rebuild here)
         if: steps.plan-gate.outputs.publish == 'publish'
         env:
-          NODE_AUTH_TOKEN: '' # empty string forces the OIDC fallback
+          NODE_AUTH_TOKEN: '' # placeholder expansion only; the sed below removes the line
           TGZ: ${{ steps.reverify.outputs.tgz }}
         run: |
           set -euo pipefail
+          # setup-node's registry-url writes an _authToken placeholder into the
+          # userconfig; its (empty) presence makes npm believe classic auth is
+          # configured and skip the OIDC trusted-publishing exchange entirely
+          # (ENEEDAUTH). Strip the line so npm detects the OIDC environment.
+          sed -i '/_authToken/d' "$NPM_CONFIG_USERCONFIG"
           # "./" makes npm parse the arg as a local file, never as an owner/repo
           # hosted-git shorthand (a bare rel/... path misparses on npm 11.5.1)
           npm publish "./$TGZ" --ignore-scripts --provenance --access public --tag latest

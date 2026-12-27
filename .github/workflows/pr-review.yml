@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   review:
-    uses: BD7PIL/.github/.github/workflows/pr-review.yml@main
+    uses: BD7PIL/.github/.github/workflows/pr-review.yml@1e16cc069f4664de8a39de7ca7a9355b35551503 # BD7PIL/.github main
     with:
       config_path: .github/review-bot.yml
     secrets:

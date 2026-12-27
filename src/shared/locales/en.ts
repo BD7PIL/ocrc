@@ -425,6 +425,24 @@ export const en = {
   pullOverwriteTail: (n: number) => ' (overwrites ' + String(n) + ' local value(s); a snapshot is taken first)',
   pullBtn: (n: number) => 'Pull selected (' + String(n) + ')',
 
+  // Sync scope (the standing per-entry default, inside the Config diff card)
+  scopeSectionTitle: 'Sync scope',
+  scopeSummary: (n: number) => n === 0
+    ? 'Default — every entry syncs both ways'
+    : String(n) + (n === 1 ? ' entry' : ' entries') + ' with a custom direction',
+  scopeHint: 'The standing default for config syncs that carry no explicit selection: the CLI\'s sync-config without --only, and a panel sync whose diff tree above was left untouched. The tree itself stays the per-run override.',
+  scopeApplyNote: 'Changes take effect on the next sync that uses the default scope (a CLI sync-config without --only, or a panel sync with an untouched tree); pulls follow the same directions.',
+  scopeResetBtn: 'Reset to default',
+  scopeEntryAriaLabel: (name: string) => 'Sync scope entry: ' + name,
+  scopeDirectionAriaLabel: (name: string) => 'Sync direction for ' + name,
+  scopeGroupEngineSettings: 'Engine config entries (~/.config/opencode)',
+  scopeDirBoth: 'Both ways',
+  scopeDirPush: 'Push only',
+  scopeDirPull: 'Pull only',
+  scopeDirSkip: 'Excluded',
+  scopeBadge: 'sync scope customized',
+  busyScope: 'Saving sync scope',
+
   // Logs card
   logsTitle: 'Logs (three places)',
   logSummaryController: (line: string) => 'Controller: ' + line,

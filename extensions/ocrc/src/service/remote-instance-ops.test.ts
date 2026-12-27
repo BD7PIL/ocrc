@@ -127,6 +127,27 @@ describe('remote-instance ops', () => {
     expect(JSON.stringify(body)).not.toContain('peer-secret')
   })
 
+  it('syncScope patch is a closed set on both axes: whitelist names × known directions ({} = reset)', async () => {
+    const store = makeStore([instance()])
+    const ops = createRemoteInstanceOps({ store, manager: makeManager() })
+    // A name the whitelist does not own is refused (never silently dropped).
+    expect((await ops.handle({ op: 'patch', id: 'user@h', payload: { syncScope: { 'routing.json': 'pull' as never } } })).status).toBe(400)
+    // A value outside the direction vocabulary is refused.
+    expect((await ops.handle({ op: 'patch', id: 'user@h', payload: { syncScope: { skills: 'both' as never } } })).status).toBe(400)
+    // A non-object shape is refused.
+    expect((await ops.handle({ op: 'patch', id: 'user@h', payload: { syncScope: 'skills' as never } })).status).toBe(400)
+    // Valid directions on real whitelist entries go through and land in the record.
+    const ok = await ops.handle({ op: 'patch', id: 'user@h', payload: { syncScope: { skills: 'skip', 'AGENTS.md': 'pull' } } })
+    expect(ok.status).toBe(200)
+    expect(store.get('user@h')?.syncScope).toEqual({ skills: 'skip', 'AGENTS.md': 'pull' })
+    // `{}` is the explicit back-to-default shape; this raw test store keeps it
+    // verbatim — the production store's normalize turns {} into undefined
+    // (covered by the core round-trip test).
+    const reset = await ops.handle({ op: 'patch', id: 'user@h', payload: { syncScope: {} } })
+    expect(reset.status).toBe(200)
+    expect(store.get('user@h')?.syncScope).toEqual({})
+  })
+
   it('long ops return a job and expose the result through polling', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })

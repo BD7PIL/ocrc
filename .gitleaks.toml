@@ -1,0 +1,9 @@
+# Path-scoped allowlist for synthetic test fixtures only.
+# The flagged literal is a fixed placeholder string inside a unit-test fixture
+# (a fake key file whose content is the literal "KEY"); it is not a credential
+# and never authenticates anything. Scoped by path, not by commit, so history
+# rewrites cannot invalidate the allowlist.
+
+[allowlists]
+description = "synthetic key placeholders in ssh-identities unit test fixtures"
+paths = ['''(^|/)tests/unit/ssh-identities\.test\.ts$''']

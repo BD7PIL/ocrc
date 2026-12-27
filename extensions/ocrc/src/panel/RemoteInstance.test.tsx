@@ -3247,6 +3247,157 @@ describe('start consent card & upgrade keep-old', () => {
   })
 })
 
+// ── Sync scope (the per-entry default inside the Config diff card) ──────────
+
+const SCOPE_DIFF = {
+  localDir: '/home/u/.config/opencode',
+  add: [], change: ['command/changed.md'], same: [], peerOnly: [], unknown: [],
+  auth: { local: true, peer: true },
+  ignore: { patterns: [], filtered: 0 },
+  syncEntries: ['opencode.json', 'opencode.jsonc', 'AGENTS.md', 'CLAUDE.md', 'command', 'skills'],
+  syncScope: { skills: 'skip', 'AGENTS.md': 'pull' },
+  plan: {
+    basename: 'opencode.json', configChanged: false, files: [], deletes: [],
+    keyDeletes: { requested: [], removed: [] },
+    keyDeleteCandidates: [], droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [],
+    notes: [],
+  },
+}
+
+describe('sync scope card (bilingual render)', () => {
+  it('en renders the scope card copy; emitLocale("zh-CN") re-renders the same controls in Chinese; switching back restores English', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: SCOPE_DIFF }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+
+    // The scope SubCard starts collapsed; the head summary carries the
+    // customized count (the config card head also appends the same summary).
+    expect(screen.getAllByText(en.scopeSummary(2)).length).toBeGreaterThan(0)
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.scopeSectionTitle) }).click() })
+    // Group label + hint + every whitelist entry, each with the four-way
+    // direction segment (the entry set is exactly the existing whitelist).
+    expect(screen.getByText(en.scopeGroupEngineSettings)).toBeTruthy()
+    for (const entry of SCOPE_DIFF.syncEntries) {
+      const group = screen.getByRole('group', { name: en.scopeEntryAriaLabel(entry) })
+      expect(group.textContent).toContain(entry)
+    }
+    // Every entry row carries the full four-way direction segment; the
+    // fixture's skip/pull states are the checked ones.
+    expect(screen.getAllByRole('radio', { name: en.scopeDirBoth })).toHaveLength(SCOPE_DIFF.syncEntries.length)
+    expect(screen.getAllByRole('radio', { name: en.scopeDirPush })).toHaveLength(SCOPE_DIFF.syncEntries.length)
+    expect(screen.getAllByRole('radio', { name: en.scopeDirSkip, checked: true })).toHaveLength(1)
+    expect(screen.getAllByRole('radio', { name: en.scopeDirPull, checked: true })).toHaveLength(1)
+    expect(screen.getByText(en.scopeHint)).toBeTruthy()
+    expect(screen.getByText(en.scopeApplyNote)).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.scopeResetBtn })).toBeTruthy()
+
+    // Switch to zh-CN: the same controls re-render in Chinese. The scope card
+    // is still expanded (state survives a locale switch), so collapse it
+    // first to see the collapsed summary, then expand again.
+    await act(async () => { fake.emitLocale('zh-CN') })
+    await act(async () => { screen.getByRole('button', { name: new RegExp(zhCN.scopeSectionTitle) }).click() })
+    expect(screen.getAllByText(zhCN.scopeSummary(2)).length).toBeGreaterThan(0)
+    await act(async () => { screen.getByRole('button', { name: new RegExp(zhCN.scopeSectionTitle) }).click() })
+    expect(screen.getByText(zhCN.scopeGroupEngineSettings)).toBeTruthy()
+    for (const entry of SCOPE_DIFF.syncEntries) {
+      expect(screen.getByRole('group', { name: zhCN.scopeEntryAriaLabel(entry) })).toBeTruthy()
+    }
+    expect(screen.getAllByRole('radio', { name: zhCN.scopeDirBoth })).toHaveLength(SCOPE_DIFF.syncEntries.length)
+    expect(screen.getAllByRole('radio', { name: zhCN.scopeDirPush })).toHaveLength(SCOPE_DIFF.syncEntries.length)
+    expect(screen.getAllByRole('radio', { name: zhCN.scopeDirPull, checked: true })).toHaveLength(1)
+    expect(screen.getAllByRole('radio', { name: zhCN.scopeDirSkip, checked: true })).toHaveLength(1)
+    expect(screen.getByText(zhCN.scopeHint)).toBeTruthy()
+    expect(screen.getByText(zhCN.scopeApplyNote)).toBeTruthy()
+    expect(screen.getByRole('button', { name: zhCN.scopeResetBtn })).toBeTruthy()
+
+    // Back to English.
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByRole('button', { name: en.scopeResetBtn })).toBeTruthy()
+    expect(screen.getByText(en.scopeHint)).toBeTruthy()
+  })
+})
+
+describe('sync scope — persistence payloads & default-scope sync', () => {
+  it('a direction flip patches the record at once; reset sends the explicit back-to-default shape', async () => {
+    const patches: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: SCOPE_DIFF }
+      if (body?.op === 'patch') {
+        patches.push(body.payload)
+        return { status: 200, body: { instance: { ...ROW, syncScope: body.payload?.syncScope } } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: new RegExp(en.scopeSectionTitle) })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.scopeSectionTitle) }).click() })
+    await waitFor(() => expect(screen.getByText(en.scopeGroupEngineSettings)).toBeTruthy())
+
+    // Entries render in whitelist order: opencode.json, opencode.jsonc,
+    // AGENTS.md, … — the third row's "Excluded" flips AGENTS.md from pull-only
+    // to excluded (an immediate patch, ignore-table pattern).
+    const skipRadios = screen.getAllByRole('radio', { name: en.scopeDirSkip })
+    await act(async () => { (skipRadios[2] as HTMLInputElement).click() })
+    await waitFor(() => expect(patches).toHaveLength(1))
+    expect(patches[0]).toEqual({ syncScope: { skills: 'skip', 'AGENTS.md': 'skip' } })
+
+    // The applied reply lands in card state; the reset button sends the
+    // explicit `{}` (back to default) shape.
+    await act(async () => { screen.getByRole('button', { name: en.scopeResetBtn }).click() })
+    await waitFor(() => expect(patches).toHaveLength(2))
+    expect(patches[1]).toEqual({ syncScope: {} })
+  })
+
+  it('an untouched tree omits `only` (the record scope decides); touching the tree sends the explicit selection again', async () => {
+    const syncPayloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: SCOPE_DIFF }
+      if (body?.op === 'syncconfig') {
+        syncPayloads.push(body.payload)
+        return { status: 200, body: { ok: true, detail: 'synced 1 file(s)' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.dryRunBtn)).toBeTruthy())
+
+    // Untouched tree → no explicit selection in the payload (the key is
+    // absent on the wire — JSON drops `undefined`); the bridge reads the
+    // record scope (absent scope = every entry, so this is also
+    // byte-identical to the old always-send behavior).
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(syncPayloads).toHaveLength(1))
+    expect((syncPayloads[0] ?? {})['only']).toBeUndefined()
+
+    // Touching the tree (flip the change leaf to "pull back") makes the
+    // selection explicit again: `only` returns and carries the minimal cover.
+    const pullSegs = screen.getAllByRole('radio', { name: en.segPull })
+    await act(async () => { (pullSegs[pullSegs.length - 1] as HTMLInputElement).click() })
+    await act(async () => { screen.getByText(en.dryRunBtn).click() })
+    await waitFor(() => expect(syncPayloads).toHaveLength(2))
+    expect((syncPayloads[1] ?? {})['only']).toEqual([])
+  })
+})
+
 describe('locale switching', () => {
   const DETAIL = 'backend snapshot k-17: the forward was re-attached by the desktop host'
 

@@ -1,5 +1,8 @@
 import { createRoot } from 'react-dom/client'
 import { RemoteInstance } from './RemoteInstance.js'
+import { wordlist } from '../shared/i18n.js'
+import { en } from '../shared/locales/en.js'
+import { zhCN } from '../shared/locales/zh-CN.js'
 
 /**
  * Preview entry for scripts/preview.mjs (dev tool): mounts the real
@@ -50,6 +53,11 @@ const host = { openUrl: async () => {}, writeClipboard: async () => {} } as neve
 
 createRoot(document.getElementById('root')!).render(<RemoteInstance request={request} host={host} />)
 
+// Click targets come from both wordlists (the panel's locale follows the
+// host; in this detached preview it follows the browser) — the driver never
+// embeds CJK literals, keeping the tree inside the hygiene baseline.
+const labels = (pick: (w: typeof en) => string): string[] => [pick(en), pick(zhCN)]
+
 const buttonByText = (texts: string[]): HTMLElement | null => {
   for (const t of texts) {
     const b = [...document.querySelectorAll('button')].find((x) => x.textContent?.includes(t))
@@ -65,26 +73,25 @@ const theme = new URLSearchParams(location.search).get('theme') ?? ''
 if (theme === 'dark') document.documentElement.dataset.previewTheme = 'dark'
 
 if (scenario === 'remove-modal') {
-  // "···" menu → Remove server → the alert dialog opens. The panel's locale
-  // follows the host (here: the browser default), so the driver tries both
-  // wordlists' labels.
+  // "···" menu → Remove server → the alert dialog opens.
   setTimeout(() => {
-    click(buttonByText(['···', '更多', 'More']))
+    click(buttonByText(labels((w) => w.moreLabel)))
     setTimeout(() => {
-      click(buttonByText(['Remove server', '移除服务器']))
+      click(buttonByText(labels((w) => w.removeServer)))
       document.documentElement.dataset.previewReady = 'remove-modal'
     }, 250)
   }, 500)
 }
 
 if (scenario === 'upgrade-modal') {
-  // Check (plan) first so the upgrade item exists, then "···" menu → upgrade.
+  // Check (plan) first so the upgrade item exists, then "···" menu → upgrade
+  // (the item carries the target version in its label in both locales).
   setTimeout(() => {
-    click(buttonByText(['Check & install', '检查并安装']))
+    click(buttonByText(labels((w) => w.checkAndInstall)))
     setTimeout(() => {
-      click(buttonByText(['···', '更多', 'More']))
+      click(buttonByText(labels((w) => w.moreLabel)))
       setTimeout(() => {
-        click(buttonByText(['Upgrade to', '升级到']))
+        click(buttonByText(['2.11.0']))
         document.documentElement.dataset.previewReady = 'upgrade-modal'
       }, 250)
     }, 900)

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OCRC panel preview</title>
+<link rel="stylesheet" href="/src/shared/guest.css" />
+<!-- The token blocks sit AFTER guest.css on purpose: the host's inline html
+     style must win over the guest stylesheet's 12px pin, exactly like
+     applyHostReady does in the real app. Preview-only host emulation — in
+     the real app the openchamber host injects the semantic token values; the
+     SDK package ships no theme JSON, so this harness approximates the
+     openchamber light/dark palettes. Screenshots taken here are visual
+     proofs of the modal's own parameters (scrim, width, hierarchy). -->
+<style id="preview-host-light">
+  :root {
+    --surface-background: #ffffff;
+    --surface-elevated: #ffffff;
+    --surface-subtle: #f6f6f7;
+    --surface-muted: #f0f0f2;
+    --surface-foreground: #1c1c1e;
+    --surface-muted-foreground: #6e6e73;
+    --surface-elevated-foreground: #1c1c1e;
+    --interactive-border: #d6d6d9;
+    --interactive-hover: rgba(0, 0, 0, 0.04);
+    --interactive-active: rgba(0, 0, 0, 0.08);
+    --interactive-selection: #2c6ebd;
+    --interactive-selection-foreground: #ffffff;
+    --interactive-focus-ring: #2c6ebd;
+    --status-success: #517734;
+    --status-warning: #886914;
+    --status-error: #b7493f;
+    --status-info: #2c6ebd;
+    --success-text: #517734;
+    --warning-text: #886914;
+    --error-text: #b7493f;
+    --info-text: #2c6ebd;
+    --primary: #2c6ebd;
+    --primary-foreground: #ffffff;
+    --primary-text: #2c6ebd;
+    --font-sans: system-ui, sans-serif;
+    --font-mono: ui-monospace, monospace;
+    --radius: 8px;
+    --oc-bg: #ffffff;
+    --oc-elevated: #ffffff;
+    --oc-fg: #1c1c1e;
+    --oc-muted: #6e6e73;
+    --oc-border: #d6d6d9;
+  }
+  html { font-size: 14px; }
+</style>
+<style id="preview-host-dark">
+  html[data-preview-theme="dark"] {
+    --surface-background: #1c1c1e;
+    --surface-elevated: #2c2c2e;
+    --surface-subtle: #3a3a3c;
+    --surface-muted: #2c2c2e;
+    --surface-foreground: #f2f2f7;
+    --surface-muted-foreground: #aeaeb2;
+    --surface-elevated-foreground: #f2f2f7;
+    --interactive-border: #48484a;
+    --interactive-hover: rgba(255, 255, 255, 0.06);
+    --interactive-active: rgba(255, 255, 255, 0.1);
+    --interactive-selection: #4a8bd4;
+    --interactive-selection-foreground: #ffffff;
+    --interactive-focus-ring: #4a8bd4;
+    --status-success: #7fb26a;
+    --status-warning: #d1a94a;
+    --status-error: #e08074;
+    --status-info: #6ea3d8;
+    --success-text: #7fb26a;
+    --warning-text: #d1a94a;
+    --error-text: #e08074;
+    --info-text: #6ea3d8;
+    --primary: #4a8bd4;
+    --primary-foreground: #ffffff;
+    --primary-text: #4a8bd4;
+    --oc-bg: #1c1c1e;
+    --oc-elevated: #2c2c2e;
+    --oc-fg: #f2f2f7;
+    --oc-muted: #aeaeb2;
+    --oc-border: #48484a;
+  }
+  html[data-preview-theme="dark"] { font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/src/panel/preview-main.tsx"></script>
+</body>
+</html>

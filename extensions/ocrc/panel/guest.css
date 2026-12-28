@@ -820,14 +820,15 @@ body .oc-sdk-separator { font-size: 11px; }
   }
 }
 
-/* Modal confirm (alertdialog, APG pattern): a fixed overlay plane at partial
-   opacity of the elevated surface dims the frame for the dialog's lifetime —
-   background content stays non-interactive, and the scrim rides the theme
-   through the token (no literal color). The dialog box itself is the SDK's
-   floating popup layer (.oc-sdk-popup), so edge/shadow/radius are the host
-   kit's own. Esc and Cancel dismiss; initial focus sits on the least
-   destructive action. */
-.oc-modal-overlay { position: fixed; inset: 0; background: var(--surface-elevated, transparent); opacity: 0.6; }
+/* Modal confirm (alertdialog, APG pattern). The scrim is a fixed translucent
+   black — the sanctioned literal (scripts/check-style-tokens.mjs,
+   MODAL_SCRIM table): a scrim must be dark in both themes to lift the dialog
+   off the page; a surface token at partial opacity only works for one theme
+   (the 0.27.1 "grey fog" attempt proved exactly that). The dialog rides the
+   SDK's floating popup layer (.oc-sdk-popup) and adds the kit's raised lift
+   on top, so it clearly floats above the dimmed page. Esc and Cancel
+   dismiss; initial focus sits on the least destructive action. */
+.oc-modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); }
 .oc-modal {
   position: fixed;
   left: 50%;
@@ -835,9 +836,16 @@ body .oc-sdk-separator { font-size: 11px; }
   transform: translate(-50%, -50%);
   display: flex;
   flex-direction: column;
-  gap: calc(8rem / 14);
-  padding: calc(12rem / 14);
-  max-width: calc(340rem / 14);
+  gap: calc(10rem / 14);
+  padding: calc(16rem / 14);
+  width: calc(440rem / 14);
+  background: var(--surface-elevated, transparent);
+  box-shadow: var(--oc-sdk-raised-lift, none);
 }
-.oc-modal-title { margin: 0; }
+/* Title = one tier above the body (host card-title tier 13px/600 is the
+   region-title convention; the dialog title reads as a card title of its
+   own). The actions row right-aligns: destructive confirms keep the primary
+   escape hatch (Cancel) on the left, exactly like the pre-modal banner. */
+.oc-modal-title { margin: 0; font-size: 1rem; font-weight: 600; }
 .oc-modal-body { min-width: 0; }
+.oc-modal .oc-row { justify-content: flex-end; }

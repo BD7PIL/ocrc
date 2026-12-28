@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.2] - 2026-12-28
+
+### Fixed
+
+- The removal/upgrade alert dialog reads as a proper modal: the overlay scrim is a fixed translucent black (dark in both themes, so the dialog lifts off the page instead of washing it grey), the dialog is an opaque elevated surface with its own raised shadow at 440 design px, the title sits one tier above the body, and the action row right-aligns.
+
 ## [0.27.1] - 2026-12-28
 
 ### Fixed

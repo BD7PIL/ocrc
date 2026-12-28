@@ -1,0 +1,33 @@
+/**
+ * Local visual preview for the panel (dev tool, not part of the build).
+ *
+ *   node scripts/preview.mjs [port]
+ *
+ * Serves the real panel sources through vite's dev server and mounts
+ * RemoteInstance with in-memory fixtures (the same shapes the panel tests
+ * use — no host app and no network involved). Pick a state with ?scenario=:
+ *
+ *   remove-modal   opens the "···" menu and picks Remove server (alert dialog)
+ *   upgrade-modal  runs a check, then picks the upgrade item (alert dialog)
+ *   (no scenario)  plain card list
+ *
+ * Point a browser at the printed URL and take screenshots from there.
+ */
+import { createServer } from 'vite'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const port = Number(process.argv[2] ?? 4173)
+
+const server = await createServer({
+  root,
+  server: { port, strictPort: true },
+  logLevel: 'error',
+})
+await server.listen()
+
+console.log('preview ready:')
+console.log(`  plain         http://localhost:${port}/scripts/preview.html`)
+console.log(`  remove modal  http://localhost:${port}/scripts/preview.html?scenario=remove-modal`)
+console.log(`  upgrade modal http://localhost:${port}/scripts/preview.html?scenario=upgrade-modal`)

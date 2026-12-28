@@ -13,8 +13,11 @@
  *                  key quick-pick's alias-in-force marker, 0.27.3)
  *   apply-progress install with the live step track (0.27.4, engine installing)
  *   apply-progress-done  the same install after the job lands done
+ *   extensions-card  expand the OpenChamber extensions SubCard and refresh it
+ *   prefs-card       expand the OpenChamber preferences SubCard and refresh it
  *   (no scenario)  plain card list
  *
+ * Add `&theme=dark` to any URL for the dark host token table.
  * Point a browser at the printed URL and take screenshots from there.
  */
 import { createServer } from 'vite'
@@ -35,3 +38,8 @@ console.log('preview ready:')
 console.log(`  plain         http://localhost:${port}/scripts/preview.html`)
 console.log(`  remove modal  http://localhost:${port}/scripts/preview.html?scenario=remove-modal`)
 console.log(`  upgrade modal http://localhost:${port}/scripts/preview.html?scenario=upgrade-modal`)
+console.log(`  edit alias    http://localhost:${port}/scripts/preview.html?scenario=edit-alias`)
+console.log(`  apply progress      http://localhost:${port}/scripts/preview.html?scenario=apply-progress`)
+console.log(`  apply progress done http://localhost:${port}/scripts/preview.html?scenario=apply-progress-done`)
+console.log(`  extensions card     http://localhost:${port}/scripts/preview.html?scenario=extensions-card  (add &theme=dark for dark)`)
+console.log(`  prefs card          http://localhost:${port}/scripts/preview.html?scenario=prefs-card  (add &theme=dark for dark)`)

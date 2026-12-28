@@ -13,9 +13,9 @@ import net from 'node:net'
 import { basename } from 'node:path'
 import {
   DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
-  INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, enumerateSshIdentities, latestEngineVersion, latestPublishedPack,
+  INSTANCE_SYNC_ENTRIES, PREFS_CARRY_FILES, SYNC_ENTRY_DIRECTIONS, enumerateSshIdentities, latestEngineVersion, latestPublishedPack,
   redactInstance, resolveEnginePin, sanitizeIgnorePaths,
-  type ApplyStepKey, type ApplyStepPhase, type InstanceStatus, type RemoteInstance, type RemoteInstanceManager,
+  type ApplyStepKey, type ApplyStepPhase, type InstanceStatus, type PrefsCarryFile, type RemoteInstance, type RemoteInstanceManager,
   type RemoteInstancesStore,
   type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
@@ -120,6 +120,18 @@ export type RemoteInstanceOp =
    *  and zero key content — returns paths/aliases/field names, never the
    *  material itself. */
   | { op: 'sshidentities' }
+  /** Control-side OpenChamber extensions + remote state (read-only). A job:
+   *  one ssh round trip through the remote guest extension API. */
+  | { op: 'extlist'; id: string }
+  /** Push selected extensions and install/update them through the remote
+   *  OpenChamber's own guest API (possibly one tar push per extension + one
+   *  API round trip — a job). */
+  | { op: 'extsync'; id: string; payload?: { ids?: string[]; carryGrants?: boolean; dryRun?: boolean } }
+  /** Control-side openchamber preference files + the carry plan (read-only). */
+  | { op: 'prefsinfo'; id: string }
+  /** Carry the selected preference files to the remote ~/.config/openchamber
+   *  (backup → replace → read-back; a job). */
+  | { op: 'prefssync'; id: string; payload?: { files?: string[]; dryRun?: boolean } }
   | { op: 'delete'; id: string }
   | { op: 'job'; jobId: string }
 
@@ -654,6 +666,62 @@ export function createRemoteInstanceOps({
         case 'syncauth': {
           if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
           return start(() => manager.syncAuth(op.id), op.id)
+        }
+
+        case 'extlist': {
+          if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
+          return start(() => manager.extensionsList(op.id), op.id)
+        }
+
+        case 'extsync': {
+          if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
+          const ids = op.payload?.ids
+          if (ids !== undefined) {
+            if (!Array.isArray(ids) || ids.some((v) => typeof v !== 'string')) {
+              return { status: 400, body: { error: 'ids must be a string[]' } }
+            }
+            if (ids.length > 64) return { status: 400, body: { error: 'ids must contain at most 64 entries' } }
+            if (ids.some((v) => v.length < 1 || v.length > 128)) {
+              return { status: 400, body: { error: 'each extension id must be 1-128 characters' } }
+            }
+          }
+          if (op.payload?.carryGrants !== undefined && typeof op.payload.carryGrants !== 'boolean') {
+            return { status: 400, body: { error: 'carryGrants must be a boolean' } }
+          }
+          if (op.payload?.dryRun !== undefined && typeof op.payload.dryRun !== 'boolean') {
+            return { status: 400, body: { error: 'dryRun must be a boolean' } }
+          }
+          return start(() => manager.syncExtensions(op.id, {
+            ids,
+            carryGrants: op.payload?.carryGrants,
+            dryRun: op.payload?.dryRun === true,
+          }), op.id)
+        }
+
+        case 'prefsinfo': {
+          if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
+          return start(() => manager.prefsInfo(op.id), op.id)
+        }
+
+        case 'prefssync': {
+          if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
+          const files = op.payload?.files
+          if (files !== undefined) {
+            if (!Array.isArray(files) || files.some((v) => typeof v !== 'string')) {
+              return { status: 400, body: { error: 'files must be a string[]' } }
+            }
+            const unknown = files.filter((file) => !(PREFS_CARRY_FILES as readonly string[]).includes(file))
+            if (unknown.length > 0) {
+              return { status: 400, body: { error: `unknown preference files: ${unknown.join(', ')} (accepted: ${PREFS_CARRY_FILES.join(', ')})` } }
+            }
+          }
+          if (op.payload?.dryRun !== undefined && typeof op.payload.dryRun !== 'boolean') {
+            return { status: 400, body: { error: 'dryRun must be a boolean' } }
+          }
+          return start(() => manager.syncPrefs(op.id, {
+            files: files as PrefsCarryFile[] | undefined,
+            dryRun: op.payload?.dryRun === true,
+          }), op.id)
         }
 
         case 'job': {

@@ -24,7 +24,7 @@ npm test
 npm run typecheck         # src
 npm run typecheck:tests   # tests are typechecked too
 npm run lint              # Biome, lint-only (formatting is not enforced)
-npm test                  # 804 tests (1 runtime-conditional skip)
+npm test                  # 894 tests (1 runtime-conditional skip)
 npm run preflight         # rebuilds the ocrc extension + typechecks + tests + guest invariants
 ```
 
@@ -46,11 +46,11 @@ For panel or status changes, the **UI acceptance contract** applies:
 
 ## Tests
 
-- Unit tests live in `tests/unit/*.test.ts` (Vitest): `npm test`, 804 tests
+- Unit tests live in `tests/unit/*.test.ts` (Vitest): `npm test`, 894 tests
   (one runtime-conditional skip).
-- The extension suite runs separately: `npm --prefix extensions/ocrc test` — 201 tests, including the `en` / `zh-CN` rendering assertions.
+- The extension suite runs separately: `npm --prefix extensions/ocrc test` — 232 tests, including the `en` / `zh-CN` rendering assertions.
 - The release-gate logic is a zero-dependency `node --test` suite:
-  `node --test tests/release/ocrc-release.test.mjs`, 123 tests — the same
+  `node --test tests/release/ocrc-release.test.mjs`, 124 tests — the same
   modules the release workflows call; CI and `preflight` run it too.
 - Add a test with each behaviour change; the suite is the contract for
   argument builders, config merging, gates and the bootstrap sequence.

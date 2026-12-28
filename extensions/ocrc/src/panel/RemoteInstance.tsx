@@ -232,6 +232,89 @@ interface ConfigDiff {
   peerError?: string
 }
 
+/** Remote guest extension record (GET /api/guests shape, only known fields). */
+interface RemoteGuest {
+  id: string
+  name?: string
+  version?: string
+  enabled?: boolean
+  path?: string
+  capabilities?: { requested?: string[]; granted?: string[] }
+}
+
+interface ExtensionListEntry {
+  id: string
+  name: string
+  version: string
+  source: string
+  path: string
+  grants: string[]
+  defaultSelected: boolean
+  remote?: RemoteGuest
+  remoteGrants: string[]
+  disabled: boolean
+  state: 'absent' | 'installed' | 'differs' | 'unknown'
+}
+
+interface ExtensionsListOutcome {
+  ok: boolean
+  entries: ExtensionListEntry[]
+  notes: string[]
+  detail?: string
+}
+
+interface ExtensionSyncOutcome {
+  ok: boolean
+  detail: string
+  notes: string[]
+  results: Array<{ id: string; version: string; action: 'installed' | 'updated' | 'unchanged' | 'failed' | 'dry-run' | 'skipped'; detail?: string }>
+}
+
+const PREFS_FILES = ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'] as const
+type PrefsCarryFile = (typeof PREFS_FILES)[number]
+
+interface PrefsFilePlan {
+  file: PrefsCarryFile
+  local: boolean
+  remote: boolean
+  state: 'new' | 'same' | 'changed' | 'merged' | 'missing-local' | 'unknown'
+  detail?: string
+  settings?: { changed: number; added: number; keptRemote: number }
+}
+
+interface PrefsInfoOutcome {
+  ok: boolean
+  detail?: string
+  files: PrefsFilePlan[]
+  notes: string[]
+}
+
+interface PrefsSyncOutcome {
+  ok: boolean
+  detail: string
+  wrote: PrefsCarryFile[]
+  backup?: string
+  plan?: PrefsFilePlan[]
+  notes: string[]
+}
+
+/** Extension checkbox map after a list read: previous choices stick, new ids
+ *  take their default, ids that disappeared are dropped. */
+function mergeSelected(prev: Record<string, boolean> | undefined, list: ExtensionsListOutcome): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  for (const entry of list.entries) out[entry.id] = prev?.[entry.id] ?? entry.defaultSelected
+  return out
+}
+
+/** Preference checkbox map after a plan read: previous choices stick, new
+ *  files default to "present locally". */
+function mergePrefsSelected(prev: Partial<Record<PrefsCarryFile, boolean>> | undefined, info: PrefsInfoOutcome): Record<PrefsCarryFile, boolean> {
+  const byFile = new Map(info.files.map((plan) => [plan.file, plan]))
+  const out = {} as Record<PrefsCarryFile, boolean>
+  for (const file of PREFS_FILES) out[file] = prev?.[file] ?? byFile.get(file)?.local ?? false
+  return out
+}
+
 /** The form IS the install input; every other value is derived and stays out
  *  of it. */
 interface FormState {
@@ -401,6 +484,7 @@ const WRITE_BUSY_WORDS: Record<string, (w: Wordlist) => string> = {
   // re-read — the reply's scope lands in card state directly), so it joins the
   // write lock like every other store write.
   scope: (w) => w.busyScope,
+  extsync: (w) => w.busyExtSync, prefsync: (w) => w.busyPrefs,
   patch: (w) => w.busyPatch, save: (w) => w.busySave,
 }
 function busyReason(key: string | undefined, locale: UiLocale): string {
@@ -445,6 +529,12 @@ interface ServerCards {
   linkShown?: boolean
   config?: { diff: ConfigDiff; gen: number }
   syncResult?: string
+  /** OpenChamber extensions card (unconditional; `list` stays undefined until
+   *  the user presses Refresh — no automatic ssh on mount). `gen` remounts only
+   *  on the first load; later refreshes keep it so a collapsed state sticks. */
+  ext?: { gen: number; list?: ExtensionsListOutcome; selected: Record<string, boolean>; carryGrants: boolean; result?: string }
+  /** OpenChamber preferences carry card (same unconditional/no-auto-ssh rule). */
+  prefs?: { gen: number; info?: PrefsInfoOutcome; selected: Record<PrefsCarryFile, boolean>; result?: string }
   /** The active tab of the logs card: owned by the card name, dies with it
    *  (reopening returns to the default tab). */
   logsTab?: string
@@ -1893,6 +1983,82 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     patchCard(id, (c) => (c.config ? { syncResult: words.resultLine(word, r.detail) } : {}))
   }, id)
 
+  const loadExtList = (id: string) => run(`extlist:${id}`, async () => {
+    const list = await op<ExtensionsListOutcome>({ op: 'extlist', id })
+    patchCard(id, (c) => ({
+      ext: {
+        gen: c.ext?.gen ?? 0,
+        list,
+        selected: mergeSelected(c.ext?.selected, list),
+        carryGrants: c.ext?.carryGrants ?? false,
+        result: c.ext?.result,
+      },
+    }))
+  }, id)
+
+  const syncExtNow = (id: string) => run(`extsync:${id}`, async (actx) => {
+    const st = card(id).ext
+    const ids = st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : []
+    if (ids.length === 0) return
+    try {
+      const r = await op<ExtensionSyncOutcome>(
+        { op: 'extsync', id, payload: { ids, carryGrants: st?.carryGrants === true } },
+        { id, label: words.busyExtSync },
+        actx,
+      )
+      const list = await op<ExtensionsListOutcome>({ op: 'extlist', id })
+      patchCard(id, (c) => ({
+        ext: {
+          gen: c.ext?.gen ?? 0,
+          list,
+          selected: mergeSelected(c.ext?.selected, list),
+          carryGrants: c.ext?.carryGrants ?? false,
+          result: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail),
+        },
+      }))
+    } catch (err) {
+      patchCard(id, (c) => (c.ext ? { ext: { ...c.ext, result: '' } } : {}))
+      throw err
+    }
+  }, id)
+
+  const loadPrefsInfo = (id: string) => run(`prefsinfo:${id}`, async () => {
+    const info = await op<PrefsInfoOutcome>({ op: 'prefsinfo', id })
+    patchCard(id, (c) => ({
+      prefs: {
+        gen: c.prefs?.gen ?? 0,
+        info,
+        selected: mergePrefsSelected(c.prefs?.selected, info),
+        result: c.prefs?.result,
+      },
+    }))
+  }, id)
+
+  const syncPrefsNow = (id: string) => run(`prefsync:${id}`, async (actx) => {
+    const st = card(id).prefs
+    const files = st ? PREFS_FILES.filter((file) => st.selected[file]) : []
+    if (files.length === 0) return
+    try {
+      const r = await op<PrefsSyncOutcome>(
+        { op: 'prefssync', id, payload: { files, dryRun: false } },
+        { id, label: words.busyPrefs },
+        actx,
+      )
+      const info = await op<PrefsInfoOutcome>({ op: 'prefsinfo', id })
+      patchCard(id, (c) => ({
+        prefs: {
+          gen: c.prefs?.gen ?? 0,
+          info,
+          selected: mergePrefsSelected(c.prefs?.selected, info),
+          result: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail),
+        },
+      }))
+    } catch (err) {
+      patchCard(id, (c) => (c.prefs ? { prefs: { ...c.prefs, result: '' } } : {}))
+      throw err
+    }
+  }, id)
+
   const copy = async (label: string, text: string, scope = 'page') => {
     if (!host) throw new Error(words.noHostClipboard)
     await run(label, async () => { await host.writeClipboard(text) }, scope)
@@ -2224,6 +2390,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         const address = `${row.user ? `${row.user}@` : ''}${row.host}:${row.port}`
         const c = card(row.id)
         const cfg = cfgViews(c)
+        const extState = c.ext
+        const extList = extState?.list
+        const prefsState = c.prefs
+        const prefsInfo = prefsState?.info
         /** The plan card's channel latest wins (fresher); otherwise the copy
          *  fetched at mount. */
         const planLatest = c.plan && c.plan.reply.latestPack && 'version' in c.plan.reply.latestPack ? c.plan.reply.latestPack.version : channelLatest
@@ -3403,6 +3573,215 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     passing. */}
               </SubCard>
             ) : null}
+
+            {/* OpenChamber extensions (SubCard, unconditional): the control-side
+                registry plus the remote guest state. Nothing is fetched until
+                Refresh is pressed (no automatic ssh on mount); a failed read
+                shows only the banner/notes — never state words pretending the
+                remote is unreachable-but-empty. */}
+            <SubCard
+              key={`ext:${extState?.gen ?? 0}`}
+              title={words.extTitle}
+              summary={extList && extList.ok
+                ? words.extSummary(
+                    extList.entries.length,
+                    extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
+                  )
+                : words.extUnknown}
+              defaultOpen={false}
+            >
+              {!extState || !extList ? (
+                <>
+                  <div className="oc-xs oc-muted">{words.extHint}</div>
+                  <div className="oc-row">
+                    <KitButton
+                      size="sm"
+                      variant="outline"
+                      label={words.extRefresh}
+                      loading={busyHas(row.id, `extlist:${row.id}`)}
+                      onClick={() => void loadExtList(row.id)}
+                    />
+                  </div>
+                </>
+              ) : !extList.ok ? (
+                <>
+                  <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={extList.detail ?? words.commonUnknown} /></div>
+                  {extList.notes.map((note, i) => (
+                    <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                  ))}
+                  <div className="oc-row">
+                    <KitButton
+                      size="sm"
+                      variant="outline"
+                      label={words.extRefresh}
+                      loading={busyHas(row.id, `extlist:${row.id}`)}
+                      onClick={() => void loadExtList(row.id)}
+                    />
+                  </div>
+                </>
+              ) : (() => {
+                const entries = extList.entries
+                const selectedCount = entries.filter((entry) => extState.selected[entry.id] ?? entry.defaultSelected).length
+                return (
+                  <>
+                    <div className="oc-xs oc-muted">{words.extHint}</div>
+                    {entries.length === 0 ? (
+                      <div className="oc-xs oc-muted">{words.extNone}</div>
+                    ) : (
+                      <div className="oc-col">
+                        {entries.map((entry) => {
+                          const stateWord = entry.state === 'absent' ? words.extStateAbsent
+                            : entry.state === 'installed' ? words.extStateSame(entry.remote?.version ?? entry.version)
+                              : entry.state === 'differs' ? words.extStateDiffers(entry.remote?.version ?? '?', entry.version)
+                                : words.extUnknown
+                          const grantsWord = extState.carryGrants === false ? words.extGrantsNotCarried
+                            : entry.grants.length > 0 ? words.extGrants(entry.grants.join(', '))
+                              : words.extNoGrants
+                          return (
+                            <div className="oc-row oc-row-wrap" key={entry.id}>
+                              <KitCheck
+                                label={entry.name}
+                                checked={extState.selected[entry.id] ?? entry.defaultSelected}
+                                onChange={(v) => patchCard(row.id, (cur) => (cur.ext
+                                  ? { ext: { ...cur.ext, selected: { ...cur.ext.selected, [entry.id]: v } } }
+                                  : {}))}
+                              />
+                              <span className="oc-xs oc-sdk-mono">v{entry.version}</span>
+                              <span className="oc-xs oc-muted">{stateWord}{entry.disabled ? ` · ${words.extStateDisabled}` : ''}</span>
+                              <span className="oc-xs oc-muted">{grantsWord}</span>
+                              {entry.id === 'ocrc' ? <span className="oc-xs oc-muted">{words.extOcrcNote}</span> : null}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                    <div className="oc-col">
+                      <KitCheck
+                        label={words.extCarryGrants}
+                        checked={extState.carryGrants === true}
+                        onChange={(v) => patchCard(row.id, (cur) => (cur.ext ? { ext: { ...cur.ext, carryGrants: v } } : {}))}
+                      />
+                    </div>
+                    {extState.result ? <div className="oc-sm">{extState.result}</div> : null}
+                    <div className="oc-row">
+                      <KitButton
+                        size="sm"
+                        variant="outline"
+                        label={words.extRefresh}
+                        loading={busyHas(row.id, `extlist:${row.id}`)}
+                        onClick={() => void loadExtList(row.id)}
+                      />
+                      <KitButton
+                        size="sm"
+                        label={words.extSyncBtn(selectedCount)}
+                        disabled={selectedCount === 0 || writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `extsync:${row.id}`)}
+                        onClick={() => void syncExtNow(row.id)}
+                      />
+                    </div>
+                    {extList.notes.map((note, i) => (
+                      <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                    ))}
+                  </>
+                )
+              })()}
+            </SubCard>
+
+            {/* OpenChamber preferences carry (SubCard, unconditional): the four
+                control-side files and what a sync would do; refresh is explicit
+                (no automatic ssh on mount). */}
+            <SubCard
+              key={`prefs:${prefsState?.gen ?? 0}`}
+              title={words.prefsTitle}
+              summary={prefsInfo && prefsInfo.ok
+                ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
+                : words.prefsStateUnknown}
+              defaultOpen={false}
+            >
+              {!prefsState || !prefsInfo ? (
+                <>
+                  <div className="oc-xs oc-muted">{words.prefsHint}</div>
+                  <div className="oc-row">
+                    <KitButton
+                      size="sm"
+                      variant="outline"
+                      label={words.prefsRefresh}
+                      loading={busyHas(row.id, `prefsinfo:${row.id}`)}
+                      onClick={() => void loadPrefsInfo(row.id)}
+                    />
+                  </div>
+                </>
+              ) : !prefsInfo.ok ? (
+                <>
+                  <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={prefsInfo.detail ?? words.commonUnknown} /></div>
+                  {prefsInfo.notes.map((note, i) => (
+                    <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                  ))}
+                  <div className="oc-row">
+                    <KitButton
+                      size="sm"
+                      variant="outline"
+                      label={words.prefsRefresh}
+                      loading={busyHas(row.id, `prefsinfo:${row.id}`)}
+                      onClick={() => void loadPrefsInfo(row.id)}
+                    />
+                  </div>
+                </>
+              ) : (() => {
+                const files = prefsInfo.files
+                const selectedCount = PREFS_FILES.filter((file) => prefsState.selected[file] ?? files.find((plan) => plan.file === file)?.local ?? false).length
+                return (
+                  <>
+                    <div className="oc-xs oc-muted">{words.prefsHint}</div>
+                    <div className="oc-col">
+                      {files.map((plan) => {
+                        const stateWord = plan.state === 'new' ? words.prefsStateNew
+                          : plan.state === 'same' ? words.prefsStateSame
+                            : plan.state === 'changed' ? words.prefsStateChanged
+                              : plan.state === 'merged' ? words.prefsStateMerged((plan.settings?.changed ?? 0) + (plan.settings?.added ?? 0))
+                                : plan.state === 'missing-local' ? words.prefsStateMissing
+                                  : words.prefsStateUnknown
+                        return (
+                          <div className="oc-row oc-row-wrap" key={plan.file}>
+                            <KitCheck
+                              label={plan.file}
+                              checked={prefsState.selected[plan.file] ?? plan.local}
+                              onChange={(v) => patchCard(row.id, (cur) => (cur.prefs
+                                ? { prefs: { ...cur.prefs, selected: { ...cur.prefs.selected, [plan.file]: v } } }
+                                : {}))}
+                            />
+                            <span className="oc-xs oc-muted">{stateWord}</span>
+                            {plan.detail ? <span className="oc-xs oc-muted">{plan.detail}</span> : null}
+                          </div>
+                        )
+                      })}
+                    </div>
+                    {prefsState.result ? <div className="oc-sm">{prefsState.result}</div> : null}
+                    <div className="oc-row">
+                      <KitButton
+                        size="sm"
+                        variant="outline"
+                        label={words.prefsRefresh}
+                        loading={busyHas(row.id, `prefsinfo:${row.id}`)}
+                        onClick={() => void loadPrefsInfo(row.id)}
+                      />
+                      <KitButton
+                        size="sm"
+                        label={words.prefsSyncBtn(selectedCount)}
+                        disabled={selectedCount === 0 || writeBusy !== undefined}
+                        title={writeLockTitle}
+                        loading={busyHas(row.id, `prefsync:${row.id}`)}
+                        onClick={() => void syncPrefsNow(row.id)}
+                      />
+                    </div>
+                    {prefsInfo.notes.map((note, i) => (
+                      <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                    ))}
+                  </>
+                )
+              })()}
+            </SubCard>
 
             {/* Logs (SubCard + tabs): collapsed by default; the collapsed
                 summary carries each group's newest line (truncated). gen = the

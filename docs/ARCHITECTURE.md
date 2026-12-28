@@ -51,11 +51,14 @@ status rail both reach the service through `host.serviceRequest(...)`.
 
 `extensions/ocrc/src/service/remote-instance-ops.ts` is the op layer:
 closed-set field validation, long operations become jobs + polling, password
-redaction. Op list: `list / add / patch / delete / plan / apply / upgrade / up /
-down / probe / status / logs / peerlog / url / pairlink / defaults / uipassword
-/ configdiff / syncconfig / syncauth / job`.
+redaction. Op list (summary, not exhaustive — the closed union lives in
+`remote-instance-ops.ts`): `list / add / patch / delete / plan / apply /
+upgrade / up / down / probe / status / logs / peerlog / url / pairlink /
+laninfo / lanclose / sshidentities / defaults / uipassword / configdiff /
+syncconfig / pullfiles / ignoreadd / ignoreremove / syncauth / extlist / extsync /
+prefsinfo / prefssync / job`.
 
-## 3. The CLI-side modules (`src/`, 26 files, zero runtime dependencies)
+## 3. The CLI-side modules (`src/`, 28 files, zero runtime dependencies)
 
 | Module | Responsibility |
 | --- | --- |
@@ -66,6 +69,8 @@ down / probe / status / logs / peerlog / url / pairlink / defaults / uipassword
 | `core/remote-instances.ts` | Instance record store (`~/.ocrc/remote-instances.json`, 100ms debounce + tmp/rename, 0600) |
 | `core/instance-config.ts` | Read the peer's `~/.config/opencode` layers, diff, deep merge, explicit deletes, credential push (ssh stdin → 0600) |
 | `core/config-merge.ts` | One merge engine: panel-scope leaves override, peer-only keys survive, literal keys swap to `{env:…}` |
+| `core/openchamber-extensions.ts` | Read the control side's openchamber extension registry, parse remote guests, compare states, build the guest API / tar-push scripts |
+| `core/openchamber-prefs.ts` | Settings blacklist + merge, preferences field merge, carry plan, B1/B2 remote scripts |
 | `core/forward-ownership.ts` | Each forward leg writes a marker (pid/role/port); checked before starting a leg (reuse live, clean dead) |
 | `core/ssh-askpass.ts` | Password files: askpass helper (no secrets in the script, values via env), POSIX 0700 / Windows variants |
 | `core/remote-common.ts` | Shared small parts: glibc parsing, retry backoff, ssh options (EL7-compatible) |
@@ -325,3 +330,29 @@ shape (facts observed in upstream sources, not endorsements):
   user-authored layer we must not clobber) instead of whole-file replacement,
   and forward-ownership markers instead of OS-service registration (peer
   self-healing after a reboot is a documented gap, not an accident).
+
+### 8.7 OpenChamber extension sync and preference carry
+
+- **The sync whitelist stays closed.** `INSTANCE_SYNC_ENTRIES` (the six
+  `~/.config/opencode` entries), `syncScope`, and their tripwire tests are not
+  touched by this feature: extension sync and preference carry are separate
+  surfaces with their own commands, ops, panel cards and tests.
+- **No control-side writes.** `~/.config/openchamber/**` is read-only on the
+  control side; extension sync never copies `extensions.json` and preference
+  carry writes only remote copies (settings filtered through the blacklist in
+  `core/openchamber-prefs.ts`).
+- **Credentials and passwords travel on ssh stdin only.** The instance UI
+  password used for the remote guest API login is sent as a base64 login body
+  inside the ssh-stdin script (never in argv, logs, return values, error text or
+  fixtures); the local login body is built in memory. Privileged or secret
+  payloads share the same stdin-only rule.
+- **Grants are explicit opt-in and only grow.** Extension sync installs
+  without grants by default; with `--grants` / the panel switch it PUTs the
+  union of remote and carried grants (filtered to a non-empty `requested` list)
+  and never sends an empty `granted` array. Remote-only extensions, keys and
+  grants are never deleted.
+- **Backups and honesty.** Preference carry backs up remote files under
+  `~/.ocrc/backups/openchamber-prefs/<timestamp>/` (0700/0600), verifies by
+  read-back, and refuses corrupt remote or local JSON with zero writes. An
+  unreadable remote (or missing UI password) reports `unknown`, never
+  "absent"/"missing".

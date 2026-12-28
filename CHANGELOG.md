@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [Unreleased]
+
+### Added
+
+- OpenChamber extension sync: `ocrc remote extensions <id>` (read-only listing of control-side extensions and their remote guest state) and `ocrc remote sync-extensions <id> [--only <ext-id>]... [--grants] [--dry-run]` push extension directories to `~/.ocrc/extensions/<id>` and install/update them through the remote OpenChamber's own guest extension API. Install-only by default (`--grants` opts in to carrying approved grants; the remote grant set only grows and an empty `granted` array is never sent); the remote `extensions.json` is never copied and remote-only extensions are never removed. The panel gains an unconditional **OpenChamber extensions** card (explicit Refresh, no automatic ssh).
+- OpenChamber preference carry: `ocrc remote prefs <id>` and `ocrc remote sync-prefs <id> [--only <file>]... [--dry-run]` carry the control side's `settings.json` (remote ∪ filtered local; credential and machine-local keys never travel), `preferences.json` (field-level merge keeping remote-only fields/top-level keys), `routing.json` and `plugin-switches.json` (+ `.last-good`) to the remote `~/.config/openchamber`. Remote originals are backed up under `~/.ocrc/backups/openchamber-prefs/<timestamp>/`, writes are verified by read-back, corrupt JSON is refused with zero writes, and the panel gains an unconditional **OpenChamber preferences** card.
+
 ## [0.27.4] - 2026-12-28
 
 ### Added

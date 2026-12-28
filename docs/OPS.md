@@ -83,7 +83,11 @@ ocrc remote up user@192.0.2.10 --open
 
 **HTTP surface** (panel/automation): `GET/POST /api/remote-instance`,
 `PATCH /api/remote-instance/:id`,
-`:id/plan|apply|up|down|status|logs|url|delete`. `apply`/`upgrade` need
+`:id/plan|apply|up|down|status|logs|url|delete`. The op layer also exposes
+`extlist` / `extsync` (OpenChamber extension sync) and `prefsinfo` /
+`prefssync` (preference carry) as jobs, plus the config-sync ops
+(`configdiff`, `syncconfig`, `pullfiles`, `ignoreadd`/`ignoreremove`,
+`laninfo`/`lanclose`, `sshidentities`). `apply`/`upgrade` need
 confirmation (`apply` is `confirm:true`, otherwise 409 + dryRun; `upgrade`
 uses a second confirmation block in the panel, an explicit CLI command is the
 confirmation). `op:job` polling carries `logTail` (the console's log stream).
@@ -98,9 +102,12 @@ the fix and that the OpenCode runtime applies it immediately). Long operations
 auto-expand the **operation console** in the card (phase track + live log,
 auto-expand on failure, collapse to a result chip 3 seconds after success);
 the version row shows `observed version (pin X)` — observed comes from the
-instance's self-report (survives service restarts). The Logs card polls every
-5 seconds while open. All visuals come from host tokens (token table and
-rules: [design/panel-tokens-2026-10-24.md](design/panel-tokens-2026-10-24.md)).
+instance's self-report (survives service restarts). Two additional collapsed
+cards sit on every instance card and fetch nothing until *Refresh* is pressed:
+**OpenChamber extensions** (control-side extensions + remote state, install-only
+by default) and **OpenChamber preferences** (the four-file carry plan). The Logs
+card polls every 5 seconds while open. All visuals come from host tokens (token
+table and rules: [design/panel-tokens-2026-10-24.md](design/panel-tokens-2026-10-24.md)).
 
 **One-command takeover (bootstrap)**
 
@@ -794,8 +801,103 @@ Three semantics you must know (all source-verified):
   checked"; the "next: start" hint becomes "was online before — start will
   reuse, not restart" when a previous probe saw it online.
 
+**OpenChamber extensions (control side → remote)**
+
+The control side's `~/.config/openchamber/extensions.json` lists installed
+openchamber extensions (`installedIds`, `capabilityGrants`, …). Extension sync
+reads that registry and each extension's own directory, pushes the directory to
+`~/.ocrc/extensions/<id>` on the remote, and installs/updates it through the
+**remote openchamber's own guest extension API** (`POST /api/guests`,
+`PUT /api/guests/<id>/capabilities`) — the registry file itself is never
+copied.
+
+```bash
+ocrc remote extensions <id> [--json]                       # read-only: local extensions + remote state
+ocrc remote sync-extensions <id> [--only <ext-id>]... [--grants] [--dry-run]
+```
+
+- **Default selection**: every local extension except `ocrc` (the control-side
+  panel extension itself is opt-in via `--only ocrc` / the panel checkbox). An
+  explicit `--only` may name any local extension id; unknown or unsafe ids fail
+  with zero ssh.
+- **Install-only by default (grants off)**: without `--grants` (or the panel's
+  "carry grants" switch) the remote guest is installed/updated and its
+  capabilities are left alone. `--grants` carries the control side's approved
+  grants: the PUT body is the **union** of the remote guest's existing
+  `capabilities.granted` and the carried grants (filtered to a non-empty
+  `capabilities.requested` list when the remote guest declares one); grants
+  only ever grow, remote-only grants are never removed, and an empty union
+  skips the PUT entirely — **we never send `granted: []`** (the endpoint
+  replaces the whole set).
+- **Non-destructive**: extensions are never uninstalled and remote-only
+  extensions are never deleted. The push stages into
+  `~/.ocrc/extensions/.<id>.stage.$$`, swaps into place, and restores the
+  previous tree if the swap fails; `.git` is excluded from the tar stream.
+  After a successful install the extension is read back from `GET /api/guests`
+  and checked for id/version/grants before the run counts as ok.
+- **Remote dependency**: the remote openchamber's loopback API is spoken to
+  with the remote's `curl` (same dependency as the component installer); a
+  missing `curl` fails with an explicit message. The UI password travels only
+  in the base64 login body inside the ssh-stdin script (never argv, never
+  logged, never returned). `extensions.json` is never written on the remote.
+- **Honesty**: an unreachable remote, a missing UI password or a failed guest
+  API read returns `ok:false` and marks every entry `unknown` — "could not
+  ask" is never shown as "not installed". Without `--grants`, local approved
+  grants are shown as "not carried".
+- **Undo**: there is no remote uninstall from ocrc; re-sync to update, or
+  remove the extension in the remote openchamber UI. The staged swap's
+  previous tree is restored automatically if the final `mv` fails.
+
+**OpenChamber preferences carry (control side → remote `~/.config/openchamber`)**
+
+```bash
+ocrc remote prefs <id> [--json]                            # read-only: carry plan per file
+ocrc remote sync-prefs <id> [--dry-run]                    # carry all four files present locally
+ocrc remote sync-prefs <id> --only settings.json --only preferences.json
+```
+
+Four files are planned and carried (the control side's copies are read-only
+inputs; the remote `~/.config/openchamber` is created with `mkdir -p` when it
+does not exist yet):
+
+| File | Rule |
+|---|---|
+| `settings.json` | Remote ∪ filtered local (`{...remote, ...localFiltered}`): local wins, **remote-only keys survive** (including a blocked key the remote already holds), and machine-local/credential keys never enter. The blacklist lives in `src/core/openchamber-prefs.ts` (`SETTINGS_BLOCKED_KEYS`, `SETTINGS_BLOCKED_PREFIXES`, `SETTINGS_DEVICE_LOCAL_KEYS`); upstream additions of machine-only keys must update those tables. |
+| `preferences.json` | Fields-level merge: `{...remoteDoc, version: 1, fields: {...remoteFields, ...localFields}}` — local fields win, remote-only fields and unknown top-level keys survive. `updatedAt` is ignored when comparing/reading back (including `surfaces.*.updatedAt`). |
+| `routing.json` | Local text verbatim (remote schema is strict; no merge). Remote-only top-level keys are replaced and the plan says `will be dropped: <keys>`. |
+| `plugin-switches.json` | Local text verbatim, plus `plugin-switches.json.last-good` (local `.last-good` when present, otherwise the same text as the main file). Remote-only top-level keys / a differing `disabled` list are named in the plan detail. |
+
+- **Default selection**: every file present on the control side; explicitly
+  naming a file that is missing locally fails with zero ssh. A missing remote
+  JSON file is `new`.
+- **Backup + read-back**: before replacing, existing remote files are copied to
+  `~/.ocrc/backups/openchamber-prefs/<timestamp>/` (directory 0700, files
+  0600), then the staged files are moved into place atomically (files 0600).
+  After a 2s settle the files are read back and compared: settings must deep-equal
+  the merged document, preferences must contain every local field with equal
+  values (remote extra fields are kept and noted), routing/plugin-switches/
+  `.last-good` must deep-equal the expected documents. Mismatch fails the run
+  with the backup path and the restore line.
+- **Refusals (zero writes)**: control-side `settings.json`/`preferences.json`
+  (or a selected file) that is invalid JSON, or any **remote** selected JSON
+  file that is corrupt — the detail names the file. Remote JSON is never
+  silently overwritten when unreadable.
+- **When it takes effect**: remote openchamber re-reads `settings.json` /
+  `preferences.json` on each request and watches them, so external writes apply
+  without a restart; "settings will update N keys" is shown for a merge.
+  `plugin-switches.json` denials only refresh the managed config after the
+  instance refreshes or restarts (the success notes say so). `routing.json` is
+  read per request with no cache.
+- **Restore/undo** (remote, via ssh): each backup directory holds the previous
+  files, e.g.
+  `ssh <host> 'cp -p ~/.ocrc/backups/openchamber-prefs/<timestamp>/settings.json ~/.config/openchamber/settings.json'`.
+  Backups are kept; ocrc never deletes remote files or remote-only keys.
+
 **Change and rollback**
 
+- Restore remote openchamber preference files from a carry backup:
+  `ssh <host> 'cp -p ~/.ocrc/backups/openchamber-prefs/<timestamp>/<file> ~/.config/openchamber/<file>'`
+  (backups live under the remote home, directory 0700 / files 0600).
 - Change version: `ocrc remote apply <id> --app-version 2.4.0 --engine-version 2.1.0`
   (the old tree is kept as `<prefix>.ocrc-bak` automatically).
 - Engine only: same with `--engine-version`; or place the engine on the peer
@@ -928,13 +1030,13 @@ the same — it **never** pretends to be an empty list.
 
 ```bash
 npm install && npm run build      # CLI (tsc); zero runtime dependencies
-npm test                          # 804 tests (the instance line; 1 runtime-conditional skip)
+npm test                          # 894 tests (the instance line; 1 runtime-conditional skip)
 npm run typecheck && npm run typecheck:tests
 npm run preflight                 # before committing (lint/doc links + rebuild the ocrc extension +
                                   # three typechecks + CLI/extension suites + coverage floor +
                                   # guest/style gates + artifact staging)
 
-npm --prefix extensions/ocrc test          # extension suite, 201 tests (includes en/zh-CN rendering assertions)
+npm --prefix extensions/ocrc test          # extension suite, 232 tests (includes en/zh-CN rendering assertions)
 bash scripts/accept-remote-instance.sh --target user@host   # real-peer end-to-end acceptance
 ```
 

@@ -7,6 +7,7 @@ import { formatSyncScope } from '../core/instance-config.js'
 import { DEFAULT_APP_VERSION, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, PROXY_DEFAULTS, RECONNECT_DEFAULTS, buildDesktopHandoff, instanceIdFor, type RemoteInstance } from '../core/remote-instance.js'
 import { appPayloadPath, buildOfflineGuardExports, ensureAppPayload, ensureEngineBinary, ensureRuntimePayload, runtimePayloadPath, sha512Base64, sha256Hex, appTreeDir } from '../core/remote-instance-push.js'
 import { resolveComponentSources } from '../core/components.js'
+import { PREFS_CARRY_FILES, type PrefsCarryFile } from '../core/openchamber-prefs.js'
 import { bootstrapRemoteInstance, type BootstrapRecordInput, type BootstrapStep } from '../core/remote-instance-bootstrap.js'
 import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import net from 'node:net'
@@ -127,6 +128,15 @@ USAGE:
   ocrc remote config-pull <id> <path>... [--dry-run]
                                    pull peer paths back to the control side (peerOnly is conflict-free; "differs on both sides" snapshots to
                                    ~/.ocrc/pull-backup-<timestamp>/ before overwriting; 512MB cap; paths relative to ~/.config/opencode)
+  ocrc remote extensions <id> [--json]        control-side openchamber extensions + their state on the remote (read-only)
+  ocrc remote sync-extensions <id> [--only <ext-id>]... [--grants] [--dry-run]
+                                              push the selected extensions and install them via the remote openchamber's
+                                              extension API (install only by default; --grants also carries the grants approved
+                                              on this computer); no --only = every local extension except ocrc
+  ocrc remote prefs <id> [--json]             control-side openchamber preference files + the carry plan (read-only)
+  ocrc remote sync-prefs <id> [--only <file>]... [--dry-run]
+                                              carry settings.json / preferences.json / routing.json / plugin-switches.json to the remote
+                                              (~/.config/openchamber; remote files are backed up first; no --only = every file present locally)
   ocrc remote sync-auth <id>       write this machine's auth.json api credentials into the running engine
                                     (commits only when the target instance is bound; refuses for stopped instances — no pre-seeded shared auth.json)
   ocrc remote upgrade <id> [--to V] [--keep-old]
@@ -192,7 +202,7 @@ const BOOL_FLAGS: ReadonlySet<string> = new Set([
   'help', 'yes', 'dry-run', 'force', 'json', 'open',
   'no-proxy', 'no-provision', 'offline-guard', 'keep-old', 'allow-local',
   'no-sync-auth', 'no-sync-config', 'no-pairlink', 'no-open-pairlink', 'with-components',
-  'prefer-commented-target',
+  'prefer-commented-target', 'grants',
 ])
 
 /** Exported for tests only (pure function, no side effects). */
@@ -1045,6 +1055,95 @@ export async function main(argv: string[]): Promise<void> {
     console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
     if (r.pulled?.length) console.log(`  pulled: ${r.pulled.join(', ')}`)
     if (r.backedUp?.length) console.log(`  snapshotted (copy back anytime): ${r.backupRoot}`)
+    if (!r.ok) process.exit(1)
+    return
+  }
+
+  if (sub === 'extensions') {
+    const instance = resolveInstance(args.slice(1), flags)
+    const m = manager()
+    const out = await m.extensionsList(instance.id)
+    m.dispose()
+    if (flags.has('json')) {
+      console.log(JSON.stringify(out))
+      if (!out.ok) process.exit(1)
+      return
+    }
+    for (const entry of out.entries) {
+      const stateWord = entry.state === 'absent' ? 'not installed'
+        : entry.state === 'installed' ? `installed v${entry.remote?.version ?? entry.version}`
+          : entry.state === 'differs' ? `differs (remote v${entry.remote?.version ?? '?'}, local v${entry.version})`
+            : 'unknown'
+      const grantsWord = entry.grants.length > 0 ? ` grants: ${entry.grants.join(', ')}` : ''
+      const disabledWord = entry.disabled ? ' (disabled on the remote)' : ''
+      const ocrcWord = entry.id === 'ocrc' ? ' (control-side panel extension)' : ''
+      console.log(`  ${entry.id} v${entry.version} ${stateWord}${disabledWord}${grantsWord}${ocrcWord}`)
+    }
+    for (const note of out.notes) console.log(`  · ${note}`)
+    console.log(`${out.ok ? 'OK  ' : 'FAIL'} ${out.detail ?? ''}`)
+    if (!out.ok) process.exit(1)
+    return
+  }
+
+  if (sub === 'sync-extensions') {
+    const instance = resolveInstance(args.slice(1), flags)
+    const only = flagAll(argv, 'only').map((value) => value.trim()).filter(Boolean)
+    const m = manager()
+    const r = await m.syncExtensions(instance.id, {
+      ids: only.length > 0 ? only : undefined,
+      carryGrants: flags.has('grants'),
+      dryRun: flags.has('dry-run'),
+    })
+    m.dispose()
+    console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
+    for (const result of r.results) {
+      if (result.action === 'unchanged' || result.action === 'dry-run') continue
+      console.log(`  ${result.id} v${result.version} ${result.action}${result.detail ? `: ${result.detail}` : ''}`)
+    }
+    for (const note of r.notes) console.log(`  · ${note}`)
+    if (!r.ok) process.exit(1)
+    return
+  }
+
+  if (sub === 'prefs') {
+    const instance = resolveInstance(args.slice(1), flags)
+    const m = manager()
+    const out = await m.prefsInfo(instance.id)
+    m.dispose()
+    if (flags.has('json')) {
+      console.log(JSON.stringify(out))
+      if (!out.ok) process.exit(1)
+      return
+    }
+    for (const plan of out.files) {
+      const stateWord = plan.state === 'merged' && plan.settings
+        ? `merged (changed ${plan.settings.changed}, added ${plan.settings.added}, keptRemote ${plan.settings.keptRemote})`
+        : plan.state
+      const detail = plan.detail && plan.state !== 'merged' ? ` — ${plan.detail}` : ''
+      console.log(`  ${plan.file} ${stateWord}${detail}`)
+    }
+    for (const note of out.notes) console.log(`  · ${note}`)
+    console.log(`${out.ok ? 'OK  ' : 'FAIL'} ${out.detail ?? `${out.files.length} preference file(s)`}`)
+    if (!out.ok) process.exit(1)
+    return
+  }
+
+  if (sub === 'sync-prefs') {
+    const instance = resolveInstance(args.slice(1), flags)
+    const only = flagAll(argv, 'only').map((value) => value.trim()).filter(Boolean)
+    const bad = only.filter((file) => !(PREFS_CARRY_FILES as readonly string[]).includes(file))
+    if (bad.length > 0) {
+      console.log(`FAIL unknown preference files: ${bad.join(', ')} (accepted: ${PREFS_CARRY_FILES.join(', ')})`)
+      process.exit(1)
+    }
+    const m = manager()
+    const r = await m.syncPrefs(instance.id, {
+      files: only.length > 0 ? only as PrefsCarryFile[] : undefined,
+      dryRun: flags.has('dry-run'),
+    })
+    m.dispose()
+    console.log(`${r.ok ? 'OK  ' : 'FAIL'} ${r.detail}`)
+    for (const note of r.notes) console.log(`  · ${note}`)
     if (!r.ok) process.exit(1)
     return
   }

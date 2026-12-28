@@ -3849,3 +3849,312 @@ describe('backend error & detail passthrough (English end to end)', () => {
     expect(zhCN.authUndecided('').length).toBeLessThan(4)
   })
 })
+
+// ── OpenChamber extensions + preference carry SubCards ──────────────────────
+
+describe('OpenChamber extensions card', () => {
+  const EXT_LIST = {
+    ok: true, notes: [], detail: '2 local extension(s), 1 on the remote',
+    entries: [
+      {
+        id: 'resource-monitor', name: 'Resource Monitor', version: '1.6.0', source: 'git',
+        path: '/home/demo/.config/openchamber/extensions/resource-monitor', grants: ['service'], defaultSelected: true,
+        remote: {
+          id: 'resource-monitor', version: '1.6.0', enabled: true,
+          path: '/home/demo/.ocrc/extensions/resource-monitor',
+          capabilities: { requested: ['service'], granted: ['service'] },
+        },
+        remoteGrants: ['service'], disabled: false, state: 'installed',
+      },
+      {
+        id: 'ocrc', name: 'OCRC', version: '0.27.4', source: 'git',
+        path: '/home/demo/.config/openchamber/extensions/ocrc', grants: ['service'], defaultSelected: false,
+        remoteGrants: [], disabled: false, state: 'absent',
+      },
+    ],
+  }
+
+  it('renders unconditionally without ssh; refresh loads the list; defaults select ocrc off, grants off, and toggling grants shows them', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // Both new SubCards render collapsed and ask for nothing on mount.
+    expect(screen.getByRole('button', { name: new RegExp(en.extTitle) })).toBeTruthy()
+    expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
+    // Collapsed summary is the neutral unknown wording.
+    expect(screen.getAllByText(en.extUnknown).length).toBeGreaterThan(0)
+
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    expect(screen.getByRole('button', { name: en.extRefresh })).toBeTruthy()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
+
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy())
+    expect((screen.getByRole('checkbox', { name: 'Resource Monitor' }) as HTMLElement).getAttribute('aria-checked')).toBe('true')
+    expect((screen.getByRole('checkbox', { name: 'OCRC' }) as HTMLElement).getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText(en.extStateSame('1.6.0'))).toBeTruthy()
+    expect(screen.getByText(en.extStateAbsent)).toBeTruthy()
+    expect(screen.getByText(en.extOcrcNote)).toBeTruthy()
+    // v4: carry-grants is off by default — rows show "grants not carried".
+    expect((screen.getByRole('checkbox', { name: en.extCarryGrants }) as HTMLElement).getAttribute('aria-checked')).toBe('false')
+    expect(screen.getAllByText(en.extGrantsNotCarried)).toHaveLength(2)
+    expect(screen.queryByText(en.extGrants('service'))).toBeNull()
+    expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy()
+
+    await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
+    expect(screen.getAllByText(en.extGrants('service'))).toHaveLength(2)
+    expect(screen.queryByText(en.extGrantsNotCarried)).toBeNull()
+  })
+
+  it('extsync sends ids/carryGrants, holds the write lock with the ext sync busy wording, then explicitly re-reads extlist', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const syncPayloads: Array<Record<string, unknown> | undefined> = []
+    let extlistCalls = 0
+    const { request, calls } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') {
+        extlistCalls += 1
+        return { status: 200, body: EXT_LIST }
+      }
+      if (body?.op === 'extsync') {
+        syncPayloads.push(body.payload)
+        await gate
+        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(extlistCalls).toBe(1))
+
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // Write lock: the sync button is loading and the card's write controls carry the busy wording.
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).getAttribute('aria-busy')).toBe('true'))
+    expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyExtSync))
+    expect(syncPayloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'extlist')).toHaveLength(1)
+
+    await act(async () => { release(); await gate })
+    await waitFor(() => expect(extlistCalls).toBe(2))
+    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy())
+  })
+
+  it('ticking carry grants sends carryGrants:true', async () => {
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
+    await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => expect(payloads).toHaveLength(1))
+    expect(payloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: true })
+  })
+
+  it('list.ok === false renders only the banner + notes (no state words, no sync button)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') {
+        return { status: 200, body: { ok: false, entries: EXT_LIST.entries, notes: ['note from list'], detail: 'login to the remote OpenChamber failed (HTTP 401)' } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByText('login to the remote OpenChamber failed (HTTP 401)')).toBeTruthy())
+    expect(screen.getByText(/note from list/)).toBeTruthy()
+    expect(screen.queryByText(en.extStateSame('1.6.0'))).toBeNull()
+    expect(screen.queryByText(en.extStateAbsent)).toBeNull()
+    expect(screen.queryByText(/Sync selected extensions/)).toBeNull()
+    // Refresh stays available to retry.
+    expect(screen.getByRole('button', { name: en.extRefresh })).toBeTruthy()
+  })
+
+  it('an empty local registry renders extNone and disables the sync button', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: { ok: true, entries: [], notes: [], detail: '0 local extension(s), 0 on the remote' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByText(en.extNone)).toBeTruthy())
+    const sync = screen.getByRole('button', { name: en.extSyncBtn(0) }) as HTMLButtonElement
+    expect(sync.disabled).toBe(true)
+  })
+
+  it('renders bilingually (en → zh-CN → back)', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.getByRole('button', { name: new RegExp(en.extTitle) })).toBeTruthy()
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByText(en.extHint)).toBeTruthy())
+    expect(screen.getByText(en.extCarryGrants)).toBeTruthy()
+    expect(screen.getByText(en.extStateAbsent)).toBeTruthy()
+
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.extHint)).toBeTruthy()
+    expect(screen.getByText(zhCN.extCarryGrants)).toBeTruthy()
+    expect(screen.getByText(zhCN.extStateAbsent)).toBeTruthy()
+    expect(screen.getAllByText(zhCN.extGrantsNotCarried)).toHaveLength(2)
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByText(en.extHint)).toBeTruthy()
+  })
+})
+
+describe('OpenChamber preferences card', () => {
+  const PREFS_INFO = {
+    ok: true, detail: '4 preference file(s) checked', notes: [],
+    files: [
+      { file: 'settings.json', local: true, remote: true, state: 'merged', detail: 'changed 41, added 0, keptRemote 3', settings: { changed: 41, added: 0, keptRemote: 3 } },
+      { file: 'preferences.json', local: true, remote: true, state: 'changed' },
+      { file: 'routing.json', local: true, remote: false, state: 'new' },
+      { file: 'plugin-switches.json', local: true, remote: false, state: 'new' },
+    ],
+  }
+
+  it('renders unconditionally without ssh; refresh fills the plan (default selection local-present) and merged counts', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prefsinfo') return { status: 200, body: PREFS_INFO }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
+    expect(screen.getAllByText(en.prefsStateUnknown).length).toBeGreaterThan(0)
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
+
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
+    expect(screen.getByRole('button', { name: en.prefsRefresh })).toBeTruthy()
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
+    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(screen.getByText(en.prefsStateMerged(41))).toBeTruthy())
+    expect(screen.getByText('changed 41, added 0, keptRemote 3')).toBeTruthy()
+    expect(screen.getByText(en.prefsStateChanged)).toBeTruthy()
+    expect(screen.getAllByText(en.prefsStateNew)).toHaveLength(2)
+    for (const file of ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json']) {
+      expect((screen.getByRole('checkbox', { name: file }) as HTMLElement).getAttribute('aria-checked')).toBe('true')
+    }
+    expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) })).toBeTruthy()
+  })
+
+  it('prefssync sends the selected files, holds the write busy lock, then explicitly re-reads prefsinfo', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    let infoCalls = 0
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prefsinfo') {
+        infoCalls += 1
+        return { status: 200, body: PREFS_INFO }
+      }
+      if (body?.op === 'prefssync') {
+        payloads.push(body.payload)
+        await gate
+        return { status: 200, body: { ok: true, detail: 'synced 4 file(s): settings.json; backup: /home/demo/.ocrc/backups/openchamber-prefs/x', wrote: ['settings.json'], notes: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(infoCalls).toBe(1))
+
+    await act(async () => { screen.getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) }).getAttribute('aria-busy')).toBe('true'))
+    expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyPrefs))
+    expect(payloads[0]).toEqual({
+      files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'],
+      dryRun: false,
+    })
+    expect(infoCalls).toBe(1)
+
+    await act(async () => { release(); await gate })
+    await waitFor(() => expect(infoCalls).toBe(2))
+    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'synced 4 file')))).toBeTruthy())
+  })
+
+  it('info.ok === false renders only the banner + notes (no plan rows, no sync button)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prefsinfo') {
+        return { status: 200, body: { ok: false, detail: 'failed to read the remote OpenChamber preference files: refused', files: PREFS_INFO.files, notes: ['plan note'] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(screen.getByText('failed to read the remote OpenChamber preference files: refused')).toBeTruthy())
+    expect(screen.getByText(/plan note/)).toBeTruthy()
+    expect(screen.queryByText(en.prefsStateMerged(41))).toBeNull()
+    expect(screen.queryByText(/Sync preferences \(/)).toBeNull()
+    expect(screen.getByRole('button', { name: en.prefsRefresh })).toBeTruthy()
+  })
+
+  it('renders bilingually (en → zh-CN → back)', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prefsinfo') return { status: 200, body: PREFS_INFO }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(screen.getByText(en.prefsHint)).toBeTruthy())
+    expect(screen.getByText(en.prefsStateMerged(41))).toBeTruthy()
+
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.prefsHint)).toBeTruthy()
+    expect(screen.getByText(zhCN.prefsStateMerged(41))).toBeTruthy()
+    expect(screen.getByText(zhCN.prefsStateChanged)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByText(en.prefsHint)).toBeTruthy()
+  })
+})

@@ -120,6 +120,12 @@ ocrc remote up|down <id>             # start / stop (relay leg + forwards come w
                                      # (--yes for non-interactive, --no-provision to skip)
 ocrc remote pairlink <id>            # one-time pairing link
 ocrc remote config-diff|sync-config|sync-auth <id>
+ocrc remote extensions <id> [--json]   # control-side openchamber extensions + remote state (read-only)
+ocrc remote sync-extensions <id> [--only <ext-id>]... [--grants] [--dry-run]
+                                      # install via the remote openchamber extension API (install-only by default)
+ocrc remote prefs <id> [--json]        # openchamber preference carry plan (read-only)
+ocrc remote sync-prefs <id> [--only <file>]... [--dry-run]
+                                      # carry settings/preferences/routing/plugin-switches (backed up first)
 ocrc remote peerlog <id> | logs <id> | upgrade <id> | remove <id>
 ocrc remote rollback <id>             # back to the retained previous version slot + restart + health check
 ocrc remote prune <id> [--dry-run]    # drop retained old version slots; the running version is never touched
@@ -179,13 +185,13 @@ Linux.
 
 ```bash
 npm install && npm run build         # CLI (tsc) — no runtime dependencies
-npm test                             # 804 tests (the instance line; 1 runtime-conditional skip)
+npm test                             # 894 tests (the instance line; 1 runtime-conditional skip)
 npm run test:coverage && npm run check:coverage
                                      # coverage gate: floors pinned in scripts/coverage-baseline.json
                                      # (global + src/cli/ + the bootstrap sequencer). Only raise a
                                      # floor together with the tests that raised it — never lower it.
 npm run typecheck && npm run typecheck:tests
-node --test tests/release/ocrc-release.test.mjs   # release-gate logic, 123 tests (zero-dep node --test;
+node --test tests/release/ocrc-release.test.mjs   # release-gate logic, 124 tests (zero-dep node --test;
                                                   # the modules the release workflows call; in ci.yml + preflight)
 npm run preflight                    # BEFORE COMMITTING: lint, doc links, rebuilds the ocrc extension,
                                      # typechecks, tests, release-gate tests, coverage gate,
@@ -207,7 +213,7 @@ edit `src/` without rebuilding and CI's dist check fails.
 > pure TypeScript transpiled at publish time.
 
 ```bash
-npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 201 tests
+npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 232 tests
 bash scripts/accept-remote-instance.sh --target user@host   # end-to-end acceptance on a real peer
 ```
 

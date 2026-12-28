@@ -1351,6 +1351,69 @@ describe('upgrade path & operation console', () => {
     await waitFor(() => expect(screen.getByText(/reuse-installed check did not pass/)).toBeTruthy())
   })
 
+  it('install progress: the apply console renders the real step list (done ✓ / active ⟳ / pending muted), the N/M counter, and a failed step goes red', { timeout: 20_000 }, async () => {
+    let jobCalls = 0
+    const steps = (states: Array<[string, string]>) => ({ mode: 'push', items: states.map(([key, state]) => ({ key, state })) })
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'apply') return { status: 202, body: { jobId: 'job-apply-steps' } }
+      if (body?.op === 'job') {
+        jobCalls += 1
+        if (jobCalls === 1) return { status: 200, body: { job: { state: 'running', steps: steps([['probe', 'done'], ['runtime', 'done'], ['engine', 'active'], ['app', 'pending']]) }, logTail: ['pushing runtime 24.22.0'] } }
+        if (jobCalls === 2) return { status: 200, body: { job: { state: 'running', steps: steps([['probe', 'done'], ['runtime', 'failed'], ['engine', 'pending'], ['app', 'pending']]) }, logTail: ['runtime push failed'] } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: false, detail: 'runtime: pushed' } }, steps: steps([['probe', 'done'], ['runtime', 'failed'], ['engine', 'pending'], ['app', 'pending']]) } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(/Install on the remote machine/)).toBeTruthy())
+    await act(async () => { screen.getByText(/Install on the remote machine/).click() })
+    await act(async () => { screen.getByText(en.confirmInstall).click() })
+    // Poll 1: the step track is live — faces match exactly what the poll said.
+    await waitFor(() => expect(document.querySelector('[data-testid="console-steps"]')).toBeTruthy(), { timeout: 6000 })
+    expect(screen.getByTestId('console-steps-counter').textContent).toBe(en.stepsCounter(2, 4))
+    expect(document.querySelector('[data-step="probe"]')?.getAttribute('data-kind')).toBe('done')
+    expect(document.querySelector('[data-step="runtime"]')?.getAttribute('data-kind')).toBe('done')
+    expect(document.querySelector('[data-step="engine"]')?.getAttribute('data-kind')).toBe('active')
+    expect(document.querySelector('[data-step="app"]')?.getAttribute('data-kind')).toBe('pending')
+    // Poll 2: the runtime push failed — the row goes red (failed kind).
+    await waitFor(() => expect(document.querySelector('[data-step="runtime"]')?.getAttribute('data-kind')).toBe('failed'), { timeout: 6000 })
+    // Poll 3: the job exits — the steps track stays on the done console (a
+    // failed install never fabricates completion of the never-started rows).
+    await waitFor(() => expect(document.querySelector(`[data-testid="console-${FRESH.id}"]`)?.getAttribute('data-phase')).toBe('done'), { timeout: 8000 })
+    expect(document.querySelector('[data-step="engine"]')?.getAttribute('data-kind')).toBe('pending')
+    expect(screen.getByTestId('console-steps-counter').textContent).toBe(en.stepsCounter(1, 4))
+  })
+
+  it('install progress renders bilingually (emitLocale zh-CN re-renders the step labels and the counter)', { timeout: 20_000 }, async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'apply') return { status: 202, body: { jobId: 'job-apply-steps-zh' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running', steps: { mode: 'push', items: [{ key: 'probe', state: 'done' }, { key: 'runtime', state: 'active' }, { key: 'engine', state: 'pending' }, { key: 'app', state: 'pending' }] } }, logTail: [] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(/Install on the remote machine/)).toBeTruthy())
+    await act(async () => { screen.getByText(/Install on the remote machine/).click() })
+    await act(async () => { screen.getByText(en.confirmInstall).click() })
+    await waitFor(() => expect(document.querySelector('[data-testid="console-steps"]')).toBeTruthy(), { timeout: 6000 })
+    const rowText = (key: string) => document.querySelector(`[data-step="${key}"]`)?.textContent ?? ''
+    expect(rowText('runtime')).toBe(en.applyStepPushRuntime)
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(rowText('runtime')).toBe(zhCN.applyStepPushRuntime)
+    expect(rowText('probe')).toBe(zhCN.applyStepProbe)
+    expect(screen.getByTestId('console-steps-counter').textContent).toBe(zhCN.stepsCounter(1, 4))
+    await act(async () => { fake.emitLocale('en') })
+    expect(rowText('runtime')).toBe(en.applyStepPushRuntime)
+  })
+
   it('two machines never wipe each other\'s button state (per-row busy)', async () => {
     // STOPPED's up is a long job (running forever); ROW (online) "open UI" must
     // not be dragged into loading by it.

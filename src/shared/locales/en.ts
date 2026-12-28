@@ -163,6 +163,18 @@ export const en = {
   consoleLogShow: (n: number) => 'Console log (' + String(n) + ')',
   consoleNoLogs: '(no logs yet — an operation that just started may wait for the first poll)',
   consoleCopyLogs: 'Copy logs',
+  // Install step progress (apply jobs): labels come from the manager's real
+  // step events; the reuse mode says "check" because it never pushes bytes.
+  stepsTrackLabel: 'Install progress',
+  stepsCounter: (n: number, total: number) => `${n}/${total} steps`,
+  applyStepProbe: 'Probe environment',
+  applyStepPushRuntime: 'Push Node runtime',
+  applyStepInstallEngine: 'Install OpenCode',
+  applyStepPushApp: 'Push OpenChamber',
+  applyStepComponents: 'Install components',
+  applyStepCheckRuntime: 'Check Node runtime',
+  applyStepVerifyEngine: 'Verify OpenCode version',
+  applyStepCheckApp: 'Check OpenChamber version',
   consoleFailedTitle: (label: string) => label + ' failed',
 
   // Post-start verification line

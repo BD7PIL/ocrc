@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { RemoteInstance, RemoteInstanceManager, RemoteInstancesStore } from '../../../../src/remote-instance/index.js'
+import type { ApplyStepKey, ApplyStepPhase, RemoteInstance, RemoteInstanceManager, RemoteInstancesStore } from '../../../../src/remote-instance/index.js'
 import { createRemoteInstancesStore } from '../../../../src/remote-instance/index.js'
 import { createRemoteInstanceOps, type RemoteInstanceOp } from './remote-instance-ops.js'
 
@@ -44,7 +44,21 @@ function makeStore(initial: RemoteInstance[] = []): RemoteInstancesStore {
 function makeManager(): RemoteInstanceManager {
   return {
     plan: vi.fn(async (id: string) => ({ id, target: 'h:22', reachable: true, engineCandidates: [], actions: ['install'], url: 'http://127.0.0.1:4610' })),
-    apply: vi.fn(async () => ({ ok: true, detail: 'provisioning complete' })),
+    // The shared mock fires the three package steps common to both install
+    // modes (push and reuse); `probe` is push-only and the real bridge decides
+    // that from the record, so it stays out of this mock. The leading await
+    // lets the 202 reply land before any event fires — an apply is a job, not
+    // an inline answer.
+    apply: vi.fn(async (_id: string, opts?: { force?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      await Promise.resolve()
+      opts?.onStep?.('runtime', 'start')
+      opts?.onStep?.('runtime', 'done')
+      opts?.onStep?.('engine', 'start')
+      opts?.onStep?.('engine', 'done')
+      opts?.onStep?.('app', 'start')
+      opts?.onStep?.('app', 'done')
+      return { ok: true, detail: 'provisioning complete' }
+    }),
     upgrade: vi.fn(async () => ({ ok: true, changed: true, from: '2.2.0', to: '2.3.3', detail: 'upgrade complete' })),
     up: vi.fn(async () => ({ ok: true, detail: 'online' })),
     down: vi.fn(async () => ({ ok: true, detail: 'stopped' })),
@@ -176,7 +190,77 @@ describe('remote-instance ops', () => {
     expect(started.status).toBe(202)
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
-    expect(manager.apply).toHaveBeenCalledWith('user@h', { force: true })
+    expect(manager.apply).toHaveBeenCalledWith('user@h', { force: true, onStep: expect.any(Function) })
+  })
+
+  it('apply jobs carry live step progress: the expected list is seeded from record facts, flipped by manager events, reconciled at exit', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    expect(started.status).toBe(202)
+    const jobId = (started.body as { jobId: string }).jobId
+    type Steps = { mode: string; items: Array<{ key: string; state: string }> }
+    const stepsOf = (reply: { body: unknown }) =>
+      (reply.body as { job: { steps?: Steps } }).job.steps
+
+    // The first poll already sees the full expected list: push mode seeds
+    // probe → runtime → engine → app (seeded synchronously from record facts,
+    // before any event). The pending-first-poll semantics are pinned exactly
+    // by the gated mid-run test below.
+    const first = stepsOf(await ops.handle({ op: 'job', jobId }))
+    expect(first?.mode).toBe('push')
+    expect(first?.items.map((s) => s.key)).toEqual(['probe', 'runtime', 'engine', 'app'])
+
+    // The manager mock fires every step's real start/done — after the ok exit
+    // the record reads 4/4 done.
+    const job = await waitJob(ops, jobId)
+    expect(job.state).toBe('done')
+    expect((job as unknown as { steps: Steps }).steps.items.every((s) => s.state === 'done')).toBe(true)
+    expect((job as unknown as { steps: Steps }).steps.items).toHaveLength(4)
+  })
+
+  it('step states flip only on real events: a mid-run read shows done/active/pending, and a failed exit marks the active step without completing the never-started ones', async () => {
+    const manager = makeManager()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    manager.apply = vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      opts?.onStep?.('probe', 'start')
+      opts?.onStep?.('probe', 'done')
+      opts?.onStep?.('runtime', 'start')
+      await gate
+      opts?.onStep?.('runtime', 'failed')
+      return { ok: false, detail: 'the runtime push failed' }
+    })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    const jobId = (started.body as { jobId: string }).jobId
+    type Steps = { mode: string; items: Array<{ key: string; state: string }> }
+    const jobOf = (reply: { body: unknown }) => (reply.body as { job: { state: string; steps?: Steps } }).job
+
+    // Mid-run: exactly what happened so far — nothing more.
+    const mid = jobOf(await ops.handle({ op: 'job', jobId }))
+    expect(mid.state).toBe('running')
+    expect(mid.steps?.items.map((s) => s.state)).toEqual(['done', 'active', 'pending', 'pending'])
+
+    release()
+    const job = (await waitJob(ops, jobId)) as unknown as { state: string; result?: { ok?: boolean }; steps: Steps }
+    expect(job.state).toBe('done')
+    expect(job.result?.ok).toBe(false)
+    // Reconciliation from the job's own verdict: the failed step stays failed,
+    // the never-started rows stay pending (no invented completion).
+    expect(job.steps.items.map((s) => s.state)).toEqual(['done', 'failed', 'pending', 'pending'])
+  })
+
+  it('a reuse record seeds the three check steps in reuse mode (no probe row — reuse never probes a pack tier)', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance({ provision: 'reuse' })]), manager })
+    const started = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    expect(started.status).toBe(202)
+    const jobId = (started.body as { jobId: string }).jobId
+    const first = (await ops.handle({ op: 'job', jobId })).body as { job: { steps?: { mode: string; items: Array<{ key: string; state: string }> } } }
+    expect(first.job.steps?.mode).toBe('reuse')
+    expect(first.job.steps?.items.map((s) => s.key)).toEqual(['runtime', 'engine', 'app'])
+    await waitJob(ops, jobId)
   })
 
   it('up/down/probe are jobs; delete stops and removes', async () => {

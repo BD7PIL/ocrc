@@ -15,7 +15,8 @@ import {
   DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
   INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, enumerateSshIdentities, latestEngineVersion, latestPublishedPack,
   redactInstance, resolveEnginePin, sanitizeIgnorePaths,
-  type InstanceStatus, type RemoteInstance, type RemoteInstanceManager, type RemoteInstancesStore,
+  type ApplyStepKey, type ApplyStepPhase, type InstanceStatus, type RemoteInstance, type RemoteInstanceManager,
+  type RemoteInstancesStore,
   type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
 
@@ -184,6 +185,15 @@ export function validateInstancePayload(payload: Partial<RemoteInstance> | undef
   return undefined
 }
 
+/** One install sub-step in a job record. `state` advances only on real events
+ *  from the manager (`onStep`) — pending rows are the honest "not started
+ *  yet", never a timer-derived guess. The `key` set is the manager's
+ *  ApplyStepKey; the panel owns localization. */
+export interface JobStep {
+  key: ApplyStepKey
+  state: 'pending' | 'active' | 'done' | 'failed'
+}
+
 interface Job {
   state: 'running' | 'done' | 'error'
   result?: unknown
@@ -192,6 +202,52 @@ interface Job {
   /** Which instance this job operates on — `op:job` uses it to stream that
    *  instance's control-side log tail while the job runs (the operation console). */
   instanceId?: string
+  /** Install sub-step progress (apply jobs only): the full expected list is
+   *  seeded up front from record facts (push vs reuse — the record decides),
+   *  then flipped by manager events as each step really starts/finishes. */
+  steps?: JobStep[]
+  /** How the steps read: push-install pushes bytes; reuse-install only checks.
+   *  The panel picks the label set from this mode (a reuse job must not say
+   *  "push"). */
+  stepsMode?: 'push' | 'reuse'
+}
+
+/** Apply an onStep event to the job's step list. An unknown key appends its
+ *  row (defensive: the seeded list comes from record facts, the events come
+ *  from the manager — a key the seeder did not predict is still real). */
+function applyStepEvent(job: Job, key: ApplyStepKey, phase: ApplyStepPhase): void {
+  if (!job.steps) return
+  let step = job.steps.find((s) => s.key === key)
+  if (!step) {
+    step = { key, state: 'pending' }
+    job.steps.push(step)
+  }
+  step.state = phase === 'start' ? 'active' : phase === 'failed' ? 'failed' : 'done'
+}
+
+/** The install's expected step list, from facts the service already holds: the
+ *  record's provision mode decides push (probe → runtime → engine → app) vs
+ *  reuse (three package checks). No fabricated entries: `components` is seeded
+ *  only for an explicit component list, and unanticipated keys still append on
+ *  their real events. */
+function seedApplySteps(provision: 'push' | 'reuse'): JobStep[] {
+  const keys: ApplyStepKey[] = provision === 'reuse'
+    ? ['runtime', 'engine', 'app']
+    : ['probe', 'runtime', 'engine', 'app']
+  return keys.map((key) => ({ key, state: 'pending' as const }))
+}
+
+/** Final reconciliation at job exit, from the job's own verdict only: an ok
+ *  apply means every seeded step ran (active/pending → done); an errored job
+ *  marks the active step failed and leaves never-started rows pending. */
+function reconcileStepsAtExit(job: Job, result: unknown): void {
+  if (!job.steps) return
+  const ok = (result as { ok?: boolean } | undefined)?.ok !== false
+  for (const step of job.steps) {
+    if (step.state === 'failed') continue
+    if (ok) step.state = 'done'
+    else if (step.state === 'active') step.state = 'failed'
+  }
 }
 
 /**
@@ -273,19 +329,21 @@ export function createRemoteInstanceOps({
     }
   }
 
-  const start = (fn: () => Promise<unknown>, instanceId?: string): OpsReply => {
+  const start = (fn: (job: Job) => Promise<unknown>, instanceId?: string): OpsReply => {
     prune()
     const jobId = randomUUID()
     const job: Job = { state: 'running', startedAt: Date.now(), instanceId }
     jobs.set(jobId, job)
-    void fn()
+    void fn(job)
       .then((result) => {
         job.state = 'done'
         job.result = result
+        reconcileStepsAtExit(job, result)
       })
       .catch((err: unknown) => {
         job.state = 'error'
         job.error = (err as Error).message
+        reconcileStepsAtExit(job, undefined)
       })
     return { status: 202, body: { jobId } }
   }
@@ -346,7 +404,18 @@ export function createRemoteInstanceOps({
           if (op.payload?.confirm !== true) {
             return { status: 409, body: { error: 'writing to the remote host requires explicit confirmation (confirm: true)', dryRun: true } }
           }
-          return start(() => manager.apply(op.id, { force: op.payload?.force === true }))
+          return start((job) => {
+            // Seed the expected step list from the record's provision mode —
+            // push vs reuse is a record fact, so the panel can show N/M from
+            // the first poll; every flip after that is a real manager event.
+            const mode = inst.provision === 'reuse' && op.payload?.force !== true ? 'reuse' : 'push'
+            job.steps = seedApplySteps(mode)
+            job.stepsMode = mode
+            return manager.apply(op.id, {
+              force: op.payload?.force === true,
+              onStep: (key: ApplyStepKey, phase: ApplyStepPhase) => applyStepEvent(job, key, phase),
+            })
+          }, op.id)
         }
 
         case 'upgrade': {
@@ -593,7 +662,7 @@ export function createRemoteInstanceOps({
           return {
             status: 200,
             body: {
-              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt },
+              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? 'push', items: job.steps } : undefined },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same
               // log `op:logs` serves — milestones the manager itself wrote, never

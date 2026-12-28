@@ -11,6 +11,8 @@
  *   upgrade-modal  runs a check, then picks the upgrade item (alert dialog)
  *   edit-alias     opens the edit form and presses the alias candidate (the
  *                  key quick-pick's alias-in-force marker, 0.27.3)
+ *   apply-progress install with the live step track (0.27.4, engine installing)
+ *   apply-progress-done  the same install after the job lands done
  *   (no scenario)  plain card list
  *
  * Point a browser at the printed URL and take screenshots from there.

@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.1] - 2026-12-28
+
+### Fixed
+
+- The ssh quick-pick enumerates the real user `~/.ssh` again: the scan was pointed at the controller's data root (`~/.ocrc/.ssh`), where no identities ever exist, so key and config-alias candidates never appeared on real machines. The quick pick reads read-only metadata (key filenames and config aliases) and never touches private key contents.
+- The credentials row no longer renders a dangling empty pair of parentheses after a probe-failure reason (a reason that already ends in its own parentheses no longer gets wrapped in another pair; en and zh-CN).
+
+### Changed
+
+- Removal and upgrade confirmations follow the standard WAI-ARIA APG alert-dialog pattern (role="alertdialog" over a non-interactive overlay): Escape and Cancel dismiss, initial focus lands on the least destructive action and returns to the trigger on close, and the destructive confirm uses the destructive variant.
+
 ## [0.27.0] - 2026-12-26
 
 ### Added

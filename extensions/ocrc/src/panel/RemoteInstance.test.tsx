@@ -3593,4 +3593,82 @@ describe('backend error & detail passthrough (English end to end)', () => {
     await act(async () => { screen.getByRole('button', { name: en.start }).click() })
     await waitFor(() => expect(screen.getByText(/post-start read-only verification did not complete: read-back interrupted — re-run verify-auth later/)).toBeTruthy(), { timeout: 8000 })
   })
+
+  it('removal asks once in an alert-dialog modal: confirm sends delete, cancel/Escape do not, focus lands on Cancel and returns to the trigger', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const trigger = screen.getByText(en.moreLabel).closest('button') as HTMLButtonElement
+
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+
+    // APG alert-dialog shape: modal, both copy lines, destructive confirm.
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    expect(screen.getByText(en.removeTitle)).toBeTruthy()
+    expect(screen.getByText(/Only deletes this controller-side record/)).toBeTruthy()
+    expect(screen.getByText(en.removeConfirm)).toBeTruthy()
+    // Initial focus lands on the least-destructive action (Cancel).
+    expect((document.activeElement as HTMLElement).textContent).toBe(en.cancelLabel)
+
+    // Escape dismisses without writing anything and returns focus to the trigger.
+    await act(async () => { fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'delete')).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+
+    // Cancel path: re-open, cancel — still no write.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByText(en.removeConfirm)).toBeTruthy())
+    await act(async () => { screen.getByText(en.cancelLabel).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'delete')).toBe(false)
+
+    // Confirm path: re-open, confirm — the delete op goes out.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByText(en.removeConfirm)).toBeTruthy())
+    await act(async () => { screen.getByText(en.removeConfirm).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'delete')).toBe(true))
+  })
+
+  it('the removal modal copy renders bilingually (emitLocale zh-CN re-renders title/body/confirm)', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByText(en.removeTitle)).toBeTruthy())
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.removeTitle)).toBeTruthy()
+    expect(screen.getByText(zhCN.removeBody)).toBeTruthy()
+    expect(screen.getByText(zhCN.removeConfirm)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByText(en.removeTitle)).toBeTruthy()
+  })
+
+  it('the undecided auth reason never renders stacked/empty parens (en + zh composers)', () => {
+    const reason = 'the engine credential probe failed (could not reach the remote machine, or its output was malformed)'
+    // A reason that itself ends with ')' must not come out as "...())".
+    expect(en.authUndecided(reason)).toBe('Undecided — ' + reason)
+    expect(en.authUndecided(reason)).not.toContain('())')
+    expect(zhCN.authUndecided(reason)).toBe('未定 — ' + reason)
+    // A normal reason keeps the parenthesised form.
+    expect(en.authUndecided('probe failed')).toBe('Undecided (probe failed)')
+    expect(zhCN.authUndecided('probe failed')).toBe('未定（probe failed）')
+    // An empty reason renders no placeholder parens at all.
+    expect(en.authUndecided('')).toBe('Undecided')
+    expect(zhCN.authUndecided('')).toBe('未定')
+  })
 })

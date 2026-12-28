@@ -819,3 +819,25 @@ body .oc-sdk-separator { font-size: 11px; }
     transition: none !important;
   }
 }
+
+/* Modal confirm (alertdialog, APG pattern): a fixed overlay plane at partial
+   opacity of the elevated surface dims the frame for the dialog's lifetime —
+   background content stays non-interactive, and the scrim rides the theme
+   through the token (no literal color). The dialog box itself is the SDK's
+   floating popup layer (.oc-sdk-popup), so edge/shadow/radius are the host
+   kit's own. Esc and Cancel dismiss; initial focus sits on the least
+   destructive action. */
+.oc-modal-overlay { position: fixed; inset: 0; background: var(--surface-elevated, transparent); opacity: 0.6; }
+.oc-modal {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  gap: calc(8rem / 14);
+  padding: calc(12rem / 14);
+  max-width: calc(340rem / 14);
+}
+.oc-modal-title { margin: 0; }
+.oc-modal-body { min-width: 0; }

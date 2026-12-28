@@ -6,7 +6,7 @@ import { egressModeLabel, networkLabel, phaseLabel, stateLabel, tierLabel } from
 import { useHostLocale, wordlist, type UiLocale } from '../shared/i18n.js'
 import type { Wordlist } from '../shared/locales/en.js'
 import { buildFileTree, checkState, leafPaths, minCover, setSubtree, type TreeNode } from '../shared/file-tree.js'
-import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitSegmented, KitSeparator, KitSpinner, KitSwitch, KitTabs, SubCard } from '../shared/kit.js'
+import { KitBadge, KitBanner, KitButton, KitCheck, KitEmpty, KitIcon, KitField, KitMenu, KitModal, KitSegmented, KitSeparator, KitSpinner, KitSwitch, KitTabs, SubCard } from '../shared/kit.js'
 import { post, type RequestFn } from '../shared/service-client.js'
 
 /**
@@ -2467,72 +2467,56 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             </div>
 
             {/* Upgrade confirmation (a disk write + instance restart → one
-                explicit confirmation). The "keep old version slot" switch is
-                the panel equivalent of CLI upgrade --keep-old: off by default
-                (the old slot is swept automatically after a successful
-                upgrade — the CLI/panel convention), on keeps it with rollback
-                as the escape hatch; the banner wording follows the switch
-                instead of a static sentence. */}
+                explicit confirmation, an alert-dialog modal like removal).
+                The "keep old version slot" switch is the panel equivalent of
+                CLI upgrade --keep-old: off by default (the old slot is swept
+                automatically after a successful upgrade — the CLI/panel
+                convention), on keeps it with rollback as the escape hatch;
+                the body wording follows the switch instead of a static
+                sentence. */}
             {c.confirmUpgrade && upgradeTo ? (
-              <div className="oc-col oc-in">
-                <KitBanner
-                  tone="warning"
-                  title={words.upgradeConfirmTitle(upgradeTo)}
-                  body={words.upgradeConfirmBody(
-                    c.upgradeKeepOld ? words.upgradeSlotKeep : words.upgradeSlotClean,
-                    row.appVersion,
-                    engineUpgradeTo ? words.upgradeEngineFollowTo(engineUpgradeTo) : words.upgradeEngineLatest,
-                  )}
-                />
-                <div className="oc-row">
-                  <KitSwitch
-                    label={words.keepOldSwitch}
-                    checked={c.upgradeKeepOld === true}
-                    title={c.upgradeKeepOld ? words.keepOldOn : words.keepOldOff}
-                    onChange={(v) => patchCard(row.id, { upgradeKeepOld: v })}
-                  />
-                </div>
-                <div className="oc-row">
-                  <KitButton
-                    size="sm"
-                    label={words.upgradeConfirmBtn(upgradeTo)}
-                    disabled={writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `upgrade:${row.id}`)}
-                    onClick={() => void upgradeNow(row, upgradeTo, c.upgradeKeepOld === true)}
-                  />
-                  <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { confirmUpgrade: false })} />
-                </div>
-              </div>
+              <KitModal
+                title={words.upgradeConfirmTitle(upgradeTo)}
+                body={(
+                  <div className="oc-col oc-in">
+                    <span>{words.upgradeConfirmBody(
+                      c.upgradeKeepOld ? words.upgradeSlotKeep : words.upgradeSlotClean,
+                      row.appVersion,
+                      engineUpgradeTo ? words.upgradeEngineFollowTo(engineUpgradeTo) : words.upgradeEngineLatest,
+                    )}</span>
+                    <KitSwitch
+                      label={words.keepOldSwitch}
+                      checked={c.upgradeKeepOld === true}
+                      title={c.upgradeKeepOld ? words.keepOldOn : words.keepOldOff}
+                      onChange={(v) => patchCard(row.id, { upgradeKeepOld: v })}
+                    />
+                  </div>
+                )}
+                confirmLabel={words.upgradeConfirmBtn(upgradeTo)}
+                cancelLabel={words.cancelLabel}
+                onConfirm={() => void upgradeNow(row, upgradeTo, c.upgradeKeepOld === true)}
+                onCancel={() => patchCard(row.id, { confirmUpgrade: false })}
+              />
             ) : null}
 
-            {/* Removal is destructive: ask once (opened from the menu,
-                confirmed here). */}
+            {/* Removal is destructive: ask once in an alert-dialog modal
+                (opened from the menu; only the controller-side record goes —
+                the instance on the remote machine is stopped first and left
+                in place). */}
             {c.remove ? (
-              <div className="oc-col oc-in">
-                <KitBanner
-                  tone="warning"
-                  title={words.removeTitle}
-                  body={words.removeBody}
-                />
-                <div className="oc-row">
-                  <KitButton
-                    size="sm"
-                    variant="destructive"
-                    label={words.removeConfirm}
-                    disabled={writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `delete:${row.id}`)}
-                    onClick={() => void run(`delete:${row.id}`, async () => {
-                      await op({ op: 'delete', id: row.id })
-                      // Ownership cleanup: this server's cards and sub-states
-                      // (including console leftovers) die immediately.
-                      dropCard(row.id)
-                    }, row.id)}
-                  />
-                  <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { remove: false })} />
-                </div>
-              </div>
+              <KitModal
+                title={words.removeTitle}
+                body={words.removeBody}
+                confirmLabel={words.removeConfirm}
+                cancelLabel={words.cancelLabel}
+                onConfirm={() => void run(`delete:${row.id}`, async () => {
+                  await op({ op: 'delete', id: row.id })
+                  // Ownership cleanup: this server's cards and sub-states
+                  // (including console leftovers) die immediately.
+                  dropCard(row.id)
+                }, row.id)}
+                onCancel={() => patchCard(row.id, { remove: false })}
+              />
             ) : null}
 
             {/* Details (SubCard): facts + two switches (settings, not actions).

@@ -9,6 +9,8 @@
  *
  *   remove-modal   opens the "···" menu and picks Remove server (alert dialog)
  *   upgrade-modal  runs a check, then picks the upgrade item (alert dialog)
+ *   edit-alias     opens the edit form and presses the alias candidate (the
+ *                  key quick-pick's alias-in-force marker, 0.27.3)
  *   (no scenario)  plain card list
  *
  * Point a browser at the printed URL and take screenshots from there.

@@ -511,6 +511,15 @@ const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
  * ~/.ssh. Alias candidates carry their own detail line; selecting one dials
  * through the config as a whole (decided service-side), the host field stays
  * as typed.
+ *
+ * Alias selection is **loud and hard to lose** (0.27.3): with an alias on, a
+ * selection marker line sits between the candidates and the path input (the
+ * input must stay empty for aliases — an unmarked empty field read as "no
+ * identity", and the dial silently fell back to the default key). Empty input
+ * events on the path field (a stray focus-poke, an IME composition, an
+ * autofill pass — all observed in the field) no longer clear the alias: only
+ * a real non-empty entry switches to path mode. Clicking the selected alias
+ * again is the explicit way back to the default identity.
  */
 function SshKeyPick(props: {
   list: SshIdentityList | null
@@ -522,8 +531,12 @@ function SshKeyPick(props: {
   const words = props.words
   const candidates = props.list?.candidates ?? []
   const asList = candidates.length > 5
-  const pick = (c: SshIdentityCandidate) =>
-    c.kind === 'alias' ? props.onPick({ keyPath: '', alias: c.value }) : props.onPick({ keyPath: c.value, alias: '' })
+  const pick = (c: SshIdentityCandidate) => {
+    if (c.kind !== 'alias') return props.onPick({ keyPath: c.value, alias: '' })
+    // Clicking the selected alias again deselects it (explicit "default
+    // identity" — the only kind of off-switch an aria-pressed control has).
+    props.onPick(props.valueAlias === c.value ? { keyPath: '', alias: '' } : { keyPath: '', alias: c.value })
+  }
   const isOn = (c: SshIdentityCandidate) =>
     c.kind === 'alias' ? props.valueAlias === c.value : !props.valueAlias && props.valuePath === c.value
   const label = (c: SshIdentityCandidate): string => (c.recent ? words.keyRecentSuffix(c.label) : c.label)
@@ -576,15 +589,31 @@ function SshKeyPick(props: {
       ) : null}
       {/* Hand-typed path (first-class, always present): shows the full path of
           the selected candidate; editing it directly = pointing at any path
-          (outside ~/.ssh too); with an alias selected the input stays empty. */}
+          (outside ~/.ssh too); with an alias selected the input stays empty
+          and the marker line above names the alias in force. */}
       <div className="oc-keypath">
+        {props.valueAlias ? (
+          <div className="oc-keyalias" data-testid="alias-active">
+            <KitIcon name="check" size={12} />
+            <span className="oc-keyalias-name">@{props.valueAlias}</span>
+            <span className="oc-keyalias-hint">{words.sshAliasActive}</span>
+          </div>
+        ) : null}
         <KitField
           label={words.sshKeyPathLabel}
           value={props.valueAlias ? '' : props.valuePath}
           mono
-          onChange={(v) => props.onPick({ keyPath: v, alias: '' })}
+          onChange={(v) => {
+            // With an alias on, the field shows empty by design; an input
+            // event carrying no real text (focus poke / IME / autofill) must
+            // not be read as "user chose the default identity" — only a
+            // non-empty entry switches to path mode. With no alias, the old
+            // contract holds: clearing the field is an explicit clear.
+            if (props.valueAlias && !v.trim()) return
+            props.onPick({ keyPath: v, alias: '' })
+          }}
           placeholder={words.sshKeyPathPlaceholder}
-          helper={words.sshKeyPathAliasHelper}
+          helper={props.valueAlias ? undefined : words.sshKeyPathAliasHelper}
         />
       </div>
     </div>

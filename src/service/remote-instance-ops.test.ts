@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { RemoteInstance, RemoteInstanceManager, RemoteInstancesStore } from '../../../../src/remote-instance/index.js'
+import { createRemoteInstancesStore } from '../../../../src/remote-instance/index.js'
 import { createRemoteInstanceOps, type RemoteInstanceOp } from './remote-instance-ops.js'
 
 function makeStore(initial: RemoteInstance[] = []): RemoteInstancesStore {
@@ -631,6 +635,48 @@ describe('remote-instance ops', () => {
       const reply = await ops.handle({ op: name } as never)
       const body = JSON.stringify(reply.body ?? {})
       expect(`${name}: ${body}`).not.toContain('unknown op')
+    }
+  })
+
+  it('the quick-pick identity rides the REAL store end to end: add keeps the alias, patch flips path/alias, the file on disk agrees (0.27.3)', async () => {
+    const ws = mkdtempSync(join(tmpdir(), 'ocrc-ops-alias-'))
+    try {
+      const storePath = join(ws, 'remote-instances.json')
+      const store = createRemoteInstancesStore(storePath, { flushOnExit: false })
+      const ops = createRemoteInstanceOps({
+        store,
+        manager: makeManager(),
+        latestPack: async () => ({ ok: false, error: 'tests do not touch the network' }),
+        latestEngine: async () => ({ ok: false, error: 'tests do not touch the network' }),
+        sshIdentities: () => ({ candidates: [] }),
+      })
+      // The panel's add shape (alias picked, path the explicit empty): the
+      // store's new-record whitelist used to drop both quick-pick fields, so
+      // a fresh alias record silently dialed the default key.
+      const add = await ops.handle({ op: 'add', payload: { host: '192.0.2.10', user: 'demo', sshAuth: 'key', sshAlias: 'demo-vm', sshKeyPath: '' } })
+      expect(add.status).toBe(200)
+      const id = (add.body as { instance: { id: string } }).instance.id
+      expect(store.get(id)?.sshAlias).toBe('demo-vm')
+      expect(store.get(id)?.sshKeyPath).toBeUndefined()
+      // The edit shape: a hand-typed path clears the alias explicitly.
+      const p1 = await ops.handle({ op: 'patch', id, payload: { sshKeyPath: 'C:/keys/other', sshAlias: '' } })
+      expect(p1.status).toBe(200)
+      expect(store.get(id)?.sshKeyPath).toBe('C:/keys/other')
+      expect(store.get(id)?.sshAlias).toBeUndefined()
+      // The edit shape: the alias picked again (path the explicit empty) —
+      // read back through the ops layer AND the raw record file.
+      const p2 = await ops.handle({ op: 'patch', id, payload: { sshKeyPath: '', sshAlias: 'demo-vm' } })
+      expect(p2.status).toBe(200)
+      expect(store.get(id)?.sshAlias).toBe('demo-vm')
+      expect(store.get(id)?.sshKeyPath).toBeUndefined()
+      store.flush()
+      const onDisk = JSON.parse(readFileSync(storePath, 'utf-8')) as { instances: Array<{ id: string; sshAlias?: string; sshKeyPath?: string }> }
+      const row = onDisk.instances.find((i) => i.id === id)
+      expect(row?.sshAlias).toBe('demo-vm')
+      expect(row?.sshKeyPath).toBeUndefined()
+    } finally {
+      // The temp record never leaves this test's sandbox.
+      rmSync(ws, { recursive: true, force: true })
     }
   })
 })

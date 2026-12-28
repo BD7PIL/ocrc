@@ -140,6 +140,7 @@ export const en = {
   sshKeyPathLabel: 'Key path',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 or any absolute path',
   sshKeyPathAliasHelper: 'Left empty when an alias is selected — the connection then goes through that alias in ~/.ssh/config (HostName/User/IdentityFile come with it).',
+  sshAliasActive: 'dials through ~/.ssh/config — the path stays empty; picking a key or typing a path switches back.',
 
   // Diff tree rows
   diffTypeFile: 'File',

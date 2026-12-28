@@ -577,6 +577,115 @@ describe('remote server cards', () => {
     expect(patch?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
   })
 
+  it('alias pick survives empty input events on the path field (focus poke / IME / autofill): marker shows, save still patches the alias (0.27.3 regression)', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshKeyPath: 'C:/keys/old' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    // The record's hand-set key path echoes into the input.
+    const pathField = () => screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement
+    await waitFor(() => expect(pathField().value).toBe('C:/keys/old'))
+    // Pick the alias: chip on, marker names it, the path input goes empty
+    // (aliases dial through ~/.ssh/config — the field must stay empty).
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
+    expect(screen.getByTestId('alias-active').textContent).toContain('@demo-vm')
+    expect(pathField().value).toBe('')
+    // The observed loss trigger: an input event carrying no text (the user
+    // poking the field, an IME composition, an autofill pass) must not be
+    // read as "back to the default identity".
+    await act(async () => { fireEvent.input(pathField(), { target: { value: '' } }) })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
+    expect(screen.getByTestId('alias-active')).toBeTruthy()
+    expect(pathField().value).toBe('')
+    // Save: the alias lands on the patch (the record keeps dialing through
+    // the config), the path is the explicit empty.
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
+  })
+
+  it('typing a real path switches the alias pick off: chip off, marker gone, save carries the path and the explicit empty alias', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByTestId('alias-active')).toBeTruthy()
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.sshKeyPathPlaceholder), { target: { value: 'D:/keys/other' } })
+    })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('false')
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshKeyPath: 'D:/keys/other', sshAlias: '' } })
+  })
+
+  it('clicking the selected alias again deselects it (explicit default identity): marker gone, save carries both fields empty', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('false')
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshAlias: '', sshKeyPath: '' } })
+  })
+
+  it('the alias-in-force marker renders bilingually (emitLocale zh-CN re-renders the marker line)', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByTestId('alias-active').textContent).toContain('@demo-vm')
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasActive)
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasActive)
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasActive)
+  })
+
   it('password mode does not render the key quick-pick (the picker belongs to key mode only)', async () => {
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined

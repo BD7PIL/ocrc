@@ -14,6 +14,15 @@
      proofs of the modal's own parameters (scrim, width, hierarchy). -->
 <style id="preview-host-light">
   :root {
+    /* applyHostReady sets the root text color inline in the real app
+       (sdk ui/theme.js:80 `root.style.setProperty('color', …)`); the
+       emulation must mirror it or elements that inherit color (e.g. the
+       alias summary line) stay browser-default black in the dark theme. */
+    color: var(--surface-foreground);
+    /* The real host shell paints the plane behind the transparent frame;
+       this detached preview must paint the same plane or the screenshot
+       canvas falls back to white around the guest's own boxes. */
+    background: var(--surface-background);
     --surface-background: #ffffff;
     --surface-elevated: #ffffff;
     --surface-subtle: #f6f6f7;
@@ -51,6 +60,8 @@
 </style>
 <style id="preview-host-dark">
   html[data-preview-theme="dark"] {
+    color: var(--surface-foreground);
+    background: var(--surface-background);
     --surface-background: #1c1c1e;
     --surface-elevated: #2c2c2e;
     --surface-subtle: #3a3a3c;

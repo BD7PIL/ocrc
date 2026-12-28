@@ -15,6 +15,13 @@
  *   apply-progress-done  the same install after the job lands done
  *   extensions-card  expand the OpenChamber extensions SubCard and refresh it
  *   prefs-card       expand the OpenChamber preferences SubCard and refresh it
+ *   add-form-default the add-server form (key mode) with the quick-pick list
+ *                    (the ssh auto-fill preview batch)
+ *   add-form-picked  the same form after selecting the V93000VM alias row:
+ *                    badge + read-only summary + escape button
+ *   add-form-filter  10 candidates: the filter input plus a typed filter
+ *                    mid-state (host substring)
+ *   add-form-empty   the form's honest no-~/.ssh/config line
  *   (no scenario)  plain card list
  *
  * Add `&theme=dark` to any URL for the dark host token table.
@@ -43,3 +50,7 @@ console.log(`  apply progress      http://localhost:${port}/scripts/preview.html
 console.log(`  apply progress done http://localhost:${port}/scripts/preview.html?scenario=apply-progress-done`)
 console.log(`  extensions card     http://localhost:${port}/scripts/preview.html?scenario=extensions-card  (add &theme=dark for dark)`)
 console.log(`  prefs card          http://localhost:${port}/scripts/preview.html?scenario=prefs-card  (add &theme=dark for dark)`)
+console.log(`  add form default    http://localhost:${port}/scripts/preview.html?scenario=add-form-default  (add &theme=dark for dark)`)
+console.log(`  add form picked     http://localhost:${port}/scripts/preview.html?scenario=add-form-picked  (add &theme=dark for dark)`)
+console.log(`  add form filter     http://localhost:${port}/scripts/preview.html?scenario=add-form-filter  (add &theme=dark for dark)`)
+console.log(`  add form empty      http://localhost:${port}/scripts/preview.html?scenario=add-form-empty  (add &theme=dark for dark)`)

@@ -52,6 +52,34 @@ const SSH_CANDIDATES = [
   { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
 ]
 
+/** Add-form fixtures (the ssh auto-fill preview batch): what the service's
+ *  sshidentities op returns on a control machine with several ~/.ssh/config
+ *  hosts. Hosts use RFC 5737 documentation ranges; 10.255.0.x is the repo's
+ *  reserved synthetic private segment (hygiene: no real RFC1918 addresses).
+ *  The default/picked/empty scenarios serve the first 6 candidates (list
+ *  rendering past the 5-candidate threshold, below the 8-candidate filter
+ *  threshold); the filter scenario serves the full 10 so the filter input
+ *  and a typed mid-state render. */
+const ADDFORM_SSH_CANDIDATES = [
+  { kind: 'alias', value: 'V93000VM', label: 'V93000VM', hostName: '198.51.100.10', user: 'demo', identityFile: 'C:/Users/demo/.ssh/v93000vm_ed25519', identitiesOnly: true },
+  { kind: 'alias', value: 'TE-Cloud', label: 'TE-Cloud', hostName: '198.51.100.10', user: 'ecs-user', port: 2222, identityFile: 'C:/Users/demo/.ssh/te_cloud_ecdsa', identitiesOnly: true },
+  { kind: 'alias', value: 'Hicellux-NAS', label: 'Hicellux-NAS', hostName: '10.255.0.20', user: 'admin', identityFile: 'C:/Users/demo/.ssh/nas_ed25519' },
+  { kind: 'key', value: 'C:/Users/demo/.ssh/id_ed25519', label: 'id_ed25519', hasPub: true, recent: true },
+  { kind: 'key', value: 'C:/Users/demo/.ssh/id_rsa', label: 'id_rsa', hasPub: true },
+  { kind: 'alias', value: 'docs-mirror', label: 'docs-mirror', hostName: '192.0.2.88', user: 'mirror' },
+  { kind: 'alias', value: 'backup-vault', label: 'backup-vault', hostName: '198.51.100.77', user: 'root', port: 22022, identityFile: 'C:/Users/demo/.ssh/vault_ed25519', identitiesOnly: true },
+  { kind: 'alias', value: 'gpu-box', label: 'gpu-box', hostName: '10.255.0.41', user: 'ops', identityFile: 'C:/Users/demo/.ssh/gpu_ed25519' },
+  { kind: 'alias', value: 'legacy-pi', label: 'legacy-pi', hostName: '10.255.0.61', user: 'pi', identityFile: 'C:/Users/demo/.ssh/pi_rsa' },
+  { kind: 'alias', value: 'staging-relay', label: 'staging-relay', hostName: '192.0.2.151', user: 'demo', identityFile: 'C:/Users/demo/.ssh/relay_ed25519' },
+]
+
+/** The lazy `ssh -G` answer for the add-form-picked scenario's probe: it only
+ *  ever enriches the summary line (the dial stays alias-driven). Port 22 is
+ *  carried on purpose — the rows must not fake ssh's default port. */
+const ADDFORM_RESOLVE: Record<string, { alias: string; source: 'ssh-g' | 'static'; host?: string; port?: number; user?: string }> = {
+  V93000VM: { alias: 'V93000VM', source: 'ssh-g', host: '198.51.100.10', port: 22, user: 'demo' },
+}
+
 /** The fake apply job's step list for the apply-progress scenarios: running =
  *  engine mid-install (2/4 done — probe and runtime finished, app waiting);
  *  the done scenario lands done on its second poll (screenshots must catch
@@ -130,6 +158,7 @@ const PREFS_SYNC = {
 
 const request = async (_path: string, _method = 'GET', body?: unknown) => {
   const op = (body as { op?: string } | undefined)?.op
+  const resolve = (body as { resolve?: string } | undefined)?.resolve
   const applyScenario = scenario === 'apply-progress' || scenario === 'apply-progress-done'
   // The apply-progress scenarios need the never-installed card (the primary
   // button is "check & install" only on a machine without our engine); the
@@ -139,7 +168,14 @@ const request = async (_path: string, _method = 'GET', body?: unknown) => {
     : ROW
   const payload = op === 'list' ? { instances: [row] }
     : op === 'plan' ? PLAN
-    : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
+    : op === 'sshidentities' && addFormScenario
+      ? (resolve
+          ? { resolution: ADDFORM_RESOLVE[resolve] }
+          : {
+              candidates: scenario === 'add-form-filter' ? ADDFORM_SSH_CANDIDATES
+                : scenario === 'add-form-empty' ? [] : ADDFORM_SSH_CANDIDATES.slice(0, 6),
+            })
+      : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
     : op === 'defaults' ? { instancePort: 2610, localPort: 4610 }
     : op === 'apply' ? { jobId: 'job-apply-preview' }
     : op === 'job' && applyScenario ? applyJobReply(scenario === 'apply-progress-done')
@@ -171,6 +207,8 @@ const click = (el: HTMLElement | null) => { el?.click() }
 
 const scenario = new URLSearchParams(location.search).get('scenario') ?? ''
 const theme = new URLSearchParams(location.search).get('theme') ?? ''
+const addFormScenario = scenario === 'add-form-default' || scenario === 'add-form-picked'
+  || scenario === 'add-form-filter' || scenario === 'add-form-empty'
 if (theme === 'dark') {
   document.documentElement.dataset.previewTheme = 'dark'
   // The SDK's own themed vars (--oc-sdk-float / --oc-sdk-float-edge …) key off
@@ -258,5 +296,44 @@ if (scenario === 'extensions-card' || scenario === 'prefs-card') {
         document.documentElement.dataset.previewReady = scenario
       }, 300)
     }, 300)
+  }, 500)
+}
+
+if (addFormScenario) {
+  // Add-server form (the ssh auto-fill preview batch): open the form like a
+  // user (the head button) and let the quick-pick enumeration land; then —
+  // picked: select the V93000VM alias row so the badge + read-only summary +
+  // escape button are the state under inspection (nothing lands in the
+  // host/user fields — that is the design under review); filter: the
+  // 10-candidate stub renders the filter input, type a host substring so a
+  // filtered mid-state is visible (the match string is alias + user@host:port);
+  // empty: the stub answers no candidates, the honest no-config line shows.
+  setTimeout(() => {
+    click(buttonByText(labels((w) => w.addServer)))
+    setTimeout(() => {
+      if (scenario === 'add-form-picked') {
+        click(buttonByText(['V93000VM']))
+        setTimeout(() => {
+          document.documentElement.dataset.previewReady = scenario
+        }, 300)
+      } else if (scenario === 'add-form-filter') {
+        const input = document.querySelector<HTMLInputElement>('input.oc-keyfilter')
+        const setter = input
+          ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+          : undefined
+        if (input && setter) {
+          // React owns the input's value: write through the native setter and
+          // re-dispatch input, otherwise the element text changes but the
+          // controlled state (and the row filter) never moves.
+          setter.call(input, '198.51.100')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        setTimeout(() => {
+          document.documentElement.dataset.previewReady = scenario
+        }, 150)
+      } else {
+        document.documentElement.dataset.previewReady = scenario
+      }
+    }, 600)
   }, 500)
 }

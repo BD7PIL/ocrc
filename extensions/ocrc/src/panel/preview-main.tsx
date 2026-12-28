@@ -1,6 +1,5 @@
 import { createRoot } from 'react-dom/client'
 import { RemoteInstance } from './RemoteInstance.js'
-import { wordlist } from '../shared/i18n.js'
 import { en } from '../shared/locales/en.js'
 import { zhCN } from '../shared/locales/zh-CN.js'
 
@@ -56,7 +55,7 @@ createRoot(document.getElementById('root')!).render(<RemoteInstance request={req
 // Click targets come from both wordlists (the panel's locale follows the
 // host; in this detached preview it follows the browser) — the driver never
 // embeds CJK literals, keeping the tree inside the hygiene baseline.
-const labels = (pick: (w: typeof en) => string): string[] => [pick(en), pick(zhCN)]
+const labels = (pick: (w: typeof en | typeof zhCN) => string): string[] => [pick(en), pick(zhCN)]
 
 const buttonByText = (texts: string[]): HTMLElement | null => {
   for (const t of texts) {

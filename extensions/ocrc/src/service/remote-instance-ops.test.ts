@@ -532,6 +532,11 @@ describe('remote-instance ops', () => {
   it('defaults also exposes the engine channel-latest (the panel must be able to say "OpenCode is upgradable")', async () => {
     const ops = createRemoteInstanceOps({
       store: makeStore(), manager: makeManager(),
+      // Both channel probes must be injected: the un-injected latestPack falls
+      // back to the real registry fetch, which on a loaded CI runner can hold
+      // this test past the default timeout (same discipline as the defaults
+      // tests above).
+      latestPack: async () => ({ ok: false, error: 'tests do not touch the network' }),
       latestEngine: async () => ({ ok: true, version: '2.1.4' }),
     })
     const body = (await ops.handle({ op: 'defaults' })).body as { engineLatest?: { version?: string; error?: string } }
@@ -539,6 +544,7 @@ describe('remote-instance ops', () => {
 
     const down = createRemoteInstanceOps({
       store: makeStore(), manager: makeManager(),
+      latestPack: async () => ({ ok: false, error: 'tests do not touch the network' }),
       latestEngine: async () => ({ ok: false, error: 'registry unreachable' }),
     })
     const body2 = (await down.handle({ op: 'defaults' })).body as { engineLatest?: { version?: string; error?: string } }

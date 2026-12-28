@@ -52,12 +52,42 @@ const SSH_CANDIDATES = [
   { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
 ]
 
+/** The fake apply job's step list for the apply-progress scenarios: running =
+ *  engine mid-install (2/4 done — probe and runtime finished, app waiting);
+ *  the done scenario lands done on its second poll (screenshots must catch
+ *  the full console before the 3s chip collapse). Shapes match what the real
+ *  service seeds and flips (the ops test pins that). */
+let applyJobPolls = 0
+const applyStepsRunning = { mode: 'push' as const, items: [
+  { key: 'probe', state: 'done' as const },
+  { key: 'runtime', state: 'done' as const },
+  { key: 'engine', state: 'active' as const },
+  { key: 'app', state: 'pending' as const },
+] }
+const applyStepsDone = { mode: 'push' as const, items: applyStepsRunning.items.map((s) => ({ ...s, state: 'done' as const })) }
+const applyJobReply = (landsDone: boolean) => {
+  applyJobPolls += 1
+  if (!landsDone || applyJobPolls <= 1) {
+    return { job: { state: 'running', steps: applyStepsRunning }, logTail: ['pushing engine 2.6.4'] }
+  }
+  return { job: { state: 'done', result: { ok: true, detail: 'runtime: pushed; OpenCode: pushed 2.6.4; OpenChamber: pushed 2.11.0' }, steps: applyStepsDone }, logTail: ['install complete'] }
+}
+
 const request = async (_path: string, _method = 'GET', body?: unknown) => {
   const op = (body as { op?: string } | undefined)?.op
-  const payload = op === 'list' ? { instances: [ROW] }
+  const applyScenario = scenario === 'apply-progress' || scenario === 'apply-progress-done'
+  // The apply-progress scenarios need the never-installed card (the primary
+  // button is "check & install" only on a machine without our engine); the
+  // other scenarios keep the installed online row.
+  const row = applyScenario
+    ? { ...ROW, status: { state: 'unknown', url: 'http://127.0.0.1:4610', detail: 'never checked yet' } }
+    : ROW
+  const payload = op === 'list' ? { instances: [row] }
     : op === 'plan' ? PLAN
     : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
     : op === 'defaults' ? { instancePort: 2610, localPort: 4610 }
+    : op === 'apply' ? { jobId: 'job-apply-preview' }
+    : op === 'job' && applyScenario ? applyJobReply(scenario === 'apply-progress-done')
     : {}
   return { status: 200, body: JSON.stringify(payload) }
 }
@@ -129,5 +159,25 @@ if (scenario === 'edit-alias') {
         document.documentElement.dataset.previewReady = 'edit-alias'
       }, 400)
     }, 250)
+  }, 500)
+}
+
+if (scenario === 'apply-progress' || scenario === 'apply-progress-done') {
+  // Install with live step progress (0.27.4): check → arm → confirm; the
+  // fake service answers the apply op with a job whose polls carry the step
+  // list (applyJobReply above) — running (engine installing) for the
+  // progress shot, and for the completion shot the job lands done on the
+  // second poll (screenshots must catch the full console before the 3s chip
+  // collapse).
+  setTimeout(() => {
+    click(buttonByText(labels((w) => w.checkAndInstall)))
+    setTimeout(() => {
+      // The arm button's label carries the PLAN fixture's version (2.3.3).
+      click(buttonByText(labels((w) => w.armInstallBtn('2.3.3'))))
+      setTimeout(() => {
+        click(buttonByText(labels((w) => w.confirmInstall)))
+        document.documentElement.dataset.previewReady = scenario
+      }, 400)
+    }, 500)
   }, 500)
 }

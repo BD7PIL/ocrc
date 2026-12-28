@@ -237,13 +237,23 @@ export interface InstancePullOutcome {
   skipped?: Array<{ name: string; type: string }>
 }
 
+/** The install (apply) sub-steps the panel can render as live progress. Keys
+ *  are stable identifiers — the manager fires only steps that actually run
+ *  (push and reuse-install both cover runtime/engine/app; `probe` is
+ *  push-only, `components` fires only for an explicit component list) and the
+ *  panel maps key → localized label itself. */
+export type ApplyStepKey = 'probe' | 'runtime' | 'engine' | 'app' | 'components'
+export type ApplyStepPhase = 'start' | 'done' | 'failed'
+
 export interface RemoteInstanceManager {
   plan(id: string): Promise<InstancePlan>
   /** Push runtime + engine + app (offline path) — the engine gate runs first.
    *  `componentsFromConfig`: component sources are read from the control
    *  opencode.json(c) `plugins` array; no new fields are introduced and the
-   *  read goes through the manager-level localConfigDir. */
-  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean }): Promise<InstanceOutcome>
+   *  read goes through the manager-level localConfigDir. `onStep`: install
+   *  sub-step progress, fired at real deploy boundaries only (never a timer or
+   *  a percentage — an unobservable stretch simply emits no events). */
+  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }): Promise<InstanceOutcome>
   /** Move this server onto the latest pack published on the release channel
    *  (`--to`/`payload.to` pins an exact version). If the target has no pack,
    *  say so and write nothing; an instance that was online before the upgrade
@@ -2676,15 +2686,27 @@ export function createRemoteInstanceManager(opts: {
       // thing — not two judgments.
       if (instance.provision === 'reuse' && !applyOpts.force) {
         setState(id, 'provisioning', 'reuse installed: check only, writes nothing to the remote machine')
+        // Reuse-install fires the same step keys the push path uses — the three
+        // packages are checked one by one, and the panel renders "check" faces
+        // for them (mode comes from the record, a fact the service already has).
+        applyOpts.onStep?.('runtime', 'start')
         const runtime = (await ssh(instance, buildRuntimeProbeCommand(), 25_000)).stdout.trim().split('\n').pop() ?? 'MISSING'
+        applyOpts.onStep?.('runtime', runtime === 'MISSING' ? 'failed' : 'done')
+        applyOpts.onStep?.('app', 'start')
         const appRaw = (await ssh(instance, buildAppProbeCommand(instance.appVersion), 45_000)).stdout.trim().split('\n').pop() ?? ''
+        applyOpts.onStep?.('app', 'done')
+        applyOpts.onStep?.('engine', 'start')
         const pick = await resolveEngine(instance)
+        if (!pick.ok) applyOpts.onStep?.('engine', 'failed')
         const detail = `reuse installed: runtime ${runtime === 'MISSING' ? 'missing' : runtime}; OpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `mismatch (${appRaw || 'missing'})`}; OpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : 'no acceptable version (a v2 engine is required)'}`
         pushLog(id, detail)
         if (runtime === 'MISSING' || appRaw !== instance.appVersion || !pick.ok) {
+          if (appRaw !== instance.appVersion) applyOpts.onStep?.('app', 'failed')
+          else if (!pick.ok) applyOpts.onStep?.('engine', 'failed')
           setState(id, 'error', 'reuse-installed check did not pass')
           return { ok: false, detail: `${detail} — reuse-installed writes no bytes; switch to push-install or install ${instance.appVersion} on the remote machine first` }
         }
+        applyOpts.onStep?.('engine', 'done')
         if (pick.ok) {
           opts.store.update(id, { enginePath: pick.candidate.path, engineVersion: pick.candidate.version })
           rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version }
@@ -2701,8 +2723,10 @@ export function createRemoteInstanceManager(opts: {
       // The pack tier follows the target's glibc, not the control host's:
       // EL7 gets the legacy tier (rebuilt node-pty), modern hosts get the
       // modern tier. An explicit tier wins (tests / forced packs).
+      applyOpts.onStep?.('probe', 'start')
       const inspected = await probeEnv(instance)
       const tier: AppPackTier = applyOpts.tier ?? appPackTierForGlibc(inspected?.glibc)
+      applyOpts.onStep?.('probe', 'done')
       pushLog(id, `OpenChamber pack compatibility tier: ${tier}${inspected?.glibc ? ` (remote machine glibc ${inspected.glibc})` : ''}`)
       applyOpts.onLog?.(`OpenChamber pack compatibility tier: ${tier}${inspected?.glibc ? ` (remote machine glibc ${inspected.glibc})` : ''}`)
       const ourEngine = `${instancePaths('x').engineDir}/opencode`
@@ -2726,11 +2750,14 @@ export function createRemoteInstanceManager(opts: {
       const recordPin = derived ? instance.engineVersion?.trim() || undefined : undefined
       if (foreignPin) {
         setState(id, 'provisioning', 'verifying the pinned OpenCode')
+        applyOpts.onStep?.('engine', 'start')
         const pick = await resolveEngine(instance)
         if (!pick.ok) {
+          applyOpts.onStep?.('engine', 'failed')
           setState(id, 'error', 'OpenCode version does not meet the requirement (v2 required)')
           return { ok: false, detail: `${pick.error} (OpenCode v2 required; will not fall back to v1)` }
         }
+        applyOpts.onStep?.('engine', 'done')
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version }
       } else {
         setState(id, 'provisioning', 'pushing runtime / OpenCode / OpenChamber')
@@ -2764,6 +2791,7 @@ export function createRemoteInstanceManager(opts: {
         trace: applyOpts.trace,
         tier,
         onLog: (line) => { pushLog(id, line); applyOpts.onLog?.(line) },
+        onStep: applyOpts.onStep,
       })
       const enginePath = (result.engine as { path?: string }).path ?? ourEngine
       if (result.engine.ok && !foreignPin) {
@@ -2778,7 +2806,13 @@ export function createRemoteInstanceManager(opts: {
         setState(id, 'error', parts)
         return { ok: false, detail: parts }
       }
+      // Component install is a step only when an explicit list was given (the
+      // config-derived sources may legitimately resolve to nothing — firing a
+      // step for a maybe-empty pass would be a made-up tick).
+      const componentsRequested = (applyOpts.components?.length ?? 0) > 0
+      if (componentsRequested) applyOpts.onStep?.('components', 'start')
       const components = await installComponentsIfRequested(instance, applyOpts)
+      if (componentsRequested) applyOpts.onStep?.('components', components && !components.ok ? 'failed' : 'done')
       const full = components ? `${parts}; components: ${components.details.join('; ')}` : parts
       setState(id, components && !components.ok ? 'error' : 'offline', components && !components.ok ? 'component install did not fully pass' : 'install complete (not started)')
       return { ok: components ? components.ok : true, detail: full }

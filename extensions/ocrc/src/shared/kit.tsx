@@ -154,8 +154,10 @@ export function SubCard(props: {
  * over a fixed overlay (the background is non-interactive for the dialog's
  * lifetime), Escape and the cancel action dismiss, initial focus lands on the
  * least-destructive action and returns to the trigger on close. The box rides
- * the SDK's own floating popup layer (.oc-sdk-popup), so edge/shadow/radius
- * are the host kit's own — no local colors anywhere.
+ * the SDK's own floating popup layer (.oc-sdk-popup) and paints nothing over
+ * it — edge/shadow/radius/background are the host float language as-is;
+ * .oc-modal (guest.css) adds only centering, width and the panel's RM density
+ * rhythm. No local colors anywhere.
  */
 export function KitModal(props: {
   title: string

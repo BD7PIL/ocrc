@@ -43,9 +43,22 @@ const PLAN = {
   auth: { sync: 'match' as const, at: 0 },
 }
 
+/** Key quick-pick candidates for the edit-alias scenario (the same shapes the
+ *  panel tests use): one recently used key, one plain key, one ~/.ssh/config
+ *  alias — ≤5 total, so the candidates render as the chip button group. */
+const SSH_CANDIDATES = [
+  { kind: 'key', value: 'C:/keys/demo_key', label: 'demo_key', hasPub: true, recent: true },
+  { kind: 'key', value: 'C:/keys/demo_vm_ed25519', label: 'demo_vm_ed25519' },
+  { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
+]
+
 const request = async (_path: string, _method = 'GET', body?: unknown) => {
   const op = (body as { op?: string } | undefined)?.op
-  const payload = op === 'list' ? { instances: [ROW] } : op === 'plan' ? PLAN : {}
+  const payload = op === 'list' ? { instances: [ROW] }
+    : op === 'plan' ? PLAN
+    : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
+    : op === 'defaults' ? { instancePort: 2610, localPort: 4610 }
+    : {}
   return { status: 200, body: JSON.stringify(payload) }
 }
 const host = { openUrl: async () => {}, writeClipboard: async () => {} } as never
@@ -69,7 +82,13 @@ const click = (el: HTMLElement | null) => { el?.click() }
 
 const scenario = new URLSearchParams(location.search).get('scenario') ?? ''
 const theme = new URLSearchParams(location.search).get('theme') ?? ''
-if (theme === 'dark') document.documentElement.dataset.previewTheme = 'dark'
+if (theme === 'dark') {
+  document.documentElement.dataset.previewTheme = 'dark'
+  // The SDK's own themed vars (--oc-sdk-float / --oc-sdk-float-edge …) key off
+  // data-oc-theme; without it the dark preview would render the light float
+  // shadow/edge on the popup layer.
+  document.documentElement.dataset.ocTheme = 'dark'
+}
 
 if (scenario === 'remove-modal') {
   // "···" menu → Remove server → the alert dialog opens.
@@ -94,5 +113,21 @@ if (scenario === 'upgrade-modal') {
         document.documentElement.dataset.previewReady = 'upgrade-modal'
       }, 250)
     }, 900)
+  }, 500)
+}
+
+if (scenario === 'edit-alias') {
+  // Edit form → key quick-pick: press the alias candidate chip so the
+  // alias-in-force marker (0.27.3) is the state under inspection — the path
+  // input stays empty by design, the marker line names the alias.
+  setTimeout(() => {
+    click(buttonByText(labels((w) => w.moreLabel)))
+    setTimeout(() => {
+      click(buttonByText(labels((w) => w.editLabel)))
+      setTimeout(() => {
+        click(buttonByText(['demo-vm']))
+        document.documentElement.dataset.previewReady = 'edit-alias'
+      }, 400)
+    }, 250)
   }, 500)
 }

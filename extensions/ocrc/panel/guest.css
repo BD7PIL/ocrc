@@ -362,6 +362,24 @@ html, body {
   color: var(--interactive-selection-foreground, inherit);
 }
 .oc-keypath { display: flex; flex-direction: column; min-width: 0; }
+/* Alias-in-force marker (0.27.3): the same selection language as the chip
+   that set it (interactive-selection fill + foreground), so "which candidate
+   is on" reads even though the path input below stays empty by design.
+   Icon/text come from KitIcon + the RM note tier; name is medium-weight. */
+.oc-keyalias {
+  display: flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--interactive-selection, transparent);
+  color: var(--interactive-selection-foreground, inherit);
+  font-size: 11px;
+  min-width: 0;
+}
+.oc-keyalias .oc-icon { flex: 0 0 auto; }
+.oc-keyalias-name { font-weight: 600; white-space: nowrap; }
+.oc-keyalias-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.85; }
 
 /* ── Diff table (type scale switched to the RM density tier on 2026-12-25) ─────
    Official precedent = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx
@@ -824,10 +842,17 @@ body .oc-sdk-separator { font-size: 11px; }
    black — the sanctioned literal (scripts/check-style-tokens.mjs,
    MODAL_SCRIM table): a scrim must be dark in both themes to lift the dialog
    off the page; a surface token at partial opacity only works for one theme
-   (the 0.27.1 "grey fog" attempt proved exactly that). The dialog rides the
-   SDK's floating popup layer (.oc-sdk-popup) and adds the kit's raised lift
-   on top, so it clearly floats above the dimmed page. Esc and Cancel
-   dismiss; initial focus sits on the least destructive action. */
+   (the 0.27.1 "grey fog" attempt proved exactly that). Esc and Cancel
+   dismiss; initial focus sits on the least destructive action.
+
+   0.27.3 — host design language: the dialog rides the SDK's floating popup
+   layer (.oc-sdk-popup) and no longer paints over it. The popup's own themed
+   block carries the whole float look (elevated background, hairline
+   --oc-sdk-float-edge ring, 12px float radius, --oc-sdk-float shadow), so
+   .oc-modal only adds centering, width and the panel's RM density rhythm
+   (card padding 12px, in-card gap 8px — the same tier as .oc-card). The
+   title keeps the region-title convention via its oc-card-title class
+   (13px/600) — the old 1rem/600 override fought both that tier and the kit. */
 .oc-modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); }
 .oc-modal {
   position: fixed;
@@ -836,16 +861,14 @@ body .oc-sdk-separator { font-size: 11px; }
   transform: translate(-50%, -50%);
   display: flex;
   flex-direction: column;
-  gap: calc(10rem / 14);
-  padding: calc(16rem / 14);
+  gap: calc(8rem / 14);
+  padding: calc(12rem / 14);
   width: calc(440rem / 14);
-  background: var(--surface-elevated, transparent);
-  box-shadow: var(--oc-sdk-raised-lift, none);
 }
 /* Title = one tier above the body (host card-title tier 13px/600 is the
    region-title convention; the dialog title reads as a card title of its
    own). The actions row right-aligns: destructive confirms keep the primary
    escape hatch (Cancel) on the left, exactly like the pre-modal banner. */
-.oc-modal-title { margin: 0; font-size: 1rem; font-weight: 600; }
+.oc-modal-title { margin: 0; }
 .oc-modal-body { min-width: 0; }
 .oc-modal .oc-row { justify-content: flex-end; }

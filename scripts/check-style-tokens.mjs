@@ -123,6 +123,16 @@ const LIGHT_FALLBACK = {
   '--status-info': '#2c6ebd',
 }
 
+/* ── Modal scrim (this file's own additions, second table) ─────────────────
+ * The alert-dialog overlay is a translucent black scrim. This is the one
+ * sanctioned exception to rule 2: a scrim must be dark in BOTH themes to lift
+ * the dialog off the page (a surface token at partial opacity only works for
+ * one theme — the 0.27.1 attempt proved exactly that), and the industry
+ * band for modal scrims is black at ~40-50% (GitLab Pajamas / GNOME HIG /
+ * NN/g all land there). Only this exact normalized literal is allowed. */
+const MODAL_SCRIM = 'rgba(0, 0, 0, 0.45)'
+const normalizeColorText = (s) => s.replace(/\s+/g, '').toLowerCase()
+
 /* ── Duration/easing constant table (off-table → fail) ──────────────────── */
 
 const MOTION_TABLE = {
@@ -709,6 +719,17 @@ const checkColors = (where, code, carry = null, opts = {}) => {
     if (!inValueRanges(namedRanges, m.index) || inValueRanges(blockedRanges, m.index)) continue
     const fnRange = rangeAt(namedRanges, m.index)
     if (fnRange && !isColorProp(fnRange[2])) continue
+    // Sanctioned modal scrim (MODAL_SCRIM table): exact normalized literal
+    // only — anything else is still a violation.
+    const open = namedCode.indexOf('(', m.index)
+    let depth = 1
+    let end = open + 1
+    while (end < namedCode.length && depth > 0) {
+      if (namedCode[end] === '(') depth++
+      else if (namedCode[end] === ')') depth--
+      end++
+    }
+    if (normalizeColorText(namedCode.slice(m.index, end)) === normalizeColorText(MODAL_SCRIM)) continue
     colorFuncHit = true
     break
   }

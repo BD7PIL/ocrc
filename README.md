@@ -84,7 +84,11 @@ in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (CI and artifacts).
 
 ## Use it
 
-1. **Add server** — ssh target, login (key or password), install mode, network mode. Derived
+1. **Add server** — ssh target, login (key or password), install mode, network mode. The login
+   form quick-picks local ssh identities: `~/.ssh/config` aliases show their `user@host:port`,
+   stay searchable, land a linked-Host badge with a read-only summary of what the alias supplies
+   (corrected once via a read-only `ssh -G`), and unlink themselves on any field edit — an escape
+   button lands those values in the fields for explicit-field dialing. Derived
    values (compat tier, runtime, pins, bind) are shown, not asked: the target's glibc decides
    them.
 2. **Review and install** — a read-only inspection first (uname, glibc, what is already there,
@@ -185,7 +189,7 @@ Linux.
 
 ```bash
 npm install && npm run build         # CLI (tsc) — no runtime dependencies
-npm test                             # 894 tests (the instance line; 1 runtime-conditional skip)
+npm test                             # 904 tests (the instance line; 1 runtime-conditional skip)
 npm run test:coverage && npm run check:coverage
                                      # coverage gate: floors pinned in scripts/coverage-baseline.json
                                      # (global + src/cli/ + the bootstrap sequencer). Only raise a
@@ -213,7 +217,7 @@ edit `src/` without rebuilding and CI's dist check fails.
 > pure TypeScript transpiled at publish time.
 
 ```bash
-npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 232 tests
+npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 240 tests
 bash scripts/accept-remote-instance.sh --target user@host   # end-to-end acceptance on a real peer
 ```
 

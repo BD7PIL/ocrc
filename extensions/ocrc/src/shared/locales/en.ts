@@ -133,14 +133,22 @@ export const en = {
 
   // ssh identity picker
   sshIdLoading: 'Reading local ssh identities…',
-  sshIdEmpty: 'No keys or aliases found in the local ~/.ssh — enter a key path below.',
+  sshIdEmpty: 'No SSH config Host entries and no local keys found — type a key path below.',
+  sshAliasNone: 'No SSH config Host entries found',
   sshIdListError: 'Local ssh identity enumeration failed — you can enter a key path directly',
   sshIdListLabel: 'Key identity candidates',
+  sshIdFilterLabel: 'Search aliases or keys',
+  sshFilterEmpty: 'No candidates match',
   keyRecentSuffix: (name: string) => name + ' — recently used',
   sshKeyPathLabel: 'Key path',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 or any absolute path',
   sshKeyPathAliasHelper: 'Left empty when an alias is selected — the connection then goes through that alias in ~/.ssh/config (HostName/User/IdentityFile come with it).',
-  sshAliasActive: 'dials through ~/.ssh/config — the path stays empty; picking a key or typing a path switches back.',
+  sshAliasBadge: (name: string) => 'Linked to Host ' + name,
+  sshAliasUnlink: 'Unlink',
+  sshAliasEditHint: 'Editing any field unlinks it',
+  sshAliasEscape: 'Dial fields directly',
+  sshAliasFromConfig: 'Auto-filled from ~/.ssh/config: ',
+  sshAliasKeyLabel: 'key',
 
   // Diff tree rows
   diffTypeFile: 'File',

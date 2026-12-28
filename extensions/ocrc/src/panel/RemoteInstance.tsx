@@ -152,6 +152,9 @@ interface SshIdentityCandidate {
   hasPub?: boolean
   recent?: boolean
   hostName?: string
+  /** kind=alias: an explicit `Port` from the alias block (integer 1-65535;
+   *  absent = ssh's default 22, which the rows must not fake). */
+  port?: number
   user?: string
   identityFile?: string
   identitiesOnly?: boolean
@@ -160,6 +163,23 @@ interface SshIdentityCandidate {
 interface SshIdentityList {
   candidates: SshIdentityCandidate[]
   error?: string
+}
+
+/** The lazy `ssh -G` correction for the selected alias (service-side probe;
+ *  the answer only enriches the display summary — dialing stays alias-driven).
+ *  Structurally keyless: `-G` reports default identity files even for aliases
+ *  configured without one, so a key path can only come from the static parse. */
+interface SshAliasResolution {
+  alias: string
+  source: 'ssh-g' | 'static'
+  host?: string
+  port?: number
+  user?: string
+}
+
+/** Reply shape of `sshidentities` with a `resolve` payload. */
+interface SshAliasResolveReply {
+  resolution?: SshAliasResolution
 }
 
 interface PairLink {
@@ -607,6 +627,32 @@ const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
  * Pure display + callbacks — tree semantics live in shared/file-tree.ts,
  * which has its own unit tests.
  */
+/** Last path segment of a key path (Windows and POSIX separators alike) — the
+ *  summary names the key briefly, the full path stays in the record field. */
+function sshKeyBasename(path: string): string {
+  return path.split(/[\\/]+/).pop() || path
+}
+
+/** The port an alias display may show. Explicitness rule (per the studied
+ *  reference): only a port the config explicitly carries joins `host:port` —
+ *  a `ssh -G` default (22) without static confirmation must not fake it. A
+ *  non-22 `-G` answer, though, can only have come from somewhere in the
+ *  config (Include / Match chains the static parse cannot see) → shown. */
+function displayPort(c: SshIdentityCandidate, r: SshAliasResolution | null): number | undefined {
+  if (c.port !== undefined) return c.port
+  if (r && r.source === 'ssh-g' && r.port !== undefined && r.port !== 22) return r.port
+  return undefined
+}
+
+/** `user@host:port` head for an alias row / summary, -G corrected when the
+ *  resolution is for this alias. */
+function aliasHeadText(c: SshIdentityCandidate, r: SshAliasResolution | null): string {
+  const host = (r?.host || c.hostName || c.value).trim()
+  const user = (r?.user || c.user || '').trim()
+  const port = displayPort(c, r)
+  return `${user ? `${user}@` : ''}${host}${port !== undefined ? `:${String(port)}` : ''}`
+}
+
 /**
  * Key quick-pick: candidates = local private keys + ~/.ssh/config aliases +
  * recently used paths (the op merges from existing instance records). Control
@@ -626,17 +672,46 @@ const EMPTY_CARDS: ServerCards = { tree: EMPTY_TREE }
  * autofill pass — all observed in the field) no longer clear the alias: only
  * a real non-empty entry switches to path mode. Clicking the selected alias
  * again is the explicit way back to the default identity.
+ *
+ * Plan-B alias display (the ssh-import study): the marker names the linked
+ * Host (badge + ✕ unlink), warns that editing any field unlinks it, and shows
+ * a **read-only summary** of what the alias would supply (user@host:port ·
+ * key), enriched by the service's lazy `ssh -G` probe. Nothing is written
+ * into the host/port/user fields and the record keeps dialing through the
+ * alias — the escape button ("Dial fields directly") is the one deliberate
+ * crossing: it lands the resolved values in the form fields once and drops
+ * the alias. Lists with more than 8 candidates gain a filter input (match
+ * string = alias + user@host:port); the empty states split honestly between
+ * "no config Host entries" and "read failed".
  */
 function SshKeyPick(props: {
   list: SshIdentityList | null
   words: Wordlist
   valuePath: string
   valueAlias: string
+  /** The lazy `-G` correction for the currently selected alias (null while
+   *  the probe is in flight or absent). */
+  resolved: SshAliasResolution | null
   onPick: (pick: { keyPath?: string; alias?: string }) => void
+  /** Escape hatch: land the resolved values in the form fields once and drop
+   *  the alias (the explicit-fields dialing mode). */
+  onEscapeAlias: () => void
 }) {
   const words = props.words
   const candidates = props.list?.candidates ?? []
+  const aliasCandidates = candidates.filter((c) => c.kind === 'alias')
   const asList = candidates.length > 5
+  // Searchable past 8 candidates (the studied reference's threshold): the
+  // match string is the alias plus its user@host:port head (keys match on
+  // label + path).
+  const filterable = candidates.length > 8
+  const [filter, setFilter] = useState('')
+  const needle = filter.trim().toLowerCase()
+  const searchOf = (c: SshIdentityCandidate): string =>
+    c.kind === 'alias'
+      ? `${c.value} ${aliasHeadText(c, c.value === props.valueAlias ? props.resolved : null)}`.toLowerCase()
+      : `${c.label} ${c.value}`.toLowerCase()
+  const shown = filterable && needle ? candidates.filter((c) => searchOf(c).includes(needle)) : candidates
   const pick = (c: SshIdentityCandidate) => {
     if (c.kind !== 'alias') return props.onPick({ keyPath: c.value, alias: '' })
     // Clicking the selected alias again deselects it (explicit "default
@@ -646,10 +721,17 @@ function SshKeyPick(props: {
   const isOn = (c: SshIdentityCandidate) =>
     c.kind === 'alias' ? props.valueAlias === c.value : !props.valueAlias && props.valuePath === c.value
   const label = (c: SshIdentityCandidate): string => (c.recent ? words.keyRecentSuffix(c.label) : c.label)
+  const resolvedFor = (c: SshIdentityCandidate): SshAliasResolution | null =>
+    c.kind === 'alias' && c.value === props.valueAlias ? props.resolved : null
   const detail = (c: SshIdentityCandidate): string =>
     c.kind === 'alias'
-      ? [c.hostName, c.user, c.identityFile, c.identitiesOnly ? 'IdentitiesOnly' : undefined].filter(Boolean).join(' · ')
+      ? [
+          aliasHeadText(c, resolvedFor(c)),
+          c.identityFile ? sshKeyBasename(c.identityFile) : undefined,
+          c.identitiesOnly ? 'IdentitiesOnly' : undefined,
+        ].filter(Boolean).join(' · ')
       : c.value
+  const selected = candidates.find((c) => c.kind === 'alias' && c.value === props.valueAlias)
   return (
     <div className="oc-keypick">
       {props.list === null ? <div className="oc-xs oc-muted">{words.sshIdLoading}</div> : null}
@@ -657,9 +739,24 @@ function SshKeyPick(props: {
       {props.list !== null && !props.list.error && candidates.length === 0 ? (
         <div className="oc-xs oc-muted">{words.sshIdEmpty}</div>
       ) : null}
-      {candidates.length > 0 && candidates.length <= 5 ? (
+      {props.list !== null && !props.list.error && candidates.length > 0 && aliasCandidates.length === 0 ? (
+        <div className="oc-xs oc-muted">{words.sshAliasNone}</div>
+      ) : null}
+      {filterable ? (
+        <input
+          className="oc-keyfilter"
+          value={filter}
+          placeholder={words.sshIdFilterLabel}
+          aria-label={words.sshIdFilterLabel}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      ) : null}
+      {filterable && needle && shown.length === 0 ? (
+        <div className="oc-xs oc-muted">{words.sshFilterEmpty}</div>
+      ) : null}
+      {!filterable && shown.length > 0 && shown.length <= 5 ? (
         <div className="oc-row oc-chip-row oc-keychips">
-          {candidates.map((c) => (
+          {shown.map((c) => (
             <button
               key={`${c.kind}:${c.value}`}
               type="button"
@@ -674,9 +771,9 @@ function SshKeyPick(props: {
           ))}
         </div>
       ) : null}
-      {asList ? (
+      {asList && shown.length > 0 ? (
         <div className="oc-keylist" role="listbox" aria-label={words.sshIdListLabel}>
-          {candidates.map((c) => (
+          {shown.map((c) => (
             <button
               key={`${c.kind}:${c.value}`}
               type="button"
@@ -701,8 +798,29 @@ function SshKeyPick(props: {
         {props.valueAlias ? (
           <div className="oc-keyalias" data-testid="alias-active">
             <KitIcon name="check" size={12} />
-            <span className="oc-keyalias-name">@{props.valueAlias}</span>
-            <span className="oc-keyalias-hint">{words.sshAliasActive}</span>
+            <span className="oc-keyalias-name">{words.sshAliasBadge(props.valueAlias)}</span>
+            <button
+              type="button"
+              className="oc-keyalias-x"
+              aria-label={words.sshAliasUnlink}
+              title={words.sshAliasUnlink}
+              onClick={() => props.onPick({ keyPath: '', alias: '' })}
+            >
+              <KitIcon name="close" size={10} />
+            </button>
+            <span className="oc-keyalias-hint">{words.sshAliasEditHint}</span>
+            <button type="button" className="oc-keyalias-escape" onClick={props.onEscapeAlias}>
+              {words.sshAliasEscape}
+            </button>
+          </div>
+        ) : null}
+        {props.valueAlias && selected ? (
+          <div className="oc-keyalias-summary" data-testid="alias-summary">
+            <span className="oc-truncate">
+              {words.sshAliasFromConfig}
+              {aliasHeadText(selected, props.resolved)}
+              {selected.identityFile ? ` · ${words.sshAliasKeyLabel} ${sshKeyBasename(selected.identityFile)}` : ''}
+            </span>
           </div>
         ) : null}
         <KitField
@@ -1167,6 +1285,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   /** Key quick-pick candidates (enumerated once when the form opens); null =
    *  not answered yet. */
   const [sshIdList, setSshIdList] = useState<SshIdentityList | null>(null)
+  /** The lazy `ssh -G` correction for the selected alias: one service-side
+   *  probe per pick (1.5s cap); the answer lands here and only enriches the
+   *  summary display — never the form fields, never the record. */
+  const [aliasRes, setAliasRes] = useState<{ alias: string; res: SshAliasResolution } | null>(null)
+  /** Programmatic-alias-write guard: hand-editing a linked field (host /
+   *  port / user / key path) drops the alias, so the alias feature's own
+   *  writes (pick backfill, escape, stale-alias cleanup) must bypass that
+   *  unlink — the ref marks them. Synchronous by construction: every guarded
+   *  write clears the flag in its own `finally`. */
+  const aliasProgramRef = useRef(false)
   /** Ownership model: every server owns all of its attached-card state. Writes
    *  go through patchCard (functional updates), reads through card(id)
    *  (defaulting to EMPTY) — no more `xxxFor?.id === row.id` gatekeeping. */
@@ -1584,6 +1712,108 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         : { ...EMPTY_FORM, instancePort: String(d.instancePort), localPort: String(d.localPort) })
     })
   }
+
+  /** The selected alias's own candidate row (the static config fields), or
+   *  undefined when the list has not loaded / no longer carries it. */
+  const aliasCandidateOf = (alias: string): SshIdentityCandidate | undefined =>
+    sshIdList?.candidates.find((c) => c.kind === 'alias' && c.value === alias)
+
+  /** Lazy `ssh -G` correction: one service-side probe per picked alias. The
+   *  answer only ever enriches the summary line (display-plan B) — the dial
+   *  stays alias-driven, the record untouched, and the key path structurally
+   *  absent from the reply. A failed/slow probe simply never lands. */
+  const probeAlias = (alias: string) => {
+    setAliasRes(null)
+    void op<SshAliasResolveReply>({ op: 'sshidentities', resolve: alias })
+      .then((r) => {
+        if (disposedRef.current) return
+        if (r?.resolution) setAliasRes({ alias, res: r.resolution })
+      })
+      .catch(() => {
+        if (!disposedRef.current) setAliasRes(null)
+      })
+  }
+
+  /** Quick-pick landing — programmatic (the ref keeps the auto-unlink from
+   *  firing on the feature's own writes). Plan B: the host/port/user fields
+   *  are NOT written (the record keeps dialing through the alias); the only
+   *  field that moves is the key path when the alias brings its own
+   *  IdentityFile — which also pins the auth mode on "key" (the path is a
+   *  plain record field, no credential constraint involved). */
+  const applyAliasPick = (p: { keyPath?: string; alias?: string }) => {
+    if (!form) return
+    const alias = p.alias ?? ''
+    const cand = alias ? aliasCandidateOf(alias) : undefined
+    aliasProgramRef.current = true
+    try {
+      setForm({
+        ...form,
+        sshKeyPath: alias ? (cand?.identityFile ?? '') : (p.keyPath ?? ''),
+        sshAlias: alias,
+        sshAuth: alias && cand?.identityFile ? 'key' : form.sshAuth,
+      })
+    } finally {
+      aliasProgramRef.current = false
+    }
+    if (alias) probeAlias(alias)
+    else setAliasRes(null)
+  }
+
+  /** Auto-unlink: hand-editing any linked field (host / port / user) drops
+   *  the alias — the displayed summary would otherwise keep promising values
+   *  the dial no longer uses. Programmatic writes pass the ref; a write that
+   *  does not change the value is not an edit. */
+  const editLinkedField = (field: 'host' | 'user' | 'port', value: string) => {
+    if (!form) return
+    if (aliasProgramRef.current || form[field] === value) {
+      setForm({ ...form, [field]: value })
+      return
+    }
+    setForm({ ...form, [field]: value, sshAlias: '' })
+  }
+
+  /** Escape hatch (plan B's one deliberate crossing): leave alias mode — the
+   *  resolved values land in the form fields once, the alias clears, and from
+   *  here on the connection dials the explicit fields (the studied
+   *  implementation's native mode). Unknown values stay as typed: the port
+   *  field only moves when a port is actually known. */
+  const escapeAlias = () => {
+    if (!form?.sshAlias) return
+    const cand = aliasCandidateOf(form.sshAlias)
+    if (!cand) return
+    const r = aliasRes?.alias === form.sshAlias ? aliasRes.res : null
+    const port = displayPort(cand, r)
+    aliasProgramRef.current = true
+    try {
+      setForm({
+        ...form,
+        host: (r?.host || cand.hostName || form.sshAlias).trim(),
+        user: (r?.user || cand.user || '').trim(),
+        ...(port !== undefined ? { port: String(port) } : {}),
+        sshKeyPath: cand.identityFile ?? form.sshKeyPath,
+        sshAuth: cand.identityFile ? 'key' : form.sshAuth,
+        sshAlias: '',
+      })
+    } finally {
+      aliasProgramRef.current = false
+    }
+    setAliasRes(null)
+  }
+
+  /** Stale-alias cleanup: after the candidate list (re)loads, a selected
+   *  alias that no longer exists unlinks itself — the record would otherwise
+   *  dial a dead name. A read failure never invalidates: an unreachable list
+   *  is not evidence the alias is gone. */
+  useEffect(() => {
+    if (!sshIdList || sshIdList.error || !form?.sshAlias) return
+    if (sshIdList.candidates.some((c) => c.kind === 'alias' && c.value === form.sshAlias)) return
+    aliasProgramRef.current = true
+    try {
+      setForm({ ...form, sshAlias: '' })
+    } finally {
+      aliasProgramRef.current = false
+    }
+  }, [sshIdList, form])
 
   const save = () => run('save', async () => {
     if (!form) return
@@ -2178,10 +2408,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               <KitField label={words.fieldName} value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder={words.namePlaceholder} />
             </div>
             <div className="oc-form-cell">
-              <KitField label={words.fieldHost} value={form.host} mono onChange={(v) => setForm({ ...form, host: v })} placeholder={words.hostPlaceholder} />
+              {/* host/user are linked fields: a hand edit drops the alias
+                  (editLinkedField; programmatic writes pass the ref guard). */}
+              <KitField label={words.fieldHost} value={form.host} mono onChange={(v) => editLinkedField('host', v)} placeholder={words.hostPlaceholder} />
             </div>
             <div className="oc-form-cell">
-              <KitField label={words.fieldUser} value={form.user} mono onChange={(v) => setForm({ ...form, user: v })} placeholder={words.userPlaceholder} />
+              <KitField label={words.fieldUser} value={form.user} mono onChange={(v) => editLinkedField('user', v)} placeholder={words.userPlaceholder} />
             </div>
           </div>
           <KitSeparator label={words.formSectionLogin} />
@@ -2228,7 +2460,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   words={words}
                   valuePath={form.sshKeyPath}
                   valueAlias={form.sshAlias}
-                  onPick={(p) => setForm({ ...form, sshKeyPath: p.keyPath ?? '', sshAlias: p.alias ?? '' })}
+                  resolved={aliasRes && aliasRes.alias === form.sshAlias ? aliasRes.res : null}
+                  onPick={applyAliasPick}
+                  onEscapeAlias={escapeAlias}
                 />
               </div>
             ) : null}
@@ -2255,7 +2489,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             <div className="oc-col">
               <div className="oc-form">
                 <div className="oc-form-cell">
-                  <KitField label={words.fieldSshPort} value={form.port} mono onChange={(v) => setForm({ ...form, port: v })} />
+                  <KitField label={words.fieldSshPort} value={form.port} mono onChange={(v) => editLinkedField('port', v)} />
                 </div>
                 <div className="oc-form-cell">
                   <KitSegmented

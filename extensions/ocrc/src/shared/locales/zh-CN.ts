@@ -122,14 +122,22 @@ export const zhCN: Wordlist = {
 
   // 密钥快选
   sshIdLoading: '正在读取本机 ssh 身份…',
-  sshIdEmpty: '本机 ~/.ssh 没有发现密钥或别名——直接在下方填密钥路径。',
+  sshIdEmpty: '未发现 SSH config Host，也没有本地密钥——可在下方手输密钥路径。',
+  sshAliasNone: '未发现 SSH config Host',
   sshIdListError: '本机 ssh 身份枚举失败——可直接填密钥路径',
   sshIdListLabel: '密钥身份候选',
+  sshIdFilterLabel: '搜索别名或密钥',
+  sshFilterEmpty: '没有匹配的候选',
   keyRecentSuffix: (name: string) => name + '（最近使用）',
   sshKeyPathLabel: '密钥路径',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 或任意绝对路径',
   sshKeyPathAliasHelper: '选了别名时这里留空——连接整体走 ~/.ssh/config 的该别名（HostName/User/IdentityFile 由它自带）。',
-  sshAliasActive: '走 ~/.ssh/config 别名拨号——路径保持留空；改选密钥或手输路径即切回。',
+  sshAliasBadge: (name: string) => '已关联 Host ' + name,
+  sshAliasUnlink: '解除关联',
+  sshAliasEditHint: '修改任一字段会自动解除关联',
+  sshAliasEscape: '脱离别名直连',
+  sshAliasFromConfig: '自动带出自 ~/.ssh/config：',
+  sshAliasKeyLabel: '密钥',
 
   // 差异树行
   diffTypeFile: '文件',

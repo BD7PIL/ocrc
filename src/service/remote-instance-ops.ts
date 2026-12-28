@@ -7,6 +7,7 @@
  * service request 20 seconds, while provisioning easily takes minutes. The
  * panel polls `{op:'job', jobId}` and gets the final result.
  */
+import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import net from 'node:net'
 import { basename } from 'node:path'
@@ -17,7 +18,6 @@ import {
   type InstanceStatus, type RemoteInstance, type RemoteInstanceManager, type RemoteInstancesStore,
   type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
-import { ocrcHome } from '../../../../src/utils/paths.js'
 
 /**
  * The first control-side port nothing is listening on, starting at the default.
@@ -241,7 +241,7 @@ export function createRemoteInstanceOps({
   jobTtlMs = 10 * 60_000,
   latestPack = () => latestPublishedPack(),
   latestEngine = () => latestEngineVersion(),
-  sshIdentities = () => enumerateSshIdentities(ocrcHome()),
+  sshIdentities = () => enumerateSshIdentities(homedir()),
 }: {
   store: RemoteInstancesStore
   manager: RemoteInstanceManager
@@ -249,9 +249,12 @@ export function createRemoteInstanceOps({
   /** Injectable so tests never touch the network; production uses the registry. */
   latestPack?: () => Promise<{ ok: true; pack: { version: string; tag: string } } | { ok: false; error: string }>
   latestEngine?: () => Promise<{ ok: true; version: string } | { ok: false; error: string }>
-  /** Enumeration injection point for the ssh quick-pick: the default reads the
-   *  local HOME (ocrcHome does not rewrite the environment); tests inject a
-   *  fake HOME fixture or a pure stub and never touch the real ~/.ssh. */
+  /** Ssh quick-pick injection point. The default enumerates the REAL user
+   *  ~/.ssh (read-only metadata only — key filenames and config aliases; the
+   *  production path never reads private key contents). ocrcHome() is ocrc's
+   *  DATA root (~/.ocrc: store, locks, logs) and is not scanned here. Tests
+   *  inject a fake home fixture or a pure stub and never touch the real
+   *  ~/.ssh. */
   sshIdentities?: () => SshIdentityList
 }): RemoteInstanceOps {
   const jobs = new Map<string, Job>()

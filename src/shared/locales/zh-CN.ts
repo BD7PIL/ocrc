@@ -472,7 +472,7 @@ export const zhCN: Wordlist = {
   authMatch: '与控制端一致',
   authDriftPlan: (reason: string) => '不一致——' + reason + '，「同步凭据」可对齐（OpenCode 运行时立即生效）',
   authDriftDefaultReason: 'OpenCode 里是旧凭据',
-  authUndecided: (reason: string) => '未定（' + reason + '）',
+  authUndecided: (reason: string) => reason === '' ? '未定' : reason.endsWith(')') ? '未定 — ' + reason : '未定（' + reason + '）',
   probeFailed: '探测失败',
   authPlanSub: '本次检查现测（列表徽章读的是最近一次探测，可能已过时）',
   rowCandidate: '候选',

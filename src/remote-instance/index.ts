@@ -23,8 +23,8 @@ export type {
 export { createRemoteInstancesStore, remoteInstancesPath } from '../core/remote-instances.js'
 export type { RemoteInstancesStore } from '../core/remote-instances.js'
 
-export { enumerateSshIdentities } from '../core/ssh-identities.js'
-export type { SshIdentityCandidate, SshIdentityList } from '../core/ssh-identities.js'
+export { enumerateSshIdentities, parseSshGOutput, resolveSshAlias, sshCommandCandidates } from '../core/ssh-identities.js'
+export type { SshAliasResolution, SshGValues, SshIdentityCandidate, SshIdentityList } from '../core/ssh-identities.js'
 
 export { createRemoteInstanceManager, instanceUrl, proxyConfig } from '../core/remote-instance-bridge.js'
 export type {

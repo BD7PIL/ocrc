@@ -5073,6 +5073,7 @@ function createRemoteInstancesStore(path, opts = {}) {
 }
 
 // ../../src/core/ssh-identities.ts
+import { execFile } from "node:child_process";
 import { readFileSync as readFileSync6, readdirSync as readdirSync3, statSync as statSync5 } from "node:fs";
 import { join as join9 } from "node:path";
 var NON_KEY = /(^|\.)(pub|bak|old)$|^(known_hosts|authorized_keys|config)/;
@@ -5132,11 +5133,88 @@ function enumerateSshIdentities(home) {
     }
     if (!active) continue;
     if (keyword === "hostname" && value) active.hostName = value;
+    else if (keyword === "port" && value) active.port = parseConfigPort(value);
     else if (keyword === "user" && value) active.user = value;
     else if (keyword === "identityfile" && value) active.identityFile ??= value;
     else if (keyword === "identitiesonly" && value) active.identitiesOnly = /^yes$/i.test(value);
   }
   return { candidates };
+}
+function parseConfigPort(value) {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return void 0;
+  const port = Number(trimmed);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : void 0;
+}
+var SSH_G_TIMEOUT_MS = 1500;
+var SSH_G_MAX_BUFFER = 128 * 1024;
+function parseSshGOutput(stdout) {
+  const out = {};
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const sp = line.indexOf(" ");
+    if (sp <= 0) continue;
+    const key = line.slice(0, sp).toLowerCase();
+    const value = line.slice(sp + 1).trim();
+    if (key === "hostname" && value) out.host = value;
+    else if (key === "user" && value) out.user = value;
+    else if (key === "port") {
+      const port = parseConfigPort(value);
+      if (port !== void 0) out.port = port;
+    }
+  }
+  return out;
+}
+function sshCommandCandidates(platform, env) {
+  if (platform !== "win32") return ["ssh"];
+  const windir = env.SystemRoot ?? env.windir ?? "C:\\Windows";
+  const programFiles = env.ProgramFiles ?? "C:\\Program Files";
+  return [
+    "ssh",
+    join9(windir, "System32", "OpenSSH", "ssh.exe"),
+    join9(programFiles, "OpenSSH", "ssh.exe"),
+    join9(programFiles, "Git", "usr", "bin", "ssh.exe")
+  ];
+}
+async function probeSshG(command, args, env) {
+  return new Promise((resolve2) => {
+    execFile(
+      command,
+      args,
+      { timeout: SSH_G_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: SSH_G_MAX_BUFFER, env, windowsHide: true },
+      (err, stdout) => resolve2(err ? null : String(stdout ?? ""))
+    );
+  });
+}
+async function resolveSshAlias(home, alias, opts) {
+  const trimmed = alias.trim();
+  const enumerate = opts?.enumerate ?? enumerateSshIdentities;
+  const probe = opts?.probe ?? probeSshG;
+  const platform = opts?.platform ?? process.platform;
+  const env = opts?.env ?? process.env;
+  const staticAlias = enumerate(home).candidates.find((c) => c.kind === "alias" && c.value === trimmed);
+  const fallback = staticAlias ? {
+    host: staticAlias.hostName?.trim() || trimmed,
+    port: staticAlias.port,
+    user: staticAlias.user?.trim() || void 0
+  } : { host: trimmed };
+  const configPath = join9(home, ".ssh", "config");
+  const args = ["-G", "-F", configPath, "-o", "BatchMode=yes", trimmed];
+  const probeEnv = { ...env, SSH_ASKPASS_REQUIRE: "never", DISPLAY: "" };
+  for (const command of sshCommandCandidates(platform, env)) {
+    let stdout = null;
+    try {
+      stdout = await probe(command, args, probeEnv);
+    } catch {
+      stdout = null;
+    }
+    if (!stdout || !stdout.trim()) continue;
+    const g = parseSshGOutput(stdout);
+    if (g.host === void 0) continue;
+    return { alias: trimmed, source: "ssh-g", host: g.host, port: g.port ?? fallback.port, user: g.user ?? fallback.user };
+  }
+  return { alias: trimmed, source: "static", host: fallback.host, port: fallback.port, user: fallback.user };
 }
 
 // ../../src/core/remote-instance-bridge.ts
@@ -9439,7 +9517,8 @@ function createRemoteInstanceOps({
   jobTtlMs = 10 * 6e4,
   latestPack = () => latestPublishedPack(),
   latestEngine = () => latestEngineVersion(),
-  sshIdentities = () => enumerateSshIdentities(homedir5())
+  sshIdentities = () => enumerateSshIdentities(homedir5()),
+  resolveAlias = (alias) => resolveSshAlias(homedir5(), alias)
 }) {
   const jobs = /* @__PURE__ */ new Map();
   const prune = () => {
@@ -9783,6 +9862,11 @@ function createRemoteInstanceOps({
           };
         }
         case "sshidentities": {
+          const wanted = typeof op.resolve === "string" ? op.resolve.trim() : "";
+          if (wanted) {
+            const resolution = await resolveAlias(wanted);
+            return { status: 200, body: { resolution } };
+          }
           const list = sshIdentities();
           const recent = [...new Set(store.list().map((i) => (i.sshKeyPath ?? "").trim()).filter(Boolean))].filter((p) => !list.candidates.some((c) => c.value === p)).map((p) => ({ kind: "key", value: p, label: basename2(p), recent: true }));
           return { status: 200, body: { ...list, candidates: [...list.candidates, ...recent] } };

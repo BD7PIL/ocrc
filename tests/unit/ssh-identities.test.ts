@@ -3,7 +3,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { enumerateSshIdentities } from '../../src/core/ssh-identities.js'
+import {
+  enumerateSshIdentities, parseSshGOutput, resolveSshAlias, sshCommandCandidates,
+} from '../../src/core/ssh-identities.js'
 import { buildForwardArgs, buildSshExecArgs, sshAuthArgs } from '../../src/core/remote-instance.js'
 
 /** Quick key-pick unit tests. Load-bearing semantics:
@@ -73,6 +75,7 @@ describe('enumerateSshIdentities (quick key-pick enumeration)', () => {
       'config': [
         'Host demo-vm',
         '  HostName 192.0.2.101',
+        '  Port 2222',
         '  User demo',
         '  IdentityFile D:/projects/ops/demo-vm_ed25519',
         '  IdentitiesOnly yes',
@@ -95,6 +98,7 @@ describe('enumerateSshIdentities (quick key-pick enumeration)', () => {
     const alias = list.candidates.find((c) => c.kind === 'alias' && c.value === 'demo-vm')
     expect(alias).toBeTruthy()
     expect(alias?.hostName).toBe('192.0.2.101')
+    expect(alias?.port).toBe(2222)
     expect(alias?.user).toBe('demo')
     expect(alias?.identityFile).toBe('D:/projects/ops/demo-vm_ed25519')
     expect(alias?.identitiesOnly).toBe(true)
@@ -105,6 +109,39 @@ describe('enumerateSshIdentities (quick key-pick enumeration)', () => {
     expect(list.candidates.some((c) => c.kind === 'key' && c.value.endsWith('id_ed25519'))).toBe(true)
     expect(JSON.stringify(list)).not.toContain('wildcard-should-not-leak')
     expect(JSON.stringify(list)).not.toContain('match-should-not-leak')
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  it('alias Port: only an integer 1-65535 lands; invalid / missing stay undefined (no fake default)', () => {
+    const home = fakeHome({
+      'config': [
+        'Host good-port',
+        '  Port 22022',
+        'Host zero-port',
+        '  Port 0',
+        'Host huge-port',
+        '  Port 70000',
+        'Host float-port',
+        '  Port 22.5',
+        'Host text-port',
+        '  Port ssh',
+        'Host empty-port',
+        '  Port',
+        'Host no-port',
+        '  HostName 192.0.2.101',
+      ].join('\n'),
+    })
+    const list = enumerateSshIdentities(home)
+    const portOf = (alias: string): number | undefined =>
+      list.candidates.find((c) => c.kind === 'alias' && c.value === alias)?.port
+    expect(portOf('good-port')).toBe(22022)
+    expect(portOf('zero-port')).toBeUndefined()
+    expect(portOf('huge-port')).toBeUndefined()
+    expect(portOf('float-port')).toBeUndefined()
+    expect(portOf('text-port')).toBeUndefined()
+    expect(portOf('empty-port')).toBeUndefined()
+    expect(portOf('no-port')).toBeUndefined()
+    // The boundary values themselves are legal ports.
     rmSync(home, { recursive: true, force: true })
   })
 
@@ -177,5 +214,128 @@ describe('key identity exec injection (sshAuthArgs / argv builders)', () => {
     const argv = buildSshExecArgs(both, 'cmd')
     expect(argv).not.toContain('/k')
     expect(argv).toContain('demo-vm')
+  })
+})
+
+describe('parseSshGOutput (lazy ssh -G correction, display side)', () => {
+  it('takes exactly hostname/user/port from -G output; identityfile lines never survive', () => {
+    const stdout = [
+      'user demo',
+      'hostname 198.51.100.7',
+      'port 2200',
+      'address 198.51.100.7',
+      'identityfile ~/.ssh/id_rsa',
+      'identityfile ~/.ssh/id_ecdsa',
+      'identitiesonly yes',
+      'proxyjump bastion.corp',
+    ].join('\n')
+    const g = parseSshGOutput(stdout)
+    expect(g).toEqual({ host: '198.51.100.7', port: 2200, user: 'demo' })
+    // CRLF output (a Windows ssh.exe) parses the same.
+    expect(parseSshGOutput(stdout.replace(/\n/g, '\r\n'))).toEqual(g)
+  })
+
+  it('a bad port value is dropped (not turned into a number); an empty output yields an empty answer', () => {
+    expect(parseSshGOutput('hostname h\nport not-a-port\nuser u')).toEqual({ host: 'h', user: 'u' })
+    expect(parseSshGOutput('port 70000')).toEqual({})
+    expect(parseSshGOutput('')).toEqual({})
+    // Keyword matching is case-insensitive on the key, value-trimming included.
+    expect(parseSshGOutput('HOSTNAME  h2\r\n')).toEqual({ host: 'h2' })
+  })
+})
+
+describe('sshCommandCandidates (Windows ssh.exe probe order)', () => {
+  it('Windows: PATH first, then System32\\OpenSSH, ProgramFiles\\OpenSSH, Git usr\\bin', () => {
+    const order = sshCommandCandidates('win32', { SystemRoot: 'D:\\WIND', ProgramFiles: 'C:\\PF' })
+    expect(order).toEqual([
+      'ssh',
+      join('D:\\WIND', 'System32', 'OpenSSH', 'ssh.exe'),
+      join('C:\\PF', 'OpenSSH', 'ssh.exe'),
+      join('C:\\PF', 'Git', 'usr', 'bin', 'ssh.exe'),
+    ])
+  })
+
+  it('non-Windows resolves through PATH alone; missing env vars still produce a chain', () => {
+    expect(sshCommandCandidates('linux', {})).toEqual(['ssh'])
+    const order = sshCommandCandidates('win32', {})
+    expect(order[0]).toBe('ssh')
+    expect(order.length).toBe(4)
+  })
+})
+
+describe('resolveSshAlias (lazy per-pick correction; probe failure falls back to the static parse)', () => {
+  const HOME = join('fake', 'home')
+  const STATIC = {
+    candidates: [
+      { kind: 'alias' as const, value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', port: 2222, user: 'demo', identityFile: 'D:/keys/demo_ed25519' },
+    ],
+  }
+  const enumerate = () => STATIC
+
+  it('a good probe wins: hostname/port/user come from -G; no key path ever rides the answer', async () => {
+    const calls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv }> = []
+    const r = await resolveSshAlias(HOME, 'demo-vm', {
+      enumerate,
+      probe: async (command, args, env) => {
+        calls.push({ command, args, env })
+        return 'user root\nhostname 198.51.100.7\nport 2200\nidentityfile ~/.ssh/id_rsa'
+      },
+    })
+    expect(r).toEqual({ alias: 'demo-vm', source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' })
+    // The structural guarantee: no field of the resolution can carry a key path.
+    expect(JSON.stringify(r)).not.toContain('identityFile')
+    expect(JSON.stringify(r)).not.toContain('.ssh')
+    // Invocation shape per the studied reference: read-only -G against the
+    // config file, BatchMode, and the askpass-proof env.
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.args).toEqual(['-G', '-F', join(HOME, '.ssh', 'config'), '-o', 'BatchMode=yes', 'demo-vm'])
+    expect(calls[0]!.env.SSH_ASKPASS_REQUIRE).toBe('never')
+    expect(calls[0]!.env.DISPLAY).toBe('')
+  })
+
+  it('probe failure / timeout / missing ssh → the static parse answers (source static)', async () => {
+    const r = await resolveSshAlias(HOME, 'demo-vm', {
+      enumerate,
+      probe: async () => null,
+    })
+    expect(r).toEqual({ alias: 'demo-vm', source: 'static', host: '192.0.2.101', port: 2222, user: 'demo' })
+    // stdout without a hostname line is not an answer either (error banners).
+    const banner = await resolveSshAlias(HOME, 'demo-vm', {
+      enumerate,
+      probe: async () => 'ssh: Could not resolve hostname',
+    })
+    expect(banner.source).toBe('static')
+    expect(banner.host).toBe('192.0.2.101')
+  })
+
+  it('an alias the static parse cannot see (Include/Match blind spot) still probes; both-fail degrades to the alias itself', async () => {
+    const calls: string[] = []
+    const onlyG = await resolveSshAlias(HOME, 'include-only', {
+      enumerate,
+      probe: async (_command, args) => {
+        calls.push(args.join(' '))
+        return 'hostname 203.0.113.9\nport 2223'
+      },
+    })
+    expect(onlyG).toEqual({ alias: 'include-only', source: 'ssh-g', host: '203.0.113.9', port: 2223, user: undefined })
+    expect(calls[0]).toContain('include-only')
+    const degraded = await resolveSshAlias(HOME, 'include-only', {
+      enumerate,
+      probe: async () => null,
+    })
+    expect(degraded).toEqual({ alias: 'include-only', source: 'static', host: 'include-only', port: undefined, user: undefined })
+  })
+
+  it('a -G answer overrides the static port (static is the fallback, not the veto)', async () => {
+    // -G always prints `port 22` when nothing in the effective config sets
+    // another: the resolution carries the effective value (static explicit
+    // port only wins when -G has no answer at all). The panel's displayPort
+    // rule separately keeps explicitness honest (a bare 22 never fakes
+    // explicitness in the row display).
+    const r = await resolveSshAlias(HOME, 'demo-vm', {
+      enumerate,
+      probe: async () => 'hostname 192.0.2.101\nport 22\nuser demo',
+    })
+    expect(r).toEqual({ alias: 'demo-vm', source: 'ssh-g', host: '192.0.2.101', port: 22, user: 'demo' })
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { act } from 'react'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -491,11 +491,12 @@ describe('remote server cards', () => {
     { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
   ]
 
-  it('key quick-pick ≤5: button-group candidates + recent-used annotation + picking fills the key path; save lands the mutually exclusive fields', async () => {
+  it('key quick-pick ≤5: button-group candidates + recent-used annotation + a hand edit of a linked field unlinks the alias', async () => {
     const { request, calls } = fakeRequest((call) => {
-      const body = call.body as { op?: string } | undefined
+      const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
       if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
       if (body?.op === 'add') return { status: 200, body: { ok: true } }
       return { status: 200, body: {} }
@@ -508,21 +509,265 @@ describe('remote server cards', () => {
     // annotation is on screen; no scrollable list.
     expect(document.querySelectorAll('.oc-keychip')).toHaveLength(KEY_CANDIDATES.length)
     expect(document.querySelector('.oc-keylist')).toBeNull()
-    // Pressing the alias candidate: the key path clears, the alias lands
-    // (dialing goes through the config; the host field is untouched).
+    // Pressing the alias candidate: the host field stays empty (plan B — the
+    // record keeps dialing through the alias) and the read-only summary names
+    // what the alias would supply.
     await act(async () => { screen.getByText('demo-vm').click() })
     const hostInput = screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement
-    expect(hostInput.value).toBe('') // the host field was not touched (service decides dialing for aliases)
+    expect(hostInput.value).toBe('') // the host field was not touched
+    expect(screen.getByTestId('alias-summary').textContent).toContain('demo@192.0.2.101')
+    // Hand-editing a linked field drops the alias: the summary would otherwise
+    // promise values the dial no longer uses. The backfilled key path stays
+    // (unlink removes the badge, not the fields — the path is now visible in
+    // the input and the user can clear it).
     await act(async () => {
       fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'demo' } })
     })
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
     await act(async () => {
-      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '192.0.2.101' } })
+      fireEvent.input(hostInput, { target: { value: '192.0.2.101' } })
     })
     await act(async () => { screen.getByText(en.addLabel).click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
     const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
-    expect(add?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
+    expect(add?.body).toMatchObject({
+      payload: { host: '192.0.2.101', user: 'demo', sshAlias: '', sshKeyPath: 'D:/keys/vm_demo_ed25519' },
+    })
+  })
+
+  it('the alias pick lands as the record: badge + summary render, fields stay empty, the -G answer enriches the summary, save keeps the alias dialing', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) {
+        return { status: 200, body: { resolution: { alias: body.resolve, source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' } } }
+      }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    // The linked field first (host), the alias second — the pick is the
+    // feature's own write and must not unlink itself.
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '192.0.2.101' } })
+    })
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
+    // The lazy -G answer enriches the summary (host/port/user from the probe);
+    // the key path field itself stays empty while the alias is on.
+    await waitFor(() => expect(screen.getByTestId('alias-summary').textContent).toContain('root@198.51.100.7:2200'))
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('')
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { host: '192.0.2.101', sshAlias: 'demo-vm', sshKeyPath: '' } })
+  })
+
+  it('alias rows and summaries compose user@host:port — the port joins only when explicitly known (a bare 22 never fakes it)', async () => {
+    const candidates = [
+      { kind: 'alias' as const, value: 'with-port', label: 'with-port', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      { kind: 'alias' as const, value: 'no-port', label: 'no-port', hostName: '192.0.2.102', user: 'demo' },
+      { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('with-port')).toBeTruthy())
+    // The row detail (= chip title) carries the composed head: port joins when
+    // the config carries one, stays away when ssh's default 22 is all there is.
+    expect(screen.getByTitle('demo@192.0.2.101:2222')).toBeTruthy()
+    expect(screen.getByTitle('demo@192.0.2.102')).toBeTruthy()
+  })
+
+  it('past 8 candidates the quick-pick gains a filter input: matches alias + user@host:port, honest no-match line', async () => {
+    const many = [
+      { kind: 'alias' as const, value: 'prod-box', label: 'prod-box', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        kind: 'key' as const, value: `C:/keys/key-${String(i)}`, label: `key-${String(i)}`,
+      })),
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: many } }
+      return { status: 200, body: {} }
+    })
+    const { container } = render(<RemoteInstance request={request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(10))
+    expect(container.querySelector('.oc-keyfilter')).toBeTruthy()
+    // The match string is the alias plus its user@host:port head: a port
+    // number and an IP both find the alias row.
+    const filter = () => container.querySelector('.oc-keyfilter') as HTMLInputElement
+    await act(async () => { fireEvent.input(filter(), { target: { value: '2222' } }) })
+    expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(1)
+    await act(async () => { fireEvent.input(filter(), { target: { value: 'key-3' } }) })
+    expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(1)
+    await act(async () => { fireEvent.input(filter(), { target: { value: 'zzz-no-match' } }) })
+    expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(0)
+    expect(screen.getByText(en.sshFilterEmpty)).toBeTruthy()
+    // ≤8 candidates: no filter input at all (a fresh, isolated page).
+    cleanup()
+    const { request: small } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    render(<RemoteInstance request={small} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keychip')).toHaveLength(3))
+    expect(document.querySelector('.oc-keyfilter')).toBeNull()
+  })
+
+  it('the linked-Host badge: ✕ unlink + edit hint + read-only summary (fields stay empty); the escape button lands resolved values in the fields once', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('demo-vm')).toBeTruthy())
+    await act(async () => { screen.getByText('demo-vm').click() })
+    const badge = screen.getByTestId('alias-active')
+    expect(badge.textContent).toContain(en.sshAliasBadge('demo-vm'))
+    expect(badge.textContent).toContain(en.sshAliasEditHint)
+    const summary = screen.getByTestId('alias-summary')
+    expect(summary.textContent).toContain(en.sshAliasFromConfig)
+    expect(summary.textContent).toContain('demo@192.0.2.101')
+    expect(summary.textContent).toContain(`${en.sshAliasKeyLabel} vm_demo_ed25519`)
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
+    // ✕ = the explicit unlink (back to the default identity).
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect(screen.queryByTestId('alias-summary')).toBeNull()
+    // Escape (static values — the probe never answered): the alias's own
+    // fields land once, the alias clears, and save dials the explicit fields.
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByTestId('alias-active')).toBeTruthy()
+    await act(async () => { screen.getByText(en.sshAliasEscape).click() })
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('demo')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({
+      payload: { host: '192.0.2.101', user: 'demo', port: 22, sshKeyPath: 'D:/keys/vm_demo_ed25519', sshAlias: '' },
+    })
+  })
+
+  it('the escape button prefers the -G-corrected values (probe answered → those land; the key path still comes from the static parse only)', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) {
+        return { status: 200, body: { resolution: { alias: body.resolve, source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' } } }
+      }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'add') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await act(async () => { screen.getByText('demo-vm').click() })
+    await waitFor(() => expect(screen.getByTestId('alias-summary').textContent).toContain('root@198.51.100.7:2200'))
+    await act(async () => { screen.getByText(en.sshAliasEscape).click() })
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('198.51.100.7')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('root')
+    await act(async () => { screen.getByText(en.addLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
+    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
+    expect(add?.body).toMatchObject({ payload: { host: '198.51.100.7', user: 'root', port: 2200, sshAlias: '' } })
+  })
+
+  it('a record alias missing from the refreshed candidate list unlinks itself (dead names do not dial); read failures never invalidate', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshAlias: 'ghost-vm', sshKeyPath: '' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    // The list lands without ghost-vm: the marker unlinks itself — no ✕ was
+    // pressed, no field was edited.
+    await waitFor(() => expect(screen.queryByTestId('alias-active')).toBeNull())
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { sshAlias: '', sshKeyPath: '' } })
+  })
+
+  it('empty states stay honest: read failure keeps the error copy; zero candidates names the missing config Host; keys without aliases say it too', async () => {
+    const { request: failRequest } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: [], error: 'enumeration failed' } }
+      return { status: 200, body: {} }
+    })
+    const first = render(<RemoteInstance request={failRequest} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('enumeration failed')).toBeTruthy())
+    first.unmount()
+    const { request: noneRequest } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: [] } }
+      return { status: 200, body: {} }
+    })
+    render(<RemoteInstance request={noneRequest} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText(en.sshIdEmpty)).toBeTruthy())
+    cleanup()
+    const { request: keysOnlyRequest } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: [{ kind: 'key', value: 'C:/keys/demo_key', label: 'demo_key' }] } }
+      return { status: 200, body: {} }
+    })
+    render(<RemoteInstance request={keysOnlyRequest} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText(en.sshAliasNone)).toBeTruthy())
   })
 
   it('key quick-pick >5: compact scrollable list; picking a list item fills the input; a hand-typed path reaches save as-is', async () => {
@@ -597,7 +842,7 @@ describe('remote server cards', () => {
     // (aliases dial through ~/.ssh/config — the field must stay empty).
     await act(async () => { screen.getByText('demo-vm').click() })
     expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
-    expect(screen.getByTestId('alias-active').textContent).toContain('@demo-vm')
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
     expect(pathField().value).toBe('')
     // The observed loss trigger: an input event carrying no text (the user
     // poking the field, an IME composition, an autofill pass) must not be
@@ -664,12 +909,13 @@ describe('remote server cards', () => {
     expect(patch?.body).toMatchObject({ payload: { sshAlias: '', sshKeyPath: '' } })
   })
 
-  it('the alias-in-force marker renders bilingually (emitLocale zh-CN re-renders the marker line)', async () => {
+  it('the linked-Host badge + summary render bilingually (emitLocale zh-CN re-renders the marker line)', async () => {
     const fake = makeHost()
     const { request } = fakeRequest((call) => {
-      const body = call.body as { op?: string } | undefined
+      const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' }] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
       if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
       return { status: 200, body: {} }
     })
@@ -678,12 +924,19 @@ describe('remote server cards', () => {
     await act(async () => { screen.getByText(en.moreLabel).click() })
     await act(async () => { screen.getByText(en.editLabel).click() })
     await act(async () => { screen.getByText('demo-vm').click() })
-    expect(screen.getByTestId('alias-active').textContent).toContain('@demo-vm')
-    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasActive)
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasEditHint)
+    expect(screen.getByText(en.sshAliasEscape)).toBeTruthy()
+    expect(screen.getByTestId('alias-summary').textContent).toContain(en.sshAliasFromConfig)
+    expect(screen.getByTestId('alias-summary').textContent).toContain('demo@192.0.2.101')
     await act(async () => { fake.emitLocale('zh-CN') })
-    expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasActive)
+    expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasBadge('demo-vm'))
+    expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasEditHint)
+    expect(screen.getByText(zhCN.sshAliasEscape)).toBeTruthy()
+    expect(screen.getByTestId('alias-summary').textContent).toContain(zhCN.sshAliasFromConfig)
     await act(async () => { fake.emitLocale('en') })
-    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasActive)
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
+    expect(screen.getByText(en.sshAliasEscape)).toBeTruthy()
   })
 
   it('password mode does not render the key quick-pick (the picker belongs to key mode only)', async () => {

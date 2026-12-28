@@ -87,7 +87,9 @@ ocrc remote up user@192.0.2.10 --open
 `extlist` / `extsync` (OpenChamber extension sync) and `prefsinfo` /
 `prefssync` (preference carry) as jobs, plus the config-sync ops
 (`configdiff`, `syncconfig`, `pullfiles`, `ignoreadd`/`ignoreremove`,
-`laninfo`/`lanclose`, `sshidentities`). `apply`/`upgrade` need
+`laninfo`/`lanclose`, `sshidentities` — the last also takes a `resolve` payload
+that runs the lazy one-alias `ssh -G` correction behind the panel's alias
+summary). `apply`/`upgrade` need
 confirmation (`apply` is `confirm:true`, otherwise 409 + dryRun; `upgrade`
 uses a second confirmation block in the panel, an explicit CLI command is the
 confirmation). `op:job` polling carries `logTail` (the console's log stream).
@@ -1030,13 +1032,13 @@ the same — it **never** pretends to be an empty list.
 
 ```bash
 npm install && npm run build      # CLI (tsc); zero runtime dependencies
-npm test                          # 894 tests (the instance line; 1 runtime-conditional skip)
+npm test                          # 904 tests (the instance line; 1 runtime-conditional skip)
 npm run typecheck && npm run typecheck:tests
 npm run preflight                 # before committing (lint/doc links + rebuild the ocrc extension +
                                   # three typechecks + CLI/extension suites + coverage floor +
                                   # guest/style gates + artifact staging)
 
-npm --prefix extensions/ocrc test          # extension suite, 232 tests (includes en/zh-CN rendering assertions)
+npm --prefix extensions/ocrc test          # extension suite, 240 tests (includes en/zh-CN rendering assertions)
 bash scripts/accept-remote-instance.sh --target user@host   # real-peer end-to-end acceptance
 ```
 

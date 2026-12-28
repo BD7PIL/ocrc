@@ -380,6 +380,49 @@ html, body {
 .oc-keyalias .oc-icon { flex: 0 0 auto; }
 .oc-keyalias-name { font-weight: 600; white-space: nowrap; }
 .oc-keyalias-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.85; }
+/* The unlink ✕ and the escape ("Dial fields directly") ride the same
+   selection-colored row; both are secondary actions, so they stay border-only
+   and let the hover fill speak. Spacing follows the rem/14 density tier —
+   raw px spacing is forbidden by the style gate. */
+.oc-keyalias-x,
+.oc-keyalias-escape {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: calc(1rem / 14) calc(5rem / 14);
+  border: 1px solid currentColor;
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.oc-keyalias-x:hover,
+.oc-keyalias-escape:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
+/* The read-only "what the alias would supply" summary line (plan B): display
+   only — nothing here is a form field, and the record keeps dialing through
+   the alias. */
+.oc-keyalias-summary {
+  display: flex;
+  min-width: 0;
+  font-size: 11px;
+  opacity: 0.85;
+}
+/* Filter input for >8-candidate lists: same quiet surface as the chips, full
+   width, single line. */
+.oc-keyfilter {
+  margin: 0;
+  padding: calc(2rem / 14) calc(8rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  color: var(--surface-muted-foreground, inherit);
+  font: inherit;
+  font-size: 12px;
+  min-width: 0;
+}
 
 /* ── Diff table (type scale switched to the RM density tier on 2026-12-25) ─────
    Official precedent = openchamber/packages/ui/src/components/views/git/ChangesTreeRows.tsx

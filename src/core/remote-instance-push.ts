@@ -941,9 +941,16 @@ export function pushFileOverSsh(
  *  an empty archive still extracts "successfully", so a tar error would
  *  otherwise look like a clean sync. (Transport for the config-sync apply;
  *  exported so tests can intercept the whole sync face at the ssh seam.) */
-export function pipeTarOverSsh(target: SshTargetRef, dir: string, script: string, timeoutMs = 120_000): Promise<SshResult> {
+export function pipeTarOverSsh(
+  target: SshTargetRef,
+  dir: string,
+  script: string,
+  timeoutMs = 120_000,
+  opts?: { exclude?: string[] },
+): Promise<SshResult> {
   return new Promise((resolve) => {
-    const tar = spawn('tar', ['-czf', '-', '-C', dir, '.'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const excludes = (opts?.exclude ?? []).map((pattern) => `--exclude=${pattern}`)
+    const tar = spawn('tar', ['-czf', '-', ...excludes, '-C', dir, '.'], { stdio: ['ignore', 'pipe', 'pipe'] })
     const remote = spawn('ssh', buildSshExecArgs(target, script), {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: askpassEnv(target),

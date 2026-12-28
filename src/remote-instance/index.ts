@@ -39,6 +39,28 @@ export { DEFAULT_IGNORE_PATHS, sanitizeIgnorePaths } from '../utils/ignore-patte
 export { INSTANCE_SYNC_ENTRIES, SYNC_ENTRY_DIRECTIONS, sanitizeSyncScope } from '../core/instance-config.js'
 export type { InstanceSyncScope, SyncEntryDirection } from '../core/remote-instance.js'
 
+export {
+  OCRC_EXTENSION_ID, buildExtensionListEntries, buildExtensionPushScript, buildGuestInstallScript,
+  buildGuestListScript, compareExtensionState, isSafeExtensionId, openchamberConfigDir,
+  parseRemoteGuests, readLocalOpenchamberExtensions,
+} from '../core/openchamber-extensions.js'
+export type {
+  ExtensionListEntry, ExtensionSyncOutcome, ExtensionSyncResult, ExtensionsListOutcome,
+  GuestInstallStep, LocalOpenchamberExtension, RemoteGuest,
+} from '../core/openchamber-extensions.js'
+
+export {
+  PREFS_CARRY_FILES, PREFS_LAST_GOOD_FILE, PREFS_REMOTE_FILES,
+  SETTINGS_BLOCKED_KEYS, SETTINGS_BLOCKED_PREFIXES, SETTINGS_DEVICE_LOCAL_KEYS,
+  buildPrefsApplyScript, buildPrefsReadScript, filterCarriedSettings, isCarriedSettingKey,
+  mergePreferences, mergeSettings, parsePrefsReadOutput, planPrefsCarry, prefsApplyOrder,
+  stripPreferenceUpdatedAt,
+} from '../core/openchamber-prefs.js'
+export type {
+  PrefsCarryFile, PrefsFilePlan, PrefsFileState, PrefsInfoOutcome, PrefsPlanResult,
+  PrefsRemoteFile, PrefsSyncOutcome,
+} from '../core/openchamber-prefs.js'
+
 export { createInstanceProxy } from '../core/remote-instance-proxy.js'
 export type { InstanceProxy } from '../core/remote-instance-proxy.js'
 

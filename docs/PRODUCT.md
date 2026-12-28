@@ -143,6 +143,30 @@ the install contract each component brings itself:
   component. The peer's v1 `plugin` key is preserved untouched (owned by
   openchamber).
 
+### Component assembly vs. extension sync vs. preference carry
+
+These are three separate surfaces that do not share data paths:
+
+- **Component assembly** (Article 0.7) installs the packages declared by the
+  control side's `opencode.json(c)` `plugins` array through each component's
+  `provision.json`.
+- **Extension sync** pushes already-installed openchamber extension directories
+  from the control side to `~/.ocrc/extensions/<id>` on the peer and installs
+  or updates them through the peer openchamber's own guest extension API. It
+  is **install-only by default**; carrying the control side's approved grants
+  (`--grants` / the panel switch) is an explicit opt-in, and grants only ever
+  grow on the remote (a union, never an empty `granted` array). The control
+  side's `extensions.json` is never copied; remote-only extensions are never
+  uninstalled.
+- **Preference carry** reads the control side's four openchamber preference
+  files (`settings.json`, `preferences.json`, `routing.json`,
+  `plugin-switches.json`) and writes the remote `~/.config/openchamber` copies:
+  settings merge with the remote after the credential/machine-local blacklist,
+  preferences merge at field level, routing and plugin-switches overwrite with
+  the local copy, and every remote original is backed up first. Remote-only
+  settings keys and preferences fields survive; remote corrupt JSON is refused
+  with zero writes.
+
 ## Explicit non-goals
 
 - **No patching upstream's interface** (no fork of openchamber, no changes to
@@ -158,8 +182,15 @@ the install contract each component brings itself:
 - **No embedding the peer's UI inside the panel**: the guest CSP (`frame-src`)
   and the peer's `frame-ancestors` both forbid it; use the app's own server
   list.
-- **Control-side credentials never leave the control side**; we do not write
-  the desktop app's own `settings.json` (that surface is theirs).
+- **Control-side credentials never leave the control side**; we still never
+  write the control side's own openchamber files (`~/.config/openchamber/**` is
+  read-only for us). Preference carry reads the control side's openchamber
+  files and writes only the remote copies (settings filtered through the
+  credential/machine-local blacklist); extension sync reads the control side's
+  extension registry and installs each extension through the remote
+  openchamber's own guest extension API (the registry file
+  `extensions.json` is never copied). Both features are explicit actions with
+  a read-only preview, and extension grants stay off unless the user opts in.
 - **No chasing upstream's unreleased features**: items like
   `uploadBundleOverSsh` stay upstream feature requests; we do not build a
   parallel path.

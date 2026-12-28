@@ -37,14 +37,14 @@ boundary lives in [docs/PRODUCT.md](docs/PRODUCT.md) — read it before proposin
 
 ```bash
 npm install && npm run build          # CLI (tsc); zero runtime dependencies
-npm test                              # 804 tests (the instance line; 1 runtime-conditional skip)
+npm test                              # 894 tests (the instance line; 1 runtime-conditional skip)
 npm run test:coverage && npm run check:coverage   # coverage floors in scripts/coverage-baseline.json
 npm run typecheck && npm run typecheck:tests
-node --test tests/release/ocrc-release.test.mjs   # release-gate logic, 123 tests (zero-dep node --test)
+node --test tests/release/ocrc-release.test.mjs   # release-gate logic, 124 tests (zero-dep node --test)
 npm run preflight                     # before committing: lint + doc links + extension rebuild +
                                       # three typechecks + both suites + release-gate tests +
                                       # coverage floor + guest/style gates + artifact staging
-npm --prefix extensions/ocrc test     # extension suite, 201 tests (includes en/zh-CN rendering assertions)
+npm --prefix extensions/ocrc test     # extension suite, 232 tests (includes en/zh-CN rendering assertions)
 bash scripts/accept-remote-instance.sh --target user@host   # real-peer end-to-end acceptance
 ```
 

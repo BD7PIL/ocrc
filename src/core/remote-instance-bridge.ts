@@ -16,7 +16,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import net from 'node:net'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ocrcHome } from '../utils/paths.js'
@@ -59,6 +60,19 @@ import { componentIdentity, installPreparedComponent, mergeOptionsDeep, nameOf, 
 import type { ComponentSourceResolution } from './components.js'
 import type { PeerPluginEntry } from './components.js'
 import { renderConfig } from './config-merge.js'
+import {
+  buildExtensionListEntries, buildExtensionPushScript, buildGuestInstallScript, buildGuestListScript,
+  isSafeExtensionId, openchamberConfigDir, parseRemoteGuests, readLocalOpenchamberExtensions,
+  type ExtensionSyncOutcome, type ExtensionSyncResult, type ExtensionsListOutcome,
+  type LocalOpenchamberExtension, type RemoteGuest,
+} from './openchamber-extensions.js'
+import {
+  PREFS_CARRY_FILES, PREFS_LAST_GOOD_FILE, buildPrefsApplyScript, buildPrefsReadScript,
+  filterCarriedSettings, mergePreferences, mergeSettings, parsePrefsReadOutput, planPrefsCarry,
+  prefsApplyOrder, stripPreferenceUpdatedAt,
+  type PrefsCarryFile, type PrefsFilePlan, type PrefsInfoOutcome, type PrefsRemoteFile,
+  type PrefsSyncOutcome,
+} from './openchamber-prefs.js'
 import { askpassEnv } from './ssh-askpass.js'
 import { clearForwardMarker, describeHolders, findHolder, writeForwardMarker, type ForwardKind } from './forward-ownership.js'
 import type { RemoteInstancesStore } from './remote-instances.js'
@@ -365,6 +379,22 @@ export interface RemoteInstanceManager {
    *  round trip. `logs` is the control side's tunnel log — different machine,
    *  different story, and a failure is rarely explained by both at once. */
   peerLogs(id: string, opts?: { lines?: number }): Promise<PeerLogs & { ok: boolean; error?: string }>
+  /** Control-side OpenChamber extensions + their state on the remote
+   *  (read-only; one ssh round trip through the remote guest extension API).
+   *  When the record has no UI password or the remote cannot be read every
+   *  entry is `unknown` — never disguised as "not installed". */
+  extensionsList(id: string): Promise<ExtensionsListOutcome>
+  /** Push selected local extensions to `~/.ocrc/extensions/<id>` and install/
+   *  update them through the remote OpenChamber's own guest API (grants only
+   *  ever grow; an empty `granted` array is never sent). `dryRun` maps the plan
+   *  without writing a byte. */
+  syncExtensions(id: string, opts?: { ids?: string[]; carryGrants?: boolean; dryRun?: boolean; onLog?: (line: string) => void }): Promise<ExtensionSyncOutcome>
+  /** Control-side openchamber preference files vs the remote
+   *  `~/.config/openchamber` copies + the carry plan (read-only). */
+  prefsInfo(id: string): Promise<PrefsInfoOutcome>
+  /** Carry the selected preference files to the remote (backup → atomic
+   *  replace → read-back verification). `dryRun` writes nothing. */
+  syncPrefs(id: string, opts?: { files?: PrefsCarryFile[]; dryRun?: boolean; onLog?: (line: string) => void }): Promise<PrefsSyncOutcome>
   /** Boot restore: bring up every enabled record. */
   ensureAll(): void
   /** Cold-state detection: after the service (re)starts, in-memory state is
@@ -1174,7 +1204,12 @@ export function createRemoteInstanceManager(opts: {
   /** The control side's `auth.json` (defaults to
    *  `~/.local/share/opencode/auth.json`). */
   localAuthPath?: string
+  /** Where the control side's openchamber files live (defaults to
+   *  `~/.config/openchamber`). Injectable so tests never touch a developer's
+   *  own openchamber directory. */
+  localOpenchamberDir?: string
 }): RemoteInstanceManager {
+  const openchamberDir = opts.localOpenchamberDir ?? openchamberConfigDir()
   const runtimes = new Map<string, InstanceRuntime>()
   const detachedForwards = opts.forwards === 'detached'
   const externalTunnel = opts.tunnelOwner === 'external'
@@ -1329,6 +1364,137 @@ export function createRemoteInstanceManager(opts: {
       child.stdin?.on('error', () => { /* reported through stderr/exit code */ })
       child.stdin?.end(run.payload)
     })
+  }
+
+  // ── OpenChamber extension sync + preference carry helpers ─────────────────
+
+  const lastOutputLine = (text: string): string | undefined => {
+    const lines = cleanSshNoise(text).trim().split('\n').map((line) => line.trim()).filter(Boolean)
+    return lines.length > 0 ? lines[lines.length - 1] : undefined
+  }
+
+  /** Run a shell program on the peer through the small stdin launcher (the
+   *  program body — which carries the base64 login body — never lands in ssh
+   *  argv). */
+  async function runStdinScript(instance: SshTargetRef, script: string, timeoutMs: number): Promise<SshResult> {
+    const run = stdinRunTransport(script)
+    return sshRunWithStdin(instance, run.command, run.payload, { timeoutMs })
+  }
+
+  function loginBodyB64(password: string): string {
+    return Buffer.from(JSON.stringify({ password }), 'utf8').toString('base64')
+  }
+
+  function guestTransportFailure(instance: RemoteInstance, res: SshResult, curlCode?: number): string | undefined {
+    const stderrLine = lastOutputLine(res.stderr)
+    const suffix = stderrLine ? `: ${stderrLine}` : ''
+    if (res.code === 127 || /curl:\s*not found/i.test(res.stderr)) {
+      return 'curl is missing on the remote machine — extension sync needs it (same as the component installer)'
+    }
+    if (curlCode !== undefined) {
+      return `the remote OpenChamber did not answer on 127.0.0.1:${instance.instancePort} — is the remote instance running? (curl exit ${curlCode})${suffix}`
+    }
+    return undefined
+  }
+
+  function parseGuestBlock(stdout: string): { ok: true; guests: RemoteGuest[] } | { ok: false } {
+    const match = /OCRC_GUESTS_BEGIN\r?\n([\s\S]*?)\r?\n?OCRC_GUESTS_END/.exec(stdout)
+    if (!match) return { ok: false }
+    try {
+      const b64 = match[1].split(/\r?\n/).map((line) => line.trim()).join('')
+      const text = Buffer.from(b64, 'base64').toString('utf8')
+      return { ok: true, guests: parseRemoteGuests(JSON.parse(text)) }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  async function runGuestList(instance: RemoteInstance): Promise<{ ok: true; guests: RemoteGuest[] } | { ok: false; detail: string }> {
+    const port = instance.instancePort
+    const script = buildGuestListScript({ port, loginB64: loginBodyB64(instance.uiPassword ?? '') })
+    const res = await runStdinScript(instance, script, 45_000)
+    const curlFail = /^OCRC_CURL_FAIL\s+(\S+)\s+(\d+)\s*$/m.exec(res.stdout)
+    const transportFailure = guestTransportFailure(instance, res, curlFail ? Number(curlFail[2]) : undefined)
+    if (transportFailure) return { ok: false, detail: transportFailure }
+    if (res.code !== 0 || res.stdout.trim() === '') {
+      const stderrLine = lastOutputLine(res.stderr)
+      return {
+        ok: false,
+        detail: `the remote OpenChamber did not answer on 127.0.0.1:${port} — is the remote instance running? (curl exit ${res.code ?? 'unknown'})${stderrLine ? `: ${stderrLine}` : ''}`,
+      }
+    }
+    const loginCode = /^OCRC_LOGIN\s+(\d+)\s*$/m.exec(res.stdout)
+    if (!loginCode) return { ok: false, detail: 'guest API returned an unexpected document' }
+    if (loginCode[1] !== '200') return { ok: false, detail: `login to the remote OpenChamber failed (HTTP ${loginCode[1]})` }
+    const guestsCode = /^OCRC_GUESTS\s+(\d+)\s*$/m.exec(res.stdout)
+    if (!guestsCode) return { ok: false, detail: 'guest API returned an unexpected document' }
+    if (guestsCode[1] !== '200') {
+      return {
+        ok: false,
+        detail: guestsCode[1] === '404'
+          ? 'the remote OpenChamber may predate the guest extension API (HTTP 404 on /api/guests)'
+          : `guest API read failed (HTTP ${guestsCode[1]})`,
+      }
+    }
+    const parsed = parseGuestBlock(res.stdout)
+    if (!parsed.ok) return { ok: false, detail: 'guest API returned an unexpected document' }
+    return { ok: true, guests: parsed.guests }
+  }
+
+  async function readRemotePrefs(instance: RemoteInstance): Promise<{ ok: true; files: Partial<Record<PrefsRemoteFile, string>> } | { ok: false; detail: string }> {
+    const res = await runStdinScript(instance, buildPrefsReadScript(), 45_000)
+    if (res.code !== 0) {
+      const reason = lastOutputLine(res.stderr) ?? `exit ${res.code}`
+      return { ok: false, detail: `failed to read the remote OpenChamber preference files: ${reason}` }
+    }
+    return { ok: true, files: parsePrefsReadOutput(res.stdout) }
+  }
+
+  function readLocalPrefsDir(dir: string): { files: Partial<Record<PrefsCarryFile, string>>; lastGood?: string } {
+    const files: Partial<Record<PrefsCarryFile, string>> = {}
+    for (const file of PREFS_CARRY_FILES) {
+      try {
+        files[file] = readFileSync(join(dir, file), 'utf8')
+      } catch { /* absent */ }
+    }
+    let lastGood: string | undefined
+    try {
+      lastGood = readFileSync(join(dir, PREFS_LAST_GOOD_FILE), 'utf8')
+    } catch { /* absent */ }
+    return { files, lastGood }
+  }
+
+  const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+
+  type ParsedPrefsJson = { ok: true; value: Record<string, unknown> } | { ok: false }
+
+  function parsePrefsJson(text: string, file: string): ParsedPrefsJson {
+    try {
+      const value: unknown = JSON.parse(text)
+      if (!isPlainRecord(value)) return { ok: false }
+      if (file === 'preferences.json' && value.fields !== undefined && !isPlainRecord(value.fields)) return { ok: false }
+      return { ok: true, value }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  function prefsRestoreLine(backup: string, files: readonly string[]): string {
+    return 'restore with: ' + files.map((file) => `cp -p ${backup}/${file} ~/.config/openchamber/${file}`).join('; ')
+  }
+
+  function prefsDryRunDetail(plans: readonly PrefsFilePlan[], selected: readonly PrefsCarryFile[]): string {
+    const byFile = new Map(plans.map((plan) => [plan.file, plan]))
+    const parts = selected.map((file) => {
+      const plan = byFile.get(file)
+      if (!plan) return `${file} unknown`
+      if (plan.state === 'merged' && plan.settings) {
+        return `${file} merged (changed ${plan.settings.changed}, added ${plan.settings.added}, kept ${plan.settings.keptRemote})`
+      }
+      return `${file} ${plan.state}`
+    })
+    return `dry run: ${parts.join('; ')}`
   }
 
   // ── probes ──────────────────────────────────────────────────────────────────
@@ -3547,6 +3713,520 @@ async probe(id) {
       const detail = `pulled back ${pulled.length} file(s) (about ${fmt(preamble.bytes)})${backupNote}${skippedNote} — they land in the config dir and become the official declaration after commit`
       pushLog(id, detail)
       return { ok: true, detail, bytes: preamble.bytes, pulled, backedUp, backupRoot: backedUp.length > 0 ? backupRoot : undefined, skipped: extracted.skipped }
+    },
+
+    // ── OpenChamber extensions + preference carry ────────────────────────────
+
+    async extensionsList(id) {
+      const instance = need(id)
+      const local = readLocalOpenchamberExtensions(openchamberDir)
+      if (!instance.uiPassword) {
+        return {
+          ok: false,
+          entries: buildExtensionListEntries(local.extensions, null),
+          notes: local.notes,
+          detail: 'this record has no UI password — remote extension state unavailable',
+        }
+      }
+      const read = await runGuestList(instance)
+      if (!read.ok) {
+        return { ok: false, entries: buildExtensionListEntries(local.extensions, null), notes: local.notes, detail: read.detail }
+      }
+      return {
+        ok: true,
+        entries: buildExtensionListEntries(local.extensions, read.guests),
+        notes: local.notes,
+        detail: `${local.extensions.length} local extension(s), ${read.guests.length} on the remote`,
+      }
+    },
+
+    async syncExtensions(id, syncOpts = {}) {
+      const instance = need(id)
+      const local = readLocalOpenchamberExtensions(openchamberDir)
+      const notes = [...local.notes]
+      const addNote = (note: string): void => {
+        if (!notes.includes(note)) notes.push(note)
+      }
+      const localById = new Map(local.extensions.map((ext) => [ext.id, ext]))
+      let selected: LocalOpenchamberExtension[]
+      if (syncOpts.ids === undefined) {
+        selected = local.extensions.filter((ext) => ext.defaultSelected)
+        if (selected.length === 0) {
+          return {
+            ok: true,
+            detail: 'nothing to sync: no default-selected local extension (ocrc is skipped unless named with --only)',
+            results: [],
+            notes,
+          }
+        }
+      } else {
+        if (syncOpts.ids.length === 0) return { ok: false, detail: 'no extensions selected', results: [], notes }
+        const ids = [...new Set(syncOpts.ids)]
+        const unknown = ids.filter((extId) => !isSafeExtensionId(extId) || !localById.has(extId))
+        if (unknown.length > 0) {
+          return { ok: false, detail: `unknown extension ids: ${unknown.join(', ')}`, results: [], notes }
+        }
+        selected = ids.map((extId) => localById.get(extId)!)
+      }
+      if (!instance.uiPassword) {
+        return { ok: false, detail: 'this record has no UI password — remote extension state unavailable', results: [], notes }
+      }
+      const read = await runGuestList(instance)
+      if (!read.ok) {
+        return {
+          ok: false,
+          detail: read.detail,
+          results: selected.map((ext) => ({ id: ext.id, version: ext.version, action: 'skipped' as const, detail: 'remote state unreadable' })),
+          notes,
+        }
+      }
+      const homeRes = await ssh(instance, 'printf %s "$HOME"', 20_000)
+      const home = (homeRes.stdout ?? '').trim()
+      if (homeRes.code !== 0 || home === '' || !home.startsWith('/')) {
+        const reason = homeRes.code !== 0
+          ? (lastOutputLine(homeRes.stderr) ?? `exit ${homeRes.code}`)
+          : home === '' ? 'empty HOME' : `non-absolute HOME: ${home}`
+        return {
+          ok: false,
+          detail: `failed to read the remote home directory: ${reason}`,
+          results: selected.map((ext) => ({ id: ext.id, version: ext.version, action: 'skipped' as const, detail: 'remote home unreadable' })),
+          notes,
+        }
+      }
+      const cleanHome = home.replace(/\/+$/, '')
+      const targetPathOf = (extId: string): string => `${cleanHome}/.ocrc/extensions/${extId}`
+      const remoteById = new Map(read.guests.map((guest) => [guest.id, guest]))
+      const carryGrants = syncOpts.carryGrants === true
+      const toCarry = (ext: LocalOpenchamberExtension): string[] => (carryGrants ? ext.grants : [])
+      const disabledNote = 'remote guest is disabled — enable it in the remote OpenChamber UI'
+      const isUnchanged = (ext: LocalOpenchamberExtension, guest: RemoteGuest | undefined): boolean => {
+        if (!guest) return false
+        if (guest.version !== ext.version) return false
+        if (guest.path != null && guest.path !== targetPathOf(ext.id)) return false
+        const granted = guest.capabilities?.granted ?? []
+        return toCarry(ext).every((entry) => granted.includes(entry))
+      }
+
+      if (syncOpts.dryRun) {
+        const results: ExtensionSyncResult[] = selected.map((ext) => {
+          const guest = remoteById.get(ext.id)
+          if (isUnchanged(ext, guest)) {
+            if (guest?.enabled === false) {
+              addNote(disabledNote)
+              return { id: ext.id, version: ext.version, action: 'unchanged', detail: disabledNote }
+            }
+            return { id: ext.id, version: ext.version, action: 'unchanged' }
+          }
+          const parts: string[] = []
+          if (!guest) {
+            parts.push(`would install v${ext.version}`)
+          } else {
+            if (guest.version !== ext.version) parts.push(`would update v${guest.version ?? '?'} -> v${ext.version}`)
+            if (guest.path != null && guest.path !== targetPathOf(ext.id)) parts.push(`would install to ${targetPathOf(ext.id)}`)
+            const missing = toCarry(ext).filter((entry) => !(guest.capabilities?.granted ?? []).includes(entry))
+            if (missing.length > 0) parts.push(`would grant ${missing.join(', ')}`)
+            if (parts.length === 0) parts.push(`would install v${ext.version}`)
+          }
+          return { id: ext.id, version: ext.version, action: 'dry-run', detail: parts.join('; ') }
+        })
+        const summary = results.map((result) => `${result.id} ${result.action === 'unchanged' ? 'unchanged' : (result.detail ?? result.action)}`)
+        return { ok: true, detail: `dry run: ${summary.join('; ')}`, results, notes }
+      }
+
+      const say = (line: string): void => {
+        pushLog(id, line)
+        syncOpts.onLog?.(line)
+      }
+      say(`$ sync-extensions ${selected.map((ext) => ext.id).join(' ')}`)
+      const resultById = new Map<string, ExtensionSyncResult>()
+      const toInstall: LocalOpenchamberExtension[] = []
+      for (let index = 0; index < selected.length; index += 1) {
+        const ext = selected[index]
+        const guest = remoteById.get(ext.id)
+        if (isUnchanged(ext, guest)) {
+          if (guest?.enabled === false) {
+            addNote(disabledNote)
+            resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'unchanged', detail: disabledNote })
+          } else {
+            resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'unchanged' })
+          }
+          continue
+        }
+        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 120_000, { exclude: ['.git'] })
+        if (push.code !== 0 || !push.stdout.includes('OCRC_EXT_PUSHED')) {
+          const reason = lastOutputLine(push.stderr) ?? (push.code === 0 ? 'missing OCRC_EXT_PUSHED marker' : `exit ${push.code}`)
+          resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'failed', detail: `push failed: ${reason}` })
+          say(`extension push failed: ${ext.id}: ${reason}`)
+          for (const rest of selected.slice(index + 1)) {
+            resultById.set(rest.id, { id: rest.id, version: rest.version, action: 'skipped', detail: 'not attempted after a previous push failed' })
+          }
+          break
+        }
+        say(`extension pushed: ${ext.id}@${ext.version}`)
+        toInstall.push(ext)
+      }
+
+      if (toInstall.length > 0) {
+        const steps: Array<{ tag: string; method: 'POST' | 'PUT'; urlPath: string; bodyB64: string }> = []
+        const meta = new Map<string, { guest?: RemoteGuest; target: string; granted: string[] }>()
+        for (const ext of toInstall) {
+          const guest = remoteById.get(ext.id)
+          const target = targetPathOf(ext.id)
+          steps.push({
+            tag: `install:${ext.id}`,
+            method: 'POST',
+            urlPath: '/api/guests',
+            bodyB64: Buffer.from(JSON.stringify({ path: target, replace: true }), 'utf8').toString('base64'),
+          })
+          let granted = [...new Set([...(guest?.capabilities?.granted ?? []), ...toCarry(ext)])]
+          const requested = guest?.capabilities?.requested ?? []
+          if (requested.length > 0) granted = granted.filter((entry) => requested.includes(entry))
+          if (granted.length > 0) {
+            steps.push({
+              tag: `caps:${ext.id}`,
+              method: 'PUT',
+              urlPath: `/api/guests/${encodeURIComponent(ext.id)}/capabilities`,
+              bodyB64: Buffer.from(JSON.stringify({ granted }), 'utf8').toString('base64'),
+            })
+          }
+          meta.set(ext.id, { guest, target, granted })
+        }
+        const installScript = buildGuestInstallScript({ port: instance.instancePort, loginB64: loginBodyB64(instance.uiPassword), steps })
+        const res = await runStdinScript(instance, installScript, 120_000)
+        const failAll = (detail: string): void => {
+          for (const ext of toInstall) {
+            resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'failed', detail })
+            say(`install failed: ${ext.id}: ${detail}`)
+          }
+        }
+        const loginCurlFail = /^OCRC_CURL_FAIL\s+login\s+(\d+)\s*$/m.exec(res.stdout)
+        const transport = guestTransportFailure(instance, res, loginCurlFail ? Number(loginCurlFail[1]) : undefined)
+        const loginCode = /^OCRC_LOGIN\s+(\d+)\s*$/m.exec(res.stdout)
+        if (transport) {
+          failAll(transport)
+        } else if (loginCode && loginCode[1] !== '200') {
+          failAll(`login to the remote OpenChamber failed (HTTP ${loginCode[1]})`)
+        } else if (res.code !== 0 || !loginCode) {
+          const stderrLine = lastOutputLine(res.stderr)
+          failAll(`the remote OpenChamber did not answer on 127.0.0.1:${instance.instancePort} — is the remote instance running? (curl exit ${res.code ?? 'unknown'})${stderrLine ? `: ${stderrLine}` : ''}`)
+        } else {
+          const responses = new Map<string, { code: number; bodyB64: string }>()
+          for (const match of res.stdout.matchAll(/^OCRC_RESP\s+(\S+)\s+(\d+)(?:\s+(\S*))?\s*$/gm)) {
+            responses.set(match[1], { code: Number(match[2]), bodyB64: match[3] ?? '' })
+          }
+          const curlFailures = new Map<string, number>()
+          for (const match of res.stdout.matchAll(/^OCRC_CURL_FAIL\s+(\S+)\s+(\d+)\s*$/gm)) {
+            curlFailures.set(match[1], Number(match[2]))
+          }
+          const bodySummary = (bodyB64: string): string => {
+            try {
+              return Buffer.from(bodyB64, 'base64').toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 300)
+            } catch {
+              return ''
+            }
+          }
+          const guestsCode = /^OCRC_GUESTS\s+(\d+)\s*$/m.exec(res.stdout)
+          const guestsRead = guestsCode && guestsCode[1] === '200'
+            ? parseGuestBlock(res.stdout)
+            : { ok: false as const }
+          for (const ext of toInstall) {
+            const info = meta.get(ext.id)!
+            const missingDetail = (tag: string): string => {
+              const curlCode = curlFailures.get(tag)
+              return `no response for ${tag}` + (curlCode !== undefined ? ` (curl exit ${curlCode})` : '')
+            }
+            const failOne = (detail: string): void => {
+              resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'failed', detail })
+              say(`install failed: ${ext.id}: ${detail}`)
+            }
+            const installResp = responses.get(`install:${ext.id}`)
+            if (!installResp) {
+              failOne(missingDetail(`install:${ext.id}`))
+              continue
+            }
+            if (installResp.code !== 200 && installResp.code !== 201) {
+              const body = bodySummary(installResp.bodyB64)
+              let detail = `install failed: HTTP ${installResp.code}${body ? `: ${body}` : ''}`
+              if (info.guest?.path) detail += `; remote lived at ${info.guest.path}`
+              detail += `; target ${info.target}`
+              failOne(detail)
+              continue
+            }
+            if (info.granted.length > 0) {
+              const capsResp = responses.get(`caps:${ext.id}`)
+              if (!capsResp) {
+                failOne(missingDetail(`caps:${ext.id}`))
+                continue
+              }
+              if (capsResp.code !== 200) {
+                const body = bodySummary(capsResp.bodyB64)
+                failOne(`capabilities failed: HTTP ${capsResp.code}${body ? `: ${body}` : ''}`)
+                continue
+              }
+            }
+            if (!guestsRead.ok) {
+              const code = guestsCode ? guestsCode[1] : 'none'
+              failOne(code !== 'none'
+                ? `readback failed: guest API read failed (HTTP ${code})`
+                : 'readback failed: guest API returned an unexpected document')
+              continue
+            }
+            const readback = guestsRead.guests.find((candidate) => candidate.id === ext.id)
+            if (!readback) {
+              failOne('readback: guest missing after install')
+              continue
+            }
+            if (readback.version !== ext.version) {
+              failOne(`readback: version ${readback.version ?? '(none)'} != ${ext.version}`)
+              continue
+            }
+            const missingGrants = toCarry(ext).filter((entry) => !(readback.capabilities?.granted ?? []).includes(entry))
+            if (missingGrants.length > 0) {
+              failOne(`readback: granted [${missingGrants.join(', ')}] missing`)
+              continue
+            }
+            const detailParts: string[] = []
+            if (readback.enabled === false) {
+              addNote(disabledNote)
+              detailParts.push(disabledNote)
+            }
+            if (readback.path && readback.path !== info.target) {
+              detailParts.push(`remote guest lived at ${readback.path}; installed to ${info.target}`)
+            }
+            const action = info.guest ? 'updated' : 'installed'
+            resultById.set(ext.id, {
+              id: ext.id,
+              version: ext.version,
+              action,
+              ...(detailParts.length > 0 ? { detail: detailParts.join('; ') } : {}),
+            })
+            say(action === 'installed'
+              ? `installed ${ext.id} v${ext.version}`
+              : `updated ${ext.id} v${info.guest?.version ?? '?'} -> v${ext.version}`)
+            if (info.granted.length > 0) say(`granted: ${info.granted.join(', ')}`)
+          }
+        }
+      }
+
+      const results = selected.map((ext) => resultById.get(ext.id) ?? { id: ext.id, version: ext.version, action: 'skipped' as const, detail: 'not attempted' })
+      const counts: string[] = []
+      for (const action of ['installed', 'updated', 'unchanged', 'failed', 'skipped'] as const) {
+        const count = results.filter((result) => result.action === action).length
+        if (count > 0) counts.push(`${count} ${action}`)
+      }
+      const ok = !results.some((result) => result.action === 'failed')
+      const detail = `sync-extensions: ${counts.length > 0 ? counts.join(', ') : 'nothing done'}`
+      say(detail)
+      return { ok, detail, notes, results }
+    },
+
+    async prefsInfo(id) {
+      const instance = need(id)
+      const local = readLocalPrefsDir(openchamberDir)
+      const notes: string[] = []
+      const remote = await readRemotePrefs(instance)
+      const plan = planPrefsCarry({ local: local.files, remote: remote.ok ? remote.files : {}, remoteUnreadable: !remote.ok })
+      if (!remote.ok) {
+        return { ok: false, detail: remote.detail, files: plan.plans, notes }
+      }
+      if (plan.errors.length > 0) {
+        return { ok: false, detail: plan.errors.map((error) => error.message).join('; '), files: plan.plans, notes }
+      }
+      return { ok: true, detail: `${plan.plans.length} preference file(s) checked`, files: plan.plans, notes: [...plan.notes, ...notes] }
+    },
+
+    async syncPrefs(id, syncOpts = {}) {
+      const instance = need(id)
+      const notes: string[] = []
+      const say = (line: string): void => {
+        pushLog(id, line)
+        syncOpts.onLog?.(line)
+      }
+      const local = readLocalPrefsDir(openchamberDir)
+      const localPresent = (file: PrefsCarryFile): boolean => typeof local.files[file] === 'string'
+      let selected: PrefsCarryFile[]
+      if (syncOpts.files !== undefined) {
+        const requested = [...new Set(syncOpts.files as string[])]
+        const unknown = requested.filter((file) => !(PREFS_CARRY_FILES as readonly string[]).includes(file))
+        if (unknown.length > 0) {
+          return { ok: false, detail: `unknown preference files: ${unknown.join(', ')}`, wrote: [], notes }
+        }
+        if (requested.length === 0) {
+          return { ok: false, detail: 'no preference files selected', wrote: [], notes }
+        }
+        const missing = requested.filter((file) => !localPresent(file as PrefsCarryFile))
+        if (missing.length > 0) {
+          return { ok: false, detail: `control-side preference files missing: ${missing.join(', ')}`, wrote: [], notes }
+        }
+        selected = PREFS_CARRY_FILES.filter((file) => requested.includes(file))
+      } else {
+        selected = PREFS_CARRY_FILES.filter((file) => localPresent(file))
+        if (selected.length === 0) {
+          return { ok: true, detail: 'nothing to sync: no control-side openchamber preference files', wrote: [], notes: [] }
+        }
+        for (const file of PREFS_CARRY_FILES) {
+          if (!localPresent(file)) notes.push(`control-side ${file} is missing — skipped`)
+        }
+      }
+
+      const localParsed = new Map<PrefsCarryFile, Record<string, unknown>>()
+      for (const file of selected) {
+        const parsed = parsePrefsJson(local.files[file] as string, file)
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            detail: `control-side ${file} is not valid JSON or not an object — refusing with zero writes; fix the local file first`,
+            wrote: [], notes,
+          }
+        }
+        localParsed.set(file, parsed.value)
+      }
+      if (selected.includes('plugin-switches.json') && local.lastGood !== undefined) {
+        const parsed = parsePrefsJson(local.lastGood, PREFS_LAST_GOOD_FILE)
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            detail: 'control-side plugin-switches.json.last-good is not valid JSON — refusing with zero writes; fix the local file first',
+            wrote: [], notes,
+          }
+        }
+      }
+
+      const remoteRead = await readRemotePrefs(instance)
+      if (!remoteRead.ok) {
+        return { ok: false, detail: remoteRead.detail, wrote: [], notes }
+      }
+      const remoteFiles = remoteRead.files
+      const remoteParsed = new Map<PrefsCarryFile, Record<string, unknown>>()
+      for (const file of selected) {
+        const text = remoteFiles[file]
+        if (text === undefined) continue
+        const parsed = parsePrefsJson(text, file)
+        if (!parsed.ok) {
+          return { ok: false, detail: `remote ${file} is not valid JSON — refusing with zero writes`, wrote: [], notes }
+        }
+        remoteParsed.set(file, parsed.value)
+      }
+      const planResult = planPrefsCarry({ local: local.files, remote: remoteFiles })
+      const selectedErrors = planResult.errors.filter((error) => selected.includes(error.file))
+      if (selectedErrors.length > 0) {
+        return { ok: false, detail: selectedErrors.map((error) => error.message).join('; '), wrote: [], notes }
+      }
+      const plans = planResult.plans
+      const applyFiles = prefsApplyOrder(selected)
+      if (syncOpts.dryRun) {
+        return { ok: true, detail: prefsDryRunDetail(plans, selected), wrote: [], plan: plans, notes }
+      }
+
+      const content = new Map<PrefsRemoteFile, string>()
+      const expected: Partial<Record<PrefsRemoteFile, Record<string, unknown>>> = {}
+      if (selected.includes('settings.json')) {
+        const mergedSettings = mergeSettings(remoteParsed.get('settings.json') ?? {}, filterCarriedSettings(localParsed.get('settings.json')))
+        content.set('settings.json', JSON.stringify(mergedSettings, null, 2) + '\n')
+        expected['settings.json'] = mergedSettings
+      }
+      if (selected.includes('preferences.json')) {
+        const mergedPrefs = mergePreferences(remoteParsed.get('preferences.json') ?? {}, localParsed.get('preferences.json'))
+        content.set('preferences.json', JSON.stringify(mergedPrefs, null, 2) + '\n')
+        expected['preferences.json'] = mergedPrefs
+      }
+      if (selected.includes('routing.json')) {
+        content.set('routing.json', local.files['routing.json'] as string)
+        expected['routing.json'] = localParsed.get('routing.json')!
+      }
+      if (selected.includes('plugin-switches.json')) {
+        const switchesText = local.files['plugin-switches.json'] as string
+        content.set('plugin-switches.json', switchesText)
+        expected['plugin-switches.json'] = localParsed.get('plugin-switches.json')!
+        const lastGoodText = local.lastGood ?? switchesText
+        content.set(PREFS_LAST_GOOD_FILE, lastGoodText)
+        expected[PREFS_LAST_GOOD_FILE] = local.lastGood !== undefined
+          ? (parsePrefsJson(lastGoodText, PREFS_LAST_GOOD_FILE) as { ok: true; value: Record<string, unknown> }).value
+          : localParsed.get('plugin-switches.json')!
+      }
+
+      const staging = mkdtempSync(join(tmpdir(), 'ocrc-prefsync-'))
+      const backupTag = new Date().toISOString().replace(/[:.]/g, '-')
+      say(`$ sync-prefs ${selected.join(' ')}`)
+      try {
+        for (const file of applyFiles) writeFileSync(join(staging, file), content.get(file) ?? '', 'utf8')
+        const res = await pipeTarOverSsh(instance, staging, buildPrefsApplyScript({ applyFiles, backupTag }), 120_000)
+        const echoed = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+        const wroteAll = echoed.filter((line) => line.startsWith('wrote: ')).map((line) => line.slice('wrote: '.length).trim())
+        const wrote = wroteAll.filter((file): file is PrefsCarryFile => (PREFS_CARRY_FILES as readonly string[]).includes(file))
+        const backupLine = echoed.find((line) => line.startsWith('backup: '))
+        const backup = backupLine ? backupLine.slice('backup: '.length).trim() : undefined
+        for (const line of echoed) if (line.startsWith('wrote: ') || line.startsWith('backup: ')) say(line)
+        const backupRef = backup ?? '<backup>'
+        if (res.code !== 0) {
+          const reason = lastOutputLine(res.stderr || res.stdout) ?? `exit ${res.code}`
+          const detail = `sync-prefs failed (exit ${res.code}): ${reason}; backup: ${backup ?? 'unknown'}; ${prefsRestoreLine(backupRef, wroteAll.length > 0 ? wroteAll : applyFiles)}`
+          say(detail)
+          return { ok: false, detail, wrote, ...(backup ? { backup } : {}), plan: plans, notes }
+        }
+        if (wroteAll.includes('plugin-switches.json') || selected.includes('plugin-switches.json')) {
+          notes.push('plugin-switches.json denials take effect after the instance refreshes or restarts')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+        const readback = await readRemotePrefs(instance)
+        if (!readback.ok) {
+          const detail = `read-back verification failed: ${readback.detail}; backup: ${backup ?? 'unknown'}; ${prefsRestoreLine(backupRef, applyFiles)}`
+          say(detail)
+          return { ok: false, detail, wrote, ...(backup ? { backup } : {}), plan: plans, notes }
+        }
+        const problems: string[] = []
+        for (const file of applyFiles) {
+          const text = readback.files[file]
+          if (text === undefined) {
+            problems.push(`${file} missing after write`)
+            continue
+          }
+          if (file === 'preferences.json') {
+            const parsed = parsePrefsJson(text, file)
+            if (!parsed.ok) {
+              problems.push(`${file} unreadable after write`)
+              continue
+            }
+            const localFieldsRaw = localParsed.get('preferences.json')?.fields
+            const localFieldsObj = isPlainRecord(localFieldsRaw) ? localFieldsRaw : {}
+            const readStripped = stripPreferenceUpdatedAt(parsed.value)
+            const localStripped = stripPreferenceUpdatedAt({ fields: localFieldsObj })
+            const readFields = isPlainRecord(readStripped.fields) ? readStripped.fields : {}
+            const localFields = isPlainRecord(localStripped.fields) ? localStripped.fields : {}
+            let differing: string | undefined
+            for (const [key, value] of Object.entries(localFields)) {
+              if (!(key in readFields)) {
+                differing = key
+                break
+              }
+              if (!isDeepStrictEqual(readFields[key], value)) {
+                differing = key
+                break
+              }
+            }
+            if (differing) problems.push(`${file} field ${differing} differs after write`)
+            const extra = Object.keys(readFields).filter((key) => !(key in localFields)).length
+            if (extra > 0) notes.push(`preferences.json has ${extra} remote-only field(s) kept (not overwritten)`)
+            continue
+          }
+          const parsed = parsePrefsJson(text, file)
+          if (!parsed.ok) {
+            problems.push(`${file} unreadable after write`)
+            continue
+          }
+          if (!isDeepStrictEqual(parsed.value, expected[file])) problems.push(`${file} differs after write`)
+        }
+        if (problems.length > 0) {
+          const detail = `read-back verification failed (${problems.join('; ')}); backup: ${backup ?? 'unknown'}; ${prefsRestoreLine(backupRef, applyFiles)}`
+          say(detail)
+          return { ok: false, detail, wrote, ...(backup ? { backup } : {}), plan: plans, notes }
+        }
+        const detail = `synced ${wroteAll.length} file(s): ${wroteAll.join(', ')}; backup: ${backup ?? 'unknown'}`
+        say(detail)
+        return { ok: true, detail, wrote, ...(backup ? { backup } : {}), plan: plans, notes }
+      } finally {
+        rmSync(staging, { recursive: true, force: true })
+      }
     },
 
     /** sync-auth (explicit sync): binding → read credentials → generation

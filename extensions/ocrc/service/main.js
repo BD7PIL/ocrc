@@ -1864,8 +1864,10 @@ async function deployEngineToRemote(target, opts = {}) {
   return { ok: true, detail: `pushed ${printed}`, version: payload.version, path };
 }
 async function provisionOffline(target, appVersion, opts = {}) {
+  opts.onStep?.("runtime", "start");
   const runtime = await deployRuntimeToRemote(target, opts);
   if (!runtime.ok) {
+    opts.onStep?.("runtime", "failed");
     const why = { version: resolveEnginePin(opts.engineVersion), path: `${instancePaths("x").engineDir}/opencode` };
     return {
       ok: false,
@@ -1874,8 +1876,18 @@ async function provisionOffline(target, appVersion, opts = {}) {
       app: { ok: false, detail: "runtime not ready, skipping app" }
     };
   }
-  const engine = opts.skipEngine ? { ok: true, detail: "skipped by explicit pin (using the remote machine's existing engine)", version: opts.engineVersion ?? "", path: "" } : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
+  opts.onStep?.("runtime", "done");
+  let engine;
+  if (opts.skipEngine) {
+    engine = { ok: true, detail: "skipped by explicit pin (using the remote machine's existing engine)", version: opts.engineVersion ?? "", path: "" };
+  } else {
+    opts.onStep?.("engine", "start");
+    engine = await deployEngineToRemote(target, { ...opts, version: opts.engineVersion });
+    opts.onStep?.("engine", engine.ok ? "done" : "failed");
+  }
+  opts.onStep?.("app", "start");
   const app = await deployAppToRemote(target, appVersion, opts);
+  opts.onStep?.("app", app.ok ? "done" : "failed");
   const ok = runtime.ok && engine.ok && app.ok;
   if (ok) {
     const r = await sshRun(target, buildStagingCleanupCommand(), { timeoutMs: 3e4 });
@@ -7145,15 +7157,24 @@ ${hint}` : ""}`);
       if (instance.enabled === false) return { ok: false, detail: `the instance is disabled \u2014 run ocrc remote set ${id} --enabled true first, then install` };
       if (instance.provision === "reuse" && !applyOpts.force) {
         setState(id, "provisioning", "reuse installed: check only, writes nothing to the remote machine");
+        applyOpts.onStep?.("runtime", "start");
         const runtime = (await ssh(instance, buildRuntimeProbeCommand(), 25e3)).stdout.trim().split("\n").pop() ?? "MISSING";
+        applyOpts.onStep?.("runtime", runtime === "MISSING" ? "failed" : "done");
+        applyOpts.onStep?.("app", "start");
         const appRaw = (await ssh(instance, buildAppProbeCommand(instance.appVersion), 45e3)).stdout.trim().split("\n").pop() ?? "";
+        applyOpts.onStep?.("app", "done");
+        applyOpts.onStep?.("engine", "start");
         const pick = await resolveEngine(instance);
+        if (!pick.ok) applyOpts.onStep?.("engine", "failed");
         const detail = `reuse installed: runtime ${runtime === "MISSING" ? "missing" : runtime}; OpenChamber ${appRaw === instance.appVersion ? instance.appVersion : `mismatch (${appRaw || "missing"})`}; OpenCode ${pick.ok ? `${pick.candidate.version} @ ${pick.candidate.path}` : "no acceptable version (a v2 engine is required)"}`;
         pushLog(id, detail);
         if (runtime === "MISSING" || appRaw !== instance.appVersion || !pick.ok) {
+          if (appRaw !== instance.appVersion) applyOpts.onStep?.("app", "failed");
+          else if (!pick.ok) applyOpts.onStep?.("engine", "failed");
           setState(id, "error", "reuse-installed check did not pass");
           return { ok: false, detail: `${detail} \u2014 reuse-installed writes no bytes; switch to push-install or install ${instance.appVersion} on the remote machine first` };
         }
+        applyOpts.onStep?.("engine", "done");
         if (pick.ok) {
           opts.store.update(id, { enginePath: pick.candidate.path, engineVersion: pick.candidate.version });
           rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version };
@@ -7167,8 +7188,10 @@ ${hint}` : ""}`);
         }
         return { ok: true, detail };
       }
+      applyOpts.onStep?.("probe", "start");
       const inspected = await probeEnv(instance);
       const tier = applyOpts.tier ?? appPackTierForGlibc(inspected?.glibc);
+      applyOpts.onStep?.("probe", "done");
       pushLog(id, `OpenChamber pack compatibility tier: ${tier}${inspected?.glibc ? ` (remote machine glibc ${inspected.glibc})` : ""}`);
       applyOpts.onLog?.(`OpenChamber pack compatibility tier: ${tier}${inspected?.glibc ? ` (remote machine glibc ${inspected.glibc})` : ""}`);
       const ourEngine = `${instancePaths("x").engineDir}/opencode`;
@@ -7178,11 +7201,14 @@ ${hint}` : ""}`);
       const recordPin = derived ? instance.engineVersion?.trim() || void 0 : void 0;
       if (foreignPin) {
         setState(id, "provisioning", "verifying the pinned OpenCode");
+        applyOpts.onStep?.("engine", "start");
         const pick = await resolveEngine(instance);
         if (!pick.ok) {
+          applyOpts.onStep?.("engine", "failed");
           setState(id, "error", "OpenCode version does not meet the requirement (v2 required)");
           return { ok: false, detail: `${pick.error} (OpenCode v2 required; will not fall back to v1)` };
         }
+        applyOpts.onStep?.("engine", "done");
         rt(id).engine = { path: pick.candidate.path, version: pick.candidate.version };
       } else {
         setState(id, "provisioning", "pushing runtime / OpenCode / OpenChamber");
@@ -7214,7 +7240,8 @@ ${hint}` : ""}`);
         onLog: (line) => {
           pushLog(id, line);
           applyOpts.onLog?.(line);
-        }
+        },
+        onStep: applyOpts.onStep
       });
       const enginePath = result.engine.path ?? ourEngine;
       if (result.engine.ok && !foreignPin) {
@@ -7228,7 +7255,10 @@ ${hint}` : ""}`);
         setState(id, "error", parts);
         return { ok: false, detail: parts };
       }
+      const componentsRequested = (applyOpts.components?.length ?? 0) > 0;
+      if (componentsRequested) applyOpts.onStep?.("components", "start");
       const components = await installComponentsIfRequested(instance, applyOpts);
+      if (componentsRequested) applyOpts.onStep?.("components", components && !components.ok ? "failed" : "done");
       const full = components ? `${parts}; components: ${components.details.join("; ")}` : parts;
       setState(id, components && !components.ok ? "error" : "offline", components && !components.ok ? "component install did not fully pass" : "install complete (not started)");
       return { ok: components ? components.ok : true, detail: full };
@@ -8170,6 +8200,28 @@ function validateInstancePayload(payload) {
   }
   return void 0;
 }
+function applyStepEvent(job, key, phase) {
+  if (!job.steps) return;
+  let step = job.steps.find((s) => s.key === key);
+  if (!step) {
+    step = { key, state: "pending" };
+    job.steps.push(step);
+  }
+  step.state = phase === "start" ? "active" : phase === "failed" ? "failed" : "done";
+}
+function seedApplySteps(provision) {
+  const keys = provision === "reuse" ? ["runtime", "engine", "app"] : ["probe", "runtime", "engine", "app"];
+  return keys.map((key) => ({ key, state: "pending" }));
+}
+function reconcileStepsAtExit(job, result) {
+  if (!job.steps) return;
+  const ok = result?.ok !== false;
+  for (const step of job.steps) {
+    if (step.state === "failed") continue;
+    if (ok) step.state = "done";
+    else if (step.state === "active") step.state = "failed";
+  }
+}
 function verifyUnavailable(message) {
   return {
     ok: false,
@@ -8212,12 +8264,14 @@ function createRemoteInstanceOps({
     const jobId = randomUUID();
     const job = { state: "running", startedAt: Date.now(), instanceId };
     jobs.set(jobId, job);
-    void fn().then((result) => {
+    void fn(job).then((result) => {
       job.state = "done";
       job.result = result;
+      reconcileStepsAtExit(job, result);
     }).catch((err) => {
       job.state = "error";
       job.error = err.message;
+      reconcileStepsAtExit(job, void 0);
     });
     return { status: 202, body: { jobId } };
   };
@@ -8271,7 +8325,15 @@ function createRemoteInstanceOps({
           if (op.payload?.confirm !== true) {
             return { status: 409, body: { error: "writing to the remote host requires explicit confirmation (confirm: true)", dryRun: true } };
           }
-          return start(() => manager.apply(op.id, { force: op.payload?.force === true }));
+          return start((job) => {
+            const mode = inst.provision === "reuse" && op.payload?.force !== true ? "reuse" : "push";
+            job.steps = seedApplySteps(mode);
+            job.stepsMode = mode;
+            return manager.apply(op.id, {
+              force: op.payload?.force === true,
+              onStep: (key, phase) => applyStepEvent(job, key, phase)
+            });
+          }, op.id);
         }
         case "upgrade": {
           const inst = store.get(op.id);
@@ -8464,7 +8526,7 @@ function createRemoteInstanceOps({
           return {
             status: 200,
             body: {
-              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt },
+              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? "push", items: job.steps } : void 0 },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same
               // log `op:logs` serves — milestones the manager itself wrote, never

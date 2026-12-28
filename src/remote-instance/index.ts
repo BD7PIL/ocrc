@@ -28,7 +28,7 @@ export type { SshIdentityCandidate, SshIdentityList } from '../core/ssh-identiti
 
 export { createRemoteInstanceManager, instanceUrl, proxyConfig } from '../core/remote-instance-bridge.js'
 export type {
-  InstanceConfigDiff, InstanceConfigOutcome, InstanceOutcome, InstancePlan, InstancePullOutcome,
+  ApplyStepKey, ApplyStepPhase, InstanceConfigDiff, InstanceConfigOutcome, InstanceOutcome, InstancePlan, InstancePullOutcome,
   InstanceState, InstanceStatus, RemoteInstanceManager,
 } from '../core/remote-instance-bridge.js'
 

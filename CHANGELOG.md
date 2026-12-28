@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.4] - 2026-12-28
+
+### Added
+
+- Live install progress: an install (apply) now reports its real sub-steps while running — environment probe, Node runtime, OpenCode, OpenChamber (and components when explicitly requested; reuse-installs show the three checks) — as a step track on the operation console with the current step spinning, finished steps ticked, a failed step in red, and an N/M counter. The step list is seeded from the record's install mode and flips only on real manager events fired at each deploy's own start/completion boundary; a stretch nothing can observe simply keeps the current step active — no invented percentages or timing estimates.
+
 ## [0.27.3] - 2026-12-28
 
 ### Fixed

@@ -286,6 +286,10 @@ interface ConsoleState {
   /** Observed state transitions (checking → installing → …); { at } is when
    *  each was observed. */
   phases: Array<{ text: string; at: number }>
+  /** Install sub-step progress (apply jobs): the service seeds the expected
+   *  list from record facts and flips states on real manager events — the
+   *  panel only renders what the poll carried, never interpolates. */
+  steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> }
   phase: 'running' | 'done' | 'error'
   ok?: boolean
   summary?: string
@@ -309,6 +313,18 @@ function elapsedLabel(from: number): string {
 function dateTimeOf(iso: string): string {
   const at = Date.parse(iso)
   return Number.isNaN(at) ? iso : new Date(at).toLocaleString([], { hour12: false })
+}
+
+/** Install step label: key → localized text, split by the job's install mode
+ *  (push installs push bytes; reuse-install only checks — the label must not
+ *  claim a push that did not happen). */
+function applyStepLabel(key: string, mode: 'push' | 'reuse', words: Wordlist): string {
+  if (key === 'probe') return words.applyStepProbe
+  if (key === 'runtime') return mode === 'reuse' ? words.applyStepCheckRuntime : words.applyStepPushRuntime
+  if (key === 'engine') return mode === 'reuse' ? words.applyStepVerifyEngine : words.applyStepInstallEngine
+  if (key === 'app') return mode === 'reuse' ? words.applyStepCheckApp : words.applyStepPushApp
+  if (key === 'components') return words.applyStepComponents
+  return key
 }
 
 /** Masking for pairing links / UI passwords (plaintext on screen = one
@@ -855,6 +871,14 @@ function OperationConsole(props: {
         {state.phase === 'done' ? <span className="oc-ok oc-icon"><KitIcon name="check" size={12} /></span> : null}
         {state.phase === 'error' ? <span className="oc-err oc-icon"><KitIcon name="close" size={12} /></span> : null}
         <span className="oc-card-title">{state.label}</span>
+        {/* Live install steps: N/M counts done rows — the total is the seeded
+            step list (a record fact), the done count is real events; no time
+            estimate anywhere. */}
+        {state.steps ? (
+          <span className="oc-xs oc-muted" data-testid="console-steps-counter">
+            {words.stepsCounter(state.steps.items.filter((s) => s.state === 'done').length, state.steps.items.length)}
+          </span>
+        ) : null}
         {/* Title left, stopwatch + collapse right: this row owns exactly one
             auto margin (.oc-stage-time's margin-left:auto). Stacking a second
             .oc-push here made two autos, free space was split in half and the
@@ -885,6 +909,23 @@ function OperationConsole(props: {
             )
           })}
         </div>
+      ) : null}
+      {state.steps && state.steps.items.length > 0 ? (
+        <ul className="oc-stage-track oc-step-track" aria-label={words.stepsTrackLabel} data-testid="console-steps">
+          {state.steps.items.map((s) => {
+            const kind = s.state === 'pending' ? 'pending' : s.state
+            return (
+              <li key={s.key} className="oc-stage-row" data-kind={kind} data-step={s.key}>
+                <span className="oc-stage-icon">
+                  <span className="oc-stage-face" data-on={kind === 'active'}><KitSpinner /></span>
+                  <span className="oc-stage-face" data-on={kind === 'done'}><KitIcon name="check" size={9} /></span>
+                  <span className="oc-stage-face" data-on={kind === 'failed'}><KitIcon name="close" size={9} /></span>
+                </span>
+                <span className="oc-truncate">{applyStepLabel(s.key, state.steps!.mode, words)}</span>
+              </li>
+            )
+          })}
+        </ul>
       ) : null}
       {state.phase === 'error' && state.summary ? (
         <div className="oc-in"><KitBanner tone="error" title={words.consoleFailedTitle(state.label)} body={state.summary} /></div>
@@ -1145,9 +1186,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           // Start of tick: record "list not yet refreshed" — a throwing poll
           // request stops here at false.
           if (actx) actx.pollFresh = false
-          let reply: { job: { state: string; result?: T; error?: string }; logTail?: string[] }
+          let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
           try {
-            reply = await post<{ job: { state: string; result?: T; error?: string }; logTail?: string[] }>(
+            reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
               request, '/remote-instance', { op: 'job', jobId })
           } catch (err) {
             // One network hiccup is not a job failure — only 3 consecutive poll
@@ -1171,7 +1212,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           // tick's dispatches too.
           if (ctx && !disposedRef.current) {
             patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines } } : {}))
+              ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
             try {
               const seq = ++rowsSeqRef.current
               const rowsNow = await fetchRows()

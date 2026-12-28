@@ -1234,10 +1234,16 @@ export async function deployEngineToRemote(
 export async function provisionOffline(
   target: SshTargetRef,
   appVersion: string,
-  opts: DeployDiagOptions & { onLog?: (line: string) => void; onProgress?: (sent: number, total: number) => void; force?: boolean; engineVersion?: string; skipEngine?: boolean; tier?: AppPackTier } = {},
+  opts: DeployDiagOptions & { onLog?: (line: string) => void; onProgress?: (sent: number, total: number) => void; force?: boolean; engineVersion?: string; skipEngine?: boolean; tier?: AppPackTier; onStep?: (key: 'runtime' | 'engine' | 'app', phase: 'start' | 'done' | 'failed') => void } = {},
 ): Promise<{ ok: boolean; runtime: DeployOutcome; engine: EngineDeployOutcome; app: DeployOutcome }> {
+  // Step events fire at real deploy boundaries only — start = the transfer is
+  // beginning, done/failed = this deploy's own verdict. With skipEngine the
+  // engine deploy never runs here, so it never fires here (the foreign-pin
+  // verify branch in the bridge owns that step's events).
+  opts.onStep?.('runtime', 'start')
   const runtime = await deployRuntimeToRemote(target, opts)
   if (!runtime.ok) {
+    opts.onStep?.('runtime', 'failed')
     const why = { version: resolveEnginePin(opts.engineVersion), path: `${instancePaths('x').engineDir}/opencode` }
     return {
       ok: false,
@@ -1246,10 +1252,18 @@ export async function provisionOffline(
       app: { ok: false, detail: 'runtime not ready, skipping app' },
     }
   }
-  const engine: EngineDeployOutcome = opts.skipEngine
-    ? { ok: true, detail: 'skipped by explicit pin (using the remote machine\'s existing engine)', version: opts.engineVersion ?? '', path: '' }
-    : await deployEngineToRemote(target, { ...opts, version: opts.engineVersion })
+  opts.onStep?.('runtime', 'done')
+  let engine: EngineDeployOutcome
+  if (opts.skipEngine) {
+    engine = { ok: true, detail: 'skipped by explicit pin (using the remote machine\'s existing engine)', version: opts.engineVersion ?? '', path: '' }
+  } else {
+    opts.onStep?.('engine', 'start')
+    engine = await deployEngineToRemote(target, { ...opts, version: opts.engineVersion })
+    opts.onStep?.('engine', engine.ok ? 'done' : 'failed')
+  }
+  opts.onStep?.('app', 'start')
   const app = await deployAppToRemote(target, appVersion, opts)
+  opts.onStep?.('app', app.ok ? 'done' : 'failed')
   const ok = runtime.ok && engine.ok && app.ok
   if (ok) {
     // The success path must leave zero leftovers (including half a payload from

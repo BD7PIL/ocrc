@@ -127,9 +127,20 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
     sshRunWithStdin: async () => {
       throw new Error('unexpected sshRunWithStdin in these scenarios')
     },
-    provisionOffline: async (_target: unknown, appVersion: string, opts: { engineVersion?: string } = {}) => {
+    provisionOffline: async (_target: unknown, appVersion: string, opts: { engineVersion?: string; skipEngine?: boolean; onStep?: (key: 'runtime' | 'engine' | 'app', phase: 'start' | 'done' | 'failed') => void } = {}) => {
       world.provisionEngineRequests.push(opts.engineVersion)
       const deployed = world.provisionEchoEngine ? opts.engineVersion ?? '2.6.4' : '2.6.4'
+      // Replay the real contract's event shape: start/done per deploy, and no
+      // engine events at all when the deploy is skipped (the foreign-pin
+      // verify branch owns that step in the bridge).
+      opts.onStep?.('runtime', 'start')
+      opts.onStep?.('runtime', 'done')
+      if (!opts.skipEngine) {
+        opts.onStep?.('engine', 'start')
+        opts.onStep?.('engine', 'done')
+      }
+      opts.onStep?.('app', 'start')
+      opts.onStep?.('app', world.provisionOk ? 'done' : 'failed')
       return {
         ok: world.provisionOk,
         runtime: { ok: true, detail: 'pushed v24.22.0 (simulated)' },
@@ -780,6 +791,39 @@ describe('adjacent branches: the upgrade gates, the apply reuse path, and probe'
       const r = await b.m.apply(b.id)
       expect(r.ok).toBe(false)
       expect(r.detail).toContain('writes no bytes')
+    } finally { b.m.dispose() }
+  })
+
+  it('apply fires its real sub-step events (onStep): the push path walks probe → runtime → engine → app; reuse walks the three checks and never a probe', async () => {
+    // Push path (the plain record, no external pin → the engine really deploys).
+    const a = tempManager('2.11.0')
+    world.provisionEchoEngine = true
+    const pushEvents: Array<[string, string]> = []
+    try {
+      const r = await a.m.apply(a.id, { onStep: (key, phase) => pushEvents.push([key, phase]) })
+      expect(r.ok, r.detail).toBe(true)
+      const startedKeys = pushEvents.filter(([, p]) => p === 'start').map(([k]) => k)
+      expect(startedKeys).toEqual(['probe', 'runtime', 'engine', 'app'])
+      for (const key of startedKeys) {
+        expect(pushEvents).toContainEqual([key, 'done'])
+      }
+      expect(pushEvents.some(([, p]) => p === 'failed')).toBe(false)
+    } finally { a.m.dispose() }
+
+    // Reuse-install checks the same three packages — no probe step (nothing
+    // probes a pack tier when no bytes are pushed), and every step that starts
+    // reaches its verdict.
+    const b = tempManager('2.11.0', { provision: 'reuse' })
+    world.appVersions.set('2.11.0', '2.11.0')
+    const reuseEvents: Array<[string, string]> = []
+    try {
+      const r = await b.m.apply(b.id, { onStep: (key, phase) => reuseEvents.push([key, phase]) })
+      expect(r.ok, r.detail).toBe(true)
+      expect(reuseEvents).toEqual([
+        ['runtime', 'start'], ['runtime', 'done'],
+        ['app', 'start'], ['app', 'done'],
+        ['engine', 'start'], ['engine', 'done'],
+      ])
     } finally { b.m.dispose() }
   })
 

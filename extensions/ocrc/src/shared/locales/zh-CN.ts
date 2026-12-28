@@ -152,6 +152,18 @@ export const zhCN: Wordlist = {
   consoleLogShow: (n: number) => '连接日志（' + String(n) + '）',
   consoleNoLogs: '（还没有日志——刚开始的操作可能要等第一秒轮询）',
   consoleCopyLogs: '复制日志',
+  // 安装步骤进度（apply 作业）：标签来自 manager 的真实步骤事件；reuse 模式说
+  // 「检查」，因为它一个字节都不推。
+  stepsTrackLabel: '安装进度',
+  stepsCounter: (n: number, total: number) => `${n}/${total} 步`,
+  applyStepProbe: '环境探测',
+  applyStepPushRuntime: '推送 Node 运行时',
+  applyStepInstallEngine: '安装 OpenCode',
+  applyStepPushApp: '推送 OpenChamber',
+  applyStepComponents: '安装组件',
+  applyStepCheckRuntime: '检查 Node 运行时',
+  applyStepVerifyEngine: '核对 OpenCode 版本',
+  applyStepCheckApp: '检查 OpenChamber 版本',
   consoleFailedTitle: (label: string) => label + '失败',
 
   // 启动后的只读核验回显

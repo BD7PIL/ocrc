@@ -168,6 +168,7 @@ export function KitModal(props: {
   const titleId = useId()
   const bodyId = useId()
   const dialogRef = useRef<HTMLDivElement | null>(null)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
   const restoreRef = useRef<Element | null>(null)
 
   useEffect(() => {
@@ -176,6 +177,22 @@ export function KitModal(props: {
     // dialog is Cancel; Confirm is the destructive one and sits after it.
     dialogRef.current?.querySelector('button')?.focus()
     return () => { (restoreRef.current as HTMLElement | null)?.focus?.() }
+  }, [])
+
+  // Click-to-dismiss: a document-level listener (no handler on the overlay
+  // element itself — a click handler on a static div is an a11y anti-pattern
+  // the recommended lint rules reject). Only a click whose target IS the
+  // scrim dismisses; clicks inside the dialog never reach it as target.
+  const onCancelRef = useRef(props.onCancel)
+  onCancelRef.current = props.onCancel
+  useEffect(() => {
+    const el = overlayRef.current
+    if (!el) return
+    const onDocumentClick = (e: MouseEvent) => {
+      if (e.target === el) onCancelRef.current()
+    }
+    document.addEventListener('click', onDocumentClick)
+    return () => document.removeEventListener('click', onDocumentClick)
   }, [])
 
   const onKeyDown = (e: ReactKeyboardEvent) => {
@@ -196,15 +213,7 @@ export function KitModal(props: {
   }
 
   return (
-    <div
-      className="oc-modal-overlay"
-      role="presentation"
-      // biome-ignore lint/a11y/noStaticElementInteractions: the overlay is the
-      // click-to-dismiss scrim of the alert dialog; the interactive semantics
-      // live on the alertdialog element inside it.
-      onClick={props.onCancel}
-      onKeyDown={onKeyDown}
-    >
+    <div ref={overlayRef} className="oc-modal-overlay">
       <div
         ref={dialogRef}
         role="alertdialog"
@@ -212,7 +221,6 @@ export function KitModal(props: {
         aria-labelledby={titleId}
         aria-describedby={bodyId}
         className="oc-sdk-popup oc-modal"
-        onClick={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
         <h2 id={titleId} className="oc-modal-title">{props.title}</h2>

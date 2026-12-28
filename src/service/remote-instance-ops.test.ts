@@ -755,6 +755,27 @@ describe('remote-instance ops', () => {
     expect((reply.body as { error?: string }).error).toContain('cannot read')
   })
 
+  it('sshidentities with a resolve payload runs the lazy -G correction for the one picked alias (same op, no new surface; the probe is injected)', async () => {
+    const calls: string[] = []
+    const ops = createRemoteInstanceOps({
+      store: makeStore(), manager: makeManager(),
+      sshIdentities: () => ({ candidates: [] }),
+      resolveAlias: async (alias) => {
+        calls.push(alias)
+        return { alias, source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' }
+      },
+    })
+    const reply = await ops.handle({ op: 'sshidentities', resolve: ' demo-vm ' })
+    expect(reply.status).toBe(200)
+    const body = reply.body as { resolution?: { alias: string; source: string; host?: string; port?: number; user?: string } }
+    expect(body.resolution).toEqual({ alias: 'demo-vm', source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' })
+    expect(calls).toEqual(['demo-vm']) // trimmed, exactly one probe per pick
+    // No resolve payload → the enumeration path answers (unchanged shape).
+    const plain = await ops.handle({ op: 'sshidentities' })
+    expect(plain.status).toBe(200)
+    expect((plain.body as { candidates?: unknown[] }).candidates).toEqual([])
+  })
+
   it('lanclose passes the sudo password through and rejects non-strings', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })

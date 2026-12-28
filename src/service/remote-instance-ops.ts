@@ -14,9 +14,10 @@ import { basename } from 'node:path'
 import {
   DEFAULT_APP_VERSION, DEFAULT_IGNORE_PATHS, DEFAULT_INSTANCE_PORT, DEFAULT_LOCAL_PORT, NODE_RUNTIME,
   INSTANCE_SYNC_ENTRIES, PREFS_CARRY_FILES, SYNC_ENTRY_DIRECTIONS, enumerateSshIdentities, latestEngineVersion, latestPublishedPack,
-  redactInstance, resolveEnginePin, sanitizeIgnorePaths,
+  redactInstance, resolveEnginePin, resolveSshAlias, sanitizeIgnorePaths,
   type ApplyStepKey, type ApplyStepPhase, type InstanceStatus, type PrefsCarryFile, type RemoteInstance, type RemoteInstanceManager,
   type RemoteInstancesStore,
+  type SshAliasResolution,
   type SshIdentityList,
 } from '../../../../src/remote-instance/index.js'
 
@@ -118,8 +119,13 @@ export type RemoteInstanceOp =
   /** Ssh identity quick-pick: metadata about this machine's ssh identity
    *  material (private-key candidates + ~/.ssh/config alias blocks). Read-only
    *  and zero key content — returns paths/aliases/field names, never the
-   *  material itself. */
-  | { op: 'sshidentities' }
+   *  material itself. `resolve` names ONE picked alias: instead of the
+   *  enumeration it runs the lazy `ssh -G` correction (read-only probe,
+   *  BatchMode, no askpass, 1.5s cap) and answers that alias's effective
+   *  host/port/user for the panel's display-only summary. The key path never
+   *  rides the answer (`-G` reports default identities even when the alias
+   *  configures none). */
+  | { op: 'sshidentities'; resolve?: string }
   /** Control-side OpenChamber extensions + remote state (read-only). A job:
    *  one ssh round trip through the remote guest extension API. */
   | { op: 'extlist'; id: string }
@@ -310,6 +316,7 @@ export function createRemoteInstanceOps({
   latestPack = () => latestPublishedPack(),
   latestEngine = () => latestEngineVersion(),
   sshIdentities = () => enumerateSshIdentities(homedir()),
+  resolveAlias = (alias: string) => resolveSshAlias(homedir(), alias),
 }: {
   store: RemoteInstancesStore
   manager: RemoteInstanceManager
@@ -324,6 +331,10 @@ export function createRemoteInstanceOps({
    *  inject a fake home fixture or a pure stub and never touch the real
    *  ~/.ssh. */
   sshIdentities?: () => SshIdentityList
+  /** The lazy `ssh -G` correction for one picked alias (same trust shape as
+   *  sshIdentities: read-only metadata, one 1.5s-capped probe, no key path in
+   *  the answer). Injectable so tests never spawn a real ssh. */
+  resolveAlias?: (alias: string) => Promise<SshAliasResolution>
 }): RemoteInstanceOps {
   const jobs = new Map<string, Job>()
 
@@ -741,6 +752,16 @@ export function createRemoteInstanceOps({
         }
 
         case 'sshidentities': {
+          // The lazy `ssh -G` correction rides the SAME op (no new surface):
+          // `resolve` names the one alias the user just picked; the answer
+          // only enriches the panel's display summary (dialing keeps going
+          // through the alias, the record is untouched, and the key path is
+          // structurally absent from the resolution).
+          const wanted = typeof op.resolve === 'string' ? op.resolve.trim() : ''
+          if (wanted) {
+            const resolution = await resolveAlias(wanted)
+            return { status: 200, body: { resolution } }
+          }
           const list = sshIdentities()
           // Recently used paths (an aid for hand-typed input): sshKeyPath values
           // from existing instance records, deduplicated, appended at the end

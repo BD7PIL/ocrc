@@ -220,10 +220,10 @@ export function KitModal(props: {
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={bodyId}
-        className="oc-sdk-popup oc-modal"
+        className="oc-sdk-popup oc-modal oc-in"
         onKeyDown={onKeyDown}
       >
-        <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+        <h2 id={titleId} className="oc-card-title oc-modal-title">{props.title}</h2>
         <div id={bodyId} className="oc-modal-body">{props.body}</div>
         <div className="oc-row">
           <KitButton size="sm" variant="ghost" label={props.cancelLabel} onClick={props.onCancel} />

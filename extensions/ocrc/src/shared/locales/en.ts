@@ -534,6 +534,39 @@ export const en = {
   applyFailed: 'Install did not pass',
   upgradeFailed: 'Upgrade did not pass',
   stopFailed: 'Stop did not pass',
+
+  // Extensions sync card
+  extTitle: 'OpenChamber extensions',
+  extHint: 'Sync extensions installed on this machine to the remote OpenChamber through its own extension API (extensions.json is never copied).',
+  extSummary: (local: number, installed: number) => String(local) + (local === 1 ? ' local extension, ' : ' local extensions, ') + String(installed) + ' installed on the remote',
+  extRefresh: 'Refresh list',
+  extSyncBtn: (n: number) => 'Sync selected extensions (' + String(n) + ')',
+  extCarryGrants: 'Carry the control side\'s approved grants',
+  extGrants: (list: string) => 'grants: ' + list,
+  extGrantsNotCarried: 'grants not carried',
+  extNoGrants: 'no grants',
+  extStateAbsent: 'not installed',
+  extStateSame: (v: string) => 'installed v' + v,
+  extStateDiffers: (remoteV: string, localV: string) => 'version differs (remote v' + remoteV + ', local v' + localV + ')',
+  extStateDisabled: 'disabled on the remote',
+  extOcrcNote: 'This is the control-side panel extension; skipped by default. Select it explicitly to push a copy to the remote.',
+  extNone: 'No control-side extensions found in ~/.config/openchamber/extensions.json',
+  extUnknown: 'Remote extension state unknown',
+  busyExtSync: 'Sync extensions',
+
+  // Preferences carry card
+  prefsTitle: 'OpenChamber preferences',
+  prefsHint: 'Copy the control-side openchamber preference files to the remote (~/.config/openchamber). settings.json is merged with the remote and filtered through the credential list; preferences.json merges fields; routing.json and plugin-switches.json overwrite with the local copy. Remote files are backed up first.',
+  prefsSummary: (n: number) => String(n) + (n === 1 ? ' control-side file' : ' control-side files'),
+  prefsRefresh: 'Refresh plan',
+  prefsSyncBtn: (n: number) => 'Sync preferences (' + String(n) + ')',
+  prefsStateNew: 'new on the remote',
+  prefsStateSame: 'same as the remote',
+  prefsStateChanged: 'will overwrite',
+  prefsStateMerged: (n: number) => 'settings will update ' + String(n) + (n === 1 ? ' key' : ' keys'),
+  prefsStateMissing: 'missing locally',
+  prefsStateUnknown: 'remote state unknown',
+  busyPrefs: 'Sync preferences',
 } as const
 
 /**

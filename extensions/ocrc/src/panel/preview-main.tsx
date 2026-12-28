@@ -73,6 +73,61 @@ const applyJobReply = (landsDone: boolean) => {
   return { job: { state: 'done', result: { ok: true, detail: 'runtime: pushed; OpenCode: pushed 2.6.4; OpenChamber: pushed 2.11.0' }, steps: applyStepsDone }, logTail: ['install complete'] }
 }
 
+/** Extensions card fixture: one installed (resource-monitor) + the
+ *  control-side ocrc panel extension absent on the remote (default unchecked). */
+const EXT_LIST = {
+  ok: true,
+  notes: [],
+  entries: [
+    {
+      id: 'resource-monitor', name: 'Resource Monitor', version: '1.6.0', source: 'git',
+      path: '/home/demo/.config/openchamber/extensions/resource-monitor', grants: ['service'], defaultSelected: true,
+      remote: {
+        id: 'resource-monitor', name: 'Resource Monitor', version: '1.6.0', enabled: true,
+        path: '/home/demo/.ocrc/extensions/resource-monitor',
+        capabilities: { requested: ['service'], granted: ['service'] },
+      },
+      remoteGrants: ['service'], disabled: false, state: 'installed',
+    },
+    {
+      id: 'ocrc', name: 'OCRC', version: '0.27.4', source: 'git',
+      path: '/home/demo/.config/openchamber/extensions/ocrc', grants: ['service'], defaultSelected: false,
+      remoteGrants: [], disabled: false, state: 'absent',
+    },
+  ],
+}
+
+const EXT_SYNC = {
+  ok: true,
+  detail: 'sync-extensions: 1 installed, 1 unchanged',
+  notes: [],
+  results: [
+    { id: 'resource-monitor', version: '1.6.0', action: 'unchanged' },
+    { id: 'ocrc', version: '0.27.4', action: 'installed' },
+  ],
+}
+
+/** Preferences card fixture: settings merged (counts), preferences changed,
+ *  routing and plugin-switches new on the remote. */
+const PREFS_INFO = {
+  ok: true,
+  notes: [],
+  files: [
+    { file: 'settings.json', local: true, remote: true, state: 'merged', detail: 'changed 41, added 0, keptRemote 3', settings: { changed: 41, added: 0, keptRemote: 3 } },
+    { file: 'preferences.json', local: true, remote: true, state: 'changed' },
+    { file: 'routing.json', local: true, remote: false, state: 'new' },
+    { file: 'plugin-switches.json', local: true, remote: false, state: 'new' },
+  ],
+}
+
+const PREFS_SYNC = {
+  ok: true,
+  detail: 'synced 4 file(s): settings.json, preferences.json, routing.json, plugin-switches.json; backup: /home/demo/.ocrc/backups/openchamber-prefs/2026-12-28T20-00-00-000Z',
+  wrote: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'],
+  backup: '/home/demo/.ocrc/backups/openchamber-prefs/2026-12-28T20-00-00-000Z',
+  notes: [],
+}
+
 const request = async (_path: string, _method = 'GET', body?: unknown) => {
   const op = (body as { op?: string } | undefined)?.op
   const applyScenario = scenario === 'apply-progress' || scenario === 'apply-progress-done'
@@ -88,6 +143,10 @@ const request = async (_path: string, _method = 'GET', body?: unknown) => {
     : op === 'defaults' ? { instancePort: 2610, localPort: 4610 }
     : op === 'apply' ? { jobId: 'job-apply-preview' }
     : op === 'job' && applyScenario ? applyJobReply(scenario === 'apply-progress-done')
+    : op === 'extlist' ? EXT_LIST
+    : op === 'extsync' ? EXT_SYNC
+    : op === 'prefsinfo' ? PREFS_INFO
+    : op === 'prefssync' ? PREFS_SYNC
     : {}
   return { status: 200, body: JSON.stringify(payload) }
 }
@@ -179,5 +238,25 @@ if (scenario === 'apply-progress' || scenario === 'apply-progress-done') {
         document.documentElement.dataset.previewReady = scenario
       }, 400)
     }, 500)
+  }, 500)
+}
+
+if (scenario === 'extensions-card' || scenario === 'prefs-card') {
+  // The SubCards render collapsed and never fetch until explicitly asked:
+  // expand the head, then press the refresh button so the card shows data.
+  const titlePicker = scenario === 'extensions-card'
+    ? (w: typeof en | typeof zhCN) => w.extTitle
+    : (w: typeof en | typeof zhCN) => w.prefsTitle
+  const refreshPicker = scenario === 'extensions-card'
+    ? (w: typeof en | typeof zhCN) => w.extRefresh
+    : (w: typeof en | typeof zhCN) => w.prefsRefresh
+  setTimeout(() => {
+    click(buttonByText(labels(titlePicker)))
+    setTimeout(() => {
+      click(buttonByText(labels(refreshPicker)))
+      setTimeout(() => {
+        document.documentElement.dataset.previewReady = scenario
+      }, 300)
+    }, 300)
   }, 500)
 }

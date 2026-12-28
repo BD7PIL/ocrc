@@ -80,6 +80,10 @@ function makeManager(): RemoteInstanceManager {
     syncConfig: vi.fn(async () => ({ ok: true, detail: 'synced 2 files' })),
     pullFiles: vi.fn(async () => ({ ok: true, detail: 'pulled 1 file', pulled: ['agent/old.md'] })),
     syncAuth: vi.fn(async () => ({ ok: true, detail: 'credentials synced (512 bytes → peer 0600)' })),
+    extensionsList: vi.fn(async () => ({ ok: true, entries: [], notes: [], detail: '0 local extension(s), 0 on the remote' })),
+    syncExtensions: vi.fn(async () => ({ ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] })),
+    prefsInfo: vi.fn(async () => ({ ok: true, detail: '4 preference file(s) checked', files: [], notes: [] })),
+    syncPrefs: vi.fn(async () => ({ ok: true, detail: 'synced 1 file(s)', wrote: ['settings.json'], notes: [] })),
     // The post-start read-only re-check hook on up. All green by default —
     // cases override it into refused/throwing as needed; the "never called"
     // assertions live in the up-verification group.
@@ -598,6 +602,75 @@ describe('remote-instance ops', () => {
     expect(store.get('user@h')?.ignorePaths).toEqual([])
   })
 
+  it('extlist / prefsinfo are jobs; 404 for unknown ids; both forward and return the manager result', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    expect((await ops.handle({ op: 'extlist', id: 'missing' })).status).toBe(404)
+    expect((await ops.handle({ op: 'prefsinfo', id: 'missing' })).status).toBe(404)
+
+    const extStarted = await ops.handle({ op: 'extlist', id: 'user@h' })
+    expect(extStarted.status).toBe(202)
+    const extJob = await waitJob(ops, (extStarted.body as { jobId: string }).jobId)
+    expect(extJob.state).toBe('done')
+    expect(extJob.result).toMatchObject({ ok: true, detail: '0 local extension(s), 0 on the remote' })
+    expect(manager.extensionsList).toHaveBeenCalledWith('user@h')
+
+    const prefsStarted = await ops.handle({ op: 'prefsinfo', id: 'user@h' })
+    expect(prefsStarted.status).toBe(202)
+    const prefsJob = await waitJob(ops, (prefsStarted.body as { jobId: string }).jobId)
+    expect(prefsJob.state).toBe('done')
+    expect(prefsJob.result).toMatchObject({ ok: true, detail: '4 preference file(s) checked' })
+    expect(manager.prefsInfo).toHaveBeenCalledWith('user@h')
+  })
+
+  it('extsync validates ids/carryGrants/dryRun, forwards them, and runs for disabled records', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance({ enabled: false })]), manager })
+    expect((await ops.handle({ op: 'extsync', id: 'missing' })).status).toBe(404)
+    const badPayloads: unknown[] = [
+      { ids: 'resource-monitor' },
+      { ids: ['ok', 42] },
+      { ids: [''] },
+      { ids: ['a'.repeat(129)] },
+      { ids: Array.from({ length: 65 }, (_, i) => `ext-${i}`) },
+      { carryGrants: 'yes' },
+      { dryRun: 1 },
+    ]
+    for (const payload of badPayloads) {
+      const reply = await ops.handle({ op: 'extsync', id: 'user@h', payload } as never)
+      expect(reply.status).toBe(400)
+    }
+    expect(manager.syncExtensions).not.toHaveBeenCalled()
+    const started = await ops.handle({ op: 'extsync', id: 'user@h', payload: { ids: ['resource-monitor'], carryGrants: true, dryRun: true } })
+    expect(started.status).toBe(202)
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(job.state).toBe('done')
+    expect(job.result).toMatchObject({ ok: true, detail: 'sync-extensions: 1 installed' })
+    expect(manager.syncExtensions).toHaveBeenCalledWith('user@h', { ids: ['resource-monitor'], carryGrants: true, dryRun: true })
+  })
+
+  it('prefssync validates files/dryRun against the fixed file set, forwards them, and runs for disabled records', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance({ enabled: false })]), manager })
+    expect((await ops.handle({ op: 'prefssync', id: 'missing' })).status).toBe(404)
+    for (const payload of [
+      { files: 'settings.json' },
+      { files: ['settings.json', 42] },
+      { files: ['nope.json'] },
+      { dryRun: 'true' },
+    ] as unknown[]) {
+      const reply = await ops.handle({ op: 'prefssync', id: 'user@h', payload } as never)
+      expect(reply.status).toBe(400)
+    }
+    expect(manager.syncPrefs).not.toHaveBeenCalled()
+    const started = await ops.handle({ op: 'prefssync', id: 'user@h', payload: { files: ['settings.json', 'plugin-switches.json'], dryRun: false } })
+    expect(started.status).toBe(202)
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(job.state).toBe('done')
+    expect(job.result).toMatchObject({ ok: true, detail: 'synced 1 file(s)' })
+    expect(manager.syncPrefs).toHaveBeenCalledWith('user@h', { files: ['settings.json', 'plugin-switches.json'], dryRun: false })
+  })
+
   it('unknown op and unknown ids are explicit', async () => {
     const ops = createRemoteInstanceOps({ store: makeStore(), manager: makeManager() })
     expect((await ops.handle({ op: 'nope' } as never)).status).toBe(400)
@@ -703,6 +776,7 @@ describe('remote-instance ops', () => {
       status: true, logs: true, peerlog: true, url: true, defaults: true, uipassword: true,
       configdiff: true, syncconfig: true, pullfiles: true, ignoreadd: true, ignoreremove: true, syncauth: true, pairlink: true,
       laninfo: true, lanclose: true, sshidentities: true,
+      extlist: true, extsync: true, prefsinfo: true, prefssync: true,
       delete: true, job: true,
     }
     const ops = createRemoteInstanceOps({

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import {
   mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountMenu,
   mountSeparator, mountSpinner, mountSwitch, mountTabs, mountTextField,
@@ -149,6 +149,91 @@ export function SubCard(props: {
  * panel updates cards through a functional patch, which satisfies this by
  * construction — a contract of this component).
  */
+/**
+ * Minimal confirm dialog, WAI-ARIA APG alert-dialog shape: role="alertdialog"
+ * over a fixed overlay (the background is non-interactive for the dialog's
+ * lifetime), Escape and the cancel action dismiss, initial focus lands on the
+ * least-destructive action and returns to the trigger on close. The box rides
+ * the SDK's own floating popup layer (.oc-sdk-popup), so edge/shadow/radius
+ * are the host kit's own — no local colors anywhere.
+ */
+export function KitModal(props: {
+  title: string
+  body: ReactNode
+  confirmLabel: string
+  cancelLabel: string
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  const titleId = useId()
+  const bodyId = useId()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
+  const restoreRef = useRef<Element | null>(null)
+
+  useEffect(() => {
+    restoreRef.current = document.activeElement
+    // Initial focus: the least-destructive action. The first button in the
+    // dialog is Cancel; Confirm is the destructive one and sits after it.
+    dialogRef.current?.querySelector('button')?.focus()
+    return () => { (restoreRef.current as HTMLElement | null)?.focus?.() }
+  }, [])
+
+  // Click-to-dismiss: a document-level listener (no handler on the overlay
+  // element itself — a click handler on a static div is an a11y anti-pattern
+  // the recommended lint rules reject). Only a click whose target IS the
+  // scrim dismisses; clicks inside the dialog never reach it as target.
+  const onCancelRef = useRef(props.onCancel)
+  onCancelRef.current = props.onCancel
+  useEffect(() => {
+    const el = overlayRef.current
+    if (!el) return
+    const onDocumentClick = (e: MouseEvent) => {
+      if (e.target === el) onCancelRef.current()
+    }
+    document.addEventListener('click', onDocumentClick)
+    return () => document.removeEventListener('click', onDocumentClick)
+  }, [])
+
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation()
+      props.onCancel()
+      return
+    }
+    if (e.key === 'Tab') {
+      // Two actions exactly; Tab cycles between them so focus never leaves
+      // the dialog while it is open.
+      const buttons = dialogRef.current?.querySelectorAll('button') ?? []
+      if (buttons.length === 0) return
+      const current = Array.from(buttons).indexOf(document.activeElement as HTMLButtonElement)
+      e.preventDefault()
+      buttons[(current + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus()
+    }
+  }
+
+  return (
+    <div ref={overlayRef} className="oc-modal-overlay">
+      <div
+        ref={dialogRef}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={bodyId}
+        className="oc-sdk-popup oc-modal"
+        onKeyDown={onKeyDown}
+      >
+        <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+        <div id={bodyId} className="oc-modal-body">{props.body}</div>
+        <div className="oc-row">
+          <KitButton size="sm" variant="ghost" label={props.cancelLabel} onClick={props.onCancel} />
+          <KitButton size="sm" variant="destructive" label={props.confirmLabel} onClick={props.onConfirm} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function KitTabs(props: TabsProps) {
   const ref = useRef<HTMLSpanElement | null>(null)
   const handle = useRef<Handle<TabsProps> | null>(null)

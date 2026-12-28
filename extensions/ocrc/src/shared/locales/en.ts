@@ -483,7 +483,7 @@ export const en = {
   authMatch: 'Matches the controller',
   authDriftPlan: (reason: string) => 'Differ — ' + reason + '; "Sync credentials" realigns them (OpenCode applies it at runtime immediately)',
   authDriftDefaultReason: 'OpenCode holds the older credential',
-  authUndecided: (reason: string) => 'Undecided (' + reason + ')',
+  authUndecided: (reason: string) => reason === '' ? 'Undecided' : reason.endsWith(')') ? 'Undecided — ' + reason : 'Undecided (' + reason + ')',
   probeFailed: 'probe failed',
   authPlanSub: 'Measured live by this check (the list badge reads the most recent probe and may be stale)',
   rowCandidate: 'Candidate',

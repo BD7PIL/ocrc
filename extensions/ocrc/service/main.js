@@ -8095,10 +8095,10 @@ init_remote_instance_push();
 init_paths();
 
 // src/service/remote-instance-ops.ts
+import { homedir as homedir4 } from "node:os";
 import { randomUUID } from "node:crypto";
 import net3 from "node:net";
 import { basename as basename2 } from "node:path";
-init_paths();
 async function firstFreeLocalPort(from = DEFAULT_LOCAL_PORT, window = 40) {
   for (let port = from; port < from + window; port += 1) {
     if (!await isPortListening(port)) return port;
@@ -8180,7 +8180,7 @@ function createRemoteInstanceOps({
   jobTtlMs = 10 * 6e4,
   latestPack = () => latestPublishedPack(),
   latestEngine = () => latestEngineVersion(),
-  sshIdentities = () => enumerateSshIdentities(ocrcHome())
+  sshIdentities = () => enumerateSshIdentities(homedir4())
 }) {
   const jobs = /* @__PURE__ */ new Map();
   const prune = () => {

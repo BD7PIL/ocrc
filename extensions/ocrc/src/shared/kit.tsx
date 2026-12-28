@@ -196,7 +196,15 @@ export function KitModal(props: {
   }
 
   return (
-    <div className="oc-modal-overlay" role="presentation" onClick={props.onCancel} onKeyDown={onKeyDown}>
+    <div
+      className="oc-modal-overlay"
+      role="presentation"
+      // biome-ignore lint/a11y/noStaticElementInteractions: the overlay is the
+      // click-to-dismiss scrim of the alert dialog; the interactive semantics
+      // live on the alertdialog element inside it.
+      onClick={props.onCancel}
+      onKeyDown={onKeyDown}
+    >
       <div
         ref={dialogRef}
         role="alertdialog"

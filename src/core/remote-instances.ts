@@ -109,6 +109,11 @@ export function createRemoteInstancesStore(path: string, opts: { flushOnExit?: b
       ...i,
       name: i.name?.trim() || undefined,
       user: i.user?.trim() || undefined,
+      // The quick-pick identity: trim, and empty clears (an empty string in
+      // the patch contract means "restore the default identity" — storing it
+      // as absent keeps the record file clean and the dial args honest).
+      sshKeyPath: i.sshKeyPath?.trim() || undefined,
+      sshAlias: i.sshAlias?.trim() || undefined,
       sshAuth,
       sshPassword,
       port: i.port > 0 ? i.port : 22,
@@ -197,6 +202,13 @@ export function createRemoteInstancesStore(path: string, opts: { flushOnExit?: b
         user: instance.user,
         sshAuth: instance.sshAuth,
         sshPassword: instance.sshPassword,
+        // The quick-pick identity (0.27.3): a new record created from the
+        // panel's add form carries the picked key path / config alias — the
+        // whitelist below previously dropped both, so a fresh "alias" record
+        // silently dialed the default key (the fields must ride the same
+        // path the patch flow already persists through normalize).
+        sshKeyPath: instance.sshKeyPath,
+        sshAlias: instance.sshAlias,
         name: instance.name,
         instancePort: instance.instancePort ?? DEFAULT_INSTANCE_PORT,
         localPort: instance.localPort ?? DEFAULT_LOCAL_PORT,

@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.3] - 2026-12-28
+
+### Fixed
+
+- Picking a `~/.ssh/config` alias in the key quick-pick now shows the pick loudly (an alias-in-force marker line naming the alias sits right above the path field, in the same selection color as the chip) and stays picked: empty keystrokes on the path field (a focus poke, an IME composition, an autofill pass) no longer silently clear the alias, clicking the selected alias again is the explicit way back to the default identity, and a brand-new record created with an alias pick no longer loses the alias in the record store (the add path whitelisted the quick-pick fields away, so the record dialed the default key and login failed).
+- The confirm dialog matches the host design language: the dialog no longer repaints the SDK popup layer it rides on — it inherits the host's float look (hairline edge, float radius and shadow, elevated surface) and keeps only the panel's density rhythm for padding/gap and the card-title tier for the title.
+
 ## [0.27.2] - 2026-12-28
 
 ### Fixed

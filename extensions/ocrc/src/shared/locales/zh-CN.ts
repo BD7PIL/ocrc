@@ -129,6 +129,7 @@ export const zhCN: Wordlist = {
   sshKeyPathLabel: '密钥路径',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 或任意绝对路径',
   sshKeyPathAliasHelper: '选了别名时这里留空——连接整体走 ~/.ssh/config 的该别名（HostName/User/IdentityFile 由它自带）。',
+  sshAliasActive: '走 ~/.ssh/config 别名拨号——路径保持留空；改选密钥或手输路径即切回。',
 
   // 差异树行
   diffTypeFile: '文件',

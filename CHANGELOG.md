@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
-## [Unreleased]
+## [0.27.5] - 2026-12-28
 
 ### Added
 

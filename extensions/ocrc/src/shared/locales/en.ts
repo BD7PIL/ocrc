@@ -138,10 +138,14 @@ export const en = {
   sshIdListError: 'Local ssh identity enumeration failed — you can enter a key path directly',
   sshIdListLabel: 'Key identity candidates',
   sshIdFilterLabel: 'Search aliases or keys',
+  /** The filter's placeholder (the visible hint); the aria-label stays
+   *  sshIdFilterLabel — one string must not do both jobs. Ellipsis follows the
+   *  in-repo loading/hint convention. */
+  sshIdFilterPlaceholder: 'Search aliases or keys…',
   sshFilterEmpty: 'No candidates match',
   keyRecentSuffix: (name: string) => name + ' — recently used',
   sshKeyPathLabel: 'Key path',
-  sshKeyPathPlaceholder: '~/.ssh/id_ed25519 or any absolute path',
+  sshKeyPathPlaceholder: '~/.ssh/id_ed25519 or any absolute path…',
   sshKeyPathAliasHelper: 'Left empty when an alias is selected — the connection then goes through that alias in ~/.ssh/config (HostName/User/IdentityFile come with it).',
   sshAliasBadge: (name: string) => 'Linked to Host ' + name,
   sshAliasUnlink: 'Unlink',
@@ -161,6 +165,9 @@ export const en = {
   segPullOnly: 'Pull only',
   segDelete: 'Delete',
   diffIgnore: 'Ignore',
+  /** The bare tree-caret button's accessible name (aria-expanded carries the
+   *  state; the name carries the control). */
+  treeCaretLabel: (name: string) => 'Expand or collapse ' + name,
 
   // Operation console
   consoleRunningTitle: 'Still running — open to watch live progress',
@@ -560,6 +567,10 @@ export const en = {
   extOcrcNote: 'This is the control-side panel extension; skipped by default. Select it explicitly to push a copy to the remote.',
   extNone: 'No control-side extensions found in ~/.config/openchamber/extensions.json',
   extUnknown: 'Remote extension state unknown',
+  /** SubCard resting summary (nothing fetched yet — "not read", never
+   *  "unknown"): distinct from extUnknown, which stays the per-entry state
+   *  word for an unrecognized state value. */
+  extSummaryUnread: 'Remote extensions not read yet',
   busyExtSync: 'Sync extensions',
 
   // Preferences carry card
@@ -574,6 +585,8 @@ export const en = {
   prefsStateMerged: (n: number) => 'settings will update ' + String(n) + (n === 1 ? ' key' : ' keys'),
   prefsStateMissing: 'missing locally',
   prefsStateUnknown: 'remote state unknown',
+  /** SubCard resting summary (nothing fetched yet) — see extSummaryUnread. */
+  prefsSummaryUnread: 'Remote preferences not read yet',
   busyPrefs: 'Sync preferences',
 } as const
 

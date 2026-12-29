@@ -117,6 +117,9 @@ html, body {
 .oc-card-title {
   font-size: 13px;
   font-weight: 600;
+  /* The card head name is a real h2 (the page's Servers group head is the h1)
+     — the UA heading margin is zeroed so the box is visually unchanged. */
+  margin: 0;
 }
 .oc-group-head {
   display: flex;
@@ -124,6 +127,9 @@ html, body {
   gap: calc(6rem / 14);
   font-size: 13px;
   font-weight: 600;
+  /* Real h1 (page heading order: Servers h1 → card titles h2) — UA margin
+     zeroed, visuals unchanged. */
+  margin: 0;
 }
 .oc-group-count { font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--surface-muted-foreground, inherit); }
 
@@ -361,20 +367,38 @@ html, body {
   background: var(--interactive-selection, transparent);
   color: var(--interactive-selection-foreground, inherit);
 }
+/* The selected row's muted detail line inherits the selection foreground —
+   the same rule as the SDK's own selected-row treatment (style.js:281
+   `.oc-sdk-row[aria-selected="true"] .oc-sdk-row-* → color: inherit;
+   opacity: .75`): opacity-only muting, never a --surface-* text token on the
+   selection fill. */
+.oc-keyitem[data-on='true'] .oc-muted { color: inherit; opacity: 0.75; }
 .oc-keypath { display: flex; flex-direction: column; min-width: 0; }
-/* Alias-in-force marker (0.27.3): the same selection language as the chip
-   that set it (interactive-selection fill + foreground), so "which candidate
-   is on" reads even though the path input below stays empty by design.
+/* Alias-in-force block (0.27.3 semantics, 0.27.6 shape): the same selection
+   language as the chip that set it (interactive-selection fill + foreground),
+   so "which candidate is on" reads even though the path input below stays
+   empty by design. Three stacked rows, each wrapping independently — the
+   block sits between the candidate list and the path input:
+     row 1  check icon + "Linked to Host X" badge + ✕ unlink
+     row 2  read-only summary (what the alias would supply)
+     row 3  edit-unlink warning + "Dial fields directly" escape
    Icon/text come from KitIcon + the RM note tier; name is medium-weight. */
 .oc-keyalias {
   display: flex;
-  align-items: center;
-  gap: calc(4rem / 14);
+  flex-direction: column;
+  gap: calc(2rem / 14);
   padding: calc(2rem / 14) calc(8rem / 14);
   border-radius: calc(var(--radius, 9px) - 2px);
   background: var(--interactive-selection, transparent);
   color: var(--interactive-selection-foreground, inherit);
   font-size: 11px;
+  min-width: 0;
+}
+.oc-keyalias-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(4rem / 14);
   min-width: 0;
 }
 .oc-keyalias .oc-icon { flex: 0 0 auto; }
@@ -401,15 +425,15 @@ html, body {
 }
 .oc-keyalias-x:hover,
 .oc-keyalias-escape:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
-/* The read-only "what the alias would supply" summary line (plan B): display
+/* The read-only "what the alias would supply" summary row (plan B): display
    only — nothing here is a form field, and the record keeps dialing through
-   the alias. */
-.oc-keyalias-summary {
-  display: flex;
-  min-width: 0;
-  font-size: 11px;
-  opacity: 0.85;
-}
+   the alias. The host head is mono 11px at **full opacity** (the RM .pdetail
+   mono-detail tier; the "· key <basename>" tail rides the same 11px sans) —
+   the summary is the answer to "which machine will this dial?", and it must
+   wrap instead of truncating (a truncated answer defeats the fix at the 354px
+   acceptance width). Muted-on-selection stays opacity-only. */
+.oc-keyalias-summary { white-space: normal; }
+.oc-keyalias-mono { font-family: var(--font-mono, ui-monospace, monospace); }
 /* Filter input for >8-candidate lists: same quiet surface as the chips, full
    width, single line. */
 .oc-keyfilter {
@@ -475,6 +499,11 @@ fieldset.oc-scope-entry { border: 0; padding: 0; margin: 0; min-inline-size: 0; 
 .oc-diff-ctl > * { flex: none; }
 .oc-diff-ignore { opacity: 0; transition: opacity 150ms ease-out; }
 .oc-diff-row:hover .oc-diff-ignore, .oc-diff-row:focus-within .oc-diff-ignore { opacity: 1; }
+/* Touch (hover unavailable): the ghosted action would be unreachable — the
+   ignore entry stays revealed. */
+@media (hover: none) {
+  .oc-diff-ignore { opacity: 1; }
+}
 .oc-diff-row[data-danger='true'] { color: var(--status-warning, #886914); }
 /* Diff-section footnote (usage hint) = RM .footnote tier: 11px/400/1.4 (line height follows the RM baseline 1.4). */
 .oc-diff-note { font-size: 11px; color: var(--surface-muted-foreground, inherit); line-height: 1.4; }
@@ -847,7 +876,14 @@ body .oc-sdk-option-hint { font-size: 11px; }
 body .oc-sdk-check-label { font-size: 12px; }
 body .oc-sdk-tab { font-size: 12px; }
 body .oc-sdk-tab-count { font-size: 11px; }
-body .oc-sdk-row-lead { font-size: 11px; }
+body .oc-sdk-row-lead {
+  font-size: 11px;
+  /* Wider than the SDK's own len(64) lead column: "OpenChamber" (the longest
+     lead this panel writes) truncated to "OpenChamb…" at the RM mono tier.
+     76px carries the full word; the lead is flex:none + fixed width, so the
+     value is container-independent (354px acceptance width and 1000px alike). */
+  width: calc(76rem / 14);
+}
 body .oc-sdk-row-sub { font-size: 11px; }
 body .oc-sdk-row-meta { font-size: 11px; }
 /* RM spacing density tier (rhythm): the row family's vertical padding = 4px,
@@ -912,12 +948,19 @@ body .oc-sdk-separator { font-size: 11px; }
   flex-direction: column;
   gap: calc(8rem / 14);
   padding: calc(12rem / 14);
-  width: calc(440rem / 14);
+  /* min() keeps the 440 design px but clamps to the viewport (minus the box's
+     own padding on both sides) — at the 354px acceptance width the fixed
+     width would overflow. */
+  width: min(calc(440rem / 14), calc(100% - 24rem / 14));
+  max-height: calc(100vh - 24rem / 14);
 }
 /* Title = one tier above the body (host card-title tier 13px/600 is the
    region-title convention; the dialog title reads as a card title of its
    own). The actions row right-aligns: destructive confirms keep the primary
    escape hatch (Cancel) on the left, exactly like the pre-modal banner. */
 .oc-modal-title { margin: 0; }
-.oc-modal-body { min-width: 0; }
+/* Narrow viewports: the body scrolls when a tall body meets a short viewport —
+   title and action row stay visible (the actions are the modal's exit; hiding
+   them would trap the user inside the dialog). */
+.oc-modal-body { min-width: 0; overflow: auto; }
 .oc-modal .oc-row { justify-content: flex-end; }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
 import { egressModeLabel, networkLabel, phaseLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
@@ -673,16 +673,20 @@ function aliasHeadText(c: SshIdentityCandidate, r: SshAliasResolution | null): s
  * a real non-empty entry switches to path mode. Clicking the selected alias
  * again is the explicit way back to the default identity.
  *
- * Plan-B alias display (the ssh-import study): the marker names the linked
- * Host (badge + ✕ unlink), warns that editing any field unlinks it, and shows
- * a **read-only summary** of what the alias would supply (user@host:port ·
- * key), enriched by the service's lazy `ssh -G` probe. Nothing is written
+ * Plan-B alias display (the ssh-import study): the selection block names the
+ * linked Host (badge + ✕ unlink), shows a **read-only summary** of what the
+ * alias would supply (user@host:port · key), enriched by the service's lazy
+ * `ssh -G` probe, and warns that editing any field unlinks it. It is one
+ * three-row block between the candidates and the path input: badge row,
+ * summary row, warning/escape row. Nothing is written
  * into the host/port/user fields and the record keeps dialing through the
  * alias — the escape button ("Dial fields directly") is the one deliberate
  * crossing: it lands the resolved values in the form fields once and drops
  * the alias. Lists with more than 8 candidates gain a filter input (match
- * string = alias + user@host:port); the empty states split honestly between
- * "no config Host entries" and "read failed".
+ * string = alias + user@host:port) and a keyboard-navigable listbox (roving
+ * tabindex per the APG: ↑/↓ move focus, Home/End jump, Enter/Space pick, Tab
+ * exits normally, the filter's ↓/↑ hand off into the list); the empty states
+ * split honestly between "no config Host entries" and "read failed".
  */
 function SshKeyPick(props: {
   list: SshIdentityList | null
@@ -712,6 +716,40 @@ function SshKeyPick(props: {
       ? `${c.value} ${aliasHeadText(c, c.value === props.valueAlias ? props.resolved : null)}`.toLowerCase()
       : `${c.label} ${c.value}`.toLowerCase()
   const shown = filterable && needle ? candidates.filter((c) => searchOf(c).includes(needle)) : candidates
+  // Roving tabindex over the listbox options (APG): exactly one option is
+  // tabbable (the roving one), arrow keys move DOM focus, Home/End jump.
+  // Enter/Space activate the focused option button natively; Tab exits the
+  // widget normally (WCAG 2.1.2 — no focus pull-back) and re-entry lands on
+  // the roving option, which persists across renders. The index clamps to the
+  // current `shown` length: a filter edit shrinks the list under the focus,
+  // and a stale index must not park the tab stop outside the list.
+  const [rovingIdx, setRovingIdx] = useState(0)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const roving = shown.length === 0 ? 0 : Math.min(rovingIdx, shown.length - 1)
+  const optionAt = (idx: number): HTMLButtonElement | null =>
+    listRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]')[idx] ?? null
+  const moveFocus = (idx: number) => {
+    const next = Math.max(0, Math.min(idx, shown.length - 1))
+    setRovingIdx(next)
+    optionAt(next)?.focus()
+  }
+  // Enter/Space are handled explicitly (and prevented) so activation fires
+  // exactly once — the native button keyup click would double-toggle the
+  // pick on top of the keydown handler.
+  const onOptionKeyDown = (e: ReactKeyboardEvent, idx: number) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(roving + 1) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(roving - 1) }
+    else if (e.key === 'Home') { e.preventDefault(); moveFocus(0) }
+    else if (e.key === 'End') { e.preventDefault(); moveFocus(shown.length - 1) }
+    else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(shown[idx]) }
+  }
+  // The filter → list handoff is the primary flow (the list renders exactly
+  // when the filter exists): ↓ enters at the first option, ↑ at the last.
+  const onFilterKeyDown = (e: ReactKeyboardEvent) => {
+    if (shown.length === 0) return
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(0) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(shown.length - 1) }
+  }
   const pick = (c: SshIdentityCandidate) => {
     if (c.kind !== 'alias') return props.onPick({ keyPath: c.value, alias: '' })
     // Clicking the selected alias again deselects it (explicit "default
@@ -746,8 +784,9 @@ function SshKeyPick(props: {
         <input
           className="oc-keyfilter"
           value={filter}
-          placeholder={words.sshIdFilterLabel}
+          placeholder={words.sshIdFilterPlaceholder}
           aria-label={words.sshIdFilterLabel}
+          onKeyDown={onFilterKeyDown}
           onChange={(e) => setFilter(e.target.value)}
         />
       ) : null}
@@ -772,8 +811,8 @@ function SshKeyPick(props: {
         </div>
       ) : null}
       {asList && shown.length > 0 ? (
-        <div className="oc-keylist" role="listbox" aria-label={words.sshIdListLabel}>
-          {shown.map((c) => (
+        <div ref={listRef} className="oc-keylist" role="listbox" aria-label={words.sshIdListLabel}>
+          {shown.map((c, i) => (
             <button
               key={`${c.kind}:${c.value}`}
               type="button"
@@ -781,8 +820,11 @@ function SshKeyPick(props: {
               data-on={isOn(c) ? 'true' : 'false'}
               role="option"
               aria-selected={isOn(c)}
+              tabIndex={i === roving ? 0 : -1}
               title={detail(c) || c.value}
-              onClick={() => pick(c)}
+              onClick={() => { setRovingIdx(i); pick(c) }}
+              onFocus={() => setRovingIdx(i)}
+              onKeyDown={(e) => onOptionKeyDown(e, i)}
             >
               <span className="oc-truncate">{label(c)}</span>
               <span className="oc-xs oc-muted oc-truncate">{detail(c) || c.value}</span>
@@ -793,34 +835,51 @@ function SshKeyPick(props: {
       {/* Hand-typed path (first-class, always present): shows the full path of
           the selected candidate; editing it directly = pointing at any path
           (outside ~/.ssh too); with an alias selected the input stays empty
-          and the marker line above names the alias in force. */}
+          and the selection-filled block above names the alias in force. */}
       <div className="oc-keypath">
         {props.valueAlias ? (
           <div className="oc-keyalias" data-testid="alias-active">
-            <KitIcon name="check" size={12} />
-            <span className="oc-keyalias-name">{words.sshAliasBadge(props.valueAlias)}</span>
-            <button
-              type="button"
-              className="oc-keyalias-x"
-              aria-label={words.sshAliasUnlink}
-              title={words.sshAliasUnlink}
-              onClick={() => props.onPick({ keyPath: '', alias: '' })}
-            >
-              <KitIcon name="close" size={10} />
-            </button>
-            <span className="oc-keyalias-hint">{words.sshAliasEditHint}</span>
-            <button type="button" className="oc-keyalias-escape" onClick={props.onEscapeAlias}>
-              {words.sshAliasEscape}
-            </button>
-          </div>
-        ) : null}
-        {props.valueAlias && selected ? (
-          <div className="oc-keyalias-summary" data-testid="alias-summary">
-            <span className="oc-truncate">
-              {words.sshAliasFromConfig}
-              {aliasHeadText(selected, props.resolved)}
-              {selected.identityFile ? ` · ${words.sshAliasKeyLabel} ${sshKeyBasename(selected.identityFile)}` : ''}
-            </span>
+            {/* Row 1: check icon + "Linked to Host X" badge + ✕ unlink. */}
+            <div className="oc-keyalias-row">
+              <KitIcon name="check" size={12} />
+              <span className="oc-keyalias-name">{words.sshAliasBadge(props.valueAlias)}</span>
+              <button
+                type="button"
+                className="oc-keyalias-x"
+                aria-label={words.sshAliasUnlink}
+                title={words.sshAliasUnlink}
+                onClick={() => props.onPick({ keyPath: '', alias: '' })}
+              >
+                <KitIcon name="close" size={10} />
+              </button>
+            </div>
+            {/* Row 2: the read-only summary of what the alias would supply.
+                Transient state (alias set, candidate list still loading or the
+                alias already stale before cleanup): the alias name alone keeps
+                the block's height — the marker never collapses. */}
+            <div className="oc-keyalias-row oc-keyalias-summary" data-testid="alias-summary">
+              {selected ? (
+                <>
+                  <span className="oc-keyalias-mono">
+                    {words.sshAliasFromConfig}
+                    {aliasHeadText(selected, props.resolved)}
+                  </span>
+                  {selected.identityFile ? (
+                    <span>{` · ${words.sshAliasKeyLabel} ${sshKeyBasename(selected.identityFile)}`}</span>
+                  ) : null}
+                </>
+              ) : (
+                <span>{props.valueAlias}</span>
+              )}
+            </div>
+            {/* Row 3: the edit-unlink warning + the escape hatch — its own
+                wrapped row, never merged into the summary. */}
+            <div className="oc-keyalias-row">
+              <span className="oc-keyalias-hint">{words.sshAliasEditHint}</span>
+              <button type="button" className="oc-keyalias-escape" onClick={props.onEscapeAlias}>
+                {words.sshAliasEscape}
+              </button>
+            </div>
           </div>
         ) : null}
         <KitField
@@ -957,6 +1016,7 @@ function DiffTree(props: {
               type="button"
               className="oc-tree-caret"
               aria-expanded={open}
+              aria-label={words.treeCaretLabel(tree.name)}
               onClick={() => props.toggleExpanded(tree.path)}
             >
               <KitIcon name="chevron" size={12} />
@@ -2323,7 +2383,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
       <span className="oc-muted oc-sm">{words.pageIntro}</span>
       <div className="oc-row oc-row-between">
-        <span className="oc-group-head">
+        <h1 className="oc-group-head">
           {words.serversHeading}
           <span className="oc-group-count">
             {/* While the form is open the group head neither counts nor says
@@ -2336,7 +2396,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   ? words.loadingList
                   : rows.length > 0 ? words.serversCount(rows.length) : words.serversNone}
           </span>
-        </span>
+        </h1>
         <div className="oc-row">
           {/* "Cancel" exists only at the form's bottom — the group head's
               add/cancel toggle button retires with the form; "refresh" is also
@@ -2576,8 +2636,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             </div>
           ) : null}
 
-          {/* "Cancel" exists exactly once on the page. */}
+          {/* "Cancel" exists exactly once on the page. Footer order follows
+              the modal convention: the escape hatch (cancel) sits on the left,
+              the advancing action (save/add) on the right. */}
           <div className="oc-row">
+            <KitButton size="sm" variant="ghost" label={words.cancelLabel} disabled={busyHas(form.id ?? 'page', 'save')} onClick={() => setForm(null)} />
             {/* save's busy key is this card's id (not `${op}:${id}`) — that is
                 exactly why it previously escaped the same-card mutex — so the
                 lock is applied explicitly here (lock source writeLocks): while
@@ -2590,7 +2653,6 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               loading={busyHas(form.id ?? 'page', 'save')}
               onClick={() => void save()}
             />
-            <KitButton size="sm" variant="ghost" label={words.cancelLabel} disabled={busyHas(form.id ?? 'page', 'save')} onClick={() => setForm(null)} />
           </div>
         </div>
       ) : null}
@@ -2707,7 +2769,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 credential drift is expressed by the card's credentials row
                 (direct button) and the action badge. */}
             <div className="oc-card-head">
-              <span className="oc-card-title oc-truncate">{row.name ?? row.id}</span>
+              <h2 className="oc-card-title oc-truncate" title={row.name ?? row.id}>{row.name ?? row.id}</h2>
               <KitBadge label={state.label} tone={state.tone} />
               {needsAttention ? <KitBadge label={words.needsAttention} tone="warning" title={attentionTitle} /> : null}
             </div>
@@ -3479,7 +3541,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     {c.config.diff.ignore.patterns.map((p) => (
                       <span key={p} className="oc-row oc-row-nowrap">
                         <span className="oc-xs oc-sdk-mono">{p}</span>
-                        <button type="button" className="oc-tree-caret" disabled={writeBusy !== undefined} title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)} onClick={() => void unignorePattern(row.id, p)}>
+                        <button
+                          type="button"
+                          className="oc-tree-caret"
+                          disabled={writeBusy !== undefined}
+                          aria-label={words.removeIgnoreRule(p)}
+                          title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)}
+                          onClick={() => void unignorePattern(row.id, p)}
+                        >
                           <KitIcon name="close" size={10} />
                         </button>
                       </span>
@@ -3821,7 +3890,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     extList.entries.length,
                     extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
                   )
-                : words.extUnknown}
+                : words.extSummaryUnread}
               defaultOpen={false}
             >
               {!extState || !extList ? (
@@ -3930,7 +3999,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               title={words.prefsTitle}
               summary={prefsInfo && prefsInfo.ok
                 ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
-                : words.prefsStateUnknown}
+                : words.prefsSummaryUnread}
               defaultOpen={false}
             >
               {!prefsState || !prefsInfo ? (

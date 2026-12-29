@@ -151,6 +151,25 @@ describe('remote server cards', () => {
     expect(screen.queryByText('/home/user/.ocrc/remote/engine/opencode')).toBeNull()
   })
 
+  it('"Servers" is the page h1 and each card head name is an h2 (both locales, box styles unchanged)', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // The h1's accessible name leads with "Servers" (it also carries the
+    // count line — accname joins the flex children with a space, so the
+    // heading is matched by prefix, not exact text).
+    expect(screen.getByRole('heading', { name: new RegExp('^' + en.serversHeading) }).tagName).toBe('H1')
+    expect(screen.getByRole('heading', { name: 'EL7 box' }).tagName).toBe('H2')
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByRole('heading', { name: new RegExp('^' + zhCN.serversHeading) }).tagName).toBe('H1')
+    await act(async () => { fake.emitLocale('en') })
+  })
+
   it('missing facts read "unknown", fields are never dropped (two machines must not look like two products)', async () => {
     const { request } = fakeRequest(() => ({ status: 200, body: { instances: [FRESH] } }))
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
@@ -639,6 +658,120 @@ describe('remote server cards', () => {
     expect(document.querySelector('.oc-keyfilter')).toBeNull()
   })
 
+  it('the candidate listbox navigates by keyboard: roving tabindex, ↓/↑ handoff from the filter, Home/End, clamp on filter shrink', async () => {
+    const many = [
+      { kind: 'alias' as const, value: 'prod-box', label: 'prod-box', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        kind: 'key' as const, value: `C:/keys/key-${String(i)}`, label: `key-${String(i)}`,
+      })),
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: many } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(10))
+    const options = () => [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    const filter = () => document.querySelector<HTMLInputElement>('input.oc-keyfilter')!
+    // Roving tabindex: exactly one option is tabbable (the first, initially).
+    expect(options().filter((o) => o.tabIndex === 0)).toHaveLength(1)
+    expect(options()[0].tabIndex).toBe(0)
+    // The primary flow: ↓ on the filter enters the list at the first option,
+    // ↑ at the last; ↓/↑ move focus from the focused option; Home/End jump;
+    // the ends stop the movement (no wrap).
+    await act(async () => { fireEvent.keyDown(filter(), { key: 'ArrowDown' }) })
+    expect(document.activeElement).toBe(options()[0])
+    await act(async () => { fireEvent.keyDown(options()[0], { key: 'ArrowDown' }) })
+    expect(document.activeElement).toBe(options()[1])
+    await act(async () => { fireEvent.keyDown(options()[1], { key: 'End' }) })
+    expect(document.activeElement).toBe(options()[9])
+    await act(async () => { fireEvent.keyDown(options()[9], { key: 'ArrowDown' }) })
+    expect(document.activeElement).toBe(options()[9])
+    await act(async () => { fireEvent.keyDown(options()[9], { key: 'ArrowUp' }) })
+    expect(document.activeElement).toBe(options()[8])
+    await act(async () => { fireEvent.keyDown(options()[8], { key: 'Home' }) })
+    expect(document.activeElement).toBe(options()[0])
+    await act(async () => { fireEvent.keyDown(filter(), { key: 'ArrowUp' }) })
+    expect(document.activeElement).toBe(options()[9])
+    // Enter activates the focused option (the alias row toggles on).
+    await act(async () => { fireEvent.keyDown(options()[9], { key: 'Home' }) })
+    await act(async () => { fireEvent.keyDown(document.activeElement as HTMLButtonElement, { key: 'Enter' }) })
+    expect(screen.getByTestId('alias-active')).toBeTruthy()
+    expect((options()[0].getAttribute('aria-selected'))).toBe('true')
+    // Tab exits the widget normally: the handlers must not trap focus — the
+    // keydown passes through unhandled, so the browser walks focus out, and
+    // the roving option keeps the tab stop for re-entry (jsdom does not walk
+    // focus on Tab; the assertions pin the state the handler must leave).
+    await act(async () => { fireEvent.keyDown(document.activeElement as HTMLButtonElement, { key: 'Tab' }) })
+    const tabbableAfterTab = options().filter((o) => o.tabIndex === 0)
+    expect(tabbableAfterTab).toHaveLength(1)
+    expect(options().indexOf(tabbableAfterTab[0])).toBe(0)
+    // A filter edit that shrinks the list clamps the roving index: exactly one
+    // option keeps the tab stop, and it is inside the (now shorter) list.
+    await act(async () => { fireEvent.input(filter(), { target: { value: 'key-' } }) })
+    expect(document.querySelectorAll('[role="option"]')).toHaveLength(9)
+    const tabbable = options().filter((o) => o.tabIndex === 0)
+    expect(tabbable).toHaveLength(1)
+    expect(options().indexOf(tabbable[0])).toBe(0)
+  })
+
+  it('the filter and key-path placeholders carry the ellipsis hint in both locales (placeholder ≠ aria-label)', async () => {
+    const many = [
+      { kind: 'alias' as const, value: 'prod-box', label: 'prod-box', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        kind: 'key' as const, value: `C:/keys/key-${String(i)}`, label: `key-${String(i)}`,
+      })),
+    ]
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: many } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(document.querySelectorAll('.oc-keyitem')).toHaveLength(10))
+    const filter = () => document.querySelector<HTMLInputElement>('input.oc-keyfilter')!
+    expect(filter().placeholder).toBe(en.sshIdFilterPlaceholder)
+    expect(filter().getAttribute('aria-label')).toBe(en.sshIdFilterLabel)
+    expect(screen.getByPlaceholderText(en.sshKeyPathPlaceholder)).toBeTruthy()
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(filter().placeholder).toBe(zhCN.sshIdFilterPlaceholder)
+    expect(filter().getAttribute('aria-label')).toBe(zhCN.sshIdFilterLabel)
+    expect(screen.getByPlaceholderText(zhCN.sshKeyPathPlaceholder)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+  })
+
+  it('while the candidate list is still loading, the alias block keeps its shape: the summary row shows the alias name alone', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' as const, sshAlias: 'ghost-vm', sshKeyPath: '' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      // The identity enumeration never lands during the assertion window —
+      // exactly the transient state (alias set, no candidate to summarize).
+      if (body?.op === 'sshidentities') return new Promise<Reply>(() => {})
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await waitFor(() => expect(screen.getByTestId('alias-active')).toBeTruthy())
+    // No fabricated facts: the alias name alone, no "auto-filled from" line.
+    expect(screen.getByTestId('alias-summary').textContent).toBe('ghost-vm')
+    expect(screen.queryByText(en.sshAliasFromConfig)).toBeNull()
+  })
+
   it('the linked-Host badge: ✕ unlink + edit hint + read-only summary (fields stay empty); the escape button lands resolved values in the fields once', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
@@ -661,6 +794,9 @@ describe('remote server cards', () => {
     expect(summary.textContent).toContain(en.sshAliasFromConfig)
     expect(summary.textContent).toContain('demo@192.0.2.101')
     expect(summary.textContent).toContain(`${en.sshAliasKeyLabel} vm_demo_ed25519`)
+    // The host head rides the mono detail tier (a dedicated span inside the
+    // wrapping row); the row itself wraps instead of truncating.
+    expect(summary.querySelector('.oc-keyalias-mono')?.textContent).toContain('demo@192.0.2.101')
     expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
     // ✕ = the explicit unlink (back to the default identity).
     await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
@@ -3707,6 +3843,9 @@ describe('sync scope card (bilingual render)', () => {
     // The scope SubCard starts collapsed; the head summary carries the
     // customized count (the config card head also appends the same summary).
     expect(screen.getAllByText(en.scopeSummary(2)).length).toBeGreaterThan(0)
+    // The diff tree's directory caret names itself (aria-label, not the
+    // hover title); `change: ['command/changed.md']` builds the directory.
+    expect(screen.getByRole('button', { name: en.treeCaretLabel('command') })).toBeTruthy()
     await act(async () => { screen.getByRole('button', { name: new RegExp(en.scopeSectionTitle) }).click() })
     // Group label + hint + every whitelist entry, each with the four-way
     // direction segment (the entry set is exactly the existing whitelist).
@@ -3731,6 +3870,7 @@ describe('sync scope card (bilingual render)', () => {
     await act(async () => { fake.emitLocale('zh-CN') })
     await act(async () => { screen.getByRole('button', { name: new RegExp(zhCN.scopeSectionTitle) }).click() })
     expect(screen.getAllByText(zhCN.scopeSummary(2)).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: zhCN.treeCaretLabel('command') })).toBeTruthy()
     await act(async () => { screen.getByRole('button', { name: new RegExp(zhCN.scopeSectionTitle) }).click() })
     expect(screen.getByText(zhCN.scopeGroupEngineSettings)).toBeTruthy()
     for (const entry of SCOPE_DIFF.syncEntries) {
@@ -3990,6 +4130,10 @@ describe('backend error & detail passthrough (English end to end)', () => {
     await act(async () => { screen.getByText(en.moreLabel).click() })
     await act(async () => { screen.getByText(en.configDiffLabel).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.diffIgnore })).toBeTruthy())
+    // The tree caret and the chip's remove entry are icon-only controls —
+    // their accessible names do not depend on hover titles.
+    expect(screen.getByRole('button', { name: en.treeCaretLabel('skill') })).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.removeIgnoreRule('**/__pycache__/') })).toBeTruthy()
     await act(async () => { screen.getByRole('button', { name: en.diffIgnore }).click() })
     await waitFor(() => expect(screen.getByText('pattern must be 1-256 characters')).toBeTruthy())
   })
@@ -4141,10 +4285,15 @@ describe('OpenChamber extensions card', () => {
     expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
-    // Collapsed summary is the neutral unknown wording.
-    expect(screen.getAllByText(en.extUnknown).length).toBeGreaterThan(0)
+    // Collapsed resting summary says "not read yet" (never "unknown" —
+    // nothing was fetched), and the head names the body it toggles.
+    expect(screen.getAllByText(en.extSummaryUnread).length).toBeGreaterThan(0)
+    const extHead = screen.getByRole('button', { name: new RegExp(en.extTitle) })
+    const extBodyId = extHead.getAttribute('aria-controls') ?? ''
+    expect(extBodyId).toBeTruthy()
 
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { extHead.click() })
+    expect(document.getElementById(extBodyId)).toBeTruthy()
     expect(screen.getByRole('button', { name: en.extRefresh })).toBeTruthy()
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
 
@@ -4289,6 +4438,23 @@ describe('OpenChamber extensions card', () => {
     await act(async () => { fake.emitLocale('en') })
     expect(screen.getByText(en.extHint)).toBeTruthy()
   })
+
+  it('the resting SubCard summaries say "not read yet" in both locales', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    expect(screen.getAllByText(en.extSummaryUnread).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(en.prefsSummaryUnread).length).toBeGreaterThan(0)
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getAllByText(zhCN.extSummaryUnread).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(zhCN.prefsSummaryUnread).length).toBeGreaterThan(0)
+    await act(async () => { fake.emitLocale('en') })
+  })
 })
 
 describe('OpenChamber preferences card', () => {
@@ -4312,7 +4478,7 @@ describe('OpenChamber preferences card', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
-    expect(screen.getAllByText(en.prefsStateUnknown).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(en.prefsSummaryUnread).length).toBeGreaterThan(0)
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
 
     await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })

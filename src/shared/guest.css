@@ -962,3 +962,21 @@ body .oc-sdk-separator { font-size: 11px; }
    them would trap the user inside the dialog). */
 .oc-modal-body { min-width: 0; overflow: auto; }
 .oc-modal .oc-row { justify-content: flex-end; }
+/* Footer slot wrapper: transparent to layout (the slot's own .oc-row keeps the
+   modal's flex rhythm); it exists so the initial-focus contract has a stable
+   query root ("the footer's first control = the cancel side"), never a generic
+   first-button scan of the whole dialog. */
+.oc-modal-footer { display: contents; }
+
+/* Byte-weighted progress (operation console): one thin bar under the active
+   step row, segment-scoped. The fill animates transform only (scaleX) on the
+   kit progress-bar tier (0.2s ease-out — in MOTION_TABLE, no new motion);
+   values render exactly as the poll carried them, never interpolated. The
+   indeterminate case (unknown total) renders no bar at all — the active
+   step's spinner face already says "moving". No new colors: tokens only. */
+.oc-progress-track { height: calc(2rem / 14); background: var(--surface-muted, transparent); border-radius: calc(1rem / 14); overflow: hidden; }
+.oc-progress-fill { height: 100%; background: var(--status-info, #2c6ebd); transform-origin: left center; transform: scaleX(0); transition: transform 0.2s ease-out; }
+/* The active step row's label + percent text + bar stack: the label keeps the
+   row's truncate contract, the readout and the bar live under it. */
+.oc-progress-row { display: flex; flex-direction: column; gap: calc(2rem / 14); min-width: 0; flex: 1; }
+.oc-progress-row > .oc-progress-track { width: 100%; }

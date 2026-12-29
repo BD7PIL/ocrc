@@ -138,18 +138,31 @@ export type RemoteInstanceOp =
   /** Carry the selected preference files to the remote ~/.config/openchamber
    *  (backup → replace → read-back; a job). */
   | { op: 'prefssync'; id: string; payload?: { files?: string[]; dryRun?: boolean } }
-  | { op: 'delete'; id: string }
+  /** Delete retained old version directories on the peer (the standalone
+   *  "Clean up old versions" flow). `payload.dryRun` only reports. The real run
+   *  is a job with the `prune` kind; the dry-run registers no kind, so
+   *  preparation reads stay out of the re-attach ranking. The reply's
+   *  `wouldRemove` carries the deletion plan (populated by a dry-run, mirrored
+   *  from `removed` by a real run) — the popups itemize consent from it;
+   *  `removed` is what WAS deleted (empty on a dry-run). */
+  | { op: 'prune'; id: string; payload?: { dryRun?: boolean } }
+  /** Remove the record (stopping the instance first). `payload.cleanup` opts
+   *  into pruning the peer's old version directories in the same job — stop →
+   *  prune → record removal, one verdict. A job (202 + poll), not a plain 200:
+   *  the stop alone can outlive the host proxy's request budget. */
+  | { op: 'delete'; id: string; payload?: { cleanup?: boolean } }
   /** Poll one started job by id (the panel's 1s loop; the reply carries the
    *  terminal result, the step track and the instance's log tail). */
   | { op: 'job'; jobId: string }
   /** Re-attach lookup for the SAME op (no new surface): with `id` and no
    *  jobId it answers that instance's current re-attachable job — a running
-   *  write runner (apply / upgrade / up) outranks a running plan ("Check
-   *  updates" is not write-lock blocked and can run mid-install), else the
-   *  most recent terminal one with the same preference, still inside the TTL
-   *  (prune has already dropped older ones). The reply carries the jobId so
-   *  the panel can resume the normal poll loop after a remount had dropped
-   *  it; the service-side job runs to completion regardless of the panel. */
+   *  write runner (apply / upgrade / up / prune / delete) outranks a running
+   *  plan ("Check updates" is not write-lock blocked and can run mid-install),
+   *  else the most recent terminal one with the same preference, still inside
+   *  the TTL (prune has already dropped older ones). The reply carries the
+   *  jobId so the panel can resume the normal poll loop after a remount had
+   *  dropped it; the service-side job runs to completion regardless of the
+   *  panel. */
   | { op: 'job'; id: string }
 
 export interface OpsReply {
@@ -232,10 +245,11 @@ interface Job {
    *  instance's control-side log tail while the job runs (the operation console). */
   instanceId?: string
   /** The originating op name — only the long-lived, step-carrying runners set
-   *  it (plan / apply / upgrade / up). The by-instance re-attach lookup filters
-   *  on it: without the kind, a short peerlog job started during an install
-   *  would win the lookup on recency and the re-attached console would follow
-   *  the wrong job. */
+   *  it (plan / apply / upgrade / up / prune / delete). The by-instance
+   *  re-attach lookup filters on it: without the kind, a short peerlog job
+   *  started during an install would win the lookup on recency and the
+   *  re-attached console would follow the wrong job. Dry-run preparation reads
+   *  deliberately omit it (they must never re-attach). */
   op?: string
   /** Install sub-step progress (apply jobs only): the full expected list is
    *  seeded up front from record facts (push vs reuse — the record decides),
@@ -245,6 +259,82 @@ interface Job {
    *  The panel picks the label set from this mode (a reuse job must not say
    *  "push"). */
   stepsMode?: 'push' | 'reuse'
+  /** Byte-weighted transfer progress. Bytes are counted where they enter the
+   *  wire (the control side); the panel only renders what the poll carried.
+   *  `total` is null while any open segment's size is unknown (tar paths) —
+   *  no percent is fabricated for those. Absent until the first segment
+   *  opens (before that the panel shows only the phase track). */
+  progress?: JobProgress
+}
+
+/** One byte-weighted transfer segment (per-transfer readout). Closed segments
+ *  freeze their sent/total; the open one tracks the running transfer. */
+export interface JobProgressSegment {
+  key: string
+  sent: number
+  total: number | null
+}
+
+export interface JobProgress {
+  /** Bytes handed to ssh stdin so far (this job, all segments). */
+  sent: number
+  /** Sum of known transfer sizes; null while any open segment's total is
+   *  unknown. */
+  total: number | null
+  steps: JobProgressSegment[]
+}
+
+/** Byte-progress accumulator for one job (§ the progress spec): a segment opens
+ *  when bytes actually move under a step (`onStep` marks the active step;
+ *  `onProgress` feeds the open segment), and closes when the step settles —
+ *  closed segments freeze. Cache hits / "already in place" steps never open a
+ *  segment (no `onProgress` fires), so the percent stays over bytes that really
+ *  moved. Sent-only hooks (tar paths) feed a segment whose total stays null:
+ *  the extsync/prefssync handlers open it by keeping the step context unset —
+ *  the first `onProgress` opens the active segment directly. Frozen segments
+ *  are tracked out-of-band, so the wire shape stays exactly { key, sent, total }. */
+function createJobProgress(): {
+  progress: JobProgress
+  onStep: (key: string, phase: 'start' | 'done' | 'failed') => void
+  onProgress: (sent: number, total?: number | null) => void
+} {
+  const progress: JobProgress = { sent: 0, total: 0, steps: [] }
+  const frozen = new Set<JobProgressSegment>()
+  let activeKey: string | undefined
+  const openSegment = (key: string): JobProgressSegment => {
+    let seg = progress.steps.find((s) => s.key === key && !frozen.has(s))
+    if (!seg) {
+      seg = { key, sent: 0, total: null }
+      progress.steps.push(seg)
+    }
+    return seg
+  }
+  const closeSegment = (key: string): void => {
+    const seg = progress.steps.find((s) => s.key === key && !frozen.has(s))
+    if (seg) frozen.add(seg)
+  }
+  const recompute = (): void => {
+    progress.sent = progress.steps.reduce((acc, s) => acc + s.sent, 0)
+    progress.total = progress.steps.some((s) => s.total === null)
+      ? null
+      : progress.steps.reduce((acc, s) => acc + (s.total ?? 0), 0)
+  }
+  return {
+    progress,
+    onStep(key, phase) {
+      if (phase === 'start') activeKey = key
+      else if (activeKey === key) { closeSegment(key); activeKey = undefined }
+      recompute()
+    },
+    onProgress(sent, total = null) {
+      // The open segment: the active step when there is one (apply/upgrade),
+      // otherwise the tar-sync segment (a single unnamed-context feed).
+      const seg = openSegment(activeKey ?? 'transfer')
+      seg.sent = sent
+      if (total !== null && total > 0) seg.total = total
+      recompute()
+    },
+  }
 }
 
 /** Apply an onStep event to the job's step list. An unknown key appends its
@@ -425,9 +515,80 @@ export function createRemoteInstanceOps({
 
         case 'delete': {
           if (!store.get(op.id)) return { status: 404, body: { error: 'no such instance' } }
-          await manager.down(op.id).catch(() => { /* stop failures must not block deleting the record */ })
-          store.remove(op.id)
-          return { status: 200, body: { ok: true } }
+          if (op.payload?.cleanup !== undefined && typeof op.payload.cleanup !== 'boolean') {
+            return { status: 400, body: { error: 'cleanup must be a boolean' } }
+          }
+          // One job, one verdict: stop → prune (when opted) → record removal.
+          // The `cleaning` state is announced at job start AND re-announced
+          // after down settles, before prune — down itself writes
+          // offline/error when the stop completes, which would otherwise
+          // overwrite the announcement mid-job and leave the prune phase
+          // outside the panel's re-attach gate.
+          const cleanup = op.payload?.cleanup === true
+          const cleanupOut: { ok: boolean; removed: string[]; kept: string[]; verified: boolean; detail: string } | undefined = cleanup
+            ? { ok: false, removed: [], kept: [], verified: false, detail: 'cleanup was not performed' }
+            : undefined
+          return start(async () => {
+            const stopped = { ok: false, detail: '' }
+            manager.announceState(op.id, 'cleaning', 'removing: stopping the instance and cleaning up')
+            const down = await manager.down(op.id).catch((err: unknown) => ({ ok: false, detail: (err as Error).message }))
+            stopped.ok = down.ok !== false
+            stopped.detail = down.detail ?? (down.ok === false ? 'stop did not report a result' : '')
+            // Re-announce (see the comment above): the prune phase must stay
+            // inside the re-attach gate.
+            manager.announceState(op.id, 'cleaning', cleanup ? 'removing: clearing old version directories' : 'removing: instance stopped, removing the record')
+            if (cleanup && cleanupOut) {
+              try {
+                const pruned = await manager.prune(op.id)
+                cleanupOut.ok = pruned.ok !== false
+                cleanupOut.removed = pruned.removed ?? []
+                cleanupOut.kept = pruned.kept ?? []
+                cleanupOut.verified = pruned.ok !== false
+                cleanupOut.detail = pruned.detail ?? ''
+              } catch (err) {
+                // The peer may be unreachable at this point: the record is
+                // still removed and the cleanup is reported as not performed —
+                // never as done.
+                cleanupOut.ok = false
+                cleanupOut.verified = false
+                cleanupOut.detail = (err as Error).message
+              }
+            }
+            store.remove(op.id)
+            // Top-level ok is true whenever the record was removed — sub-
+            // outcomes never paint a dishonest red banner for a removal that
+            // did happen (the panel composes the human line from the fields).
+            return { ok: true, record: 'removed', stopped, ...(cleanup ? { cleanup: cleanupOut } : {}) }
+          }, op.id, 'delete')
+        }
+
+        case 'prune': {
+          const inst = store.get(op.id)
+          if (!inst) return { status: 404, body: { error: 'no such instance' } }
+          if (op.payload?.dryRun !== undefined && typeof op.payload.dryRun !== 'boolean') {
+            return { status: 400, body: { error: 'dryRun must be a boolean' } }
+          }
+          const dryRun = op.payload?.dryRun === true
+          return start(async () => {
+            // The dry-run registers no job kind (the `start` kind argument above)
+            // and announces no state — it is a preparation read, deliberately
+            // invisible to the re-attach ranking. The real run announces
+            // `cleaning` at job start so a remount mid-prune can re-attach, and
+            // restores the pre-job state on the way out (prune itself never
+            // touches the state table — leaving `cleaning` behind would lie
+            // about an instance nothing is cleaning anymore).
+            if (dryRun) return manager.prune(op.id, { dryRun: true })
+            const prev = manager.status(op.id)
+            manager.announceState(op.id, 'cleaning', 'clearing old version directories')
+            try {
+              return await manager.prune(op.id)
+            } finally {
+              const after = manager.status(op.id)
+              if (after?.state === 'cleaning') {
+                manager.announceState(op.id, prev?.state && prev.state !== 'cleaning' ? prev.state : 'offline', prev?.detail)
+              }
+            }
+          }, op.id, dryRun ? undefined : 'prune')
         }
 
         case 'plan': {
@@ -451,9 +612,18 @@ export function createRemoteInstanceOps({
             const mode = inst.provision === 'reuse' && op.payload?.force !== true ? 'reuse' : 'push'
             job.steps = seedApplySteps(mode)
             job.stepsMode = mode
+            // Byte-weighted transfer progress: segments open/close on the same
+            // real manager events that flip the step track; the aggregate is
+            // exposed on the job record for the poll reply.
+            const bytes = createJobProgress()
+            job.progress = bytes.progress
             return manager.apply(op.id, {
               force: op.payload?.force === true,
-              onStep: (key: ApplyStepKey, phase: ApplyStepPhase) => applyStepEvent(job, key, phase),
+              onStep: (key: ApplyStepKey, phase: ApplyStepPhase) => {
+                applyStepEvent(job, key, phase)
+                bytes.onStep(key, phase)
+              },
+              onProgress: (sent, total) => bytes.onProgress(sent, total),
             })
           }, op.id, 'apply')
         }
@@ -471,10 +641,29 @@ export function createRemoteInstanceOps({
           // keepOld: the panel explicitly keeps the old version slot (by
           // default the old slot is cleaned up automatically after a
           // successful upgrade).
-          return start(() => manager.upgrade(op.id, {
-            ...(to ? { to } : {}),
-            ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
-          }), op.id, 'upgrade')
+          // The step/byte hooks ride the delegation: an upgrade's transfers
+          // used to be invisible to both the step track and byte progress. The
+          // expected step list is seeded the same way the apply branch does —
+          // the delegation lands in apply with force:false, so the record's
+          // provision mode decides push vs reuse exactly as apply computes it;
+          // without the seed, applyStepEvent drops every event and the upgrade
+          // console would have no step track, no segment percent, no chip slot.
+          return start((job) => {
+            const mode: 'push' | 'reuse' = inst.provision === 'reuse' ? 'reuse' : 'push'
+            job.steps = seedApplySteps(mode)
+            job.stepsMode = mode
+            const bytes = createJobProgress()
+            job.progress = bytes.progress
+            return manager.upgrade(op.id, {
+              ...(to ? { to } : {}),
+              ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
+              onStep: (key, phase) => {
+                applyStepEvent(job, key, phase)
+                bytes.onStep(key, phase)
+              },
+              onProgress: (sent, total) => bytes.onProgress(sent, total),
+            })
+          }, op.id, 'upgrade')
         }
 
         case 'up': {
@@ -719,11 +908,26 @@ export function createRemoteInstanceOps({
           if (op.payload?.dryRun !== undefined && typeof op.payload.dryRun !== 'boolean') {
             return { status: 400, body: { error: 'dryRun must be a boolean' } }
           }
-          return start(() => manager.syncExtensions(op.id, {
-            ids,
-            carryGrants: op.payload?.carryGrants,
-            dryRun: op.payload?.dryRun === true,
-          }), op.id)
+          return start((job) => {
+            // Tar pushes have no denominator (§ the progress spec): one open
+            // segment, total stays null throughout, sent is live. The dry-run
+            // moves no bytes: progress stays undefined (nothing is rendered).
+            if (op.payload?.dryRun === true) {
+              return manager.syncExtensions(op.id, {
+                ids,
+                carryGrants: op.payload?.carryGrants,
+                dryRun: true,
+              })
+            }
+            const bytes = createJobProgress()
+            job.progress = bytes.progress
+            return manager.syncExtensions(op.id, {
+              ids,
+              carryGrants: op.payload?.carryGrants,
+              dryRun: false,
+              onProgress: (sent) => bytes.onProgress(sent),
+            })
+          }, op.id)
         }
 
         case 'prefsinfo': {
@@ -746,10 +950,23 @@ export function createRemoteInstanceOps({
           if (op.payload?.dryRun !== undefined && typeof op.payload.dryRun !== 'boolean') {
             return { status: 400, body: { error: 'dryRun must be a boolean' } }
           }
-          return start(() => manager.syncPrefs(op.id, {
-            files: files as PrefsCarryFile[] | undefined,
-            dryRun: op.payload?.dryRun === true,
-          }), op.id)
+          return start((job) => {
+            // Same tar-segment rule as extsync: sent-only, total null, and no
+            // segment at all for a dry-run.
+            if (op.payload?.dryRun === true) {
+              return manager.syncPrefs(op.id, {
+                files: files as PrefsCarryFile[] | undefined,
+                dryRun: true,
+              })
+            }
+            const bytes = createJobProgress()
+            job.progress = bytes.progress
+            return manager.syncPrefs(op.id, {
+              files: files as PrefsCarryFile[] | undefined,
+              dryRun: false,
+              onProgress: (sent) => bytes.onProgress(sent),
+            })
+          }, op.id)
         }
 
         case 'job': {
@@ -766,17 +983,17 @@ export function createRemoteInstanceOps({
           } else {
             prune()
             // Re-attach RANKING, not a flat recency filter. The write runners
-            // (apply / upgrade / up) always outrank plan: "Check updates" is
-            // deliberately exempt from the panel's write lock, so it can run
-            // DURING an install, and a newer running plan must never steal
-            // the re-attached console from the install. plan itself is
-            // read-only and carries no steps — it is in the candidate set
-            // only so a standalone "Check updates" remount still finds its
-            // verdict. Terminal candidates rank the same way (terminal write
-            // runner > terminal plan), because the verdict the card needs is
-            // the install's. Plain/legacy jobs (op undefined — peerlog and
-            // the other short ops) never win.
-            const writeOps = new Set(['apply', 'upgrade', 'up'])
+            // (apply / upgrade / up / prune / delete) always outrank plan:
+            // "Check updates" is deliberately exempt from the panel's write
+            // lock, so it can run DURING an install, and a newer running plan
+            // must never steal the re-attached console from the install. plan
+            // itself is read-only and carries no steps — it is in the
+            // candidate set only so a standalone "Check updates" remount
+            // still finds its verdict. Terminal candidates rank the same way
+            // (terminal write runner > terminal plan), because the verdict the
+            // card needs is the install's. Plain/legacy jobs (op undefined —
+            // peerlog, dry-runs and the other preparation reads) never win.
+            const writeOps = new Set(['apply', 'upgrade', 'up', 'prune', 'delete'])
             let runningWrite: { key: string; job: Job } | undefined
             let runningPlan: { key: string; job: Job } | undefined
             let terminalWrite: { key: string; job: Job } | undefined
@@ -812,7 +1029,19 @@ export function createRemoteInstanceOps({
               // The poll already knows its jobId; the re-attach reply needs it
               // to resume the normal poll loop after a remount.
               jobId: jobKey,
-              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? 'push', items: job.steps } : undefined },
+              // `op`: which runner this job belongs to — the re-attach path
+              // needs it to recognize a re-attached delete job and render its
+              // page verdict banner (the card dies with the record before any
+              // card-scoped verdict could render).
+              job: {
+                op: job.op,
+                state: job.state,
+                result: job.result,
+                error: job.error,
+                startedAt: job.startedAt,
+                steps: job.steps ? { mode: job.stepsMode ?? 'push', items: job.steps } : undefined,
+                progress: job.progress,
+              },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same
               // log `op:logs` serves — milestones the manager itself wrote, never

@@ -163,14 +163,39 @@ export function SubCard(props: {
  * it — edge/shadow/radius/background are the host float language as-is;
  * .oc-modal (guest.css) adds only centering, width and the panel's RM density
  * rhythm. No local colors anywhere.
+ *
+ * Generalized shell (0.27.7): the footer is a slot. Without one the compat
+ * path renders the historical Cancel/Confirm pair (the two modals that predate
+ * the shell keep working unchanged); popups with richer footers (a confirm
+ * that carries its own loading/guard state, a three-button layout) pass
+ * `footer` and keep the cancel-side control first in it — that order IS the
+ * focus contract: initial focus resolves to the footer's first control (the
+ * cancel side), never "the first button in DOM order" of the whole dialog
+ * (bodies render kit checkboxes before the footer, and a generic first-button
+ * query would land focus on one of them). `busy` keeps cancel alive while the
+ * confirm side works (preparation reads are read-only — aborting stays safe).
+ * The Tab trap enumerates light-DOM `button/input/[tabindex]` — kit checkboxes
+ * and switches paint real controls into `span.oc-kit`, which a button-only
+ * query never saw — and cycles; controls it cannot reach (kit internals inside
+ * a shadow root, if a host ever uses one) keep native Tab order and rely on
+ * the scrim being non-interactive for the dialog's lifetime.
  */
 export function KitModal(props: {
   title: string
   body: ReactNode
-  confirmLabel: string
-  cancelLabel: string
-  onConfirm: () => void
+  /** Footer slot. Absent → the compat Cancel/Confirm pair below. */
+  footer?: ReactNode
+  // Compat path (footer absent): the historical pair, destructive confirm.
+  confirmLabel?: string
+  cancelLabel?: string
+  onConfirm?: () => void
   onCancel: () => void
+  /** Confirm-side loading: the confirm button shows its spinner and stays
+   *  disabled, cancel stays alive. */
+  busy?: boolean
+  /** Compat confirm guard (write lock / FAIL gate): disabled with a reason. */
+  confirmDisabled?: boolean
+  confirmTitle?: string
 }) {
   const titleId = useId()
   const bodyId = useId()
@@ -180,9 +205,13 @@ export function KitModal(props: {
 
   useEffect(() => {
     restoreRef.current = document.activeElement
-    // Initial focus: the least-destructive action. The first button in the
-    // dialog is Cancel; Confirm is the destructive one and sits after it.
-    dialogRef.current?.querySelector('button')?.focus()
+    // Initial focus: the least-destructive action — by contract the footer's
+    // FIRST control (the cancel side sits first in every footer this panel
+    // builds; the compat pair below renders Cancel first). Never a generic
+    // "first button in the dialog": popup bodies mount kit controls before the
+    // footer, and focusing one of those on open reads as a misfire.
+    const footer = dialogRef.current?.querySelector('.oc-modal-footer')
+    footer?.querySelector<HTMLElement>('button')?.focus()
     return () => { (restoreRef.current as HTMLElement | null)?.focus?.() }
   }, [])
 
@@ -209,15 +238,34 @@ export function KitModal(props: {
       return
     }
     if (e.key === 'Tab') {
-      // Two actions exactly; Tab cycles between them so focus never leaves
-      // the dialog while it is open.
-      const buttons = dialogRef.current?.querySelectorAll('button') ?? []
-      if (buttons.length === 0) return
-      const current = Array.from(buttons).indexOf(document.activeElement as HTMLButtonElement)
+      // Cycle every focusable the dialog light DOM exposes — buttons AND the
+      // kit's painted inputs (checkbox/switch/text field), disabled ones
+      // excluded — so focus never leaves the dialog while it is open.
+      const focusables = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button, input, [tabindex]') ?? [])
+        .filter((el) => !el.hasAttribute('disabled'))
+      if (focusables.length === 0) return
+      const current = focusables.indexOf(document.activeElement as HTMLElement)
       e.preventDefault()
-      buttons[(current + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus()
+      focusables[(current + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length].focus()
     }
   }
+
+  const footerNode = props.footer ?? (
+    // Compat pair: Cancel (the escape hatch) left, destructive confirm right —
+    // the exact shape the pre-generalization modals rendered.
+    <div className="oc-row">
+      <KitButton size="sm" variant="ghost" label={props.cancelLabel ?? ''} onClick={props.onCancel} />
+      <KitButton
+        size="sm"
+        variant="destructive"
+        label={props.confirmLabel ?? ''}
+        loading={props.busy}
+        disabled={props.confirmDisabled || props.busy}
+        title={props.confirmDisabled || props.busy ? props.confirmTitle : undefined}
+        onClick={() => props.onConfirm?.()}
+      />
+    </div>
+  )
 
   return (
     <div ref={overlayRef} className="oc-modal-overlay">
@@ -232,10 +280,7 @@ export function KitModal(props: {
       >
         <h2 id={titleId} className="oc-card-title oc-modal-title">{props.title}</h2>
         <div id={bodyId} className="oc-modal-body">{props.body}</div>
-        <div className="oc-row">
-          <KitButton size="sm" variant="ghost" label={props.cancelLabel} onClick={props.onCancel} />
-          <KitButton size="sm" variant="destructive" label={props.confirmLabel} onClick={props.onConfirm} />
-        </div>
+        <div className="oc-modal-footer">{footerNode}</div>
       </div>
     </div>
   )

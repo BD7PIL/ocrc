@@ -12,6 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.6] - 2026-12-29
+
+### Changed
+
+- The key quick-pick's alias-in-force marker is now a wrapped three-row block between the candidate list and the key-path field: badge + unlink row, a monospace read-only summary of what the alias would supply (`user@host:port · key <name>`) at full opacity that wraps instead of truncating at narrow widths, and the edit-warning/escape row. While the candidate list is still loading (or an alias is about to be cleaned up), the summary row shows the alias name alone so the block keeps its height. The selected candidate row's detail line inherits the selection foreground (opacity-muted) instead of the surface muted-foreground.
+- The candidate list gained keyboard navigation (roving tabindex): ↑/↓ move focus, Home/End jump, Enter/Space pick, Tab leaves the list normally and re-entry lands on the last focused position, ↓/↑ on the filter input enter the list at the first/last option, and the position clamps when a filter edit shrinks the list. The filter input also separates its visible placeholder from its accessible label.
+- The add/edit form footer follows the dialog convention: cancel sits left of the primary save/add button.
+- Copy pass: the collapsed log toggle reads "Console log (N)"; the key-path and alias-filter placeholders carry the "…" hint; the extensions/preferences cards' resting summaries say the remote state has not been read yet instead of "unknown".
+- Panel heading order is real markup now: "Servers" is the page heading (h1) and card titles are h2 — visuals unchanged. Icon-only controls gained accessible names (diff-tree carets, ignore-rule removal); the truncated card and status-rail server names expose their full text on hover; collapsible card bodies expose `aria-controls` from their heads.
+- The confirm dialog clamps to the viewport: at narrow window widths it shrinks below its fixed width instead of overflowing, and a tall body scrolls while the title and the action row stay visible.
+- The config-diff "Ignore" action stays visible on touch devices (no hover to reveal it).
+
+### Fixed
+
+- Fact-row labels no longer truncate the "OpenChamber" lead to "OpenChamb…"; the lead column is wide enough at the narrow acceptance width and at full panel width alike.
+- The preview harness (dev tool) no longer ships hand-approximated host palettes: scripts/preview-theme.mjs generates the light/dark token tables from the real local openchamber host palettes (provenance in the generated blocks), and the add-form preview fixture injects the channel-latest pack version so the upgrade menu renders.
+
 ## [0.27.5] - 2026-12-28
 
 ### Added

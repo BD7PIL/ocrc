@@ -1670,15 +1670,28 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // that raced the initial load must still check every server, never flash
     // silently.
     const current = await fetchRows()
-    const probes = await Promise.allSettled(current.map((row) => op<{ status: InstanceStatus }>({ op: 'status', id: row.id })))
+    // One probe JOB per card (op 'probe' — 202 + poll, like every long op):
+    // manager.probe measures the peer with long ssh timeouts, far past the
+    // host proxy's 20s request budget — the exact constraint that turned the
+    // long ops into jobs. The inline status op would die on the unreachable
+    // peer this button exists for, and the card would show a transport
+    // rejection instead of the manager's measured reason. No ctx: a refresh
+    // check must not take the operation console; the runtime-table
+    // reconciliation still happens (the manager writes online/offline itself
+    // at job completion) and lands with the list read below.
+    const probes = await Promise.allSettled(current.map((row) => op<{ online?: boolean; detail?: string }>({ op: 'probe', id: row.id })))
     await refresh({ silent: true })
     const at = new Date().toLocaleTimeString([], { hour12: false })
     probes.forEach((p, i) => {
       const row = current[i]
       if (!row) return
       if (p.status === 'fulfilled') {
-        const st = p.value.status
-        patchCard(row.id, { check: { ok: st.state === 'online', neutral: st.state === 'disabled', detail: st.detail ?? '', at } })
+        const r = p.value
+        const detail = r.detail ?? ''
+        // A disabled instance's probe is the manager's own "disabled — no
+        // auto probe/restore" sentence: informational, not a failure.
+        const disabled = r.online !== true && detail.startsWith('disabled')
+        patchCard(row.id, { check: { ok: r.online === true, neutral: disabled, detail, at } })
       } else {
         patchCard(row.id, { check: { ok: false, neutral: false, detail: (p.reason as Error).message, at } })
       }

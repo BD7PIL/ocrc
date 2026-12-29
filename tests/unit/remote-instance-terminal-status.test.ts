@@ -56,7 +56,7 @@ describe('terminal status on throw', () => {
     }
   })
 
-  it('a thrown upgrade lands error the same way (same wrapper, same honest badge)', async () => {
+  it('a thrown plan lands error the same way (the checking badge never sticks past a terminal job)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ocrc-terminal-'))
     try {
       const store = createRemoteInstancesStore(join(root, 'remote-instances.json'), { flushOnExit: false })
@@ -65,11 +65,14 @@ describe('terminal status on throw', () => {
         host: 'peer', user: 'demo', provision: 'reuse', appVersion: '2.3.3',
         instancePort: 2610, egress: 'direct', enginePath: '/bin/opencode',
       })
-      sshScript.fail = new Error('ssh: connect to host peer port 22: Connection refused')
-      await expect(m.upgrade(saved.id)).rejects.toThrow('Connection refused')
+      // The unreachable branch answers reachable:false without throwing; the
+      // throw must come from a probe command REJECTING past it (line 2526's
+      // engine probe) — the exact stuck-on-checking window.
+      sshScript.fail = new Error('ssh: connect to host peer port 22: Connection timed out')
+      await expect(m.plan(saved.id)).rejects.toThrow('Connection timed out')
       const st = m.status(saved.id)
       expect(st?.state).toBe('error')
-      expect(st?.detail).toContain('Connection refused')
+      expect(st?.detail).toContain('Connection timed out')
     } finally {
       sshScript.fail = null
       rmSync(root, { recursive: true, force: true })

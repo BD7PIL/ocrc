@@ -229,6 +229,12 @@ interface Job {
   /** Which instance this job operates on — `op:job` uses it to stream that
    *  instance's control-side log tail while the job runs (the operation console). */
   instanceId?: string
+  /** The originating op name — only the long-lived, step-carrying runners set
+   *  it (plan / apply / upgrade / up). The by-instance re-attach lookup filters
+   *  on it: without the kind, a short peerlog job started during an install
+   *  would win the lookup on recency and the re-attached console would follow
+   *  the wrong job. */
+  op?: string
   /** Install sub-step progress (apply jobs only): the full expected list is
    *  seeded up front from record facts (push vs reuse — the record decides),
    *  then flipped by manager events as each step really starts/finishes. */
@@ -361,10 +367,10 @@ export function createRemoteInstanceOps({
     }
   }
 
-  const start = (fn: (job: Job) => Promise<unknown>, instanceId?: string): OpsReply => {
+  const start = (fn: (job: Job) => Promise<unknown>, instanceId?: string, kind?: Job['op']): OpsReply => {
     prune()
     const jobId = randomUUID()
-    const job: Job = { state: 'running', startedAt: Date.now(), instanceId }
+    const job: Job = { state: 'running', startedAt: Date.now(), instanceId, op: kind }
     jobs.set(jobId, job)
     void fn(job)
       .then((result) => {
@@ -426,7 +432,7 @@ export function createRemoteInstanceOps({
           const inst = store.get(op.id)
           if (!inst) return { status: 404, body: { error: 'no such instance' } }
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled — run ocrc remote set ${op.id} --enabled true first, then check` } }
-          return start(() => manager.plan(op.id), op.id)
+          return start(() => manager.plan(op.id), op.id, 'plan')
         }
 
         case 'apply': {
@@ -447,7 +453,7 @@ export function createRemoteInstanceOps({
               force: op.payload?.force === true,
               onStep: (key: ApplyStepKey, phase: ApplyStepPhase) => applyStepEvent(job, key, phase),
             })
-          }, op.id)
+          }, op.id, 'apply')
         }
 
         case 'upgrade': {
@@ -466,7 +472,7 @@ export function createRemoteInstanceOps({
           return start(() => manager.upgrade(op.id, {
             ...(to ? { to } : {}),
             ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
-          }), op.id)
+          }), op.id, 'upgrade')
         }
 
         case 'up': {
@@ -497,7 +503,7 @@ export function createRemoteInstanceOps({
             } catch (err) {
               return { ...up, verify: verifyUnavailable((err as Error).message) }
             }
-          }, op.id)
+          }, op.id, 'up')
         }
 
         case 'down':
@@ -759,8 +765,14 @@ export function createRemoteInstanceOps({
             prune()
             let running: { key: string; job: Job } | undefined
             let terminal: { key: string; job: Job } | undefined
+            // Re-attach cares about the long-lived step-carrying runners only:
+            // a short peerlog/plan-adjacent job (the Logs card polls peerlog
+            // every 5s) must never win the lookup on recency — the re-attached
+            // console would follow the wrong job.
+            const reattachOps = new Set(['plan', 'apply', 'upgrade', 'up'])
             for (const [key, j] of jobs) {
               if (j.instanceId !== op.id) continue
+              if (j.op === undefined || !reattachOps.has(j.op)) continue
               if (j.state === 'running') {
                 if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j }
               } else if (!terminal || j.startedAt >= terminal.job.startedAt) {

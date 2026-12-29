@@ -2035,36 +2035,53 @@ describe('upgrade path & operation console', () => {
     expect(asks).toBe(1)
   })
 
-  it('the head refresh runs a live status probe per card and surfaces the verdict: pass with the time, failure with the manager reason', { timeout: 20_000 }, async () => {
+  it('the head refresh probes via job-backed machinery and surfaces the verdict: pass with the time, failure with the manager reason (a slow probe job never turns into a transport error)', { timeout: 30_000 }, async () => {
+    let jobPolls = 0
     const firstReq = fakeRequest((call) => {
-      const body = call.body as { op?: string } | undefined
+      const body = call.body as { op?: string; jobId?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
-      if (body?.op === 'status') return { status: 200, body: { status: { ...ROW.status, state: 'online' as const, detail: 'OpenChamber 2.3.3 (live probe)' } } }
+      // The probe starts as a job (the manager's probe ssh timeouts live way
+      // past the host proxy's 20s request budget — the inline status op would
+      // be killed by the proxy on the unreachable peer).
+      if (body?.op === 'probe') return { status: 202, body: { jobId: 'job-refresh-probe' } }
+      if (body?.op === 'job' && body.jobId === 'job-refresh-probe') {
+        jobPolls += 1
+        if (jobPolls < 2) return { status: 200, body: { jobId: 'job-refresh-probe', job: { state: 'running' } } }
+        return { status: 200, body: { jobId: 'job-refresh-probe', job: { state: 'done', result: { online: true, version: '2.3.3', detail: 'remote instance online; forward held by the desktop app' } } } }
+      }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
       return { status: 200, body: {} }
     })
     const first = await act(async () => render(<RemoteInstance request={firstReq.request} host={STUB_HOST} />))
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     await act(async () => { screen.getByText(en.refreshLabel).click() })
-    await waitFor(() => expect(screen.getByText(en.rowCheck)).toBeTruthy(), { timeout: 6000 })
+    await waitFor(() => expect(screen.getByText(en.rowCheck)).toBeTruthy(), { timeout: 8000 })
     expect(screen.getByText(en.checkPass)).toBeTruthy()
     expect(screen.getByText(/^Checked \d{2}/)).toBeTruthy()
     first.unmount()
 
-    // Unreachable peer: the probe's own measured reason, never a generic line.
+    // Unreachable peer: the JOB's measured reason lands on the card — a slow
+    // (multi-poll) probe job never degrades into a transport rejection.
     const failDetail = 'ssh: connect to host 192.0.2.101 port 22: Connection timed out'
     const second = fakeRequest((call) => {
-      const body = call.body as { op?: string } | undefined
+      const body = call.body as { op?: string; jobId?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'offline' as const, detail: failDetail } }] } }
-      if (body?.op === 'status') return { status: 200, body: { status: { ...ROW.status, state: 'offline' as const, detail: failDetail } } }
+      if (body?.op === 'probe') return { status: 202, body: { jobId: 'job-refresh-probe-dead' } }
+      if (body?.op === 'job' && body.jobId === 'job-refresh-probe-dead') {
+        jobPolls += 1
+        if (jobPolls < 4) return { status: 200, body: { jobId: 'job-refresh-probe-dead', job: { state: 'running' } } }
+        return { status: 200, body: { jobId: 'job-refresh-probe-dead', job: { state: 'done', result: { online: false, detail: failDetail } } } }
+      }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
       return { status: 200, body: {} }
     })
     render(<RemoteInstance request={second.request} host={STUB_HOST} />)
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
     await act(async () => { screen.getByText(en.refreshLabel).click() })
-    await waitFor(() => expect(screen.getByText(en.checkFail(failDetail))).toBeTruthy(), { timeout: 6000 })
+    await waitFor(() => expect(screen.getByText(en.checkFail(failDetail))).toBeTruthy(), { timeout: 9000 })
     expect(screen.getByText(/^Checked \d{2}/)).toBeTruthy()
+    // The probes really rode the job loop (three running polls before done).
+    expect(jobPolls).toBeGreaterThanOrEqual(3)
   })
 
   it('two machines never wipe each other\'s button state (per-row busy)', async () => {

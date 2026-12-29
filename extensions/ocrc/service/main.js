@@ -9408,6 +9408,8 @@ ${hint}` : ""}`);
   manager.upgrade = (id, opts2) => terminalOnThrow(id, () => upgradeInner(id, opts2));
   const upInner = manager.up.bind(manager);
   manager.up = (id, opts2) => terminalOnThrow(id, () => upInner(id, opts2));
+  const planInner = manager.plan.bind(manager);
+  manager.plan = (id) => terminalOnThrow(id, () => planInner(id));
   return manager;
 }
 
@@ -9543,10 +9545,10 @@ function createRemoteInstanceOps({
       }
     }
   };
-  const start = (fn, instanceId) => {
+  const start = (fn, instanceId, kind) => {
     prune();
     const jobId = randomUUID();
-    const job = { state: "running", startedAt: Date.now(), instanceId };
+    const job = { state: "running", startedAt: Date.now(), instanceId, op: kind };
     jobs.set(jobId, job);
     void fn(job).then((result) => {
       job.state = "done";
@@ -9600,7 +9602,7 @@ function createRemoteInstanceOps({
           const inst = store.get(op.id);
           if (!inst) return { status: 404, body: { error: "no such instance" } };
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled \u2014 run ocrc remote set ${op.id} --enabled true first, then check` } };
-          return start(() => manager.plan(op.id), op.id);
+          return start(() => manager.plan(op.id), op.id, "plan");
         }
         case "apply": {
           const inst = store.get(op.id);
@@ -9617,7 +9619,7 @@ function createRemoteInstanceOps({
               force: op.payload?.force === true,
               onStep: (key, phase) => applyStepEvent(job, key, phase)
             });
-          }, op.id);
+          }, op.id, "apply");
         }
         case "upgrade": {
           const inst = store.get(op.id);
@@ -9630,7 +9632,7 @@ function createRemoteInstanceOps({
           return start(() => manager.upgrade(op.id, {
             ...to ? { to } : {},
             ...op.payload?.keepOld === true ? { keepOld: true } : {}
-          }), op.id);
+          }), op.id, "upgrade");
         }
         case "up": {
           const inst = store.get(op.id);
@@ -9645,7 +9647,7 @@ function createRemoteInstanceOps({
             } catch (err) {
               return { ...up, verify: verifyUnavailable(err.message) };
             }
-          }, op.id);
+          }, op.id, "up");
         }
         case "down":
           if (!store.get(op.id)) return { status: 404, body: { error: "no such instance" } };
@@ -9866,8 +9868,10 @@ function createRemoteInstanceOps({
             prune();
             let running;
             let terminal;
+            const reattachOps = /* @__PURE__ */ new Set(["plan", "apply", "upgrade", "up"]);
             for (const [key, j] of jobs) {
               if (j.instanceId !== op.id) continue;
+              if (j.op === void 0 || !reattachOps.has(j.op)) continue;
               if (j.state === "running") {
                 if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j };
               } else if (!terminal || j.startedAt >= terminal.job.startedAt) {

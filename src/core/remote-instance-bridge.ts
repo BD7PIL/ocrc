@@ -4569,6 +4569,12 @@ async probe(id) {
   manager.upgrade = (id, opts) => terminalOnThrow(id, () => upgradeInner(id, opts))
   const upInner = manager.up.bind(manager)
   manager.up = (id, opts) => terminalOnThrow(id, () => upInner(id, opts))
+  // plan too: it writes 'checking' before its probes, and a transport throw
+  // past the unreachable branch (a probe command rejecting) otherwise left the
+  // card stuck on "checking" while the job was already terminal — the probe
+  // path itself only corrects an 'online' state, never 'checking'.
+  const planInner = manager.plan.bind(manager)
+  manager.plan = (id) => terminalOnThrow(id, () => planInner(id))
 
   return manager
 }

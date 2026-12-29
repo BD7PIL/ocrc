@@ -285,6 +285,37 @@ describe('remote-instance ops', () => {
     expect(doneBody.job.result).toMatchObject({ reachable: true })
   })
 
+  it('the by-instance lookup follows the long-lived runner only: a peerlog job started during an apply never wins the re-attach', async () => {
+    const manager = makeManager()
+    let releaseApply!: (value: { ok: boolean; detail: string }) => void
+    const applyGate = new Promise<{ ok: boolean; detail: string }>((resolve) => { releaseApply = resolve })
+    manager.apply = vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      opts?.onStep?.('probe', 'done')
+      await applyGate
+      return { ok: true, detail: 'provisioning complete' }
+    })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const applyStart = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    const applyJobId = (applyStart.body as { jobId: string }).jobId
+    // The Logs card's 5s peerlog poll starts a SHORT job for the same instance
+    // AFTER the apply — on recency alone it would win the by-instance lookup
+    // and the re-attached console would follow the wrong job.
+    const peerStart = await ops.handle({ op: 'peerlog', id: 'user@h', lines: 10 })
+    expect(peerStart.status).toBe(202)
+    const attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(attach.status).toBe(200)
+    expect((attach.body as { jobId: string }).jobId).toBe(applyJobId)
+    const attachState = (attach.body as { job: { state: string } }).job.state
+    expect(attachState).toBe('running')
+    // Both settle: the terminal lookup still answers the apply job (the
+    // peerlog job is not a re-attach candidate at all).
+    releaseApply({ ok: true, detail: 'provisioning complete' })
+    await waitJob(ops, applyJobId)
+    const done = await ops.handle({ op: 'job', id: 'user@h' })
+    expect((done.body as { jobId: string }).jobId).toBe(applyJobId)
+    expect((done.body as { job: { state: string } }).job.state).toBe('done')
+  })
+
   it('a reuse record seeds the three check steps in reuse mode (no probe row — reuse never probes a pack tier)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance({ provision: 'reuse' })]), manager })

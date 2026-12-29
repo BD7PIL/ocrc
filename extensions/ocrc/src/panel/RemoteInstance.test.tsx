@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { act } from 'react'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -2568,8 +2568,8 @@ describe('state reconciliation & safety', () => {
     expect((screen.getByRole('button', { name: en.createPairLink }) as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('the plan card\'s "Install on the remote machine" and "Confirm install" join the write lock', { timeout: 15_000 }, async () => {
-    const { request } = fakeRequest((call) => {
+  it('the plan card\'s arm trigger is write-lock exempt (opens the popup); consent stays gated — the popup confirm carries the write-lock reason', { timeout: 15_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
       if (body?.op === 'up') return { status: 200, body: { jobId: 'job-up-lock2' } }
@@ -2581,16 +2581,24 @@ describe('state reconciliation & safety', () => {
     await act(async () => { screen.getByText(en.start).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
     // Check updates (read-only) is exempt and clickable — issued from the "···"
-    // menu; both install buttons inside the opened plan card must be locked.
+    // menu. The arm trigger is ALSO lock-exempt now (a popup open is a user
+    // gesture on read-only facts): it stays enabled and opens the popup…
     await act(async () => { screen.getByText(en.moreLabel).click() })
     await act(async () => { screen.getByText(en.checkUpdates).click() })
     await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
     const armBtn = screen.getByRole('button', { name: /Install on the remote machine/ }) as HTMLButtonElement
-    expect(armBtn.disabled).toBe(true)
-    expect(armBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Start"/)
-    // The armed button disables: pressing it produces no "Confirm install".
+    expect(armBtn.disabled).toBe(false)
     await act(async () => { armBtn.click() })
-    expect(screen.queryByText(en.confirmInstall)).toBeNull()
+    // …while the CONSENT inside the popup stays gated: the confirm is
+    // disabled with the write-lock reason (no write is confirmable under a
+    // running job).
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.installPopupTitle)).toBeTruthy()
+    const confirm = screen.getByRole('button', { name: en.confirmInstall }) as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.closest('[title]')?.getAttribute('title')).toMatch(/"Start"/)
+    // No write went out while gated.
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'apply')).toBe(false)
   })
 
   it('the trigger\'s disabled-reason title hangs on the SDK trigger button (the box-generating element) — the .oc-kit/.oc-menu-more wrappers are display:contents', { timeout: 15_000 }, async () => {
@@ -4596,9 +4604,8 @@ describe('OpenChamber extensions card', () => {
     expect(screen.queryByText(en.extGrantsNotCarried)).toBeNull()
   })
 
-  it('extsync sends ids/carryGrants, holds the write lock with the ext sync busy wording, then explicitly re-reads extlist', async () => {
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
+  it('extsync gate-then-run on a safe plan: one click issues a ctx-less dry-run (no popup) then the real 202 job with ctx; the write lock holds the real run', { timeout: 20_000 }, async () => {
+    let jobTicks = 0
     const syncPayloads: Array<Record<string, unknown> | undefined> = []
     let extlistCalls = 0
     const { request, calls } = fakeRequest(async (call) => {
@@ -4610,8 +4617,18 @@ describe('OpenChamber extensions card', () => {
       }
       if (body?.op === 'extsync') {
         syncPayloads.push(body.payload)
-        await gate
-        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+        if (body.payload?.dryRun === true) {
+          // The gate's fresh plan: the selected extension is unchanged (safe).
+          // A plain reply keeps the unit shortcut; the real run below is the
+          // 202 job the service always returns.
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        return { status: 202, body: { jobId: 'job-extsync-safe' } }
+      }
+      if (body?.op === 'job') {
+        jobTicks += 1
+        if (jobTicks < 2) return { status: 200, body: { job: { state: 'running' } } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } } } }
       }
       return { status: 200, body: {} }
     })
@@ -4622,18 +4639,88 @@ describe('OpenChamber extensions card', () => {
     await waitFor(() => expect(extlistCalls).toBe(1))
 
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // Write lock: the sync button is loading and the card's write controls carry the busy wording.
-    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).getAttribute('aria-busy')).toBe('true'))
-    expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyExtSync))
-    expect(syncPayloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: false })
-    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'extlist')).toHaveLength(1)
-
-    await act(async () => { release(); await gate })
-    await waitFor(() => expect(extlistCalls).toBe(2))
-    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy())
+    // One click ran the gate read and then the real op (safe plan): the
+    // recorded payload sequence is exactly [dry-run snapshot, real snapshot],
+    // no popup mounts anywhere on the safe path, and the console mounts only
+    // for the real run (the gate read is ctx-less).
+    await waitFor(() => expect(syncPayloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    expect(syncPayloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: false, dryRun: true })
+    expect(syncPayloads[1]).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"]')).toBeTruthy(), { timeout: 8000 })
+    // The safe path's real run keeps the trigger loading (the gate's run
+    // encompasses it) with the preparing title; the write lock lands on the
+    // card's OTHER write controls with the sync busy wording.
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.popupPreparing))
+    await waitFor(() => expect(screen.getByRole('button', { name: en.createPairLink }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyExtSync)))
+    await act(async () => { await Promise.resolve() })
+    await waitFor(() => expect(extlistCalls).toBe(2), { timeout: 8000 })
+    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy(), { timeout: 8000 })
   })
 
-  it('ticking carry grants sends carryGrants:true', async () => {
+  it('a destructive gate plan opens the popup; confirm sends the consented snapshot with ctx, cancel sends nothing (en → zh-CN)', async () => {
+    const fake = makeHost()
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    let realJobTicks = 0
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          // The gate's fresh plan says the SELECTED extension would update —
+          // destructive, while the rendered list row still says "installed".
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor would update v1.5.0 -> v1.6.0', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'dry-run', detail: 'would update v1.5.0 -> v1.6.0' }] } }
+        }
+        // The real run is a 202 job; the console carries it.
+        return { status: 202, body: { jobId: 'job-extsync-destructive' } }
+      }
+      if (body?.op === 'job') {
+        realJobTicks += 1
+        if (realJobTicks < 2) return { status: 200, body: { job: { state: 'running' } } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } } } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'OCRC' })).toBeTruthy())
+    // The rendered list row says "installed", but the gate's fresh plan says
+    // destructive → the popup MUST appear (consent reads the dry-run, never
+    // the SubCard rows).
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // The gate's fresh plan says destructive → the popup renders THE GATE'S
+    // plan rows (would update), not the stale on-screen state.
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.extPopupTitle(1))).toBeTruthy()
+    expect(screen.getByText(/would update v1\.5\.0 -> v1\.6\.0/)).toBeTruthy()
+    expect(screen.getByText(en.extPopupNeverRegistry)).toBeTruthy()
+    // Bilingual: switch mid-open.
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.extPopupTitle(1))).toBeTruthy()
+    expect(screen.getByText(zhCN.extPopupHead)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    // Cancel sends nothing.
+    await act(async () => { screen.getByRole('button', { name: en.cancelLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(0)
+    // Re-open, confirm → the real op runs the consented snapshot with ctx
+    // (the confirm lives inside the dialog — same label as the card trigger).
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    await act(async () => { within(dialog).getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    const real = payloads.find((p) => p?.dryRun !== true)
+    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"]')).toBeTruthy(), { timeout: 8000 })
+    await act(async () => { await Promise.resolve() })
+    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy(), { timeout: 8000 })
+  })
+
+  it('ticking carry grants before the click lands carryGrants:true in BOTH gate and real op (snapshot flows through)', async () => {
     const payloads: Array<Record<string, unknown> | undefined> = []
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
@@ -4641,6 +4728,9 @@ describe('OpenChamber extensions card', () => {
       if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
       if (body?.op === 'extsync') {
         payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
         return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
       }
       return { status: 200, body: {} }
@@ -4652,8 +4742,10 @@ describe('OpenChamber extensions card', () => {
     await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
     await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    await waitFor(() => expect(payloads).toHaveLength(1))
-    expect(payloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: true })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    // The snapshot (carryGrants ON at click) rode the gate AND the real op.
+    expect(payloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: true, dryRun: true })
+    expect(payloads[1]).toEqual({ ids: ['resource-monitor'], carryGrants: true })
   })
 
   it('list.ok === false renders only the banner + notes (no state words, no sync button)', async () => {
@@ -4776,11 +4868,10 @@ describe('OpenChamber preferences card', () => {
     expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) })).toBeTruthy()
   })
 
-  it('prefssync sends the selected files, holds the write busy lock, then explicitly re-reads prefsinfo', async () => {
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
+  it('prefssync gate-then-run on a destructive plan: the fresh-plan popup shows the carry rows + guarantees; confirm runs the consented snapshot', { timeout: 20_000 }, async () => {
     const payloads: Array<Record<string, unknown> | undefined> = []
     let infoCalls = 0
+    let realJobTicks = 0
     const { request } = fakeRequest(async (call) => {
       const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -4790,8 +4881,16 @@ describe('OpenChamber preferences card', () => {
       }
       if (body?.op === 'prefssync') {
         payloads.push(body.payload)
-        await gate
-        return { status: 200, body: { ok: true, detail: 'synced 4 file(s): settings.json; backup: /home/demo/.ocrc/backups/openchamber-prefs/x', wrote: ['settings.json'], notes: [] } }
+        if (body.payload?.dryRun === true) {
+          // The gate's fresh plan — destructive (merged/changed rows).
+          return { status: 200, body: { ok: true, detail: 'dry run', wrote: [], notes: [], plan: PREFS_INFO.files } }
+        }
+        return { status: 202, body: { jobId: 'job-prefsync-destructive' } }
+      }
+      if (body?.op === 'job') {
+        realJobTicks += 1
+        if (realJobTicks < 2) return { status: 200, body: { job: { state: 'running' } } }
+        return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'synced 4 file(s): settings.json; backup: /home/demo/.ocrc/backups/openchamber-prefs/x', wrote: ['settings.json'], notes: [] } } } }
       }
       return { status: 200, body: {} }
     })
@@ -4802,17 +4901,68 @@ describe('OpenChamber preferences card', () => {
     await waitFor(() => expect(infoCalls).toBe(1))
 
     await act(async () => { screen.getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
-    await waitFor(() => expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) }).getAttribute('aria-busy')).toBe('true'))
-    expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyPrefs))
-    expect(payloads[0]).toEqual({
-      files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'],
-      dryRun: false,
-    })
-    expect(infoCalls).toBe(1)
+    // The gate plan is destructive → the popup renders the carry rows plus
+    // the standing guarantees; the real op waits for consent.
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.prefsPopupTitle(4))).toBeTruthy()
+    expect(screen.getByText(en.prefsPopupHead)).toBeTruthy()
+    expect(screen.getByText(en.prefsPopupBackupNote)).toBeTruthy()
+    expect(screen.getByText(en.prefsPopupCorruptNote)).toBeTruthy()
+    expect(screen.getByText(en.prefsPopupSwitchesNote)).toBeTruthy()
+    expect(payloads).toHaveLength(1)
+    expect(payloads[0]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'], dryRun: true })
+    // Confirm → the real op runs the consented snapshot with ctx (the confirm
+    // button lives inside the dialog — same label as the card trigger).
+    const dialog = screen.getByRole('alertdialog')
+    await act(async () => { within(dialog).getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    expect(payloads[1]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'], dryRun: false })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"]')).toBeTruthy(), { timeout: 8000 })
+    await act(async () => { await Promise.resolve() })
+    await waitFor(() => expect(infoCalls).toBe(2), { timeout: 8000 })
+  })
 
-    await act(async () => { release(); await gate })
-    await waitFor(() => expect(infoCalls).toBe(2))
-    await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'synced 4 file')))).toBeTruthy())
+  it('a safe carry plan (all rows new/same) runs with no popup; the missing-local checkbox renders disabled', async () => {
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const SAFE_INFO = {
+      ok: true, detail: '4 preference file(s) checked', notes: [],
+      files: [
+        { file: 'settings.json', local: true, remote: false, state: 'new' },
+        { file: 'preferences.json', local: true, remote: false, state: 'new' },
+        { file: 'routing.json', local: true, remote: true, state: 'same' },
+        { file: 'plugin-switches.json', local: false, remote: true, state: 'missing-local' },
+      ],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prefsinfo') return { status: 200, body: SAFE_INFO }
+      if (body?.op === 'prefssync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          return { status: 200, body: { ok: true, detail: 'dry run', wrote: [], notes: [], plan: SAFE_INFO.files.filter((f) => f.state !== 'missing-local') } }
+        }
+        return { status: 200, body: { ok: true, detail: 'synced 3 file(s)', wrote: ['settings.json'], notes: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(screen.getByText(en.prefsStateMissing)).toBeTruthy())
+    // missing-local renders disabled: it cannot be ticked at all (§ the
+    // corrected classification facts).
+    const missing = screen.getByRole('checkbox', { name: 'plugin-switches.json' }) as HTMLButtonElement & { disabled: boolean }
+    expect(missing.getAttribute('aria-disabled') === 'true' || missing.disabled === true).toBe(true)
+    // Selected = the three local-present files, default-checked.
+    const sync = screen.getByRole('button', { name: en.prefsSyncBtn(3) })
+    await act(async () => { sync.click() })
+    // Safe plan: the real op runs with NO popup and no second click.
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    expect(payloads[0]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json'], dryRun: true })
+    expect(payloads[1]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json'], dryRun: false })
+    expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
   it('info.ok === false renders only the banner + notes (no plan rows, no sync button)', async () => {

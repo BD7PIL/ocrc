@@ -28,12 +28,14 @@ export const zhCN: Wordlist = {
   stateDisabled: '已停用',
   stateNotChecked: '未检查',
   stateError: '出错',
+  stateCleaning: '清理中',
   commonUnknown: '未知',
 
   // -- operation-console phase words ---------------------------------------
   phaseChecking: '检查中',
   phaseProvisioning: '安装中',
   phaseStarting: '启动中',
+  phaseCleaning: '清理中',
   phaseOnline: '完成',
   phaseError: '失败',
 
@@ -122,6 +124,11 @@ export const zhCN: Wordlist = {
   busyIgnoreRemove: '移除忽略规则',
   busyPatch: '改实例设置',
   busySave: '保存表单',
+  busyPrune: '清理旧版本',
+  busyDeleteCleanup: '移除并清理',
+  popupPreparing: '正在读取计划…',
+  popupPrepFailed: '无法读取计划',
+  popupRetry: '重试',
   maskLinkSuffix: '（已遮罩——「显示」查看全量）',
 
   // 密钥快选
@@ -156,7 +163,7 @@ export const zhCN: Wordlist = {
 
   // 操作台
   consoleRunningTitle: '操作还在跑——点开看实时进度',
-  consoleRunningChip: (label: string, elapsed: string) => label + ' · 运行中 ' + elapsed,
+  consoleRunningChip: (label: string, segment: string, elapsed: string) => label + (segment ? ' · ' + segment : '') + ' · 运行中 ' + elapsed,
   consoleChipLine: (label: string, tail: string) => label + '：' + tail,
   consoleCollapse: '收起',
   consoleLogHide: (n: number) => '收起日志（' + String(n) + '）',
@@ -285,6 +292,53 @@ export const zhCN: Wordlist = {
   removeTitle: '移除这台服务器？',
   removeBody: '只删控制端的这条记录；远程机器上的实例会先被停掉（~/.ocrc/remote 不动）。',
   removeConfirm: '确认移除',
+  removeCleanupSwitch: '同时清理远程机器上的旧版本目录',
+  removeCleanupUnavailable: '无法读取远程——不提供清理；仅删除这条记录。',
+  removeCleanupRule: '若无法连接远程机器，记录仍会被删除，清理会如实报告为未执行——绝不谎报成功。',
+  removeStopDetail: '停止时会一并拆除该实例的转发隧道与出口中继支路。',
+  removeVerdictTitle: '移除结果',
+  removeVerdictDone: '知道了',
+  deleteVerdictLine: (stopped: { ok: boolean; detail: string }, cleanup?: { ok: boolean; removed: string[]; verified: boolean; detail: string }): string => {
+    const parts: string[] = ['服务器已移除。']
+    const remoteDown = !stopped.ok
+    if (remoteDown && (!cleanup || !cleanup.verified)) parts.push('无法连接远程机器——停止与清理未能执行。')
+    else if (remoteDown) parts.push('无法连接远程机器——实例未能停止。')
+    else parts.push('远程实例已停止。')
+    if (cleanup) {
+      if (cleanup.verified && cleanup.ok) {
+        parts.push(cleanup.removed.length > 0 ? '旧版本已清理（' + String(cleanup.removed.length) + ' 个目录）。' : '本来就没有旧版本目录——无可清理。')
+      } else {
+        parts.push('远程清理未能执行：' + cleanup.detail)
+      }
+    }
+    return parts.join('')
+  },
+
+  cleanupMenuLabel: '清理旧版本',
+  cleanupPopupTitle: '确认清理远程机器上的旧版本目录？',
+  cleanupVictimsHead: '将删除：',
+  cleanupKeptHead: '保留（本记录最近安装的版本及其修复备份）：',
+  cleanupNothing: '没有可清理的旧版本目录。',
+  cleanupConfirmBtn: '删除列出的目录',
+  cleanupUnreachable: '无法连接远程机器——读不到它的版本目录，无法列出也无法删除。',
+
+  installPopupTitle: '确认在这台机器上安装？',
+
+  extPopupTitle: (n: number) => '确认把 ' + String(n) + ' 个扩展同步到远程？',
+  extPopupHead: '本次同步将执行（只读计划）：',
+  extPopupNeverRegistry: 'extensions.json 不搬运。',
+
+  prefsPopupTitle: (n: number) => '确认把 ' + String(n) + ' 份偏好文件搬到远程？',
+  prefsPopupHead: '本次搬运将执行（只读计划）：',
+  prefsPopupBackupNote: '远程原文件会先备份；写入是原子的（先落暂存，再原地改名生效）。',
+  prefsPopupCorruptNote: '若远程文件不是合法 JSON，搬运会拒绝执行、一个字节都不写。',
+  prefsPopupSwitchesNote: 'plugin-switches.json 的拒绝列表在实例刷新或重启后生效。',
+
+  progressJobPercent: (pct: number) => '已传输 ' + String(pct) + '%（以已开始的传输字节计）',
+  progressStepPercent: (label: string, pct: number) => label + '：本次传输的 ' + String(pct) + '%',
+  progressChipPercent: (label: string, pct: number) => label + ' ' + String(pct) + '%',
+  progressBytes: (mb: string) => '累计已传输 ' + mb + ' MB',
+  progressBytesUnknownTotal: '传输中…（总大小未知）',
 
   // 详情卡
   detailsTitle: '详情',

@@ -38,6 +38,9 @@ export const en = {
   stateDisabled: 'Disabled',
   stateNotChecked: 'Not checked',
   stateError: 'Error',
+  /** Prune / delete+cleanup jobs announce this state while they run (an honest
+   *  word for "deleting old version directories", never "installing"). */
+  stateCleaning: 'Cleaning up',
   /** Fall-back noun for facts nobody observed (version, mode, …). */
   commonUnknown: 'unknown',
 
@@ -45,6 +48,7 @@ export const en = {
   phaseChecking: 'Checking',
   phaseProvisioning: 'Installing',
   phaseStarting: 'Starting',
+  phaseCleaning: 'Cleaning up',
   phaseOnline: 'Done',
   phaseError: 'Failed',
 
@@ -133,6 +137,19 @@ export const en = {
   busyIgnoreRemove: 'Remove ignore rule',
   busyPatch: 'Edit instance settings',
   busySave: 'Save form',
+  /** Real prune run (write): the "Clean up old versions" job's busy word. */
+  busyPrune: 'Clean up old versions',
+  /** Remove + cleanup job (one delete job carrying payload.cleanup). */
+  busyDeleteCleanup: 'Remove + cleanup',
+  /** Gate reads (ext/prefs sync buttons run a fresh dry-run before deciding):
+   *  the trigger button's title while the read is in flight — inline and
+   *  light, never a modal. */
+  popupPreparing: 'Reading the plan…',
+  /** A failed preparation read inside a popup: the popup's own banner title
+   *  (the service's own message is the body) + a Retry action; the popup
+   *  never closes itself on failure. */
+  popupPrepFailed: 'Could not read the plan',
+  popupRetry: 'Retry',
   maskLinkSuffix: '(masked — press Show to reveal)',
 
   // ssh identity picker
@@ -172,7 +189,10 @@ export const en = {
 
   // Operation console
   consoleRunningTitle: 'Still running — open to watch live progress',
-  consoleRunningChip: (label: string, elapsed: string) => label + ' · running ' + elapsed,
+  /** The collapsed running chip: label · [segment-scoped percent] · stopwatch.
+   *  The middle slot is the exact per-transfer readout (empty when the transfer's
+   *  total is unknown — no fabricated percent). */
+  consoleRunningChip: (label: string, segment: string, elapsed: string) => label + (segment ? ' · ' + segment : '') + ' · running ' + elapsed,
   consoleChipLine: (label: string, tail: string) => label + ': ' + tail,
   consoleCollapse: 'Collapse',
   consoleLogHide: (n: number) => 'Hide logs (' + String(n) + ')',
@@ -301,6 +321,77 @@ export const en = {
   removeTitle: 'Remove this server?',
   removeBody: 'Only deletes this controller-side record; the instance on the remote machine is stopped first (~/.ocrc/remote untouched).',
   removeConfirm: 'Confirm removal',
+  /** Remove popup, optional remote-cleanup zone (checkbox enabled immediately,
+   *  victims fetched lazily on first toggle-on). */
+  removeCleanupSwitch: 'Also clean up old version directories on the remote machine',
+  /** Probe failed (peer unreachable at that moment): cleanup is not offered,
+   *  removal still is. */
+  removeCleanupUnavailable: 'Could not read the remote — cleanup not offered; only the record is removed.',
+  /** Standing rule, rendered before any fetch so consent covers it. */
+  removeCleanupRule: 'If the remote machine cannot be reached, the record is still removed and the cleanup is reported as not performed — never as done.',
+  /** Zone 1 (always): the stop's own reach — the itemized consent names it. */
+  removeStopDetail: 'Stopping also tears down the forward tunnel and the egress relay leg for this instance.',
+  /** Page-scoped verdict banner (the card dies with the record before any
+   *  card-scoped verdict could render). */
+  removeVerdictTitle: 'Removal result',
+  removeVerdictDone: 'Done',
+  /** One wording source, two surfaces (the confirming mount and the re-attach
+   *  mount compose the same line from the same structured verdict). */
+  deleteVerdictLine: (stopped: { ok: boolean; detail: string }, cleanup?: { ok: boolean; removed: string[]; verified: boolean; detail: string }): string => {
+    const parts: string[] = ['Server removed.']
+    const remoteDown = !stopped.ok
+    if (remoteDown && (!cleanup || !cleanup.verified)) parts.push('Could not reach the remote machine — stop and cleanup not performed.')
+    else if (remoteDown) parts.push('Could not reach the remote machine — the instance was not stopped.')
+    else parts.push('Remote instance stopped.')
+    if (cleanup) {
+      if (cleanup.verified && cleanup.ok) {
+        parts.push(cleanup.removed.length > 0 ? 'Old versions cleaned up (' + String(cleanup.removed.length) + ' directories).' : 'No old version directories existed — nothing to clear.')
+      } else {
+        parts.push('Remote cleanup could not be performed: ' + cleanup.detail)
+      }
+    }
+    return parts.join(' ')
+  },
+
+  /** Standalone cleanup popup ("Clean up old versions", every provisioned
+   *  card). Kept-list wording is record-faith: the anchor is the store
+   *  record's last-installed version, never a live "running version" claim. */
+  cleanupMenuLabel: 'Clean up old versions',
+  cleanupPopupTitle: 'Clean up old version directories on the remote?',
+  cleanupVictimsHead: 'Will be deleted:',
+  cleanupKeptHead: 'Kept (the version this record last installed, and its repair backup):',
+  cleanupNothing: 'Nothing to clear — no old version directories exist.',
+  cleanupConfirmBtn: 'Delete listed directories',
+  cleanupUnreachable: 'The remote machine could not be reached — its version directories could not be read, so nothing can be listed or deleted.',
+
+  /** Install popup (the plan card's arm button opens it; the inline confirm
+   *  row is gone). */
+  installPopupTitle: 'Confirm install on this machine?',
+
+  /** Extensions sync popup — destructive plans only (a safe plan runs
+   *  directly after its gate read; the popup never opens on a failed read). */
+  extPopupTitle: (n: number) => 'Sync ' + String(n) + (n === 1 ? ' extension' : ' extensions') + ' to the remote?',
+  extPopupHead: 'What this sync will do (read-only plan):',
+  extPopupNeverRegistry: 'extensions.json is never copied.',
+
+  /** Preferences carry popup — destructive plans only (same gate rule). */
+  prefsPopupTitle: (n: number) => 'Carry ' + String(n) + (n === 1 ? ' preference file' : ' preference files') + ' to the remote?',
+  prefsPopupHead: 'What this carry will do (read-only plan):',
+  prefsPopupBackupNote: 'Remote originals are backed up first; the write is atomic (staged, then renamed into place).',
+  prefsPopupCorruptNote: 'If a remote file is not valid JSON the carry refuses with zero writes.',
+  prefsPopupSwitchesNote: 'plugin-switches.json denials take effect after the instance refreshes or restarts.',
+
+  /** Byte-weighted progress (§ the console readouts). Each label states its
+   *  own basis: the aggregate covers only transfers already underway (a new
+   *  segment joins the denominator and the raw ratio dips — honest, never
+   *  clamped); the segment readout is exact per transfer. */
+  progressJobPercent: (pct: number) => String(pct) + '% of the transfer bytes already underway',
+  progressStepPercent: (label: string, pct: number) => label + ': ' + String(pct) + '% of this transfer',
+  /** The collapsed running chip's middle slot — the short segment form
+   *  ("Install · app pack 42% · running 18s"). */
+  progressChipPercent: (label: string, pct: number) => label + ' ' + String(pct) + '%',
+  progressBytes: (mb: string) => mb + ' MB transferred so far',
+  progressBytesUnknownTotal: 'transferring… (total size unknown)',
 
   // Details SubCard
   detailsTitle: 'Details',

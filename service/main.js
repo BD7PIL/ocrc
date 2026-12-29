@@ -9398,6 +9398,18 @@ ${hint}` : ""}`);
       }
     }
   };
+  const terminalOnThrow = (id, run) => run().catch((err) => {
+    setState(id, "error", err.message);
+    throw err;
+  });
+  const applyInner = manager.apply.bind(manager);
+  manager.apply = (id, opts2) => terminalOnThrow(id, () => applyInner(id, opts2));
+  const upgradeInner = manager.upgrade.bind(manager);
+  manager.upgrade = (id, opts2) => terminalOnThrow(id, () => upgradeInner(id, opts2));
+  const upInner = manager.up.bind(manager);
+  manager.up = (id, opts2) => terminalOnThrow(id, () => upInner(id, opts2));
+  const planInner = manager.plan.bind(manager);
+  manager.plan = (id) => terminalOnThrow(id, () => planInner(id));
   return manager;
 }
 
@@ -9533,10 +9545,10 @@ function createRemoteInstanceOps({
       }
     }
   };
-  const start = (fn, instanceId) => {
+  const start = (fn, instanceId, kind) => {
     prune();
     const jobId = randomUUID();
-    const job = { state: "running", startedAt: Date.now(), instanceId };
+    const job = { state: "running", startedAt: Date.now(), instanceId, op: kind };
     jobs.set(jobId, job);
     void fn(job).then((result) => {
       job.state = "done";
@@ -9590,7 +9602,7 @@ function createRemoteInstanceOps({
           const inst = store.get(op.id);
           if (!inst) return { status: 404, body: { error: "no such instance" } };
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled \u2014 run ocrc remote set ${op.id} --enabled true first, then check` } };
-          return start(() => manager.plan(op.id), op.id);
+          return start(() => manager.plan(op.id), op.id, "plan");
         }
         case "apply": {
           const inst = store.get(op.id);
@@ -9607,7 +9619,7 @@ function createRemoteInstanceOps({
               force: op.payload?.force === true,
               onStep: (key, phase) => applyStepEvent(job, key, phase)
             });
-          }, op.id);
+          }, op.id, "apply");
         }
         case "upgrade": {
           const inst = store.get(op.id);
@@ -9620,7 +9632,7 @@ function createRemoteInstanceOps({
           return start(() => manager.upgrade(op.id, {
             ...to ? { to } : {},
             ...op.payload?.keepOld === true ? { keepOld: true } : {}
-          }), op.id);
+          }), op.id, "upgrade");
         }
         case "up": {
           const inst = store.get(op.id);
@@ -9635,7 +9647,7 @@ function createRemoteInstanceOps({
             } catch (err) {
               return { ...up, verify: verifyUnavailable(err.message) };
             }
-          }, op.id);
+          }, op.id, "up");
         }
         case "down":
           if (!store.get(op.id)) return { status: 404, body: { error: "no such instance" } };
@@ -9847,11 +9859,49 @@ function createRemoteInstanceOps({
           }), op.id);
         }
         case "job": {
-          const job = jobs.get(op.jobId);
-          if (!job) return { status: 404, body: { error: "no such instance" } };
+          let job;
+          let jobKey;
+          if ("jobId" in op) {
+            job = jobs.get(op.jobId);
+            jobKey = op.jobId;
+          } else {
+            prune();
+            const writeOps = /* @__PURE__ */ new Set(["apply", "upgrade", "up"]);
+            let runningWrite;
+            let runningPlan;
+            let terminalWrite;
+            let terminalPlan;
+            for (const [key, j] of jobs) {
+              if (j.instanceId !== op.id) continue;
+              if (j.op === void 0) continue;
+              const isWrite = writeOps.has(j.op);
+              if (!isWrite && j.op !== "plan") continue;
+              if (j.state === "running") {
+                if (isWrite) {
+                  if (!runningWrite || j.startedAt >= runningWrite.job.startedAt) runningWrite = { key, job: j };
+                } else if (!runningPlan || j.startedAt >= runningPlan.job.startedAt) {
+                  runningPlan = { key, job: j };
+                }
+              } else if (isWrite) {
+                if (!terminalWrite || j.startedAt >= terminalWrite.job.startedAt) terminalWrite = { key, job: j };
+              } else if (!terminalPlan || j.startedAt >= terminalPlan.job.startedAt) {
+                terminalPlan = { key, job: j };
+              }
+            }
+            const running = runningWrite ?? runningPlan;
+            const terminal = terminalWrite ?? terminalPlan;
+            job = (running ?? terminal)?.job;
+            jobKey = (running ?? terminal)?.key;
+          }
+          if (!job) {
+            return { status: 404, body: { error: "jobId" in op ? "no such instance" : "no job for this instance" } };
+          }
           return {
             status: 200,
             body: {
+              // The poll already knows its jobId; the re-attach reply needs it
+              // to resume the normal poll loop after a remount.
+              jobId: jobKey,
               job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? "push", items: job.steps } : void 0 },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same

@@ -1683,6 +1683,13 @@ tar: ${err.message}` });
     tar.stderr?.on("data", (d) => {
       stderr += d.toString();
     });
+    if (opts?.onProgress) {
+      let sent = 0;
+      tar.stdout?.on("data", (d) => {
+        sent += d.length;
+        opts.onProgress?.(sent);
+      });
+    }
     tar.stdout?.pipe(remote.stdin);
   });
 }
@@ -7820,7 +7827,12 @@ ${hint}` : ""}`);
         pushLog(id, `OpenChamber is already ${to} \u2014 installing only the engine, not reinstalling the app`);
       }
       const engineTo = "engineTo" in run ? run.engineTo : instance.engineVersion;
-      const result = await manager.apply(id, { force: false, engineVersion: engineTo });
+      const result = await manager.apply(id, {
+        force: false,
+        engineVersion: engineTo,
+        ...upgradeOpts.onStep ? { onStep: upgradeOpts.onStep } : {},
+        ...upgradeOpts.onProgress ? { onProgress: upgradeOpts.onProgress } : {}
+      });
       if (!result.ok) return { ...result, changed: false, from, to };
       const sweep = async () => {
         if (upgradeOpts.keepOld) {
@@ -8021,7 +8033,8 @@ ${hint}` : ""}`);
           pushLog(id, line);
           applyOpts.onLog?.(line);
         },
-        onStep: applyOpts.onStep
+        onStep: applyOpts.onStep,
+        onProgress: applyOpts.onProgress
       });
       const enginePath = result.engine.path ?? ourEngine;
       if (result.engine.ok && !foreignPin) {
@@ -8756,7 +8769,7 @@ ${hint}` : ""}`);
           }
           continue;
         }
-        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 12e4, { exclude: [".git"] });
+        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 12e4, { exclude: [".git"], onProgress: syncOpts.onProgress });
         if (push.code !== 0 || !push.stdout.includes("OCRC_EXT_PUSHED")) {
           const reason = lastOutputLine(push.stderr) ?? (push.code === 0 ? "missing OCRC_EXT_PUSHED marker" : `exit ${push.code}`);
           resultById.set(ext.id, { id: ext.id, version: ext.version, action: "failed", detail: `push failed: ${reason}` });
@@ -9040,7 +9053,7 @@ ${hint}` : ""}`);
       say(`$ sync-prefs ${selected.join(" ")}`);
       try {
         for (const file of applyFiles) writeFileSync8(join13(staging, file), content.get(file) ?? "", "utf8");
-        const res = await pipeTarOverSsh(instance, staging, buildPrefsApplyScript({ applyFiles, backupTag }), 12e4);
+        const res = await pipeTarOverSsh(instance, staging, buildPrefsApplyScript({ applyFiles, backupTag }), 12e4, { onProgress: syncOpts.onProgress });
         const echoed = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
         const wroteAll = echoed.filter((line) => line.startsWith("wrote: ")).map((line) => line.slice("wrote: ".length).trim());
         const wrote = wroteAll.filter((file) => PREFS_CARRY_FILES.includes(file));
@@ -9356,6 +9369,12 @@ ${hint}` : ""}`);
       }
       return { ...parsed, ok: true };
     },
+    /** The one sanctioned outside write path into the state table (see the
+     *  interface note): the service layer's prune / delete+cleanup jobs
+     *  announce `cleaning` so a remounted panel can re-attach. */
+    announceState(id, state, detail) {
+      setState(id, state, detail);
+    },
     ensureAll() {
       for (const instance of opts.store.list()) {
         if (!instance.enabled) {
@@ -9485,6 +9504,44 @@ function validateInstancePayload(payload) {
   }
   return void 0;
 }
+function createJobProgress() {
+  const progress = { sent: 0, total: 0, steps: [] };
+  const frozen = /* @__PURE__ */ new Set();
+  let activeKey;
+  const openSegment = (key) => {
+    let seg = progress.steps.find((s) => s.key === key && !frozen.has(s));
+    if (!seg) {
+      seg = { key, sent: 0, total: null };
+      progress.steps.push(seg);
+    }
+    return seg;
+  };
+  const closeSegment = (key) => {
+    const seg = progress.steps.find((s) => s.key === key && !frozen.has(s));
+    if (seg) frozen.add(seg);
+  };
+  const recompute = () => {
+    progress.sent = progress.steps.reduce((acc, s) => acc + s.sent, 0);
+    progress.total = progress.steps.some((s) => s.total === null) ? null : progress.steps.reduce((acc, s) => acc + (s.total ?? 0), 0);
+  };
+  return {
+    progress,
+    onStep(key, phase) {
+      if (phase === "start") activeKey = key;
+      else if (activeKey === key) {
+        closeSegment(key);
+        activeKey = void 0;
+      }
+      recompute();
+    },
+    onProgress(sent, total = null) {
+      const seg = openSegment(activeKey ?? "transfer");
+      seg.sent = sent;
+      if (total !== null && total > 0) seg.total = total;
+      recompute();
+    }
+  };
+}
 function applyStepEvent(job, key, phase) {
   if (!job.steps) return;
   let step = job.steps.find((s) => s.key === key);
@@ -9593,10 +9650,56 @@ function createRemoteInstanceOps({
         }
         case "delete": {
           if (!store.get(op.id)) return { status: 404, body: { error: "no such instance" } };
-          await manager.down(op.id).catch(() => {
-          });
-          store.remove(op.id);
-          return { status: 200, body: { ok: true } };
+          if (op.payload?.cleanup !== void 0 && typeof op.payload.cleanup !== "boolean") {
+            return { status: 400, body: { error: "cleanup must be a boolean" } };
+          }
+          const cleanup = op.payload?.cleanup === true;
+          const cleanupOut = cleanup ? { ok: false, removed: [], kept: [], verified: false, detail: "cleanup was not performed" } : void 0;
+          return start(async () => {
+            const stopped = { ok: false, detail: "" };
+            manager.announceState(op.id, "cleaning", "removing: stopping the instance and cleaning up");
+            const down = await manager.down(op.id).catch((err) => ({ ok: false, detail: err.message }));
+            stopped.ok = down.ok !== false;
+            stopped.detail = down.detail ?? (down.ok === false ? "stop did not report a result" : "");
+            manager.announceState(op.id, "cleaning", cleanup ? "removing: clearing old version directories" : "removing: instance stopped, removing the record");
+            if (cleanup && cleanupOut) {
+              try {
+                const pruned = await manager.prune(op.id);
+                cleanupOut.ok = pruned.ok !== false;
+                cleanupOut.removed = pruned.removed ?? [];
+                cleanupOut.kept = pruned.kept ?? [];
+                cleanupOut.verified = pruned.ok !== false;
+                cleanupOut.detail = pruned.detail ?? "";
+              } catch (err) {
+                cleanupOut.ok = false;
+                cleanupOut.verified = false;
+                cleanupOut.detail = err.message;
+              }
+            }
+            store.remove(op.id);
+            return { ok: true, record: "removed", stopped, ...cleanup ? { cleanup: cleanupOut } : {} };
+          }, op.id, "delete");
+        }
+        case "prune": {
+          const inst = store.get(op.id);
+          if (!inst) return { status: 404, body: { error: "no such instance" } };
+          if (op.payload?.dryRun !== void 0 && typeof op.payload.dryRun !== "boolean") {
+            return { status: 400, body: { error: "dryRun must be a boolean" } };
+          }
+          const dryRun = op.payload?.dryRun === true;
+          return start(async () => {
+            if (dryRun) return manager.prune(op.id, { dryRun: true });
+            const prev = manager.status(op.id);
+            manager.announceState(op.id, "cleaning", "clearing old version directories");
+            try {
+              return await manager.prune(op.id);
+            } finally {
+              const after = manager.status(op.id);
+              if (after?.state === "cleaning") {
+                manager.announceState(op.id, prev?.state && prev.state !== "cleaning" ? prev.state : "offline", prev?.detail);
+              }
+            }
+          }, op.id, dryRun ? void 0 : "prune");
         }
         case "plan": {
           const inst = store.get(op.id);
@@ -9615,9 +9718,15 @@ function createRemoteInstanceOps({
             const mode = inst.provision === "reuse" && op.payload?.force !== true ? "reuse" : "push";
             job.steps = seedApplySteps(mode);
             job.stepsMode = mode;
+            const bytes = createJobProgress();
+            job.progress = bytes.progress;
             return manager.apply(op.id, {
               force: op.payload?.force === true,
-              onStep: (key, phase) => applyStepEvent(job, key, phase)
+              onStep: (key, phase) => {
+                applyStepEvent(job, key, phase);
+                bytes.onStep(key, phase);
+              },
+              onProgress: (sent, total) => bytes.onProgress(sent, total)
             });
           }, op.id, "apply");
         }
@@ -9629,10 +9738,19 @@ function createRemoteInstanceOps({
           if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
             return { status: 400, body: { error: `invalid to: ${to} (expected x.y.z)` } };
           }
-          return start(() => manager.upgrade(op.id, {
-            ...to ? { to } : {},
-            ...op.payload?.keepOld === true ? { keepOld: true } : {}
-          }), op.id, "upgrade");
+          return start((job) => {
+            const bytes = createJobProgress();
+            job.progress = bytes.progress;
+            return manager.upgrade(op.id, {
+              ...to ? { to } : {},
+              ...op.payload?.keepOld === true ? { keepOld: true } : {},
+              onStep: (key, phase) => {
+                applyStepEvent(job, key, phase);
+                bytes.onStep(key, phase);
+              },
+              onProgress: (sent, total) => bytes.onProgress(sent, total)
+            });
+          }, op.id, "upgrade");
         }
         case "up": {
           const inst = store.get(op.id);
@@ -9828,11 +9946,23 @@ function createRemoteInstanceOps({
           if (op.payload?.dryRun !== void 0 && typeof op.payload.dryRun !== "boolean") {
             return { status: 400, body: { error: "dryRun must be a boolean" } };
           }
-          return start(() => manager.syncExtensions(op.id, {
-            ids,
-            carryGrants: op.payload?.carryGrants,
-            dryRun: op.payload?.dryRun === true
-          }), op.id);
+          return start((job) => {
+            if (op.payload?.dryRun === true) {
+              return manager.syncExtensions(op.id, {
+                ids,
+                carryGrants: op.payload?.carryGrants,
+                dryRun: true
+              });
+            }
+            const bytes = createJobProgress();
+            job.progress = bytes.progress;
+            return manager.syncExtensions(op.id, {
+              ids,
+              carryGrants: op.payload?.carryGrants,
+              dryRun: false,
+              onProgress: (sent) => bytes.onProgress(sent)
+            });
+          }, op.id);
         }
         case "prefsinfo": {
           if (!store.get(op.id)) return { status: 404, body: { error: "no such instance" } };
@@ -9853,10 +9983,21 @@ function createRemoteInstanceOps({
           if (op.payload?.dryRun !== void 0 && typeof op.payload.dryRun !== "boolean") {
             return { status: 400, body: { error: "dryRun must be a boolean" } };
           }
-          return start(() => manager.syncPrefs(op.id, {
-            files,
-            dryRun: op.payload?.dryRun === true
-          }), op.id);
+          return start((job) => {
+            if (op.payload?.dryRun === true) {
+              return manager.syncPrefs(op.id, {
+                files,
+                dryRun: true
+              });
+            }
+            const bytes = createJobProgress();
+            job.progress = bytes.progress;
+            return manager.syncPrefs(op.id, {
+              files,
+              dryRun: false,
+              onProgress: (sent) => bytes.onProgress(sent)
+            });
+          }, op.id);
         }
         case "job": {
           let job;
@@ -9866,7 +10007,7 @@ function createRemoteInstanceOps({
             jobKey = op.jobId;
           } else {
             prune();
-            const writeOps = /* @__PURE__ */ new Set(["apply", "upgrade", "up"]);
+            const writeOps = /* @__PURE__ */ new Set(["apply", "upgrade", "up", "prune", "delete"]);
             let runningWrite;
             let runningPlan;
             let terminalWrite;
@@ -9902,7 +10043,19 @@ function createRemoteInstanceOps({
               // The poll already knows its jobId; the re-attach reply needs it
               // to resume the normal poll loop after a remount.
               jobId: jobKey,
-              job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? "push", items: job.steps } : void 0 },
+              // `op`: which runner this job belongs to — the re-attach path
+              // needs it to recognize a re-attached delete job and render its
+              // page verdict banner (the card dies with the record before any
+              // card-scoped verdict could render).
+              job: {
+                op: job.op,
+                state: job.state,
+                result: job.result,
+                error: job.error,
+                startedAt: job.startedAt,
+                steps: job.steps ? { mode: job.stepsMode ?? "push", items: job.steps } : void 0,
+                progress: job.progress
+              },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same
               // log `op:logs` serves — milestones the manager itself wrote, never

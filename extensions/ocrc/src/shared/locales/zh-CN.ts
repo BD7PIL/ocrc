@@ -301,14 +301,18 @@ export const zhCN: Wordlist = {
   deleteVerdictLine: (stopped: { ok: boolean; detail: string }, cleanup?: { ok: boolean; removed: string[]; verified: boolean; detail: string }): string => {
     const parts: string[] = ['服务器已移除。']
     const remoteDown = !stopped.ok
-    if (remoteDown && (!cleanup || !cleanup.verified)) parts.push('无法连接远程机器——停止与清理未能执行。')
-    else if (remoteDown) parts.push('无法连接远程机器——实例未能停止。')
-    else parts.push('远程实例已停止。')
-    if (cleanup) {
-      if (cleanup.verified && cleanup.ok) {
-        parts.push(cleanup.removed.length > 0 ? '旧版本已清理（' + String(cleanup.removed.length) + ' 个目录）。' : '本来就没有旧版本目录——无可清理。')
-      } else {
-        parts.push('远程清理未能执行：' + cleanup.detail)
+    if (remoteDown && cleanup !== undefined && !cleanup.verified) {
+      parts.push('无法连接远程机器——停止与清理未能执行（' + cleanup.detail + '）。')
+    } else {
+      if (remoteDown) parts.push('无法连接远程机器——实例未能停止。')
+      else parts.push('远程实例已停止。')
+      if (cleanup) {
+        if (cleanup.verified && cleanup.ok) {
+          const n = cleanup.removed.length
+          parts.push(n > 0 ? '旧版本已清理（' + String(n) + ' 个目录）。' : '本来就没有旧版本目录——无可清理。')
+        } else {
+          parts.push('远程清理未能执行：' + cleanup.detail)
+        }
       }
     }
     return parts.join('')

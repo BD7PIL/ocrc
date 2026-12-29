@@ -766,7 +766,7 @@ describe('remote-instance ops', () => {
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
     expect(job.result).toMatchObject({ ok: true, detail: 'sync-extensions: 1 installed' })
-    expect(manager.syncExtensions).toHaveBeenCalledWith('user@h', { ids: ['resource-monitor'], carryGrants: true, dryRun: true, onProgress: expect.any(Function) })
+    expect(manager.syncExtensions).toHaveBeenCalledWith('user@h', { ids: ['resource-monitor'], carryGrants: true, dryRun: true })
   })
 
   it('prefssync validates files/dryRun against the fixed file set, forwards them, and runs for disabled records', async () => {
@@ -937,8 +937,7 @@ describe('remote-instance ops', () => {
     }
   })
 
-  it('the quick-pick identity rides the REAL store end to end: add keeps the alias, patch flips path/alias, the file on disk agrees (0.27.3)', async () => {
-    const ws = mkdtempSync(join(tmpdir(), 'ocrc-ops-alias-'))
+  it('the quick-pick identity rides the REAL store end to end: add keeps the alias, patch flips path/alias, the file on disk agrees (0.27.3)', async () => {    const ws = mkdtempSync(join(tmpdir(), 'ocrc-ops-alias-'))
     try {
       const storePath = join(ws, 'remote-instances.json')
       const store = createRemoteInstancesStore(storePath, { flushOnExit: false })
@@ -977,5 +976,186 @@ describe('remote-instance ops', () => {
       // The temp record never leaves this test's sandbox.
       rmSync(ws, { recursive: true, force: true })
     }
+  })
+
+  // ── 0.27.7: prune op, delete {cleanup} job, verdict shape, kind selection ──
+
+  it('prune: dry-run validation, kind selection (dry-run registers no kind, real run registers prune), announce + state restore', async () => {
+    const manager = makeManager()
+    // A stateful status table so the restore path is observable (the real
+    // announceState writes the state the status reads).
+    let state = 'online'
+    let detail = 'measured online'
+    manager.announceState = vi.fn((_id: string, s: 'online' | 'cleaning', d?: string) => { state = s; if (d !== undefined) detail = d })
+    manager.status = () => ({ id: 'user@h', state: state as 'online' | 'cleaning', detail, url: 'http://127.0.0.1:4610', logTail: [] })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    // A non-boolean dryRun is refused inside the closed set.
+    expect((await ops.handle({ op: 'prune', id: 'user@h', payload: { dryRun: 'yes' as never } })).status).toBe(400)
+    // Dry-run: 202 job, registers NO kind (preparation reads stay out of the
+    // re-attach ranking), announces no state.
+    const dry = await ops.handle({ op: 'prune', id: 'user@h', payload: { dryRun: true } })
+    expect(dry.status).toBe(202)
+    const dryJobId = (dry.body as { jobId: string }).jobId
+    const dryJob = await waitJob(ops, dryJobId)
+    expect(dryJob.state).toBe('done')
+    expect(manager.prune).toHaveBeenCalledWith('user@h', { dryRun: true })
+    expect(manager.announceState).not.toHaveBeenCalled()
+    const dryLookup = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(dryLookup.status).toBe(404) // no kind → invisible to re-attach
+    await ops.handle({ op: 'job', jobId: dryJobId })
+
+    // Real run: registers 'prune', announces cleaning at job start, and
+    // restores the pre-job state on the way out (prune never leaves
+    // `cleaning` behind on an instance nothing is cleaning anymore).
+    const real = await ops.handle({ op: 'prune', id: 'user@h' })
+    expect(real.status).toBe(202)
+    const realJob = await waitJob(ops, (real.body as { jobId: string }).jobId)
+    expect(realJob.state).toBe('done')
+    expect(manager.announceState).toHaveBeenCalledWith('user@h', 'cleaning', expect.any(String))
+    expect(manager.announceState).toHaveBeenCalledWith('user@h', 'online', expect.any(String))
+    const lookup = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(lookup.status).toBe(200)
+    const found = (lookup.body as { job: { op?: string } }).job
+    expect(found.op).toBe('prune')
+  })
+
+  it('delete {cleanup:true} ordering: announce cleaning -> down -> re-announce after down settles -> prune -> store.remove, one verdict', async () => {
+    const manager = makeManager()
+    let downSettled = false
+    manager.down = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 10))
+      downSettled = true
+      return { ok: true, detail: 'stopped' }
+    })
+    manager.prune = vi.fn(async () => {
+      // The re-announce must have happened BEFORE prune (down already settled).
+      expect(downSettled).toBe(true)
+      const calls = (manager.announceState as ReturnType<typeof vi.fn>).mock.calls
+      const cleaningAfterDown = calls.filter((c) => c[1] === 'cleaning').length
+      expect(cleaningAfterDown).toBeGreaterThanOrEqual(2)
+      return { ok: true, removed: ['2.2.0'], kept: ['2.3.3'], detail: 'cleared 2.2.0' }
+    })
+    const store = makeStore([instance()])
+    const ops = createRemoteInstanceOps({ store, manager })
+    const started = await ops.handle({ op: 'delete', id: 'user@h', payload: { cleanup: true } })
+    expect(started.status).toBe(202)
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(job.state).toBe('done')
+    // Record removed, top-level ok true, structured sub-outcomes.
+    expect(job.result).toMatchObject({
+      ok: true,
+      record: 'removed',
+      stopped: { ok: true, detail: 'stopped' },
+      cleanup: { ok: true, removed: ['2.2.0'], kept: ['2.3.3'], verified: true },
+    })
+    expect(store.get('user@h')).toBeUndefined()
+    // Two announcement points (job start + after down settles), kind delete.
+    const calls = (manager.announceState as ReturnType<typeof vi.fn>).mock.calls
+    expect(calls.filter((c) => c[1] === 'cleaning').length).toBeGreaterThanOrEqual(2)
+    const lookup = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(((lookup.body as { job: { op?: string } }).job).op).toBe('delete')
+  })
+
+  it('delete cleanup ordering is exact: the re-announce lands AFTER down settled, BEFORE prune (not just somewhere)', async () => {
+    const manager = makeManager()
+    const events: string[] = []
+    manager.announceState = vi.fn((_id: string, state: string) => { events.push(`announce:${state}`) })
+    manager.down = vi.fn(async () => { events.push('down'); return { ok: true, detail: 'stopped' } })
+    manager.prune = vi.fn(async () => { events.push('prune'); return { ok: true, removed: [], kept: ['2.3.3'], detail: 'nothing to clear' } })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'delete', id: 'user@h', payload: { cleanup: true } })
+    await waitJob(ops, (started.body as { jobId: string }).jobId)
+    // Exact order: announce, down, re-announce, prune. The re-announce exists
+    // because down itself writes offline/error and would otherwise mask the
+    // announcement mid-job.
+    expect(events).toEqual(['announce:cleaning', 'down', 'announce:cleaning', 'prune'])
+  })
+
+  it('the honest unreachable verdict shape: cleanup.verified=false with the manager reason, top-level ok:true (the record was removed)', async () => {
+    const manager = makeManager()
+    manager.down = vi.fn(async () => { throw new Error('ssh: connection refused') })
+    manager.prune = vi.fn(async () => { throw new Error('ssh: connection refused') })
+    const store = makeStore([instance()])
+    const ops = createRemoteInstanceOps({ store, manager })
+    const started = await ops.handle({ op: 'delete', id: 'user@h', payload: { cleanup: true } })
+    const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(job.state).toBe('done')
+    const result = job.result as { ok: boolean; record: string; stopped: { ok: boolean; detail: string }; cleanup?: { ok: boolean; verified: boolean; detail: string } }
+    expect(result.ok).toBe(true)
+    expect(result.record).toBe('removed')
+    expect(result.stopped.ok).toBe(false)
+    expect(result.stopped.detail).toContain('ssh: connection refused')
+    expect(result.cleanup?.verified).toBe(false)
+    expect(result.cleanup?.detail).toContain('ssh: connection refused')
+    expect(store.get('user@h')).toBeUndefined()
+  })
+
+  it('re-attach ranking includes delete and prune (a remount mid-job re-attaches)', async () => {
+    const manager = makeManager()
+    // A running plan started BEFORE the delete: the delete (write runner)
+    // must outrank it.
+    manager.plan = vi.fn(async () => { await new Promise((r) => setTimeout(r, 500)); return { id: 'user@h', target: 'h:22', reachable: true, engineCandidates: [], actions: [], url: '' } })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    await ops.handle({ op: 'plan', id: 'user@h' })
+    const del = await ops.handle({ op: 'delete', id: 'user@h', payload: { cleanup: true } })
+    const lookup = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(lookup.status).toBe(200)
+    const found = (lookup.body as { jobId: string; job: { op?: string; state: string } })
+    expect(found.job.op).toBe('delete')
+    expect(found.jobId).toBe((del.body as { jobId: string }).jobId)
+    await waitJob(ops, (del.body as { jobId: string }).jobId)
+  })
+
+  it('apply jobs carry byte progress: segments open/close on real step events, closed segments freeze, the aggregate sums begun transfers', async () => {
+    const manager = makeManager()
+    manager.apply = vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void; onProgress?: (sent: number, total: number) => void }) => {
+      await Promise.resolve()
+      opts?.onStep?.('runtime', 'start')
+      opts?.onProgress?.(400, 1000)
+      opts?.onProgress?.(1000, 1000)
+      opts?.onStep?.('runtime', 'done')
+      opts?.onStep?.('engine', 'start')
+      opts?.onProgress?.(300, 1000)
+      opts?.onStep?.('engine', 'done')
+      opts?.onStep?.('app', 'start')
+      opts?.onStep?.('app', 'done')
+      return { ok: true, detail: 'provisioning complete' }
+    })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    const jobId = (started.body as { jobId: string }).jobId
+    // Mid-flight poll (the events fire after one microtask; poll immediately).
+    const mid = (await ops.handle({ op: 'job', jobId })).body as { job: { progress?: { sent: number; total: number | null; steps: Array<{ key: string; sent: number; total: number | null }> } } }
+    const p = mid.job.progress
+    expect(p).toBeDefined()
+    expect(p!.sent).toBe(1300)
+    expect(p!.total).toBe(2000)
+    expect(p!.steps.find((s) => s.key === 'runtime')).toEqual({ key: 'runtime', sent: 1000, total: 1000 })
+    expect(p!.steps.find((s) => s.key === 'engine')).toEqual({ key: 'engine', sent: 300, total: 1000 })
+    await waitJob(ops, jobId)
+  })
+
+  it('extsync real run feeds a sent-only segment (total stays null); the dry-run opens no segment', async () => {
+    const manager = makeManager()
+    manager.syncExtensions = vi.fn(async (_id: string, opts?: { dryRun?: boolean; onProgress?: (sent: number) => void }) => {
+      if (!opts?.dryRun) opts?.onProgress?.(640)
+      return { ok: true, detail: 'dry run' as string, notes: [], results: [] }
+    })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    // Dry-run: no segment (progress stays undefined — nothing is rendered).
+    const dry = await ops.handle({ op: 'extsync', id: 'user@h', payload: { ids: ['a'], dryRun: true } })
+    const dryJobId = (dry.body as { jobId: string }).jobId
+    const dryP = ((await ops.handle({ op: 'job', jobId: dryJobId })).body as { job: { progress?: unknown } }).job.progress
+    expect(dryP).toBeUndefined()
+    await waitJob(ops, dryJobId)
+    // Real run: one open segment, total null, sent live.
+    const real = await ops.handle({ op: 'extsync', id: 'user@h', payload: { ids: ['a'] } })
+    const realJobId = (real.body as { jobId: string }).jobId
+    const p = ((await ops.handle({ op: 'job', jobId: realJobId })).body as { job: { progress?: { sent: number; total: number | null; steps: Array<{ key: string; total: number | null }> } } }).job.progress
+    expect(p).toBeDefined()
+    expect(p!.sent).toBe(640)
+    expect(p!.total).toBeNull()
+    expect(p!.steps[0]).toEqual({ key: 'transfer', sent: 640, total: null })
+    await waitJob(ops, realJobId)
   })
 })

@@ -2793,7 +2793,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         const plan = await op<PruneOutcome>({ op: 'prune', id, payload: { dryRun: true } })
         patchCard(id, (c) => (c.removeCleanup && c.removeCleanup.checked ? { removeCleanup: { ...c.removeCleanup, probe: 'done', plan } } : {}))
       } catch {
-        patchCard(id, (c) => (c.removeCleanup && c.removeCleanup.checked ? { removeCleanup: { ...c.removeCleanup, probe: 'failed' } } : {}))
+        // Unreachable at that moment: cleanup is not offered — the checkbox
+        // disables UNCHECKED (the wording says only the record is removed);
+        // removal itself stays available.
+        patchCard(id, (c) => (c.removeCleanup && c.removeCleanup.checked ? { removeCleanup: { checked: false, probe: 'failed' } } : {}))
       }
     }, id)
   }

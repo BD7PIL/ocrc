@@ -4608,7 +4608,7 @@ describe('OpenChamber extensions card', () => {
     let jobTicks = 0
     const syncPayloads: Array<Record<string, unknown> | undefined> = []
     let extlistCalls = 0
-    const { request, calls } = fakeRequest(async (call) => {
+    const { request } = fakeRequest(async (call) => {
       const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
       if (body?.op === 'extlist') {
@@ -4720,8 +4720,7 @@ describe('OpenChamber extensions card', () => {
     await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy(), { timeout: 8000 })
   })
 
-  it('ticking carry grants before the click lands carryGrants:true in BOTH gate and real op (snapshot flows through)', async () => {
-    const payloads: Array<Record<string, unknown> | undefined> = []
+  it('ticking carry grants before the click lands carryGrants:true in BOTH gate and real op (snapshot flows through)', async () => {    const payloads: Array<Record<string, unknown> | undefined> = []
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -4746,6 +4745,118 @@ describe('OpenChamber extensions card', () => {
     // The snapshot (carryGrants ON at click) rode the gate AND the real op.
     expect(payloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: true, dryRun: true })
     expect(payloads[1]).toEqual({ ids: ['resource-monitor'], carryGrants: true })
+  })
+
+  // ── The classified set is the run set (invariant, pinned) ────────────────
+  // These tests are written pre-fix-failing: the pre-fix delegation
+  // (parameter-less syncExtNow/syncPrefsNow at classification time) re-derived
+  // the set from live card state, so a control ticked while the gate read was
+  // in flight joined the real op absent from the classified plan. The
+  // divergence is asserted, not assumed.
+
+  it('invariant: a checkbox ticked mid-gate never joins the real op — the recorded extsync ids equal the click-time snapshot', { timeout: 20_000 }, async () => {
+    let release!: () => void
+    const holdGate = new Promise<void>((resolve) => { release = resolve })
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          await holdGate
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'OCRC' })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // The gate read is now in flight. Tick the OCRC checkbox UNDER it — a
+    // checkbox the classified plan never saw.
+    await act(async () => { screen.getByRole('checkbox', { name: 'OCRC' }).click() })
+    await act(async () => { release(); await holdGate })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    // The real op carries exactly the click-time ids — the late-ticked row is
+    // absent. (Pre-fix delegation re-derived from live state and would send
+    // both ids.)
+    const real = payloads.find((p) => p?.dryRun !== true)
+    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+  })
+
+  it('invariant: flipping carryGrants mid-gate is ignored — the recorded extsync carryGrants equals the click-time snapshot (false)', { timeout: 20_000 }, async () => {
+    let release!: () => void
+    const holdGate = new Promise<void>((resolve) => { release = resolve })
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          await holdGate
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // Flip carryGrants ON while the gate spinner runs (carry OFF at click):
+    // the pre-fix live read would push the grants — a peer capability write
+    // with no ask.
+    await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
+    await act(async () => { release(); await holdGate })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    const real = payloads.find((p) => p?.dryRun !== true)
+    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+  })
+
+  it('invariant (destructive path): the popup consents to { ids, carryGrants } as ONE snapshot and the op runs exactly that pair, even when the checkboxes changed under it', { timeout: 20_000 }, async () => {
+    let release!: () => void
+    const holdGate = new Promise<void>((resolve) => { release = resolve })
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          await holdGate
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor would update v1.5.0 -> v1.6.0', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'dry-run', detail: 'would update v1.5.0 -> v1.6.0' }] } }
+        }
+        return { status: 200, body: { ok: true, detail: 'sync-extensions: 1 installed', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // Pre-scrim window: flip carryGrants ON mid-gate on a DESTRUCTIVE plan.
+    await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
+    await act(async () => { release(); await holdGate })
+    // The popup consents to the click-time pair.
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    await act(async () => { within(dialog).getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    const real = payloads.find((p) => p?.dryRun !== true)
+    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
   })
 
   it('list.ok === false renders only the banner + notes (no state words, no sync button)', async () => {
@@ -5006,5 +5117,602 @@ describe('OpenChamber preferences card', () => {
     expect(screen.getByText(zhCN.prefsStateChanged)).toBeTruthy()
     await act(async () => { fake.emitLocale('en') })
     expect(screen.getByText(en.prefsHint)).toBeTruthy()
+  })
+})
+
+// ── 0.27.7 popups: remove + cleanup + install + progress ────────────────────
+
+/** Local extension-list fixture (the card-group's EXT_LIST is describe-scoped;
+ *  these tests need the same shape). */
+const EXT_LIST_LOCAL = {
+  ok: true, notes: [], detail: '2 local extension(s), 1 on the remote',
+  entries: [
+    {
+      id: 'resource-monitor', name: 'Resource Monitor', version: '1.6.0', source: 'git',
+      path: '/home/demo/.config/openchamber/extensions/resource-monitor', grants: ['service'], defaultSelected: true,
+      remote: {
+        id: 'resource-monitor', version: '1.6.0', enabled: true,
+        path: '/home/demo/.ocrc/extensions/resource-monitor',
+        capabilities: { requested: ['service'], granted: ['service'] },
+      },
+      remoteGrants: ['service'], disabled: false, state: 'installed' as const,
+    },
+  ],
+}
+
+describe('remove popup with optional remote cleanup', () => {
+  const PRUNE_PLAN = {
+    ok: true, removed: ['2.2.0'], kept: ['2.3.3', '2.3.3.ocrc-bak'],
+    detail: 'cleared 2.2.0; kept 2.3.3, 2.3.3.ocrc-bak',
+  }
+  const EMPTY_PLAN = { ok: true, removed: [], kept: ['2.3.3'], detail: 'no old version directories to clear' }
+
+  /** Shared fake: list + prune (holdable/failable) + delete as a 202 job with
+   *  the real terminal order (store.remove precedes the done reply). */
+  function removeFake(opts: { plan?: typeof PRUNE_PLAN | typeof EMPTY_PLAN; holdPrune?: boolean; failPrune?: boolean } = {}) {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let pruneCalls = 0
+    const deletePayloads: Array<Record<string, unknown> | undefined> = []
+    let jobTicks = 0
+    let recordRemoved = false
+    const verdict = {
+      ok: true, record: 'removed' as const,
+      stopped: { ok: true, detail: 'stopped' },
+      cleanup: { ok: true, removed: ['2.2.0'], kept: ['2.3.3'], verified: true, detail: 'cleared 2.2.0' },
+    }
+    const { request, calls } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: recordRemoved ? [] : [ROW] } }
+      if (body?.op === 'prune') {
+        pruneCalls += 1
+        if (opts?.failPrune) throw new Error('ssh: connection refused')
+        if (opts?.holdPrune) await held
+        return { status: 200, body: opts?.plan ?? PRUNE_PLAN }
+      }
+      if (body?.op === 'delete') {
+        deletePayloads.push(body.payload)
+        return { status: 202, body: { jobId: 'job-delete' } }
+      }
+      if (body?.op === 'job') {
+        jobTicks += 1
+        if (jobTicks < 2) return { status: 200, body: { job: { state: 'running' } } }
+        // The real service order: store.remove runs BEFORE the done reply —
+        // the terminal tick's subsequent list read omits the row.
+        recordRemoved = true
+        return { status: 200, body: { job: { state: 'done', result: verdict } } }
+      }
+      return { status: 200, body: {} }
+    })
+    return { request, calls, release, held, deletePayloads, pruneCalls: () => pruneCalls, isRemoved: () => recordRemoved }
+  }
+
+  const openRemove = async () => {
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+  }
+
+  it('opens instantly; the standing rule line renders before any fetch; toggle-on issues the lazy ctx-less probe and fills the rows in place', { timeout: 20_000 }, async () => {
+    const f = removeFake({ holdPrune: true })
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    // Checkbox enabled immediately, default off; the rule line is present
+    // before any probe; no prune call yet (no preparation ssh on open).
+    const checkbox = screen.getByRole('checkbox', { name: en.removeCleanupSwitch })
+    expect(f.pruneCalls()).toBe(0)
+    expect(screen.getByText(en.removeCleanupRule)).toBeTruthy()
+    // Toggle-on fires the lazy probe, ctx-less (no console mounts for it).
+    await act(async () => { checkbox.click() })
+    await waitFor(() => expect(f.pruneCalls()).toBe(1))
+    expect(document.querySelector('[data-testid^="console-"]')).toBeNull()
+    // While the probe is in flight confirm is disabled — the consent must see
+    // the list it consents to.
+    expect((within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }) as HTMLButtonElement).disabled).toBe(true)
+    await act(async () => { f.release(); await f.held })
+    // Rows fill in place: victims + kept + the manager's own detail line.
+    await waitFor(() => expect(screen.getByText('2.2.0')).toBeTruthy())
+    expect(screen.getByText('2.3.3.ocrc-bak')).toBeTruthy()
+    expect(screen.getByText(PRUNE_PLAN.detail)).toBeTruthy()
+    // Landed plan unblocks confirm.
+    await waitFor(() => expect((within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }) as HTMLButtonElement).disabled).toBe(false))
+  })
+
+  it('a zero-victim probe keeps confirm enabled with the honest nothing-to-clear row; confirm sends cleanup:true', { timeout: 20_000 }, async () => {
+    const f = removeFake({ plan: EMPTY_PLAN })
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    await act(async () => { screen.getByRole('checkbox', { name: en.removeCleanupSwitch }).click() })
+    await waitFor(() => expect(screen.getByText(en.cleanupNothing)).toBeTruthy())
+    // §2.5's deliberate exception to the dead-end rule: removal is the
+    // primary action the user has already decided on.
+    await waitFor(() => expect((within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }) as HTMLButtonElement).disabled).toBe(false))
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    await waitFor(() => expect(f.deletePayloads).toHaveLength(1))
+    expect(f.deletePayloads[0]).toEqual({ cleanup: true })
+  })
+
+  it('an unreachable probe disables the cleanup checkbox (unchecked + unavailable wording); removal stays available and sends no cleanup', { timeout: 20_000 }, async () => {
+    const f = removeFake({ failPrune: true })
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    await act(async () => { screen.getByRole('checkbox', { name: en.removeCleanupSwitch }).click() })
+    await waitFor(() => expect(screen.getByText(en.removeCleanupUnavailable)).toBeTruthy())
+    const checkbox = screen.getByRole('checkbox', { name: en.removeCleanupSwitch }) as HTMLButtonElement & { disabled: boolean }
+    expect(checkbox.getAttribute('aria-disabled') === 'true' || checkbox.disabled === true).toBe(true)
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    await waitFor(() => expect(f.deletePayloads).toHaveLength(1))
+    // Only the record goes — no cleanup payload.
+    expect(f.deletePayloads[0]).toBeUndefined()
+  })
+
+  it('Escape/cancel produce no delete and no prune', { timeout: 20_000 }, async () => {
+    const f = removeFake()
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    await act(async () => { screen.getByRole('checkbox', { name: en.removeCleanupSwitch }).click() })
+    await waitFor(() => expect(f.pruneCalls()).toBe(1))
+    await act(async () => { fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(f.deletePayloads).toHaveLength(0)
+    expect(f.isRemoved()).toBe(false)
+    // Cancel path: re-open and cancel via the button — still nothing sent.
+    await openRemove()
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.cancelLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(f.deletePayloads).toHaveLength(0)
+  })
+
+  it('the verdict survives card death (terminal-tick order: store.remove before the done reply): page banner outside the dead card; Done dismisses', { timeout: 30_000 }, async () => {
+    const f = removeFake()
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    await act(async () => { screen.getByRole('checkbox', { name: en.removeCleanupSwitch }).click() })
+    await waitFor(() => expect(f.pruneCalls()).toBe(1))
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    // The popup closes; the console carries the run while the card lives.
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    // Terminal tick: the record is gone, the card and its console die with it,
+    // and the PAGE banner concludes the flow — outside the dead card.
+    await waitFor(() => expect(screen.queryByText('EL7 box')).toBeNull(), { timeout: 8000 })
+    await waitFor(() => expect(screen.getByText(en.removeVerdictTitle)).toBeTruthy(), { timeout: 8000 })
+    expect(screen.getByText('Server removed. Remote instance stopped. Old versions cleaned up (1 directory).')).toBeTruthy()
+    expect(document.querySelector('[data-testid^="console-"]')).toBeNull()
+    // Done dismisses.
+    await act(async () => { screen.getByRole('button', { name: en.removeVerdictDone }).click() })
+    await waitFor(() => expect(screen.queryByText(en.removeVerdictTitle)).toBeNull())
+  })
+
+  it('the unreachable verdict renders the cleanup-skipped line (warning tone, never a green claim)', { timeout: 30_000 }, async () => {
+    let jobTicks = 0
+    let recordRemoved = false
+    const unreachableVerdict = {
+      ok: true, record: 'removed' as const,
+      stopped: { ok: false, detail: 'ssh: connection refused' },
+      cleanup: { ok: false, removed: [] as string[], kept: [] as string[], verified: false, detail: 'ssh: connection refused' },
+    }
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: recordRemoved ? [] : [ROW] } }
+      if (body?.op === 'delete') return { status: 202, body: { jobId: 'job-del-unreachable' } }
+      if (body?.op === 'job') {
+        jobTicks += 1
+        if (jobTicks < 2) return { status: 200, body: { job: { state: 'running' } } }
+        recordRemoved = true
+        return { status: 200, body: { job: { state: 'done', result: unreachableVerdict } } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await openRemove()
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    await waitFor(() => expect(screen.queryByText('EL7 box')).toBeNull(), { timeout: 8000 })
+    // The composed line states both facts plainly in one sentence, with the
+    // manager's own reason folded in — never a green claim.
+    await waitFor(() => expect(screen.getByText(/Server removed\. Could not reach the remote machine — stop and cleanup not performed \(ssh: connection refused\)\./)).toBeTruthy(), { timeout: 8000 })
+  })
+})
+
+describe('remove verdict on the re-attach path', () => {
+  const VERDICT = {
+    ok: true, record: 'removed' as const,
+    stopped: { ok: true, detail: 'stopped' },
+    cleanup: { ok: true, removed: ['2.2.0'], kept: ['2.3.3'], verified: true, detail: 'cleared 2.2.0' },
+  }
+
+  /** Confirm a delete+cleanup → unmount mid-job → remount while the job runs
+   *  (the row exists, state `cleaning`) → the re-attach gate fires → drive to
+   *  terminal. `reattachOp` controls whether the re-attach reply carries
+   *  job.op (the control run omits it — no banner may be claimed). */
+  function reattachFake(reattachOp: boolean) {
+    let jobTicks = 0
+    let recordRemoved = false
+    let reattachAsked = false
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; jobId?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: recordRemoved ? [] : [{ ...ROW, status: { ...ROW.status, state: 'cleaning' } }] } }
+      if (body?.op === 'delete') return { status: 202, body: { jobId: 'job-del-re' } }
+      if (body?.op === 'job' && body?.jobId === undefined) {
+        // The by-instance re-attach lookup (no jobId).
+        reattachAsked = true
+        if (recordRemoved) return { status: 404, body: { error: 'no job for this instance' } }
+        return { status: 200, body: { jobId: 'job-del-re', job: { ...(reattachOp ? { op: 'delete' } : {}), state: 'running', startedAt: Date.now() } } }
+      }
+      if (body?.op === 'job') {
+        jobTicks += 1
+        // Keep the job running for several ticks so the test can unmount and
+        // remount mid-job.
+        if (jobTicks < 6) return { status: 200, body: { job: { state: 'running' } } }
+        recordRemoved = true
+        return { status: 200, body: { job: { state: 'done', result: VERDICT } } }
+      }
+      return { status: 200, body: {} }
+    })
+    return { request, wasReattachAsked: () => reattachAsked }
+  }
+
+  it('a re-attached delete job (reply carries job.op) renders the page banner when the job finishes; the card dies first', { timeout: 40_000 }, async () => {
+    const f = reattachFake(true)
+    const first = render(<RemoteInstance request={f.request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    // Switch panels mid-job: unmount; the service-side job keeps running.
+    await act(async () => { first.unmount() })
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    // The row still exists, state `cleaning` → the re-attach gate fires.
+    await waitFor(() => expect(f.wasReattachAsked()).toBe(true), { timeout: 8000 })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeTruthy(), { timeout: 8000 })
+    // Drive to terminal: the banner appears from the re-attached poll's
+    // consumed result.
+    await waitFor(() => expect(screen.getByText(en.removeVerdictTitle)).toBeTruthy(), { timeout: 12000 })
+    expect(screen.getByText('Server removed. Remote instance stopped. Old versions cleaned up (1 directory).')).toBeTruthy()
+    expect(screen.queryByText('EL7 box')).toBeNull()
+  })
+
+  it('control run: a re-attach reply that omits job.op claims no banner (guards the field\'s necessity)', { timeout: 40_000 }, async () => {
+    const f = reattachFake(false)
+    const first = render(<RemoteInstance request={f.request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.removeConfirm }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await act(async () => { first.unmount() })
+    await act(async () => { render(<RemoteInstance request={f.request} host={STUB_HOST} />) })
+    await waitFor(() => expect(f.wasReattachAsked()).toBe(true), { timeout: 8000 })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeTruthy(), { timeout: 8000 })
+    await waitFor(() => expect(screen.queryByText('EL7 box')).toBeNull(), { timeout: 12000 })
+    // The result stays unidentified without job.op: no banner.
+    await act(async () => { await Promise.resolve() })
+    expect(screen.queryByText(en.removeVerdictTitle)).toBeNull()
+  })
+})
+
+describe('deleteVerdictLine composer (en + zh)', () => {
+  const stoppedOk = { ok: true, detail: 'stopped' }
+  const stoppedFail = { ok: false, detail: 'ssh: connection refused' }
+  const cleaned = (n: number) => ({ ok: true, removed: Array.from({ length: n }, (_, i) => String(i)), kept: [] as string[], verified: true, detail: 'cleared' })
+  const skipped = { ok: false, removed: [] as string[], kept: [] as string[], verified: false, detail: 'ssh: connection refused' }
+
+  it('verified line: record removed + stopped + cleanup verified (exact wording, singular and plural)', () => {
+    expect(en.deleteVerdictLine(stoppedOk, cleaned(2))).toBe('Server removed. Remote instance stopped. Old versions cleaned up (2 directories).')
+    expect(en.deleteVerdictLine(stoppedOk, cleaned(1))).toBe('Server removed. Remote instance stopped. Old versions cleaned up (1 directory).')
+  })
+
+  it('stopped-failed line (the doc example with the manager\'s own reason folded in)', () => {
+    expect(en.deleteVerdictLine(stoppedFail, skipped)).toBe('Server removed. Could not reach the remote machine — stop and cleanup not performed (ssh: connection refused).')
+    expect(en.deleteVerdictLine(stoppedFail, undefined)).toBe('Server removed. Could not reach the remote machine — the instance was not stopped.')
+  })
+
+  it('cleanup-skipped / cleanup-failed lines fold the manager\'s own reason', () => {
+    expect(en.deleteVerdictLine(stoppedOk, skipped)).toBe('Server removed. Remote instance stopped. Remote cleanup could not be performed: ssh: connection refused')
+    expect(en.deleteVerdictLine(stoppedOk, { ...skipped, detail: 'prune script exited 3' })).toBe('Server removed. Remote instance stopped. Remote cleanup could not be performed: prune script exited 3')
+  })
+
+  it('zero victims reads as checked-but-no-op, never a fake "cleaned"', () => {
+    expect(en.deleteVerdictLine(stoppedOk, cleaned(0))).toBe('Server removed. Remote instance stopped. No old version directories existed — nothing to clear.')
+  })
+
+  it('no cleanup opted: no cleanup sentence at all', () => {
+    expect(en.deleteVerdictLine(stoppedOk, undefined)).toBe('Server removed. Remote instance stopped.')
+  })
+
+  it('zh composer: same signature, structural assertions (CJK outside the word list is unbaselineed)', () => {
+    // Derive the shared head sentence as the longest common prefix of two
+    // composer outputs instead of writing CJK literals (the hygiene gate
+    // treats CJK runs outside the zh word list as unbaselineed findings).
+    const a = zhCN.deleteVerdictLine(stoppedOk, undefined)
+    const b = zhCN.deleteVerdictLine(stoppedFail, skipped)
+    let k = 0
+    while (k < a.length && k < b.length && a[k] === b[k]) k += 1
+    const head = a.slice(0, k)
+    expect(head.length).toBeGreaterThan(4)
+    const zh1 = zhCN.deleteVerdictLine(stoppedOk, cleaned(2))
+    expect(zh1.startsWith(head)).toBe(true)
+    expect(zh1).toContain('2')
+    expect(zh1.length).toBeGreaterThan(head.length)
+    // The cleanup-skipped zh line folds the manager's own reason, like en.
+    expect(zhCN.deleteVerdictLine(stoppedOk, skipped)).toContain('ssh: connection refused')
+    expect(b).toContain('ssh: connection refused')
+    expect(a.startsWith(head)).toBe(true)
+  })
+})
+
+describe('byte-weighted progress readouts', () => {
+  it('composers state their own basis; the chip form is the short segment one (en + zh)', () => {
+    expect(en.progressJobPercent(87)).toBe('87% of the transfer bytes already underway')
+    expect(en.progressStepPercent('App pack', 42)).toBe('App pack: 42% of this transfer')
+    expect(en.progressChipPercent('app pack', 42)).toBe('app pack 42%')
+    expect(en.progressBytes('3.2')).toBe('3.2 MB transferred so far')
+    expect(en.progressBytesUnknownTotal).toBe('transferring… (total size unknown)')
+    expect(zhCN.progressJobPercent(87)).toContain('87%')
+    expect(zhCN.progressChipPercent('app pack', 42)).toContain('app pack')
+    expect(zhCN.progressBytes('3.2')).toContain('3.2 MB')
+  })
+
+  /** Drive a console through the re-attach path (no UI clicks needed): the row
+   *  reads `provisioning`, the by-instance lookup answers a running job with
+   *  steps + progress, and the resumed poll patches exactly what the fake
+   *  carried. */
+  function progressFake(steps: Array<Record<string, unknown> | undefined>, progress: Array<Record<string, unknown> | undefined>) {
+    let tick = 0
+    return fakeRequest(async (call) => {
+      const body = call.body as { op?: string; jobId?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'provisioning' } }] } }
+      if (body?.op === 'job' && body?.jobId === undefined) {
+        return { status: 200, body: { jobId: 'job-prog', job: { state: 'running', startedAt: Date.now(), steps: steps[0], progress: progress[0] } } }
+      }
+      if (body?.op === 'job') {
+        tick += 1
+        // Hold segment 1 for several ticks (the assertions must observe it
+        // through real poll ticks), then hand over to segment 2.
+        const i = tick < 5 ? 0 : Math.min(tick - 4, progress.length - 1)
+        return { status: 200, body: { job: { state: 'running', steps: steps[i], progress: progress[i] } } }
+      }
+      return { status: 200, body: {} }
+    })
+  }
+
+  it('console head carries the unclamped aggregate (a first-segment completion does not pin 100%); the chip and step row carry the segment readout only', { timeout: 40_000 }, async () => {
+    const steps = [
+      { mode: 'push', items: [{ key: 'runtime', state: 'active' }, { key: 'engine', state: 'pending' }, { key: 'app', state: 'pending' }] },
+      { mode: 'push', items: [{ key: 'runtime', state: 'done' }, { key: 'engine', state: 'active' }, { key: 'app', state: 'pending' }] },
+    ]
+    const progress = [
+      // Segment 1 mid-flight: 840/2000 → 42%.
+      { sent: 840, total: 2000, steps: [{ key: 'runtime', sent: 840, total: 2000 }] },
+      // Segment 1 closed at 2000/2000, segment 2 opened: aggregate = 2300/3000
+      // = 76% — the raw ratio, deliberately NOT pinned at the first segment's
+      // 100%.
+      { sent: 2300, total: 3000, steps: [{ key: 'runtime', sent: 2000, total: 2000 }, { key: 'engine', sent: 300, total: 1000 }] },
+    ]
+    const { request } = progressFake(steps, progress)
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeTruthy(), { timeout: 8000 })
+    // Segment-scoped readout under the active step row + the exact head
+    // aggregate.
+    await waitFor(() => expect(screen.getByTestId('progress-runtime')).toBeTruthy(), { timeout: 8000 })
+    expect(screen.getByTestId('progress-runtime').textContent).toBe(en.progressStepPercent(en.applyStepPushRuntime, 42))
+    expect(screen.getByTestId('console-progress').textContent).toContain(en.progressJobPercent(42))
+    // Segment 2 opens (next poll tick): the readout restarts under the new
+    // label and the aggregate follows the raw ratio (76%) — no clamp.
+    await waitFor(() => expect(screen.getByTestId('progress-engine')).toBeTruthy(), { timeout: 12000 })
+    expect(screen.getByTestId('progress-engine').textContent).toBe(en.progressStepPercent(en.applyStepInstallEngine, 30))
+    expect(screen.getByTestId('console-progress').textContent).toContain(en.progressJobPercent(76))
+    // Collapse → the chip: middle slot = the SEGMENT percent only (never the
+    // aggregate), stopwatch tail intact.
+    await act(async () => { screen.getByRole('button', { name: en.consoleCollapse }).click() })
+    const chip = document.querySelector('[data-chip="true"] .oc-result-chip')?.textContent ?? ''
+    expect(chip).toContain(en.progressChipPercent(en.applyStepInstallEngine, 30))
+    expect(chip).toContain('running')
+    expect(chip).not.toContain(en.progressJobPercent(76))
+  })
+
+  it('unknown totals render bytes + the unknown-total line, no percent anywhere, and an empty chip middle slot', { timeout: 40_000 }, async () => {
+    const { request } = progressFake(
+      [undefined],
+      [
+        { sent: 640, total: null, steps: [{ key: 'extensions', sent: 640, total: null }] },
+        { sent: 1200, total: null, steps: [{ key: 'extensions', sent: 1200, total: null }] },
+      ],
+    )
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeTruthy(), { timeout: 8000 })
+    await waitFor(() => expect(screen.getByTestId('console-progress')).toBeTruthy(), { timeout: 8000 })
+    const head = screen.getByTestId('console-progress')
+    expect(head.textContent).toContain(en.progressBytesUnknownTotal)
+    expect(head.textContent).toContain('MB')
+    expect(head.textContent).not.toContain('%')
+    // No step rows exist (extsync jobs carry no step track) → no segment
+    // percent anywhere; collapse → the chip's middle slot stays empty.
+    await act(async () => { screen.getByRole('button', { name: en.consoleCollapse }).click() })
+    const chip = document.querySelector('[data-chip="true"] .oc-result-chip')?.textContent ?? ''
+    expect(chip).not.toContain('%')
+    expect(chip).toContain('running')
+  })
+})
+
+describe('gate reads are console-silent and lock-exempt (§2.0)', () => {
+  it('the ext gate read (dry-run in flight) mounts no console and no modal; the trigger shows the inline preparing title', { timeout: 20_000 }, async () => {
+    let release!: () => void
+    const holdGate = new Promise<void>((resolve) => { release = resolve })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_LOCAL }
+      if (body?.op === 'extsync') {
+        if (body.payload?.dryRun === true) {
+          await holdGate
+          return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        return { status: 202, body: { jobId: 'job-gate-silent' } }
+      }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'synced', notes: [], results: [] } } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // Mid-gate: the trigger shows the inline spinner + preparing title; NO
+    // modal anywhere on the safe path; NO console mounts.
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.popupPreparing))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeNull()
+    await act(async () => { release(); await holdGate })
+  })
+
+  it('the cleanup popup\'s preparation read is ctx-less (no console); a failed read lands in the POPUP\'s banner with retry, never on the card', { timeout: 20_000 }, async () => {
+    const { request, calls } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'prune') throw new Error('ssh: connection refused')
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.cleanupMenuLabel).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(en.popupPrepFailed)).toBeTruthy())
+    expect(screen.getByText(/ssh: connection refused/)).toBeTruthy()
+    expect(screen.getByText(en.cleanupUnreachable)).toBeTruthy()
+    // No console for the read; the card-level error banner is absent.
+    expect(document.querySelector('[data-testid^="console-"]')).toBeNull()
+    expect(screen.queryByText(en.errorTitle)).toBeNull()
+    // Retry re-runs the read (the popup never closes itself on failure).
+    await act(async () => { screen.getByRole('button', { name: en.popupRetry }).click() })
+    await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'prune').length).toBeGreaterThanOrEqual(2))
+    expect(screen.getByText(en.popupPrepFailed)).toBeTruthy()
+  })
+})
+
+describe('lock-state split (§2.0 behavior change)', () => {
+  it('with a write lock held: the ext sync trigger stays enabled and runs its gate read lock-exempt; a safe gate landing under the lock falls through to the popup with confirm so disabled', { timeout: 20_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'offline' } }] } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-lock-held' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_LOCAL }
+      if (body?.op === 'extsync' && body.payload?.dryRun === true) {
+        // The gate's safe plan lands while the lock is held.
+        return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // Hold a write lock (a start job that never settles) — the row reads
+    // offline so the primary action is Start.
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    // Lock-exempt trigger: enabled under the lock.
+    expect((screen.getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // The safe plan landed under the lock → fall through to the popup; no
+    // write was auto-started by the click that predates the lock.
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    const confirm = within(screen.getByRole('alertdialog')).getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.closest('[title]')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyUp))
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'extsync' && (c.body as { payload?: Record<string, unknown> })?.payload?.dryRun !== true)).toBe(false)
+  })
+})
+
+describe('install popup (§2.1)', () => {
+  it('arm opens the popup with the variant body + itemized plan rows; focus lands on the footer cancel and returns to the trigger; Escape sends nothing (en → zh-CN → back)', { timeout: 20_000 }, async () => {
+    const fake = makeHost()
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('New machine')).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planActionsHead)).toBeTruthy())
+    const trigger = screen.getByRole('button', { name: /Install on the remote machine/ })
+    await act(async () => { trigger.focus(); trigger.click() })
+    // The popup replaces the inline row: variant body + the plan's action rows.
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    expect(screen.getByText(en.installPopupTitle)).toBeTruthy()
+    expect(screen.getByText(en.confirmWriteText)).toBeTruthy()
+    // Initial focus: the footer's cancel-side control (not the first body
+    // control).
+    expect((document.activeElement as HTMLElement).textContent).toBe(en.cancelLabel)
+    // Bilingual mid-open.
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.installPopupTitle)).toBeTruthy()
+    expect(screen.getByText(zhCN.confirmWriteText)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    // Escape dismisses without writing; focus returns to the trigger.
+    await act(async () => { fireEvent.keyDown(dialog, { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    expect(calls.some((c) => (c.body as { op?: string })?.op === 'apply')).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('reuse-plan body variant says reuse; confirm sends apply {confirm:true} and closes the popup', { timeout: 20_000 }, async () => {
+    const REUSE_PLAN = {
+      ...PLAN,
+      provision: 'reuse' as const,
+      actions: [BACKEND.reuseIntro, BACKEND.checksPassed],
+    }
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: REUSE_PLAN }
+      if (body?.op === 'apply') return { status: 202, body: { jobId: 'job-apply-reuse' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'done', result: { ok: true, detail: 'reuse installed: checks passed' } } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('New machine')).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planActionsHead)).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.armReuseBtn }).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.confirmReuseText)).toBeTruthy()
+    await act(async () => { within(screen.getByRole('alertdialog')).getByRole('button', { name: en.confirmCheck }).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'apply')).toBe(true))
+    const apply = calls.find((c) => (c.body as { op?: string })?.op === 'apply')
+    expect((apply?.body as { payload?: Record<string, unknown> })?.payload).toEqual({ confirm: true })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+  })
+
+  it('FAIL rows gate the arm trigger itself: it disables with the gate text and opens no popup', { timeout: 20_000 }, async () => {
+    const FAIL_PLAN = {
+      ...PLAN,
+      provision: 'reuse' as const,
+      actions: [BACKEND.failRuntime, BACKEND.checksPassed],
+    }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [FRESH] } }
+      if (body?.op === 'plan') return { status: 200, body: FAIL_PLAN }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('New machine')).toBeTruthy())
+    await act(async () => { screen.getByText(en.checkAndInstall).click() })
+    await waitFor(() => expect(screen.getByText(en.planActionsHead)).toBeTruthy())
+    expect((screen.getByRole('button', { name: en.armReuseBtn }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 })

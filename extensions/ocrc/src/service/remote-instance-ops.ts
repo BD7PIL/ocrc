@@ -286,32 +286,29 @@ export interface JobProgress {
  *  `onProgress` feeds the open segment), and closes when the step settles —
  *  closed segments freeze. Cache hits / "already in place" steps never open a
  *  segment (no `onProgress` fires), so the percent stays over bytes that really
- *  moved. Sent-only hooks (tar paths) feed a segment whose total stays null.
- *  `beginSegment` opens a segment without a step event (the tar-sync jobs,
- *  which have no step vocabulary). Frozen segments are tracked out-of-band, so
- *  the wire shape stays exactly { key, sent, total }. */
+ *  moved. Sent-only hooks (tar paths) feed a segment whose total stays null:
+ *  the extsync/prefssync handlers open it by keeping the step context unset —
+ *  the first `onProgress` opens the active segment directly. Frozen segments
+ *  are tracked out-of-band, so the wire shape stays exactly { key, sent, total }. */
 function createJobProgress(): {
   progress: JobProgress
   onStep: (key: string, phase: 'start' | 'done' | 'failed') => void
   onProgress: (sent: number, total?: number | null) => void
-  beginSegment: (key: string) => void
 } {
   const progress: JobProgress = { sent: 0, total: 0, steps: [] }
   const frozen = new Set<JobProgressSegment>()
   let activeKey: string | undefined
-  const openSegment = (): JobProgressSegment | undefined => {
-    if (activeKey === undefined) return undefined
-    let seg = progress.steps.find((s) => s.key === activeKey && !frozen.has(s))
+  const openSegment = (key: string): JobProgressSegment => {
+    let seg = progress.steps.find((s) => s.key === key && !frozen.has(s))
     if (!seg) {
-      seg = { key: activeKey, sent: 0, total: null }
+      seg = { key, sent: 0, total: null }
       progress.steps.push(seg)
     }
     return seg
   }
-  const closeSegment = (): void => {
-    const seg = progress.steps.find((s) => s.key === activeKey && !frozen.has(s))
+  const closeSegment = (key: string): void => {
+    const seg = progress.steps.find((s) => s.key === key && !frozen.has(s))
     if (seg) frozen.add(seg)
-    activeKey = undefined
   }
   const recompute = (): void => {
     progress.sent = progress.steps.reduce((acc, s) => acc + s.sent, 0)
@@ -323,19 +320,15 @@ function createJobProgress(): {
     progress,
     onStep(key, phase) {
       if (phase === 'start') activeKey = key
-      else if (activeKey === key) closeSegment()
+      else if (activeKey === key) { closeSegment(key); activeKey = undefined }
       recompute()
     },
     onProgress(sent, total = null) {
-      const seg = openSegment()
-      if (!seg) return
+      // The open segment: the active step when there is one (apply/upgrade),
+      // otherwise the tar-sync segment (a single unnamed-context feed).
+      const seg = openSegment(activeKey ?? 'transfer')
       seg.sent = sent
       if (total !== null && total > 0) seg.total = total
-      recompute()
-    },
-    beginSegment(key) {
-      activeKey = key
-      openSegment()
       recompute()
     },
   }
@@ -907,15 +900,20 @@ export function createRemoteInstanceOps({
           return start((job) => {
             // Tar pushes have no denominator (§ the progress spec): one open
             // segment, total stays null throughout, sent is live. The dry-run
-            // moves no bytes and gets no segment (progress stays undefined —
-            // nothing is rendered).
+            // moves no bytes: progress stays undefined (nothing is rendered).
+            if (op.payload?.dryRun === true) {
+              return manager.syncExtensions(op.id, {
+                ids,
+                carryGrants: op.payload?.carryGrants,
+                dryRun: true,
+              })
+            }
             const bytes = createJobProgress()
             job.progress = bytes.progress
-            if (op.payload?.dryRun !== true) bytes.beginSegment('extensions')
             return manager.syncExtensions(op.id, {
               ids,
               carryGrants: op.payload?.carryGrants,
-              dryRun: op.payload?.dryRun === true,
+              dryRun: false,
               onProgress: (sent) => bytes.onProgress(sent),
             })
           }, op.id)
@@ -944,12 +942,17 @@ export function createRemoteInstanceOps({
           return start((job) => {
             // Same tar-segment rule as extsync: sent-only, total null, and no
             // segment at all for a dry-run.
+            if (op.payload?.dryRun === true) {
+              return manager.syncPrefs(op.id, {
+                files: files as PrefsCarryFile[] | undefined,
+                dryRun: true,
+              })
+            }
             const bytes = createJobProgress()
             job.progress = bytes.progress
-            if (op.payload?.dryRun !== true) bytes.beginSegment('preferences')
             return manager.syncPrefs(op.id, {
               files: files as PrefsCarryFile[] | undefined,
-              dryRun: op.payload?.dryRun === true,
+              dryRun: false,
               onProgress: (sent) => bytes.onProgress(sent),
             })
           }, op.id)

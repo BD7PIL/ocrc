@@ -340,14 +340,20 @@ export const en = {
   deleteVerdictLine: (stopped: { ok: boolean; detail: string }, cleanup?: { ok: boolean; removed: string[]; verified: boolean; detail: string }): string => {
     const parts: string[] = ['Server removed.']
     const remoteDown = !stopped.ok
-    if (remoteDown && (!cleanup || !cleanup.verified)) parts.push('Could not reach the remote machine — stop and cleanup not performed.')
-    else if (remoteDown) parts.push('Could not reach the remote machine — the instance was not stopped.')
-    else parts.push('Remote instance stopped.')
-    if (cleanup) {
-      if (cleanup.verified && cleanup.ok) {
-        parts.push(cleanup.removed.length > 0 ? 'Old versions cleaned up (' + String(cleanup.removed.length) + ' directories).' : 'No old version directories existed — nothing to clear.')
-      } else {
-        parts.push('Remote cleanup could not be performed: ' + cleanup.detail)
+    if (remoteDown && cleanup !== undefined && !cleanup.verified) {
+      // The merged honest line: both facts in one sentence (the doc example),
+      // with the manager's own reason folded in.
+      parts.push('Could not reach the remote machine — stop and cleanup not performed (' + cleanup.detail + ').')
+    } else {
+      if (remoteDown) parts.push('Could not reach the remote machine — the instance was not stopped.')
+      else parts.push('Remote instance stopped.')
+      if (cleanup) {
+        if (cleanup.verified && cleanup.ok) {
+          const n = cleanup.removed.length
+          parts.push(n > 0 ? 'Old versions cleaned up (' + String(n) + (n === 1 ? ' directory' : ' directories') + ').' : 'No old version directories existed — nothing to clear.')
+        } else {
+          parts.push('Remote cleanup could not be performed: ' + cleanup.detail)
+        }
       }
     }
     return parts.join(' ')

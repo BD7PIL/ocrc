@@ -974,7 +974,7 @@ body .oc-sdk-separator { font-size: 11px; }
    values render exactly as the poll carried them, never interpolated. The
    indeterminate case (unknown total) renders no bar at all — the active
    step's spinner face already says "moving". No new colors: tokens only. */
-.oc-progress-track { height: 2px; background: var(--surface-muted, transparent); border-radius: 1px; overflow: hidden; }
+.oc-progress-track { height: calc(2rem / 14); background: var(--surface-muted, transparent); border-radius: calc(1rem / 14); overflow: hidden; }
 .oc-progress-fill { height: 100%; background: var(--status-info, #2c6ebd); transform-origin: left center; transform: scaleX(0); transition: transform 0.2s ease-out; }
 /* The active step row's label + percent text + bar stack: the label keeps the
    row's truncate contract, the readout and the bar live under it. */

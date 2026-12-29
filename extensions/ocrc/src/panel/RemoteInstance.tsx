@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
 import { egressModeLabel, networkLabel, phaseLabel, stateLabel, tierLabel } from '../shared/instance-labels.js'
@@ -166,9 +166,10 @@ interface SshIdentityList {
 }
 
 /** The lazy `ssh -G` correction for the selected alias (service-side probe;
- *  the answer only enriches the display summary — dialing stays alias-driven).
- *  Structurally keyless: `-G` reports default identity files even for aliases
- *  configured without one, so a key path can only come from the static parse. */
+ *  the answer refines the linked host/user/port fields — dialing itself stays
+ *  alias-driven). Structurally keyless: `-G` reports default identity files
+ *  even for aliases configured without one, so a key path can only come from
+ *  the static parse. */
 interface SshAliasResolution {
   alias: string
   source: 'ssh-g' | 'static'
@@ -346,9 +347,10 @@ interface FormState {
   sshAuth: 'key' | 'password'
   sshPassword: string
   /** Key quick-pick: an explicit identity for key auth. sshAlias = a
-   *  ~/.ssh/config alias (dialing goes through the alias, the host field stays
-   *  as typed); sshKeyPath = a local private key path. Mutually exclusive;
-   *  both empty = the current default identity. */
+   *  ~/.ssh/config alias (dialing goes through the alias; while it is linked
+   *  the host/user/port/key-path fields mirror what the alias dials, and a
+   *  hand edit of any of them unlinks); sshKeyPath = a local private key
+   *  path. Mutually exclusive; both empty = the current default identity. */
   sshKeyPath: string
   sshAlias: string
   provision: 'push' | 'reuse'
@@ -563,6 +565,11 @@ interface ServerCards {
    *  a failure never leaves the old observed state behind. A successful
    *  start/stop/check/install/upgrade clears it. */
   lastFail?: { op: 'up'; label: string; message: string }
+  /** The head refresh's live-probe verdict for this card: pass (with the
+   *  check time) or failure with the manager's own reason text. One probe per
+   *  refresh click; never set by the background light poll (that stays
+   *  silent). */
+  check?: { ok: boolean; neutral?: boolean; detail: string; at: string }
   /** The start-consent card (the needsConsent handshake): when up is missing
    *  pieces the bridge answers needsConsent + an actions list (zero writes);
    *  the panel shows the list and waits for explicit confirmation — the
@@ -660,29 +667,25 @@ function aliasHeadText(c: SshIdentityCandidate, r: SshAliasResolution | null): s
  * button group (visible controls), **>5** as a compact scrollable list;
  * **typing a path by hand is first-class** — the input is always present and
  * candidates merely accelerate filling it; a key may live at any path outside
- * ~/.ssh. Alias candidates carry their own detail line; selecting one dials
- * through the config as a whole (decided service-side), the host field stays
- * as typed.
+ * ~/.ssh. Alias candidates carry their own detail line.
  *
- * Alias selection is **loud and hard to lose** (0.27.3): with an alias on, a
- * selection marker line sits between the candidates and the path input (the
- * input must stay empty for aliases — an unmarked empty field read as "no
- * identity", and the dial silently fell back to the default key). Empty input
- * events on the path field (a stray focus-poke, an IME composition, an
- * autofill pass — all observed in the field) no longer clear the alias: only
- * a real non-empty entry switches to path mode. Clicking the selected alias
- * again is the explicit way back to the default identity.
- *
- * Plan-B alias display (the ssh-import study): the marker names the linked
- * Host (badge + ✕ unlink), warns that editing any field unlinks it, and shows
- * a **read-only summary** of what the alias would supply (user@host:port ·
- * key), enriched by the service's lazy `ssh -G` probe. Nothing is written
- * into the host/port/user fields and the record keeps dialing through the
- * alias — the escape button ("Dial fields directly") is the one deliberate
- * crossing: it lands the resolved values in the form fields once and drops
- * the alias. Lists with more than 8 candidates gain a filter input (match
- * string = alias + user@host:port); the empty states split honestly between
- * "no config Host entries" and "read failed".
+ * Alias selection (0.27.6 linked-fields semantics): picking an alias writes
+ * what it dials straight into the form — host/user/port/key path mirror the
+ * alias (host falls back to the alias name itself until the lazy `ssh -G`
+ * probe refines the fields; the key path comes from the static parse only),
+ * while the record keeps dialing through the alias (alias wins at save). The
+ * alias-in-force chip sits between the candidates and the path input as two
+ * rows: a success-colored check + "Linked to Host X" badge + ✕ reset, then
+ * the edit-unlink hint — editing any field unlinks the alias and dials
+ * exactly what is filled, and the ✕ resets the whole pick. Clicking the
+ * selected alias again deselects it (explicit "default identity"). Lists with
+ * more than 8 candidates gain a filter input (match string = alias +
+ * user@host:port) and a keyboard-navigable listbox (roving tabindex per the
+ * APG: ↑/↓ move focus, Home/End jump, Enter/Space pick, Tab exits normally,
+ * the filter's ↓/↑ hand off into the list); the empty states split honestly
+ * between "no config Host entries" and "read failed". The selected listbox
+ * row carries an info-colored leading check so selection keeps a colored
+ * affordance on top of the host's selection fill.
  */
 function SshKeyPick(props: {
   list: SshIdentityList | null
@@ -693,9 +696,12 @@ function SshKeyPick(props: {
    *  the probe is in flight or absent). */
   resolved: SshAliasResolution | null
   onPick: (pick: { keyPath?: string; alias?: string }) => void
-  /** Escape hatch: land the resolved values in the form fields once and drop
-   *  the alias (the explicit-fields dialing mode). */
-  onEscapeAlias: () => void
+  /** Hand edits of the key-path field: unlink-on-edit, exactly like the
+   *  other linked fields (host / user / port). */
+  onEditPath: (v: string) => void
+  /** The badge ✕: reset the whole pick (the parent undoes what the landing
+   *  wrote — alias, key path, prefilled host/user, a written port). */
+  onResetPick: () => void
 }) {
   const words = props.words
   const candidates = props.list?.candidates ?? []
@@ -712,6 +718,40 @@ function SshKeyPick(props: {
       ? `${c.value} ${aliasHeadText(c, c.value === props.valueAlias ? props.resolved : null)}`.toLowerCase()
       : `${c.label} ${c.value}`.toLowerCase()
   const shown = filterable && needle ? candidates.filter((c) => searchOf(c).includes(needle)) : candidates
+  // Roving tabindex over the listbox options (APG): exactly one option is
+  // tabbable (the roving one), arrow keys move DOM focus, Home/End jump.
+  // Enter/Space activate the focused option button natively; Tab exits the
+  // widget normally (WCAG 2.1.2 — no focus pull-back) and re-entry lands on
+  // the roving option, which persists across renders. The index clamps to the
+  // current `shown` length: a filter edit shrinks the list under the focus,
+  // and a stale index must not park the tab stop outside the list.
+  const [rovingIdx, setRovingIdx] = useState(0)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const roving = shown.length === 0 ? 0 : Math.min(rovingIdx, shown.length - 1)
+  const optionAt = (idx: number): HTMLButtonElement | null =>
+    listRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]')[idx] ?? null
+  const moveFocus = (idx: number) => {
+    const next = Math.max(0, Math.min(idx, shown.length - 1))
+    setRovingIdx(next)
+    optionAt(next)?.focus()
+  }
+  // Enter/Space are handled explicitly (and prevented) so activation fires
+  // exactly once — the native button keyup click would double-toggle the
+  // pick on top of the keydown handler.
+  const onOptionKeyDown = (e: ReactKeyboardEvent, idx: number) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(roving + 1) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(roving - 1) }
+    else if (e.key === 'Home') { e.preventDefault(); moveFocus(0) }
+    else if (e.key === 'End') { e.preventDefault(); moveFocus(shown.length - 1) }
+    else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(shown[idx]) }
+  }
+  // The filter → list handoff is the primary flow (the list renders exactly
+  // when the filter exists): ↓ enters at the first option, ↑ at the last.
+  const onFilterKeyDown = (e: ReactKeyboardEvent) => {
+    if (shown.length === 0) return
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(0) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(shown.length - 1) }
+  }
   const pick = (c: SshIdentityCandidate) => {
     if (c.kind !== 'alias') return props.onPick({ keyPath: c.value, alias: '' })
     // Clicking the selected alias again deselects it (explicit "default
@@ -731,7 +771,6 @@ function SshKeyPick(props: {
           c.identitiesOnly ? 'IdentitiesOnly' : undefined,
         ].filter(Boolean).join(' · ')
       : c.value
-  const selected = candidates.find((c) => c.kind === 'alias' && c.value === props.valueAlias)
   return (
     <div className="oc-keypick">
       {props.list === null ? <div className="oc-xs oc-muted">{words.sshIdLoading}</div> : null}
@@ -746,8 +785,9 @@ function SshKeyPick(props: {
         <input
           className="oc-keyfilter"
           value={filter}
-          placeholder={words.sshIdFilterLabel}
+          placeholder={words.sshIdFilterPlaceholder}
           aria-label={words.sshIdFilterLabel}
+          onKeyDown={onFilterKeyDown}
           onChange={(e) => setFilter(e.target.value)}
         />
       ) : null}
@@ -772,8 +812,8 @@ function SshKeyPick(props: {
         </div>
       ) : null}
       {asList && shown.length > 0 ? (
-        <div className="oc-keylist" role="listbox" aria-label={words.sshIdListLabel}>
-          {shown.map((c) => (
+        <div ref={listRef} className="oc-keylist" role="listbox" aria-label={words.sshIdListLabel}>
+          {shown.map((c, i) => (
             <button
               key={`${c.kind}:${c.value}`}
               type="button"
@@ -781,10 +821,20 @@ function SshKeyPick(props: {
               data-on={isOn(c) ? 'true' : 'false'}
               role="option"
               aria-selected={isOn(c)}
+              tabIndex={i === roving ? 0 : -1}
               title={detail(c) || c.value}
-              onClick={() => pick(c)}
+              onClick={() => { setRovingIdx(i); pick(c) }}
+              onFocus={() => setRovingIdx(i)}
+              onKeyDown={(e) => onOptionKeyDown(e, i)}
             >
-              <span className="oc-truncate">{label(c)}</span>
+              <span className="oc-keyitem-head">
+                {isOn(c) ? (
+                  <span className="oc-keyitem-check">
+                    <KitIcon name="check" size={12} />
+                  </span>
+                ) : null}
+                <span className="oc-truncate">{label(c)}</span>
+              </span>
               <span className="oc-xs oc-muted oc-truncate">{detail(c) || c.value}</span>
             </button>
           ))}
@@ -792,50 +842,41 @@ function SshKeyPick(props: {
       ) : null}
       {/* Hand-typed path (first-class, always present): shows the full path of
           the selected candidate; editing it directly = pointing at any path
-          (outside ~/.ssh too); with an alias selected the input stays empty
-          and the marker line above names the alias in force. */}
+          (outside ~/.ssh too). With an alias linked the field mirrors the
+          alias's IdentityFile, and any hand edit here unlinks — the chip's
+          hint row says so. */}
       <div className="oc-keypath">
         {props.valueAlias ? (
           <div className="oc-keyalias" data-testid="alias-active">
-            <KitIcon name="check" size={12} />
-            <span className="oc-keyalias-name">{words.sshAliasBadge(props.valueAlias)}</span>
-            <button
-              type="button"
-              className="oc-keyalias-x"
-              aria-label={words.sshAliasUnlink}
-              title={words.sshAliasUnlink}
-              onClick={() => props.onPick({ keyPath: '', alias: '' })}
-            >
-              <KitIcon name="close" size={10} />
-            </button>
-            <span className="oc-keyalias-hint">{words.sshAliasEditHint}</span>
-            <button type="button" className="oc-keyalias-escape" onClick={props.onEscapeAlias}>
-              {words.sshAliasEscape}
-            </button>
-          </div>
-        ) : null}
-        {props.valueAlias && selected ? (
-          <div className="oc-keyalias-summary" data-testid="alias-summary">
-            <span className="oc-truncate">
-              {words.sshAliasFromConfig}
-              {aliasHeadText(selected, props.resolved)}
-              {selected.identityFile ? ` · ${words.sshAliasKeyLabel} ${sshKeyBasename(selected.identityFile)}` : ''}
-            </span>
+            {/* Row 1: success check + "Linked to Host X" badge + ✕ reset (the
+                reset undoes everything the pick wrote). */}
+            <div className="oc-keyalias-row">
+              <span className="oc-keyalias-check">
+                <KitIcon name="check" size={12} />
+              </span>
+              <span className="oc-keyalias-name">{words.sshAliasBadge(props.valueAlias)}</span>
+              <button
+                type="button"
+                className="oc-keyalias-x"
+                aria-label={words.sshAliasUnlink}
+                title={words.sshAliasUnlink}
+                onClick={props.onResetPick}
+              >
+                <KitIcon name="close" size={10} />
+              </button>
+            </div>
+            {/* Row 2: the edit-unlink hint — editing any field unlinks and
+                dials exactly what is filled. */}
+            <div className="oc-keyalias-row">
+              <span className="oc-keyalias-hint">{words.sshAliasEditHint}</span>
+            </div>
           </div>
         ) : null}
         <KitField
           label={words.sshKeyPathLabel}
-          value={props.valueAlias ? '' : props.valuePath}
+          value={props.valuePath}
           mono
-          onChange={(v) => {
-            // With an alias on, the field shows empty by design; an input
-            // event carrying no real text (focus poke / IME / autofill) must
-            // not be read as "user chose the default identity" — only a
-            // non-empty entry switches to path mode. With no alias, the old
-            // contract holds: clearing the field is an explicit clear.
-            if (props.valueAlias && !v.trim()) return
-            props.onPick({ keyPath: v, alias: '' })
-          }}
+          onChange={(v) => props.onEditPath(v)}
           placeholder={words.sshKeyPathPlaceholder}
           helper={props.valueAlias ? undefined : words.sshKeyPathAliasHelper}
         />
@@ -957,6 +998,7 @@ function DiffTree(props: {
               type="button"
               className="oc-tree-caret"
               aria-expanded={open}
+              aria-label={words.treeCaretLabel(tree.name)}
               onClick={() => props.toggleExpanded(tree.path)}
             >
               <KitIcon name="chevron" size={12} />
@@ -1286,15 +1328,25 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  not answered yet. */
   const [sshIdList, setSshIdList] = useState<SshIdentityList | null>(null)
   /** The lazy `ssh -G` correction for the selected alias: one service-side
-   *  probe per pick (1.5s cap); the answer lands here and only enriches the
-   *  summary display — never the form fields, never the record. */
+   *  probe per pick (1.5s cap); the answer lands here and refines the linked
+   *  form fields (display rows use it too) — never the record directly. */
   const [aliasRes, setAliasRes] = useState<{ alias: string; res: SshAliasResolution } | null>(null)
   /** Programmatic-alias-write guard: hand-editing a linked field (host /
    *  port / user / key path) drops the alias, so the alias feature's own
-   *  writes (pick backfill, escape, stale-alias cleanup) must bypass that
-   *  unlink — the ref marks them. Synchronous by construction: every guarded
-   *  write clears the flag in its own `finally`. */
+   *  writes (pick prefill, stale-alias cleanup) must bypass that unlink —
+   *  the ref marks them. Synchronous by construction: every guarded write
+   *  clears the flag in its own `finally`; the async `-G` refinement guards
+   *  itself with the alias-still-linked check inside its functional update. */
   const aliasProgramRef = useRef(false)
+  /** The form as it stood before the first linked pick (host / user / port /
+   *  key path / auth): the badge ✕ restores it verbatim, so reset never
+   *  loses a record's pre-pick values. Seeded from the record when an edit
+   *  form opens already alias-linked; cleared when the link dies by any
+   *  other route (hand edit, stale cleanup, reset itself). */
+  const aliasPickSnapshotRef = useRef<{ host: string; user: string; port: string; sshKeyPath: string; sshAuth: 'key' | 'password' } | null>(null)
+  /** Probe generation counter: picking alias B supersedes a still-in-flight
+   *  A probe, and a slow A reply must not clobber B's landed resolution. */
+  const aliasProbeSeqRef = useRef(0)
   /** Ownership model: every server owns all of its attached-card state. Writes
    *  go through patchCard (functional updates), reads through card(id)
    *  (defaulting to EMPTY) — no more `xxxFor?.id === row.id` gatekeeping. */
@@ -1357,6 +1409,99 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     return reply.instances ?? []
   }, [request])
 
+  const pollJob = useCallback(
+    /** Drive one started job to its terminal state: 1s ticks, the step track
+     *  and log tail land on the card's console, and every tick reconciles the
+     *  list (the badge tracks the manager's runtime table). Terminal exits
+     *  patch the console (done/error) and return/throw the verdict — the same
+     *  completion path for a fresh 202 (via `op`) and for a re-attached job
+     *  (the re-attach effect below resumes an orphaned service-side job here,
+     *  so a remount never forks the finish-up behavior). */
+    async <T,>(jobId: string, ctx?: { id: string; label: string }, actx?: { jobId?: string; pollFresh?: boolean }): Promise<T> => {
+      const deadline = Date.now() + 10 * 60_000
+      let lastState: string | undefined
+      let pollFailures = 0
+      while (Date.now() < deadline) {
+        // Unmount = suspend forever at the top of the tick (see the
+        // disposedRef note). Suspend, not break/throw: any downstream of this
+        // coroutine (run's catch/finally) writes React state; suspending
+        // freezes it at the most harmless point and never dispatches after
+        // unmount.
+        if (disposedRef.current) await new Promise<never>(() => {})
+        await new Promise((r) => setTimeout(r, 1_000))
+        await suspendIfDisposed()
+        // Start of tick: record "list not yet refreshed" — a throwing poll
+        // request stops here at false.
+        if (actx) actx.pollFresh = false
+        let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        try {
+          reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
+            request, '/remote-instance', { op: 'job', jobId })
+        } catch (err) {
+          // One network hiccup is not a job failure — only 3 consecutive poll
+          // failures count as error; the error is flagged pollLost (result
+          // unknown: the job may still finish on the peer, callers must not
+          // book it as a business failure).
+          pollFailures += 1
+          if (pollFailures < 3) continue
+          const lost = new Error((err as Error).message) as Error & { pollLost?: boolean }
+          lost.pollLost = true
+          // A failed poll request ≠ the job still running — the console moves
+          // to error instead of staying running forever; the error keeps
+          // propagating for run to land as a card-level banner.
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
+            ? { console: { ...c.console, phase: 'error', ok: false, summary: words.pollLost(lost.message) } } : {}))
+          throw lost
+        }
+        pollFailures = 0
+        await suspendIfDisposed()
+        // Unmount inside the tick (microtask window): skip the rest of this
+        // tick's dispatches too.
+        if (ctx && !disposedRef.current) {
+          patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
+          try {
+            const seq = ++rowsSeqRef.current
+            const rowsNow = await fetchRows()
+            await suspendIfDisposed()
+            const rowsCurrent = seq === rowsSeqRef.current
+            if (rowsCurrent) setRows(rowsNow)
+            // This tick's reconciliation happened — every later done/error
+            // exit of this run counts as "already brought up to date".
+            if (actx) actx.pollFresh = true
+            const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
+            if (st && !disposedRef.current) {
+              // Observed state word → semantic phase label (checking /
+              // installing / starting / done / failed). The sampling
+              // limitation of the observation method is documented on
+              // instance-labels.phaseLabel — stated plainly, never faked.
+              const label = phaseLabel(st, locale)
+              if (label !== lastState) {
+                lastState = label
+                const at = Date.now()
+                patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
+                  ? { console: { ...c.console, phases: [...c.console.phases, { text: label, at }] } } : {}))
+              }
+            }
+          } catch { /* a failed list read does not disturb the job poll itself */ }
+        }
+        if (reply.job.state === 'done') {
+          const result = reply.job.result as ({ ok?: boolean; detail?: string } | undefined)
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, phase: 'done', ok: result?.ok !== false, summary: result?.detail } } : {}))
+          return reply.job.result as T
+        }
+        if (reply.job.state === 'error') {
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, phase: 'error', ok: false, summary: reply.job.error ?? words.opFailed } } : {}))
+          throw new Error(reply.job.error ?? words.opFailed)
+        }
+      }
+      throw new Error(words.opTimeout)
+    },
+    [request, fetchRows, patchCard, suspendIfDisposed, words, locale],
+  )
+
   const op = useCallback(
     /** `actx` (action context): when an op starts a polled job it writes **this
      *  action's own jobId** back — run's finish-up refresh uses it to decide
@@ -1389,90 +1534,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             console: { label: ctx.label, jobId, startedAt: Date.now(), lines: [], phases: [], phase: 'running', chip: false },
           }))
         }
-        const deadline = Date.now() + 10 * 60_000
-        let lastState: string | undefined
-        let pollFailures = 0
-        while (Date.now() < deadline) {
-          // Unmount = suspend forever at the top of the tick (see the
-          // disposedRef note). Suspend, not break/throw: any downstream of this
-          // coroutine (run's catch/finally) writes React state; suspending
-          // freezes it at the most harmless point and never dispatches after
-          // unmount.
-          if (disposedRef.current) await new Promise<never>(() => {})
-          await new Promise((r) => setTimeout(r, 1_000))
-          await suspendIfDisposed()
-          // Start of tick: record "list not yet refreshed" — a throwing poll
-          // request stops here at false.
-          if (actx) actx.pollFresh = false
-          let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
-          try {
-            reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
-              request, '/remote-instance', { op: 'job', jobId })
-          } catch (err) {
-            // One network hiccup is not a job failure — only 3 consecutive poll
-            // failures count as error; the error is flagged pollLost (result
-            // unknown: the job may still finish on the peer, callers must not
-            // book it as a business failure).
-            pollFailures += 1
-            if (pollFailures < 3) continue
-            const lost = new Error((err as Error).message) as Error & { pollLost?: boolean }
-            lost.pollLost = true
-            // A failed poll request ≠ the job still running — the console moves
-            // to error instead of staying running forever; the error keeps
-            // propagating for run to land as a card-level banner.
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
-              ? { console: { ...c.console, phase: 'error', ok: false, summary: words.pollLost(lost.message) } } : {}))
-            throw lost
-          }
-          pollFailures = 0
-          await suspendIfDisposed()
-          // Unmount inside the tick (microtask window): skip the rest of this
-          // tick's dispatches too.
-          if (ctx && !disposedRef.current) {
-            patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
-            try {
-              const seq = ++rowsSeqRef.current
-              const rowsNow = await fetchRows()
-              await suspendIfDisposed()
-              const rowsCurrent = seq === rowsSeqRef.current
-              if (rowsCurrent) setRows(rowsNow)
-              // This tick's reconciliation happened — every later done/error
-              // exit of this run counts as "already brought up to date".
-              if (actx) actx.pollFresh = true
-              const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
-              if (st && !disposedRef.current) {
-                // Observed state word → semantic phase label (checking /
-                // installing / starting / done / failed). The sampling
-                // limitation of the observation method is documented on
-                // instance-labels.phaseLabel — stated plainly, never faked.
-                const label = phaseLabel(st, locale)
-                if (label !== lastState) {
-                  lastState = label
-                  const at = Date.now()
-                  patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
-                    ? { console: { ...c.console, phases: [...c.console.phases, { text: label, at }] } } : {}))
-                }
-              }
-            } catch { /* a failed list read does not disturb the job poll itself */ }
-          }
-          if (reply.job.state === 'done') {
-            const result = reply.job.result as ({ ok?: boolean; detail?: string } | undefined)
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, phase: 'done', ok: result?.ok !== false, summary: result?.detail } } : {}))
-            return reply.job.result as T
-          }
-          if (reply.job.state === 'error') {
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, phase: 'error', ok: false, summary: reply.job.error ?? words.opFailed } } : {}))
-            throw new Error(reply.job.error ?? words.opFailed)
-          }
-        }
-        throw new Error(words.opTimeout)
+        return pollJob<T>(jobId, ctx, actx)
       }
       return first as T
     },
-    [request, fetchRows, patchCard, suspendIfDisposed, words, locale],
+    [request, suspendIfDisposed, patchCard, pollJob],
   )
 
   /** Fetch the list into rows. `silent`: sets no page-level error and clears no
@@ -1540,6 +1606,97 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }, 15_000)
     return () => clearInterval(t)
   }, [host, refresh])
+
+  // Job re-attach (field incident: switching extension panels remounts this
+  // component — the service-side job keeps running to completion, but the
+  // step track and the operation console were lost with the component state).
+  // While a card's record reads as actively working and the card has no
+  // console yet, ask the service — once per id per mount — for that
+  // instance's job ({op:'job', id}: the running one first, else the most
+  // recent terminal one inside the TTL). A hit re-attaches the console (the
+  // service reply carries the jobId) and resumes the normal poll loop, so the
+  // terminal path is the poll's own completion — console verdict + final-tick
+  // list refresh — and a stale "installing" badge is corrected by the same
+  // mechanism as a normally-completed poll. A miss (the common "no job ever
+  // started" case) never re-asks this mount.
+  const attachSig = rows.map((r) => `${r.id}:${r.status?.state ?? ''}:${cards[r.id]?.console ? 1 : 0}`).join('|')
+  const jobAttachTried = useRef<Set<string>>(new Set())
+  // biome-ignore lint/correctness/useExhaustiveDependencies: triggers on the attach signature — rows/cards are new references every frame (same pattern as consoleSig above); the signature carries everything the body reads
+  useEffect(() => {
+    if (disposedRef.current) return
+    for (const row of rows) {
+      const st = row.status?.state
+      if (st !== 'provisioning' && st !== 'checking' && st !== 'starting') continue
+      if (cards[row.id]?.console) continue
+      if (jobAttachTried.current.has(row.id)) continue
+      jobAttachTried.current.add(row.id)
+      const phase = phaseLabel(st, locale)
+      void (async () => {
+        let reply: { jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        try {
+          // Direct post, NOT op(): op auto-polls any jobId-bearing reply, and
+          // this reply carries one — re-attach attaches the console itself and
+          // then hands the jobId to pollJob exactly once.
+          reply = await post<{ jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(request, '/remote-instance', { op: 'job', id: row.id })
+        } catch { return }
+        // A degenerate reply (no jobId/job — the "no job" 404 surfaces as a
+        // thrown error above; this guards stub handlers) attaches nothing.
+        if (disposedRef.current || !reply?.jobId || !reply?.job) return
+        // The attached console resumes where the service job is; the poll
+        // below lands the terminal verdict through the shared completion path.
+        patchCard(row.id, (c) => (c.console ? {} : {
+          console: {
+            label: phase, jobId: reply.jobId, startedAt: reply.job.startedAt ?? Date.now(),
+            lines: reply.logTail ?? [], phases: [], phase: 'running', chip: false,
+            steps: reply.job.steps,
+          },
+        }))
+        void pollJob(reply.jobId, { id: row.id, label: phase }).catch(() => { /* the loop already landed the verdict on the console */ })
+      })()
+    }
+  }, [attachSig, request, pollJob, patchCard, locale, rows])
+
+  /** The head refresh must never be a silent flash (the field incident: the
+   *  peer died mid-install, the user pressed Refresh and got no verdict). After
+   *  the list re-read, every card gets one live status probe — op:'status' is
+   *  the only op that measures the peer — and the verdict lands on the card:
+   *  pass with the time, failure with the manager's own reason text (never a
+   *  generic one). The probes also reconcile the runtime table (the manager
+   *  writes online/offline corrections itself), so the second list read
+   *  reflects them. */
+  const refreshWithVerdict = async () => {
+    await refresh()
+    // Probe the list as it stands NOW, not the click-time snapshot: a click
+    // that raced the initial load must still check every server, never flash
+    // silently.
+    const current = await fetchRows()
+    // One probe JOB per card (op 'probe' — 202 + poll, like every long op):
+    // manager.probe measures the peer with long ssh timeouts, far past the
+    // host proxy's 20s request budget — the exact constraint that turned the
+    // long ops into jobs. The inline status op would die on the unreachable
+    // peer this button exists for, and the card would show a transport
+    // rejection instead of the manager's measured reason. No ctx: a refresh
+    // check must not take the operation console; the runtime-table
+    // reconciliation still happens (the manager writes online/offline itself
+    // at job completion) and lands with the list read below.
+    const probes = await Promise.allSettled(current.map((row) => op<{ online?: boolean; detail?: string }>({ op: 'probe', id: row.id })))
+    await refresh({ silent: true })
+    const at = new Date().toLocaleTimeString([], { hour12: false })
+    probes.forEach((p, i) => {
+      const row = current[i]
+      if (!row) return
+      if (p.status === 'fulfilled') {
+        const r = p.value
+        const detail = r.detail ?? ''
+        // A disabled instance's probe is the manager's own "disabled — no
+        // auto probe/restore" sentence: informational, not a failure.
+        const disabled = r.online !== true && detail.startsWith('disabled')
+        patchCard(row.id, { check: { ok: r.online === true, neutral: disabled, detail, at } })
+      } else {
+        patchCard(row.id, { check: { ok: false, neutral: false, detail: (p.reason as Error).message, at } })
+      }
+    })
+  }
 
   // The pins and the free local port are needed outside the form too (the plan
   // card names the app version), so they are fetched once on mount. Failures
@@ -1689,6 +1846,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     void run('defaults', async () => {
       const d = await op<Defaults>({ op: 'defaults' })
       setDefaults(d)
+      // The ✕ snapshot is the form as it stood before any pick of this form
+      // session: for a fresh form that is the pristine fields; for an edit
+      // form that opened already alias-linked it is the record itself (the
+      // echo ✕ must restore the record's values, never blank them).
+      aliasPickSnapshotRef.current = row && row.sshAlias
+        ? {
+            host: row.host,
+            user: row.user ?? '',
+            port: String(row.port),
+            sshKeyPath: row.sshKeyPath ?? '',
+            sshAuth: row.sshAuth === 'password' ? 'password' : 'key',
+          }
+        : null
       setForm(row
         ? {
             id: row.id,
@@ -1719,101 +1889,162 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     sshIdList?.candidates.find((c) => c.kind === 'alias' && c.value === alias)
 
   /** Lazy `ssh -G` correction: one service-side probe per picked alias. The
-   *  answer only ever enriches the summary line (display-plan B) — the dial
-   *  stays alias-driven, the record untouched, and the key path structurally
-   *  absent from the reply. A failed/slow probe simply never lands. */
+   *  answer refines the linked fields (the prefill invariant: while linked,
+   *  the fields show exactly what the dial will use) — the dial itself stays
+   *  alias-driven, and the key path is structurally absent from the reply. A
+   *  failed/slow probe simply never lands. A generation counter discards
+   *  out-of-order answers: picking another alias supersedes the probe in
+   *  flight, and a slow earlier reply touches neither `aliasRes` nor the
+   *  fields. */
   const probeAlias = (alias: string) => {
+    const seq = ++aliasProbeSeqRef.current
     setAliasRes(null)
     void op<SshAliasResolveReply>({ op: 'sshidentities', resolve: alias })
       .then((r) => {
-        if (disposedRef.current) return
-        if (r?.resolution) setAliasRes({ alias, res: r.resolution })
+        if (disposedRef.current || aliasProbeSeqRef.current !== seq) return
+        if (!r?.resolution) return
+        setAliasRes({ alias, res: r.resolution })
+        refineAliasFields(alias, r.resolution)
       })
       .catch(() => {
-        if (!disposedRef.current) setAliasRes(null)
+        if (!disposedRef.current && aliasProbeSeqRef.current === seq) setAliasRes(null)
       })
   }
 
+  /** The `-G` refinement landing: fold the resolved host/user/port into the
+   *  linked fields — a programmatic write that never unlinks. The guard is
+   *  the alias-still-linked check inside the functional updater (it reads the
+   *  latest form, not the render this probe started from): a hand edit would
+   *  already have dropped the alias, so refinement can only land on
+   *  still-mirrored fields. */
+  const refineAliasFields = (alias: string, res: SshAliasResolution) => {
+    setForm((prev) => {
+      if (!prev || prev.sshAlias !== alias) return prev
+      return {
+        ...prev,
+        ...(res.host !== undefined ? { host: res.host } : {}),
+        ...(res.user !== undefined ? { user: res.user } : {}),
+        ...(res.port !== undefined ? { port: String(res.port) } : {}),
+      }
+    })
+  }
+
   /** Quick-pick landing — programmatic (the ref keeps the auto-unlink from
-   *  firing on the feature's own writes). Plan B: the host/port/user fields
-   *  are NOT written (the record keeps dialing through the alias); the only
-   *  field that moves is the key path when the alias brings its own
-   *  IdentityFile — which also pins the auth mode on "key" (the path is a
-   *  plain record field, no credential constraint involved). */
+   *  firing on the feature's own writes). Linked-fields prefill: the alias
+   *  writes what it dials into host/user/port/key path — host falls back to
+   *  the alias name itself (the honest placeholder the `-G` refinement then
+   *  corrects), the port always mirrors the dialed port (22 when the config
+   *  carries none — the candidate rows' "never fake 22" rule is about detail
+   *  lines, not form fields), and the auth mode pins on "key" only when the
+   *  alias brings its own IdentityFile. The first linked pick snapshots the
+   *  pre-pick form for the ✕ reset; a re-pick while already linked keeps
+   *  that snapshot. The record still keeps dialing through the alias (alias
+   *  wins at save). The key-path case is the plain explicit path. */
   const applyAliasPick = (p: { keyPath?: string; alias?: string }) => {
     if (!form) return
     const alias = p.alias ?? ''
     const cand = alias ? aliasCandidateOf(alias) : undefined
     aliasProgramRef.current = true
     try {
+      if (alias && !form.sshAlias) {
+        aliasPickSnapshotRef.current = { host: form.host, user: form.user, port: form.port, sshKeyPath: form.sshKeyPath, sshAuth: form.sshAuth }
+      }
       setForm({
         ...form,
-        sshKeyPath: alias ? (cand?.identityFile ?? '') : (p.keyPath ?? ''),
+        ...(alias
+          ? {
+              host: cand?.hostName?.trim() || alias,
+              user: (cand?.user ?? '').trim(),
+              port: String(cand?.port ?? 22),
+              sshKeyPath: cand?.identityFile ?? '',
+              sshAuth: cand?.identityFile ? 'key' : form.sshAuth,
+            }
+          : { sshKeyPath: p.keyPath ?? '' }),
         sshAlias: alias,
-        sshAuth: alias && cand?.identityFile ? 'key' : form.sshAuth,
       })
     } finally {
       aliasProgramRef.current = false
     }
     if (alias) probeAlias(alias)
-    else setAliasRes(null)
+    else invalidateAliasProbe()
   }
 
-  /** Auto-unlink: hand-editing any linked field (host / port / user) drops
-   *  the alias — the displayed summary would otherwise keep promising values
-   *  the dial no longer uses. Programmatic writes pass the ref; a write that
-   *  does not change the value is not an edit. */
-  const editLinkedField = (field: 'host' | 'user' | 'port', value: string) => {
+  /** Kill any in-flight `-G` probe and drop the display answer: the generation
+   *  counter makes a late reply stale, so a probe that outran its own link can
+   *  never land `aliasRes` for an alias that is no longer picked. Called
+   *  wherever the link dies without a new pick — deselect (the key-path pick
+   *  branch above), the ✕ reset, a hand-edit unlink, and the stale-alias
+   *  cleanup. Stable identity (reads only the ref + the state setter) so it
+   *  can join effect dependency lists without re-arming them. */
+  const invalidateAliasProbe = useCallback(() => {
+    aliasProbeSeqRef.current++
+    setAliasRes(null)
+  }, [])
+
+  /** Auto-unlink: hand-editing any linked field (host / port / user / key
+   *  path) drops the alias — from then on the connection dials exactly what
+   *  is filled. Programmatic writes pass the ref; a write that does not
+   *  change the value is not an edit. The pick snapshot dies with the link:
+   *  once unlinked by hand, the ✕ is unreachable, so undoing is moot. */
+  const editLinkedField = (field: 'host' | 'user' | 'port' | 'sshKeyPath', value: string) => {
     if (!form) return
     if (aliasProgramRef.current || form[field] === value) {
       setForm({ ...form, [field]: value })
       return
     }
+    aliasPickSnapshotRef.current = null
+    invalidateAliasProbe()
     setForm({ ...form, [field]: value, sshAlias: '' })
   }
 
-  /** Escape hatch (plan B's one deliberate crossing): leave alias mode — the
-   *  resolved values land in the form fields once, the alias clears, and from
-   *  here on the connection dials the explicit fields (the studied
-   *  implementation's native mode). Unknown values stay as typed: the port
-   *  field only moves when a port is actually known. */
-  const escapeAlias = () => {
+  /** The badge ✕: reset the whole pick — the exact undo of the pick's own
+   *  writes. The pre-pick snapshot (taken on the first linked pick, or seeded
+   *  from the record when the edit form opened already alias-linked) comes
+   *  back verbatim — host/user/port/key path/auth — so ✕ on an edit form
+   *  never loses the record's values; on a fresh form the snapshot is the
+   *  pristine fields, so ✕ clears them. The snapshot should always exist
+   *  while linked; the clearing fallback below only guards a state that
+   *  cannot be produced. Programmatic (the ref). */
+  const resetAliasPick = () => {
     if (!form?.sshAlias) return
-    const cand = aliasCandidateOf(form.sshAlias)
-    if (!cand) return
-    const r = aliasRes?.alias === form.sshAlias ? aliasRes.res : null
-    const port = displayPort(cand, r)
+    const snap = aliasPickSnapshotRef.current
+    aliasPickSnapshotRef.current = null
     aliasProgramRef.current = true
     try {
-      setForm({
-        ...form,
-        host: (r?.host || cand.hostName || form.sshAlias).trim(),
-        user: (r?.user || cand.user || '').trim(),
-        ...(port !== undefined ? { port: String(port) } : {}),
-        sshKeyPath: cand.identityFile ?? form.sshKeyPath,
-        sshAuth: cand.identityFile ? 'key' : form.sshAuth,
-        sshAlias: '',
-      })
+      setForm(snap
+        ? { ...form, ...snap, sshAlias: '' }
+        : {
+            ...form,
+            host: '',
+            user: '',
+            port: '22',
+            sshKeyPath: '',
+            sshAlias: '',
+          })
     } finally {
       aliasProgramRef.current = false
     }
-    setAliasRes(null)
+    invalidateAliasProbe()
   }
 
   /** Stale-alias cleanup: after the candidate list (re)loads, a selected
    *  alias that no longer exists unlinks itself — the record would otherwise
-   *  dial a dead name. A read failure never invalidates: an unreachable list
-   *  is not evidence the alias is gone. */
+   *  dial a dead name. The resolved field values stay (they are still true
+   *  facts about the machine); the ✕ snapshot dies with the link. A read
+   *  failure never invalidates: an unreachable list is not evidence the
+   *  alias is gone. */
   useEffect(() => {
     if (!sshIdList || sshIdList.error || !form?.sshAlias) return
     if (sshIdList.candidates.some((c) => c.kind === 'alias' && c.value === form.sshAlias)) return
+    aliasPickSnapshotRef.current = null
+    invalidateAliasProbe()
     aliasProgramRef.current = true
     try {
       setForm({ ...form, sshAlias: '' })
     } finally {
       aliasProgramRef.current = false
     }
-  }, [sshIdList, form])
+  }, [sshIdList, form, invalidateAliasProbe])
 
   const save = () => run('save', async () => {
     if (!form) return
@@ -2323,7 +2554,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
       <span className="oc-muted oc-sm">{words.pageIntro}</span>
       <div className="oc-row oc-row-between">
-        <span className="oc-group-head">
+        <h1 className="oc-group-head">
           {words.serversHeading}
           <span className="oc-group-count">
             {/* While the form is open the group head neither counts nor says
@@ -2336,7 +2567,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   ? words.loadingList
                   : rows.length > 0 ? words.serversCount(rows.length) : words.serversNone}
           </span>
-        </span>
+        </h1>
         <div className="oc-row">
           {/* "Cancel" exists only at the form's bottom — the group head's
               add/cancel toggle button retires with the form; "refresh" is also
@@ -2346,7 +2577,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           {!form && rows.length > 0 ? (
             <KitButton size="sm" label={words.addServer} variant="default" loading={busyHas('page', 'defaults')} onClick={() => openForm()} />
           ) : null}
-          {!form ? <KitButton size="sm" label={words.refreshLabel} variant="ghost" loading={busyHas('page', 'refresh')} onClick={() => void run('refresh', async () => refresh())} /> : null}
+          {!form ? <KitButton size="sm" label={words.refreshLabel} variant="ghost" loading={busyHas('page', 'refresh')} onClick={() => void run('refresh', () => refreshWithVerdict())} /> : null}
         </div>
       </div>
 
@@ -2408,8 +2639,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               <KitField label={words.fieldName} value={form.name} onChange={(v) => setForm({ ...form, name: v })} placeholder={words.namePlaceholder} />
             </div>
             <div className="oc-form-cell">
-              {/* host/user are linked fields: a hand edit drops the alias
-                  (editLinkedField; programmatic writes pass the ref guard). */}
+              {/* host/user/port/key-path are linked fields: a hand edit drops
+                  the alias (editLinkedField; programmatic writes pass the ref
+                  guard — the -G refinement never does). */}
               <KitField label={words.fieldHost} value={form.host} mono onChange={(v) => editLinkedField('host', v)} placeholder={words.hostPlaceholder} />
             </div>
             <div className="oc-form-cell">
@@ -2462,7 +2694,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   valueAlias={form.sshAlias}
                   resolved={aliasRes && aliasRes.alias === form.sshAlias ? aliasRes.res : null}
                   onPick={applyAliasPick}
-                  onEscapeAlias={escapeAlias}
+                  onEditPath={(v) => editLinkedField('sshKeyPath', v)}
+                  onResetPick={resetAliasPick}
                 />
               </div>
             ) : null}
@@ -2576,8 +2809,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             </div>
           ) : null}
 
-          {/* "Cancel" exists exactly once on the page. */}
+          {/* "Cancel" exists exactly once on the page. Footer order follows
+              the modal convention: the escape hatch (cancel) sits on the left,
+              the advancing action (save/add) on the right. */}
           <div className="oc-row">
+            <KitButton size="sm" variant="ghost" label={words.cancelLabel} disabled={busyHas(form.id ?? 'page', 'save')} onClick={() => setForm(null)} />
             {/* save's busy key is this card's id (not `${op}:${id}`) — that is
                 exactly why it previously escaped the same-card mutex — so the
                 lock is applied explicitly here (lock source writeLocks): while
@@ -2590,7 +2826,6 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               loading={busyHas(form.id ?? 'page', 'save')}
               onClick={() => void save()}
             />
-            <KitButton size="sm" variant="ghost" label={words.cancelLabel} disabled={busyHas(form.id ?? 'page', 'save')} onClick={() => setForm(null)} />
           </div>
         </div>
       ) : null}
@@ -2707,7 +2942,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 credential drift is expressed by the card's credentials row
                 (direct button) and the action badge. */}
             <div className="oc-card-head">
-              <span className="oc-card-title oc-truncate">{row.name ?? row.id}</span>
+              <h2 className="oc-card-title oc-truncate" title={row.name ?? row.id}>{row.name ?? row.id}</h2>
               <KitBadge label={state.label} tone={state.tone} />
               {needsAttention ? <KitBadge label={words.needsAttention} tone="warning" title={attentionTitle} /> : null}
             </div>
@@ -2736,6 +2971,17 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               {/* Only states that need human care explain themselves; online
                   does not (its explanation lives in the details). */}
               {st && st.state !== 'online' && st.detail ? <Row lead={words.rowState} title={st.detail} /> : null}
+              {/* The head refresh's check verdict: pass with the time, failure
+                  with the manager's own reason. Lives until the next Refresh —
+                  a deliberate answer to "the page flashed, but what did it
+                  check?". */}
+              {c.check && c.check.ok ? (
+                <Row tone="ok" lead={words.rowCheck} title={words.checkPass} sub={words.checkAt(c.check.at)} />
+              ) : c.check && !c.check.neutral ? (
+                <Row tone="err" lead={words.rowCheck} title={words.checkFail(c.check.detail)} sub={words.checkAt(c.check.at)} />
+              ) : c.check ? (
+                <Row lead={words.rowCheck} title={c.check.detail || words.commonUnknown} sub={words.checkAt(c.check.at)} />
+              ) : null}
               {/* First-run flow: when installed but not started, say the next
                   step — "create pairing link" stays hidden until installed.
                   With a new version available the upgrade is pushed first, but
@@ -3479,7 +3725,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     {c.config.diff.ignore.patterns.map((p) => (
                       <span key={p} className="oc-row oc-row-nowrap">
                         <span className="oc-xs oc-sdk-mono">{p}</span>
-                        <button type="button" className="oc-tree-caret" disabled={writeBusy !== undefined} title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)} onClick={() => void unignorePattern(row.id, p)}>
+                        <button
+                          type="button"
+                          className="oc-tree-caret"
+                          disabled={writeBusy !== undefined}
+                          aria-label={words.removeIgnoreRule(p)}
+                          title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)}
+                          onClick={() => void unignorePattern(row.id, p)}
+                        >
                           <KitIcon name="close" size={10} />
                         </button>
                       </span>
@@ -3821,7 +4074,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     extList.entries.length,
                     extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
                   )
-                : words.extUnknown}
+                : words.extSummaryUnread}
               defaultOpen={false}
             >
               {!extState || !extList ? (
@@ -3930,7 +4183,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               title={words.prefsTitle}
               summary={prefsInfo && prefsInfo.ok
                 ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
-                : words.prefsStateUnknown}
+                : words.prefsSummaryUnread}
               defaultOpen={false}
             >
               {!prefsState || !prefsInfo ? (

@@ -139,7 +139,18 @@ export type RemoteInstanceOp =
    *  (backup → replace → read-back; a job). */
   | { op: 'prefssync'; id: string; payload?: { files?: string[]; dryRun?: boolean } }
   | { op: 'delete'; id: string }
+  /** Poll one started job by id (the panel's 1s loop; the reply carries the
+   *  terminal result, the step track and the instance's log tail). */
   | { op: 'job'; jobId: string }
+  /** Re-attach lookup for the SAME op (no new surface): with `id` and no
+   *  jobId it answers that instance's current re-attachable job — a running
+   *  write runner (apply / upgrade / up) outranks a running plan ("Check
+   *  updates" is not write-lock blocked and can run mid-install), else the
+   *  most recent terminal one with the same preference, still inside the TTL
+   *  (prune has already dropped older ones). The reply carries the jobId so
+   *  the panel can resume the normal poll loop after a remount had dropped
+   *  it; the service-side job runs to completion regardless of the panel. */
+  | { op: 'job'; id: string }
 
 export interface OpsReply {
   status: number
@@ -220,6 +231,12 @@ interface Job {
   /** Which instance this job operates on — `op:job` uses it to stream that
    *  instance's control-side log tail while the job runs (the operation console). */
   instanceId?: string
+  /** The originating op name — only the long-lived, step-carrying runners set
+   *  it (plan / apply / upgrade / up). The by-instance re-attach lookup filters
+   *  on it: without the kind, a short peerlog job started during an install
+   *  would win the lookup on recency and the re-attached console would follow
+   *  the wrong job. */
+  op?: string
   /** Install sub-step progress (apply jobs only): the full expected list is
    *  seeded up front from record facts (push vs reuse — the record decides),
    *  then flipped by manager events as each step really starts/finishes. */
@@ -352,10 +369,10 @@ export function createRemoteInstanceOps({
     }
   }
 
-  const start = (fn: (job: Job) => Promise<unknown>, instanceId?: string): OpsReply => {
+  const start = (fn: (job: Job) => Promise<unknown>, instanceId?: string, kind?: Job['op']): OpsReply => {
     prune()
     const jobId = randomUUID()
-    const job: Job = { state: 'running', startedAt: Date.now(), instanceId }
+    const job: Job = { state: 'running', startedAt: Date.now(), instanceId, op: kind }
     jobs.set(jobId, job)
     void fn(job)
       .then((result) => {
@@ -417,7 +434,7 @@ export function createRemoteInstanceOps({
           const inst = store.get(op.id)
           if (!inst) return { status: 404, body: { error: 'no such instance' } }
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled — run ocrc remote set ${op.id} --enabled true first, then check` } }
-          return start(() => manager.plan(op.id), op.id)
+          return start(() => manager.plan(op.id), op.id, 'plan')
         }
 
         case 'apply': {
@@ -438,7 +455,7 @@ export function createRemoteInstanceOps({
               force: op.payload?.force === true,
               onStep: (key: ApplyStepKey, phase: ApplyStepPhase) => applyStepEvent(job, key, phase),
             })
-          }, op.id)
+          }, op.id, 'apply')
         }
 
         case 'upgrade': {
@@ -457,7 +474,7 @@ export function createRemoteInstanceOps({
           return start(() => manager.upgrade(op.id, {
             ...(to ? { to } : {}),
             ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
-          }), op.id)
+          }), op.id, 'upgrade')
         }
 
         case 'up': {
@@ -488,7 +505,7 @@ export function createRemoteInstanceOps({
             } catch (err) {
               return { ...up, verify: verifyUnavailable((err as Error).message) }
             }
-          }, op.id)
+          }, op.id, 'up')
         }
 
         case 'down':
@@ -736,11 +753,65 @@ export function createRemoteInstanceOps({
         }
 
         case 'job': {
-          const job = jobs.get(op.jobId)
-          if (!job) return { status: 404, body: { error: 'no such instance' } }
+          // One reply shape, two addressing modes: by jobId (the poll) or by
+          // instance id (the re-attach lookup — running first, else the most
+          // recent terminal still in the map). The header comment on the op
+          // union documents the choice to extend `job` instead of adding a
+          // lookup op name.
+          let job: Job | undefined
+          let jobKey: string | undefined
+          if ('jobId' in op) {
+            job = jobs.get(op.jobId)
+            jobKey = op.jobId
+          } else {
+            prune()
+            // Re-attach RANKING, not a flat recency filter. The write runners
+            // (apply / upgrade / up) always outrank plan: "Check updates" is
+            // deliberately exempt from the panel's write lock, so it can run
+            // DURING an install, and a newer running plan must never steal
+            // the re-attached console from the install. plan itself is
+            // read-only and carries no steps — it is in the candidate set
+            // only so a standalone "Check updates" remount still finds its
+            // verdict. Terminal candidates rank the same way (terminal write
+            // runner > terminal plan), because the verdict the card needs is
+            // the install's. Plain/legacy jobs (op undefined — peerlog and
+            // the other short ops) never win.
+            const writeOps = new Set(['apply', 'upgrade', 'up'])
+            let runningWrite: { key: string; job: Job } | undefined
+            let runningPlan: { key: string; job: Job } | undefined
+            let terminalWrite: { key: string; job: Job } | undefined
+            let terminalPlan: { key: string; job: Job } | undefined
+            for (const [key, j] of jobs) {
+              if (j.instanceId !== op.id) continue
+              if (j.op === undefined) continue
+              const isWrite = writeOps.has(j.op)
+              if (!isWrite && j.op !== 'plan') continue
+              if (j.state === 'running') {
+                if (isWrite) {
+                  if (!runningWrite || j.startedAt >= runningWrite.job.startedAt) runningWrite = { key, job: j }
+                } else if (!runningPlan || j.startedAt >= runningPlan.job.startedAt) {
+                  runningPlan = { key, job: j }
+                }
+              } else if (isWrite) {
+                if (!terminalWrite || j.startedAt >= terminalWrite.job.startedAt) terminalWrite = { key, job: j }
+              } else if (!terminalPlan || j.startedAt >= terminalPlan.job.startedAt) {
+                terminalPlan = { key, job: j }
+              }
+            }
+            const running = runningWrite ?? runningPlan
+            const terminal = terminalWrite ?? terminalPlan
+            job = (running ?? terminal)?.job
+            jobKey = (running ?? terminal)?.key
+          }
+          if (!job) {
+            return { status: 404, body: { error: 'jobId' in op ? 'no such instance' : 'no job for this instance' } }
+          }
           return {
             status: 200,
             body: {
+              // The poll already knows its jobId; the re-attach reply needs it
+              // to resume the normal poll loop after a remount.
+              jobId: jobKey,
               job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? 'push', items: job.steps } : undefined },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same

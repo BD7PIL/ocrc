@@ -116,6 +116,11 @@ export function SubCard(props: {
   children: ReactNode
 }) {
   const [open, setOpen] = useState(props.defaultOpen ?? false)
+  // The collapsible body's id: the head exposes aria-controls so assistive
+  // tech can name the region the disclosure toggles (the body mounts only
+  // when open — the reference is a dangling id while collapsed, which is the
+  // documented APG disclosure shape).
+  const bodyId = useId()
   const toggle = () => {
     const next = !open
     setOpen(next)
@@ -123,14 +128,14 @@ export function SubCard(props: {
   }
   return (
     <div className="oc-subcard">
-      <button type="button" className="oc-subcard-head" aria-expanded={open} onClick={toggle}>
+      <button type="button" className="oc-subcard-head" aria-expanded={open} aria-controls={bodyId} onClick={toggle}>
         <KitIcon name="chevron" size={12} />
         <span className="oc-card-title oc-truncate">{props.title}</span>
         {open ? null : (
           <span className="oc-subcard-summary oc-xs oc-muted oc-truncate">{props.summary}</span>
         )}
       </button>
-      {open ? <div className="oc-subcard-body oc-col oc-in">{props.children}</div> : null}
+      {open ? <div id={bodyId} className="oc-subcard-body oc-col oc-in">{props.children}</div> : null}
     </div>
   )
 }

@@ -255,6 +255,110 @@ describe('remote-instance ops', () => {
     expect(job.steps.items.map((s) => s.state)).toEqual(['done', 'failed', 'pending', 'pending'])
   })
 
+  it('job by instance id (the re-attach lookup): running first, then the most recent terminal; the reply carries the jobId to resume polling', async () => {
+    const manager = makeManager()
+    let release!: (value: Awaited<ReturnType<RemoteInstanceManager['plan']>>) => void
+    const gate = new Promise<Awaited<ReturnType<RemoteInstanceManager['plan']>>>((resolve) => { release = resolve })
+    manager.plan = vi.fn(async () => gate)
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'plan', id: 'user@h' })
+    const jobId = (started.body as { jobId: string }).jobId
+    // While running: the by-id lookup answers the running job with the jobId
+    // (the panel resumes the normal poll loop with it) and the log tail (the
+    // operation console survives the remount).
+    const attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(attach.status).toBe(200)
+    const attachBody = attach.body as { jobId: string; job: { state: string }; logTail?: string[] }
+    expect(attachBody.jobId).toBe(jobId)
+    expect(attachBody.job.state).toBe('running')
+    expect(attachBody.logTail).toEqual(['line 1', 'line 2'])
+    // An id without a job is an honest miss — the panel attaches nothing.
+    expect((await ops.handle({ op: 'job', id: 'other@h' })).status).toBe(404)
+    // Settled: the same lookup answers the terminal job with its result.
+    release({ id: 'user@h', target: 'h:22', reachable: true, engineCandidates: [], actions: [], url: 'http://127.0.0.1:4610' })
+    await waitJob(ops, jobId)
+    const done = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(done.status).toBe(200)
+    const doneBody = done.body as { jobId: string; job: { state: string; result?: { reachable?: boolean } } }
+    expect(doneBody.jobId).toBe(jobId)
+    expect(doneBody.job.state).toBe('done')
+    expect(doneBody.job.result).toMatchObject({ reachable: true })
+  })
+
+  it('the by-instance lookup follows the long-lived runner only: a peerlog job started during an apply never wins the re-attach', async () => {
+    const manager = makeManager()
+    let releaseApply!: (value: { ok: boolean; detail: string }) => void
+    const applyGate = new Promise<{ ok: boolean; detail: string }>((resolve) => { releaseApply = resolve })
+    manager.apply = vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      opts?.onStep?.('probe', 'done')
+      await applyGate
+      return { ok: true, detail: 'provisioning complete' }
+    })
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const applyStart = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    const applyJobId = (applyStart.body as { jobId: string }).jobId
+    // The Logs card's 5s peerlog poll starts a SHORT job for the same instance
+    // AFTER the apply — on recency alone it would win the by-instance lookup
+    // and the re-attached console would follow the wrong job.
+    const peerStart = await ops.handle({ op: 'peerlog', id: 'user@h', lines: 10 })
+    expect(peerStart.status).toBe(202)
+    const attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(attach.status).toBe(200)
+    expect((attach.body as { jobId: string }).jobId).toBe(applyJobId)
+    const attachState = (attach.body as { job: { state: string } }).job.state
+    expect(attachState).toBe('running')
+    // Both settle: the terminal lookup still answers the apply job (the
+    // peerlog job is not a re-attach candidate at all).
+    releaseApply({ ok: true, detail: 'provisioning complete' })
+    await waitJob(ops, applyJobId)
+    const done = await ops.handle({ op: 'job', id: 'user@h' })
+    expect((done.body as { jobId: string }).jobId).toBe(applyJobId)
+    expect((done.body as { job: { state: string } }).job.state).toBe('done')
+  })
+
+  it('the by-instance lookup ranks write runners over plan: a concurrent Check updates (newer, not write-lock blocked) never steals the console from an install', async () => {
+    const manager = makeManager()
+    let releaseApply!: (value: { ok: boolean; detail: string }) => void
+    const applyGate = new Promise<{ ok: boolean; detail: string }>((resolve) => { releaseApply = resolve })
+    manager.apply = vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      opts?.onStep?.('probe', 'done')
+      await applyGate
+      return { ok: true, detail: 'provisioning complete' }
+    })
+    let releasePlan!: (value: Awaited<ReturnType<RemoteInstanceManager['plan']>>) => void
+    const planGate = new Promise<Awaited<ReturnType<RemoteInstanceManager['plan']>>>((resolve) => { releasePlan = resolve })
+    manager.plan = vi.fn(async () => planGate)
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const applyStart = await ops.handle({ op: 'apply', id: 'user@h', payload: { confirm: true } })
+    const applyJobId = (applyStart.body as { jobId: string }).jobId
+    // "Check updates" mid-install: never write-lock blocked, so it starts a
+    // NEWER running plan — recency is exactly against the lookup here.
+    const plan1 = await ops.handle({ op: 'plan', id: 'user@h' })
+    const plan1JobId = (plan1.body as { jobId: string }).jobId
+    expect(plan1JobId).not.toBe(applyJobId)
+    // Running phase: the apply job wins despite the newer plan.
+    let attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect((attach.body as { jobId: string }).jobId).toBe(applyJobId)
+    // The plan settles while the install still runs: still the apply job (a
+    // running write runner outranks even a terminal plan).
+    releasePlan({ id: 'user@h', target: 'h:22', reachable: true, engineCandidates: [], actions: [], url: 'http://127.0.0.1:4610' })
+    await waitJob(ops, plan1JobId)
+    attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect((attach.body as { jobId: string }).jobId).toBe(applyJobId)
+    // Terminal fallback, same preference: the install's terminal job answers
+    // even when a NEWER terminal plan exists — the verdict the card needs is
+    // the install's.
+    releaseApply({ ok: true, detail: 'provisioning complete' })
+    await waitJob(ops, applyJobId)
+    const plan2 = await ops.handle({ op: 'plan', id: 'user@h' })
+    const plan2JobId = (plan2.body as { jobId: string }).jobId
+    await waitJob(ops, plan2JobId)
+    attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect((attach.body as { jobId: string }).jobId).toBe(applyJobId)
+    expect((attach.body as { job: { state: string } }).job.state).toBe('done')
+    expect((attach.body as { job: { result?: { ok?: boolean } } }).job.result).toMatchObject({ ok: true })
+  })
+
   it('a reuse record seeds the three check steps in reuse mode (no probe row — reuse never probes a pack tier)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance({ provision: 'reuse' })]), manager })

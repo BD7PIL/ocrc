@@ -84,6 +84,10 @@ export const zhCN: Wordlist = {
   pinnedVersion: (v: string) => '锁定版本 ' + v,
   rowNetwork: '网络',
   rowState: '状态',
+  rowCheck: '检查结果',
+  checkPass: '通过',
+  checkAt: (time: string) => '检查于 ' + time,
+  checkFail: (detail: string) => '检查失败：' + detail,
   rowNext: '下一步',
   nextAfterFail: '先看「日志」或「检查更新」弄清原因',
   lastStartFailed: (msg: string) => '上次启动失败' + (msg ? '——' + msg : ''),
@@ -127,17 +131,15 @@ export const zhCN: Wordlist = {
   sshIdListError: '本机 ssh 身份枚举失败——可直接填密钥路径',
   sshIdListLabel: '密钥身份候选',
   sshIdFilterLabel: '搜索别名或密钥',
+  sshIdFilterPlaceholder: '搜索别名或密钥…',
   sshFilterEmpty: '没有匹配的候选',
   keyRecentSuffix: (name: string) => name + '（最近使用）',
   sshKeyPathLabel: '密钥路径',
-  sshKeyPathPlaceholder: '~/.ssh/id_ed25519 或任意绝对路径',
-  sshKeyPathAliasHelper: '选了别名时这里留空——连接整体走 ~/.ssh/config 的该别名（HostName/User/IdentityFile 由它自带）。',
+  sshKeyPathPlaceholder: '~/.ssh/id_ed25519 或任意绝对路径…',
+  sshKeyPathAliasHelper: '选别名会自动带出这里的路径；手输任意路径亦可——密钥可以放在任何位置。',
   sshAliasBadge: (name: string) => '已关联 Host ' + name,
   sshAliasUnlink: '解除关联',
-  sshAliasEditHint: '修改任一字段会自动解除关联',
-  sshAliasEscape: '脱离别名直连',
-  sshAliasFromConfig: '自动带出自 ~/.ssh/config：',
-  sshAliasKeyLabel: '密钥',
+  sshAliasEditHint: '编辑任一字段即脱离别名，按所填直连',
 
   // 差异树行
   diffTypeFile: '文件',
@@ -150,6 +152,7 @@ export const zhCN: Wordlist = {
   segPullOnly: '仅拉回',
   segDelete: '删除',
   diffIgnore: '忽略',
+  treeCaretLabel: (name: string) => '展开或折叠 ' + name,
 
   // 操作台
   consoleRunningTitle: '操作还在跑——点开看实时进度',
@@ -157,7 +160,7 @@ export const zhCN: Wordlist = {
   consoleChipLine: (label: string, tail: string) => label + '：' + tail,
   consoleCollapse: '收起',
   consoleLogHide: (n: number) => '收起日志（' + String(n) + '）',
-  consoleLogShow: (n: number) => '连接日志（' + String(n) + '）',
+  consoleLogShow: (n: number) => '操作台日志（' + String(n) + '）',
   consoleNoLogs: '（还没有日志——刚开始的操作可能要等第一秒轮询）',
   consoleCopyLogs: '复制日志',
   // 安装步骤进度（apply 作业）：标签来自 manager 的真实步骤事件；reuse 模式说
@@ -438,7 +441,7 @@ export const zhCN: Wordlist = {
   // 同步范围（常设的逐条目默认值，位于配置差异卡内）
   scopeSectionTitle: '同步范围',
   scopeSummary: (n: number) => n === 0
-    ? '默认 — 全部条目双向同步'
+    ? '默认 —— 全部条目双向同步'
     : String(n) + ' 个条目已自定义方向',
   scopeHint: '不携带显式选择的同步的常设默认范围：CLI 不带 --only 的 sync-config、以及面板上未动过上方勾选树的同步，都按它执行。上方勾选树仍是单次同步的临时覆盖。',
   scopeApplyNote: '改动在下次使用默认范围的同步时生效（不带 --only 的 CLI sync-config、未动过勾选树的面板同步）；拉回方向遵循同一套方向设置。',
@@ -493,7 +496,7 @@ export const zhCN: Wordlist = {
   authMatch: '与控制端一致',
   authDriftPlan: (reason: string) => '不一致——' + reason + '，「同步凭据」可对齐（OpenCode 运行时立即生效）',
   authDriftDefaultReason: 'OpenCode 里是旧凭据',
-  authUndecided: (reason: string) => reason === '' ? '未定' : reason.endsWith(')') ? '未定 — ' + reason : '未定（' + reason + '）',
+  authUndecided: (reason: string) => reason === '' ? '未定' : reason.endsWith(')') ? '未定 —— ' + reason : '未定（' + reason + '）',
   probeFailed: '探测失败',
   authPlanSub: '本次检查现测（列表徽章读的是最近一次探测，可能已过时）',
   rowCandidate: '候选',
@@ -549,6 +552,7 @@ export const zhCN: Wordlist = {
   extOcrcNote: '这是控制端面板扩展——默认不勾选；显式勾选才会推一份到远程。',
   extNone: '~/.config/openchamber/extensions.json 里没有本机扩展',
   extUnknown: '远程扩展状态未知',
+  extSummaryUnread: '尚未读取远程扩展',
   busyExtSync: '同步扩展',
 
   // 偏好搬运卡
@@ -563,5 +567,6 @@ export const zhCN: Wordlist = {
   prefsStateMerged: (n: number) => 'settings 将更新 ' + String(n) + ' 键',
   prefsStateMissing: '本地缺',
   prefsStateUnknown: '远程状态未知',
+  prefsSummaryUnread: '尚未读取远程偏好',
   busyPrefs: '同步偏好',
 }

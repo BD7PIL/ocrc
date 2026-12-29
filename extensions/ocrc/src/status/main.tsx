@@ -109,7 +109,7 @@ export function StatusMain() {
         return (
           <div className="oc-rail-peer" key={row.id}>
             <div className="oc-row oc-row-nowrap">
-              <span className="oc-sm oc-truncate">{row.name ?? row.id}</span>
+              <span className="oc-sm oc-truncate" title={row.name ?? row.id}>{row.name ?? row.id}</span>
               <span className="oc-push" />
               <span className={`oc-xs oc-rail-state ${TONE_CLASS[state.tone]}`}>
                 <span className="oc-dot" aria-hidden="true" />

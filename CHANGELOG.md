@@ -12,6 +12,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.6] - 2026-12-29
+
+### Changed
+
+- Picking a `~/.ssh/config` alias in the key quick-pick now fills the form with what the alias dials: host, login user, port and key path mirror the alias (the lazy `ssh -G` answer refines them in place), editing any of the four fields unlinks the alias and dials exactly what is filled, and the badge ✕ resets the whole pick. The read-only summary row and the "dial fields directly" escape button are gone.
+- The alias-in-force marker de-grayed: it is now a bordered two-row chip on the transparent surface with a success-colored check (row 1: check + "Linked to Host X" + ✕ reset; row 2: the edit-unlink hint). The selected candidate row in the listbox carries an info-colored leading check on top of the host's selection fill, whose detail line inherits the selection foreground (opacity-muted).
+- Install progress survives switching extension panels: returning to the page re-attaches the running job (step track and operation console keep living until the job settles, including one that finished while the page was away), and a check/start/install that throws — the peer going unreachable mid-install is the observed case — now lands a terminal state, so a card can no longer read "installing" forever next to an already-failed job.
+- The head Refresh button now runs a live status probe per server and shows the verdict on the card: pass with the check time, failure with the manager's own reason — no more silent flash on an unreachable peer.
+- The candidate list gained keyboard navigation (roving tabindex): ↑/↓ move focus, Home/End jump, Enter/Space pick, Tab leaves the list normally and re-entry lands on the last focused position, ↓/↑ on the filter input enter the list at the first/last option, and the position clamps when a filter edit shrinks the list. The filter input also separates its visible placeholder from its accessible label.
+- The add/edit form footer follows the dialog convention: cancel sits left of the primary save/add button.
+- Copy pass: the collapsed log toggle reads "Console log (N)"; the key-path and alias-filter placeholders carry the "…" hint; the extensions/preferences cards' resting summaries say the remote state has not been read yet instead of "unknown".
+- Panel heading order is real markup now: "Servers" is the page heading (h1) and card titles are h2 — visuals unchanged. Icon-only controls gained accessible names (diff-tree carets, ignore-rule removal); the truncated card and status-rail server names expose their full text on hover; collapsible card bodies expose `aria-controls` from their heads.
+- The confirm dialog clamps to the viewport: at narrow window widths it shrinks below its fixed width instead of overflowing, and a tall body scrolls while the title and the action row stay visible.
+- The config-diff "Ignore" action stays visible on touch devices (no hover to reveal it).
+
+### Fixed
+
+- Fact-row labels no longer truncate the "OpenChamber" lead to "OpenChamb…"; the lead column is wide enough at the narrow acceptance width and at full panel width alike.
+- The preview harness (dev tool) no longer ships hand-approximated host palettes: scripts/preview-theme.mjs generates the light/dark token tables from the real local openchamber host palettes (provenance in the generated blocks), and the add-form preview fixture injects the channel-latest pack version so the upgrade menu renders.
+
 ## [0.27.5] - 2026-12-28
 
 ### Added

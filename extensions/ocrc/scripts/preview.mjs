@@ -18,7 +18,8 @@
  *   add-form-default the add-server form (key mode) with the quick-pick list
  *                    (the ssh auto-fill preview batch)
  *   add-form-picked  the same form after selecting the V93000VM alias row:
- *                    badge + read-only summary + escape button
+ *                    linked chip + the four prefilled fields (host/user/port/
+ *                    key path)
  *   add-form-filter  10 candidates: the filter input plus a typed filter
  *                    mid-state (host substring)
  *   add-form-empty   the form's honest no-~/.ssh/config line

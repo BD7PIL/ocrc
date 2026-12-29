@@ -62,3 +62,6 @@ vendor/
 
 # opencode/omo runtime state
 .omo/
+
+# browser-automation droppings (screenshots/console logs at the repo root)
+.playwright-mcp/

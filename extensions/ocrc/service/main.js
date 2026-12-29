@@ -7926,23 +7926,23 @@ ${hint}` : ""}`);
       if (!victims.length) {
         const detail2 = `no old version directories to clear (openchamber/ holds only: ${kept.join(", ") || "nothing"})`;
         pushLog(id, detail2);
-        return { ok: true, removed: [], kept, detail: detail2 };
+        return { ok: true, removed: [], wouldRemove: [], kept, detail: detail2 };
       }
       if (pruneOpts.dryRun) {
         const detail2 = `--dry-run: would delete ${victims.join(", ")}; keeping ${kept.join(", ")} (the running version ${instance.appVersion} is untouched) \u2014 nothing was deleted`;
         pushLog(id, detail2);
-        return { ok: true, removed: [], kept, dryRun: true, detail: detail2 };
+        return { ok: true, removed: [], wouldRemove: [...victims], kept, dryRun: true, detail: detail2 };
       }
       const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 6e4);
       if (r.code !== 0) {
         const detail2 = `failed to clear old version directories: ${cleanSshNoise(r.stderr || r.stdout).trim().split("\n").pop() ?? `exit ${r.code}`}`;
         pushLog(id, detail2);
-        return { ok: false, removed: [], kept, detail: detail2 };
+        return { ok: false, removed: [], wouldRemove: [], kept, detail: detail2 };
       }
       const removed = victims.filter((v) => r.stdout.includes(`pruned: ${v}`));
       const detail = `cleared ${removed.join(", ")}; kept ${kept.join(", ")} (running version ${instance.appVersion} untouched)`;
       pushLog(id, detail);
-      return { ok: true, removed, kept, detail };
+      return { ok: true, removed, wouldRemove: [...removed], kept, detail };
     },
     async apply(id, applyOpts = {}) {
       const instance = need(id);
@@ -8757,6 +8757,7 @@ ${hint}` : ""}`);
       say(`$ sync-extensions ${selected.map((ext) => ext.id).join(" ")}`);
       const resultById = /* @__PURE__ */ new Map();
       const toInstall = [];
+      let sentBase = 0;
       for (let index = 0; index < selected.length; index += 1) {
         const ext = selected[index];
         const guest = remoteById.get(ext.id);
@@ -8769,7 +8770,19 @@ ${hint}` : ""}`);
           }
           continue;
         }
-        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 12e4, { exclude: [".git"], onProgress: syncOpts.onProgress });
+        let pushSent = 0;
+        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 12e4, {
+          exclude: [".git"],
+          // The hook rides opts only when someone listens (the push layer's
+          // opts shape stays byte-identical for callers without progress).
+          ...syncOpts.onProgress ? {
+            onProgress: (sent) => {
+              pushSent = sent;
+              syncOpts.onProgress?.(sentBase + sent);
+            }
+          } : {}
+        });
+        sentBase += pushSent;
         if (push.code !== 0 || !push.stdout.includes("OCRC_EXT_PUSHED")) {
           const reason = lastOutputLine(push.stderr) ?? (push.code === 0 ? "missing OCRC_EXT_PUSHED marker" : `exit ${push.code}`);
           resultById.set(ext.id, { id: ext.id, version: ext.version, action: "failed", detail: `push failed: ${reason}` });
@@ -9739,6 +9752,9 @@ function createRemoteInstanceOps({
             return { status: 400, body: { error: `invalid to: ${to} (expected x.y.z)` } };
           }
           return start((job) => {
+            const mode = inst.provision === "reuse" ? "reuse" : "push";
+            job.steps = seedApplySteps(mode);
+            job.stepsMode = mode;
             const bytes = createJobProgress();
             job.progress = bytes.progress;
             return manager.upgrade(op.id, {

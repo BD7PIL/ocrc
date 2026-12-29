@@ -141,7 +141,10 @@ export type RemoteInstanceOp =
   /** Delete retained old version directories on the peer (the standalone
    *  "Clean up old versions" flow). `payload.dryRun` only reports. The real run
    *  is a job with the `prune` kind; the dry-run registers no kind, so
-   *  preparation reads stay out of the re-attach ranking. */
+   *  preparation reads stay out of the re-attach ranking. The reply's
+   *  `wouldRemove` carries the deletion plan (populated by a dry-run, mirrored
+   *  from `removed` by a real run) — the popups itemize consent from it;
+   *  `removed` is what WAS deleted (empty on a dry-run). */
   | { op: 'prune'; id: string; payload?: { dryRun?: boolean } }
   /** Remove the record (stopping the instance first). `payload.cleanup` opts
    *  into pruning the peer's old version directories in the same job — stop →
@@ -639,8 +642,16 @@ export function createRemoteInstanceOps({
           // default the old slot is cleaned up automatically after a
           // successful upgrade).
           // The step/byte hooks ride the delegation: an upgrade's transfers
-          // used to be invisible to both the step track and byte progress.
+          // used to be invisible to both the step track and byte progress. The
+          // expected step list is seeded the same way the apply branch does —
+          // the delegation lands in apply with force:false, so the record's
+          // provision mode decides push vs reuse exactly as apply computes it;
+          // without the seed, applyStepEvent drops every event and the upgrade
+          // console would have no step track, no segment percent, no chip slot.
           return start((job) => {
+            const mode: 'push' | 'reuse' = inst.provision === 'reuse' ? 'reuse' : 'push'
+            job.steps = seedApplySteps(mode)
+            job.stepsMode = mode
             const bytes = createJobProgress()
             job.progress = bytes.progress
             return manager.upgrade(op.id, {

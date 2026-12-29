@@ -328,10 +328,15 @@ interface PrefsSyncOutcome {
   notes: string[]
 }
 
-/** Reply of `ocrc remote prune` (dry-run plan and real run share the shape). */
+/** Reply of `ocrc remote prune` (dry-run plan and real run share the shape).
+ *  `wouldRemove` is the deletion plan: the dry-run populates it with the slots
+ *  a real run would delete (`removed` stays empty — nothing was deleted); a
+ *  real run mirrors the actually-deleted set there, so the popups always
+ *  itemize consent from one field. */
 interface PruneOutcome {
   ok: boolean
   removed: string[]
+  wouldRemove: string[]
   kept: string[]
   dryRun?: boolean
   detail: string
@@ -1419,6 +1424,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  running write job and each finish removes only its own label, never the
    *  write job's lock. Only write actions touch the lock. */
   const [writeLocks, setWriteLocks] = useState<Record<string, string>>({})
+  /** The same table mirrored in a ref, updated inside the setter (single
+   *  writer: `setWriteLock` below is the only writer). The gates need it: they
+   *  check the lock AFTER awaiting the dry-run, and their closures hold the
+   *  click-time render's `writeLocks` state — a write that started mid-gate
+   *  would be invisible to the stale state read, and the safe path would
+   *  auto-start a second write over a held lock. The ref is always current. */
+  const writeLocksRef = useRef<Record<string, string>>({})
+  const setWriteLock = (updater: (m: Record<string, string>) => Record<string, string>) => {
+    setWriteLocks((m) => {
+      const next = updater(m)
+      writeLocksRef.current = next
+      return next
+    })
+  }
   /** **Scoped** error banners: `page` (list read failure) pins to the top; a
    *  server's id pins inside **that card** — with a long list, a failure in a
    *  card mid-screen would otherwise be reported by a top banner that is off
@@ -1907,7 +1926,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // slot.
     const head = label.includes(':') ? label.slice(0, label.indexOf(':')) : label
     const isWrite = WRITE_BUSY_WORDS[head] !== undefined
-    if (isWrite) setWriteLocks((m) => ({ ...m, [scope]: label }))
+    if (isWrite) setWriteLock((m) => ({ ...m, [scope]: label }))
     // Action context: ops inside fn write back the jobId when they start a
     // polled job (see the op note).
     const actx: { jobId?: string; pollFresh?: boolean } = {}
@@ -1957,7 +1976,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           // flight, the next write on the card could interleave, and the old
           // finally's busy/error cleanup would wipe the new action.
           if (isWrite) {
-            setWriteLocks((m) => {
+            setWriteLock((m) => {
               // Release only the lock we took: if the slot was overwritten by
               // another write on the same card (theoretically unreachable while
               // locked), do not release theirs.
@@ -2663,7 +2682,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       || plan.results.some((r) => ids.includes(r.id) && r.action === 'skipped')
       || ids.some((extId) => !plan.results.some((r) => r.id === extId))
     if (!destructive) {
-      if (writeLocks[id] !== undefined) {
+      // The lock check reads the REF, not the closure-captured state: state is
+      // frozen at the click render, and a write that started while the dry-run
+      // was in flight is invisible to it. The ref is updated inside the
+      // setter, so it is always current (see setWriteLock).
+      if (writeLocksRef.current[id] !== undefined) {
         patchCard(id, { extConfirm: { ids, carryGrants, plan } })
         return
       }
@@ -2732,7 +2755,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       return row !== undefined && (row.state === 'new' || row.state === 'same')
     })
     if (safe) {
-      if (writeLocks[id] !== undefined) {
+      // Ref read, not the closure-captured state (see extGate).
+      if (writeLocksRef.current[id] !== undefined) {
         patchCard(id, { prefsConfirm: { files, plan } })
         return
       }
@@ -2782,21 +2806,23 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     if (verdict && (verdict as DeleteVerdict).record === 'removed') showRemoveVerdict(verdict)
   }, id)
 
-  /** The remove popup's lazy victims probe: fires once on first toggle-on
-   *  (ctx-less, same read class as the cleanup popup's plan). An unreachable
-   *  peer at that moment disables the checkbox — removal itself stays
-   *  available. */
+  /** The remove popup's lazy victims probe: fires on first toggle-on (and
+   *  again after a failed probe — idle semantics); a settled plan is reused,
+   *  never re-probed. The response settles `probe` on EVERY landing,
+   *  regardless of the checkbox's current state: unchecking mid-probe must not
+   *  drop the response (a stuck 'running' would block confirm until the popup
+   *  is reopened — checked governs opt-in, probe governs the fetch lifecycle).
+   *  A failure disables the checkbox UNCHECKED (cleanup is not offered — the
+   *  wording says only the record is removed; removal itself stays available).
+   *  Ctx-less, same read class as the cleanup popup's plan. */
   const probeRemoveCleanup = (id: string) => {
     patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { ...c.removeCleanup, probe: 'running' } } : {}))
     void run(`cleanupprobe:${id}`, async () => {
       try {
         const plan = await op<PruneOutcome>({ op: 'prune', id, payload: { dryRun: true } })
-        patchCard(id, (c) => (c.removeCleanup && c.removeCleanup.checked ? { removeCleanup: { ...c.removeCleanup, probe: 'done', plan } } : {}))
+        patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { ...c.removeCleanup, probe: 'done', plan } } : {}))
       } catch {
-        // Unreachable at that moment: cleanup is not offered — the checkbox
-        // disables UNCHECKED (the wording says only the record is removed);
-        // removal itself stays available.
-        patchCard(id, (c) => (c.removeCleanup && c.removeCleanup.checked ? { removeCleanup: { checked: false, probe: 'failed' } } : {}))
+        patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { checked: false, probe: 'failed' } } : {}))
       }
     }, id)
   }
@@ -3547,7 +3573,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       checked={rc.checked}
                       disabled={rc.probe === 'failed'}
                       onChange={(v) => {
-                        if (v && rc.probe === 'idle') {
+                        // First toggle-on AND a re-check after a failed probe
+                        // (idle semantics) start the probe; a re-check over a
+                        // settled plan just opts back in (no second probe);
+                        // unchecking only drops the opt-in — the fetch
+                        // lifecycle (probe) settles independently of it.
+                        if (v && (rc.probe === 'idle' || rc.probe === 'failed')) {
                           patchCard(row.id, { removeCleanup: { checked: true, probe: 'running' } })
                           probeRemoveCleanup(row.id)
                         } else {
@@ -3566,12 +3597,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       </>
                     ) : null}
                     {rc.probe === 'done' && rc.plan ? (
-                      rc.plan.removed.length > 0 ? (
+                      rc.plan.wouldRemove.length > 0 ? (
                         <div className="oc-col oc-in">
                           <div className="oc-preview">
                             <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
                             <div className="oc-rows">
-                              {rc.plan.removed.map((slot) => (
+                              {rc.plan.wouldRemove.map((slot) => (
                                 <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
                               ))}
                             </div>
@@ -4776,12 +4807,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                         <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
                       </>
                     ) : c.cleanup.plan ? (
-                      c.cleanup.plan.removed.length > 0 ? (
+                      c.cleanup.plan.wouldRemove.length > 0 ? (
                         <>
                           <div className="oc-preview">
                             <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
                             <div className="oc-rows">
-                              {c.cleanup.plan.removed.map((slot) => (
+                              {c.cleanup.plan.wouldRemove.map((slot) => (
                                 <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
                               ))}
                             </div>
@@ -4824,8 +4855,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       size="sm"
                       variant="destructive"
                       label={words.cleanupConfirmBtn}
-                      disabled={!c.cleanup.plan || c.cleanup.plan.removed.length === 0 || writeBusy !== undefined}
-                      title={!c.cleanup.plan || c.cleanup.plan.removed.length === 0 ? undefined : writeLockTitle}
+                      disabled={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 || writeBusy !== undefined}
+                      title={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 ? undefined : writeLockTitle}
                       loading={busyHas(row.id, `prune:${row.id}`)}
                       onClick={() => { patchCard(row.id, { cleanup: undefined }); void pruneNow(row.id) }}
                     />

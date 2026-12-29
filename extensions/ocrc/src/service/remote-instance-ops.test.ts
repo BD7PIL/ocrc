@@ -59,10 +59,19 @@ function makeManager(): RemoteInstanceManager {
       opts?.onStep?.('app', 'done')
       return { ok: true, detail: 'provisioning complete' }
     }),
-    upgrade: vi.fn(async () => ({ ok: true, changed: true, from: '2.2.0', to: '2.3.3', detail: 'upgrade complete' })),
+    upgrade: vi.fn(async (_id: string, opts?: { onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }) => {
+      await Promise.resolve()
+      opts?.onStep?.('runtime', 'start')
+      opts?.onStep?.('runtime', 'done')
+      opts?.onStep?.('engine', 'start')
+      opts?.onStep?.('engine', 'done')
+      opts?.onStep?.('app', 'start')
+      opts?.onStep?.('app', 'done')
+      return { ok: true, changed: true, from: '2.2.0', to: '2.3.3', detail: 'upgrade complete' }
+    }),
     up: vi.fn(async () => ({ ok: true, detail: 'online' })),
     down: vi.fn(async () => ({ ok: true, detail: 'stopped' })),
-    prune: vi.fn(async () => ({ ok: true, removed: [], kept: ['2.3.3'], detail: 'no old version directories to clear (openchamber/ holds only: 2.3.3)' })),
+    prune: vi.fn(async () => ({ ok: true, removed: [] as string[], wouldRemove: [] as string[], kept: ['2.3.3'], detail: 'no old version directories to clear (openchamber/ holds only: 2.3.3)' })),
     announceState: vi.fn(),
     probe: vi.fn(async () => ({ online: true, version: '2.3.3' })),
     pairLink: vi.fn(async () => ({
@@ -467,6 +476,12 @@ describe('remote-instance ops', () => {
     // The step/byte hooks ride the delegation (an upgrade's transfers must be
     // as visible as an install's); the base payload stays minimal.
     expect(manager.upgrade).toHaveBeenCalledWith('user@h', { onStep: expect.any(Function), onProgress: expect.any(Function) })
+    // The expected step list is seeded (applyStepEvent drops events while
+    // job.steps is unset): the step track flips on the mock's real events and
+    // reconciles at exit.
+    const first = (await ops.handle({ op: 'job', jobId: (started.body as { jobId: string }).jobId })).body as { job: { steps?: { mode: string; items: Array<{ key: string; state: string }> } } }
+    expect(first.job.steps?.mode).toBe('push')
+    expect(first.job.steps?.items.map((s) => s.key)).toEqual(['probe', 'runtime', 'engine', 'app'])
   })
 
   it('upgrade takes an explicit target and refuses a malformed one', async () => {
@@ -1033,7 +1048,7 @@ describe('remote-instance ops', () => {
       const calls = (manager.announceState as ReturnType<typeof vi.fn>).mock.calls
       const cleaningAfterDown = calls.filter((c) => c[1] === 'cleaning').length
       expect(cleaningAfterDown).toBeGreaterThanOrEqual(2)
-      return { ok: true, removed: ['2.2.0'], kept: ['2.3.3'], detail: 'cleared 2.2.0' }
+      return { ok: true, removed: ['2.2.0'], wouldRemove: ['2.2.0'], kept: ['2.3.3'], detail: 'cleared 2.2.0' }
     })
     const store = makeStore([instance()])
     const ops = createRemoteInstanceOps({ store, manager })
@@ -1061,7 +1076,7 @@ describe('remote-instance ops', () => {
     const events: string[] = []
     manager.announceState = vi.fn((_id: string, state: string) => { events.push(`announce:${state}`) })
     manager.down = vi.fn(async () => { events.push('down'); return { ok: true, detail: 'stopped' } })
-    manager.prune = vi.fn(async () => { events.push('prune'); return { ok: true, removed: [], kept: ['2.3.3'], detail: 'nothing to clear' } })
+    manager.prune = vi.fn(async () => { events.push('prune'); return { ok: true, removed: [], wouldRemove: [], kept: ['2.3.3'], detail: 'nothing to clear' } })
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
     const started = await ops.handle({ op: 'delete', id: 'user@h', payload: { cleanup: true } })
     await waitJob(ops, (started.body as { jobId: string }).jobId)

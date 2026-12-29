@@ -606,6 +606,9 @@ describe('prune clears kept slots without touching the running version', () => {
       expect(r.ok).toBe(true)
       expect(r.dryRun).toBe(true)
       expect(r.removed).toEqual([])
+      // The deletion plan lives in wouldRemove (the popups itemize consent
+      // from this field — removed is what WAS deleted, empty on a dry-run).
+      expect(r.wouldRemove).toEqual(['2.3.0', '2.5.1', '2.5.1.ocrc-bak'])
       expect(r.detail).toContain('2.3.0')
       expect(r.detail).toContain('nothing was deleted')
       expect(world.slots).toEqual(['2.3.0', '2.5.1', '2.5.1.ocrc-bak', '2.11.0', 'junk-dir'])
@@ -621,6 +624,8 @@ describe('prune clears kept slots without touching the running version', () => {
       const r = await m.prune(id)
       expect(r.ok, r.detail).toBe(true)
       expect(r.removed).toEqual(['2.3.0', '2.5.1', '2.5.1.ocrc-bak'])
+      // A real run mirrors the actually-deleted set into wouldRemove.
+      expect(r.wouldRemove).toEqual(['2.3.0', '2.5.1', '2.5.1.ocrc-bak'])
       // In the peer world only the running version and its repair backup really
       // remain (plus the non-version-shaped junk).
       expect(world.slots).toEqual(['2.11.0', '2.11.0.ocrc-bak', 'junk-dir'])

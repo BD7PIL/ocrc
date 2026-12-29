@@ -291,8 +291,12 @@ export interface RemoteInstanceManager {
   rollback(id: string, opts?: { healthTimeoutMs?: number }): Promise<InstanceOutcome & { from: string; to?: string; changed: boolean }>
   /** Delete retained old version slots. Only version-shaped slots are removed;
    *  the running version itself and its same-version repair backup
-   *  (`<version>.ocrc-bak`) are never touched. `--dry-run` only reports. */
-  prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; kept: string[]; dryRun?: boolean }>
+   *  (`<version>.ocrc-bak`) are never touched. `--dry-run` only reports.
+   *  `wouldRemove` is the deletion plan: the dry-run populates it with the
+   *  slots a real run would delete (`removed` stays empty — nothing was
+   *  deleted); a real run mirrors the actually-deleted set there, so a consumer
+   *  can always read the victim list from one field. */
+  prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; wouldRemove: string[]; kept: string[]; dryRun?: boolean }>
   /** Ensure the instance is serving on the far side and the tunnel is up.
    *  `guard` starts it under the poisoned-egress env (offline proof).
    *  `healthTimeoutMs` is a test seam (real-machine calls omit it; the
@@ -2841,23 +2845,25 @@ export function createRemoteInstanceManager(opts: {
       if (!victims.length) {
         const detail = `no old version directories to clear (openchamber/ holds only: ${kept.join(', ') || 'nothing'})`
         pushLog(id, detail)
-        return { ok: true, removed: [], kept, detail }
+        return { ok: true, removed: [], wouldRemove: [], kept, detail }
       }
       if (pruneOpts.dryRun) {
         const detail = `--dry-run: would delete ${victims.join(', ')}; keeping ${kept.join(', ')} (the running version ${instance.appVersion} is untouched) — nothing was deleted`
         pushLog(id, detail)
-        return { ok: true, removed: [], kept, dryRun: true, detail }
+        // `removed` stays empty (nothing was deleted); the deletion plan lives
+        // in `wouldRemove` — the popups itemize the consent from this field.
+        return { ok: true, removed: [], wouldRemove: [...victims], kept, dryRun: true, detail }
       }
       const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 60_000)
       if (r.code !== 0) {
         const detail = `failed to clear old version directories: ${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}`
         pushLog(id, detail)
-        return { ok: false, removed: [], kept, detail }
+        return { ok: false, removed: [], wouldRemove: [], kept, detail }
       }
       const removed = victims.filter((v) => r.stdout.includes(`pruned: ${v}`))
       const detail = `cleared ${removed.join(', ')}; kept ${kept.join(', ')} (running version ${instance.appVersion} untouched)`
       pushLog(id, detail)
-      return { ok: true, removed, kept, detail }
+      return { ok: true, removed, wouldRemove: [...removed], kept, detail }
     },
 
     async apply(id, applyOpts = {}) {
@@ -3857,6 +3863,11 @@ async probe(id) {
       say(`$ sync-extensions ${selected.map((ext) => ext.id).join(' ')}`)
       const resultById = new Map<string, ExtensionSyncResult>()
       const toInstall: LocalOpenchamberExtension[] = []
+      // Byte progress is cumulative across the whole job: every extension push
+      // counts from 0 internally, so each callback adds the bytes already sent
+      // by the pushes before it (the job's one open progress segment would
+      // otherwise jump backwards at every extension boundary).
+      let sentBase = 0
       for (let index = 0; index < selected.length; index += 1) {
         const ext = selected[index]
         const guest = remoteById.get(ext.id)
@@ -3869,7 +3880,16 @@ async probe(id) {
           }
           continue
         }
-        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 120_000, { exclude: ['.git'], onProgress: syncOpts.onProgress })
+        let pushSent = 0
+        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 120_000, {
+          exclude: ['.git'],
+          // The hook rides opts only when someone listens (the push layer's
+          // opts shape stays byte-identical for callers without progress).
+          ...(syncOpts.onProgress ? {
+            onProgress: (sent: number) => { pushSent = sent; syncOpts.onProgress?.(sentBase + sent) },
+          } : {}),
+        })
+        sentBase += pushSent
         if (push.code !== 0 || !push.stdout.includes('OCRC_EXT_PUSHED')) {
           const reason = lastOutputLine(push.stderr) ?? (push.code === 0 ? 'missing OCRC_EXT_PUSHED marker' : `exit ${push.code}`)
           resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'failed', detail: `push failed: ${reason}` })

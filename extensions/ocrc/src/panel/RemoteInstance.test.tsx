@@ -1986,6 +1986,87 @@ describe('upgrade path & operation console', () => {
     expect(rowText('runtime')).toBe(en.applyStepPushRuntime)
   })
 
+  it('remount re-attach: a provisioning record re-attaches the running job (steps + log tail) and the shared poll lands the verdict', { timeout: 20_000 }, async () => {
+    let jobPolls = 0
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; id?: string; jobId?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'provisioning' as const, detail: 'pushing runtime / OpenCode / OpenChamber' } }] } }
+      // The remount ask ({op:'job', id}): the running job + the jobId to
+      // resume the normal poll loop with.
+      if (body?.op === 'job' && body.id) {
+        return { status: 200, body: { jobId: 'job-reattach-1', job: { state: 'running', startedAt: Date.now() - 30_000, steps: { mode: 'push', items: [{ key: 'probe', state: 'done' }, { key: 'runtime', state: 'active' }, { key: 'engine', state: 'pending' }, { key: 'app', state: 'pending' }] } }, logTail: ['pushing runtime 24.22.0'] } }
+      }
+      if (body?.op === 'job' && body.jobId) {
+        jobPolls += 1
+        if (jobPolls < 2) return { status: 200, body: { jobId: 'job-reattach-1', job: { state: 'running', startedAt: Date.now() - 30_000 }, logTail: ['pushing runtime 24.22.0'] } }
+        return { status: 200, body: { jobId: 'job-reattach-1', job: { state: 'done', startedAt: Date.now() - 30_000, result: { ok: true, detail: 'OpenChamber: pushed 2.3.3' } } } }
+      }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    // The console re-attaches live: the step track comes back mid-run.
+    await waitFor(() => expect(document.querySelector(`[data-testid="console-${ROW.id}"]`)?.getAttribute('data-phase')).toBe('running'), { timeout: 6000 })
+    expect(document.querySelector('[data-step="runtime"]')?.getAttribute('data-kind')).toBe('active')
+    // The shared poll loop lands the verdict on the re-attached console.
+    await waitFor(() => expect(document.querySelector(`[data-testid="console-${ROW.id}"]`)?.getAttribute('data-phase')).toBe('done'), { timeout: 8000 })
+    // Exactly one by-id ask per mount; the resumed poll uses the attached jobId.
+    const asks = calls.filter((c) => (c.body as { op?: string; id?: string })?.op === 'job' && (c.body as { id?: string }).id !== undefined).length
+    expect(asks).toBe(1)
+    expect(calls.some((c) => (c.body as { jobId?: string })?.jobId === 'job-reattach-1')).toBe(true)
+  })
+
+  it('remount re-attach of a terminal job surfaces the verdict: the stale installing badge gets its failure reason', { timeout: 20_000 }, async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; id?: string; jobId?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'provisioning' as const, detail: 'pushing runtime / OpenCode / OpenChamber' } }] } }
+      if (body?.op === 'job' && body.id) {
+        return { status: 200, body: { jobId: 'job-reattach-dead', job: { state: 'error', startedAt: Date.now() - 60_000, error: 'ssh: connect to host 192.0.2.101 port 22: Connection timed out' }, logTail: ['runtime push failed'] } }
+      }
+      if (body?.op === 'job' && body.jobId) return { status: 200, body: { jobId: 'job-reattach-dead', job: { state: 'error', startedAt: Date.now() - 60_000, error: 'ssh: connect to host 192.0.2.101 port 22: Connection timed out' } } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    // The first poll tick lands the job's own failure on the console.
+    await waitFor(() => expect(document.querySelector(`[data-testid="console-${ROW.id}"]`)?.getAttribute('data-phase')).toBe('error'), { timeout: 8000 })
+    expect(screen.getByText(/Connection timed out/)).toBeTruthy()
+    const asks = calls.filter((c) => (c.body as { op?: string; id?: string })?.op === 'job' && (c.body as { id?: string }).id !== undefined).length
+    expect(asks).toBe(1)
+  })
+
+  it('the head refresh runs a live status probe per card and surfaces the verdict: pass with the time, failure with the manager reason', { timeout: 20_000 }, async () => {
+    const firstReq = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'status') return { status: 200, body: { status: { ...ROW.status, state: 'online' as const, detail: 'OpenChamber 2.3.3 (live probe)' } } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    const first = await act(async () => render(<RemoteInstance request={firstReq.request} host={STUB_HOST} />))
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.refreshLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.rowCheck)).toBeTruthy(), { timeout: 6000 })
+    expect(screen.getByText(en.checkPass)).toBeTruthy()
+    expect(screen.getByText(/^Checked \d{2}/)).toBeTruthy()
+    first.unmount()
+
+    // Unreachable peer: the probe's own measured reason, never a generic line.
+    const failDetail = 'ssh: connect to host 192.0.2.101 port 22: Connection timed out'
+    const second = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, status: { ...ROW.status, state: 'offline' as const, detail: failDetail } }] } }
+      if (body?.op === 'status') return { status: 200, body: { status: { ...ROW.status, state: 'offline' as const, detail: failDetail } } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      return { status: 200, body: {} }
+    })
+    render(<RemoteInstance request={second.request} host={STUB_HOST} />)
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.refreshLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.checkFail(failDetail))).toBeTruthy(), { timeout: 6000 })
+    expect(screen.getByText(/^Checked \d{2}/)).toBeTruthy()
+  })
+
   it('two machines never wipe each other\'s button state (per-row busy)', async () => {
     // STOPPED's up is a long job (running forever); ROW (online) "open UI" must
     // not be dragged into loading by it.

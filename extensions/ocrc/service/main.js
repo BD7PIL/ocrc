@@ -9398,6 +9398,16 @@ ${hint}` : ""}`);
       }
     }
   };
+  const terminalOnThrow = (id, run) => run().catch((err) => {
+    setState(id, "error", err.message);
+    throw err;
+  });
+  const applyInner = manager.apply.bind(manager);
+  manager.apply = (id, opts2) => terminalOnThrow(id, () => applyInner(id, opts2));
+  const upgradeInner = manager.upgrade.bind(manager);
+  manager.upgrade = (id, opts2) => terminalOnThrow(id, () => upgradeInner(id, opts2));
+  const upInner = manager.up.bind(manager);
+  manager.up = (id, opts2) => terminalOnThrow(id, () => upInner(id, opts2));
   return manager;
 }
 
@@ -9847,11 +9857,35 @@ function createRemoteInstanceOps({
           }), op.id);
         }
         case "job": {
-          const job = jobs.get(op.jobId);
-          if (!job) return { status: 404, body: { error: "no such instance" } };
+          let job;
+          let jobKey;
+          if ("jobId" in op) {
+            job = jobs.get(op.jobId);
+            jobKey = op.jobId;
+          } else {
+            prune();
+            let running;
+            let terminal;
+            for (const [key, j] of jobs) {
+              if (j.instanceId !== op.id) continue;
+              if (j.state === "running") {
+                if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j };
+              } else if (!terminal || j.startedAt >= terminal.job.startedAt) {
+                terminal = { key, job: j };
+              }
+            }
+            job = (running ?? terminal)?.job;
+            jobKey = (running ?? terminal)?.key;
+          }
+          if (!job) {
+            return { status: 404, body: { error: "jobId" in op ? "no such instance" : "no job for this instance" } };
+          }
           return {
             status: 200,
             body: {
+              // The poll already knows its jobId; the re-attach reply needs it
+              // to resume the normal poll loop after a remount.
+              jobId: jobKey,
               job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? "push", items: job.steps } : void 0 },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same

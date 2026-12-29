@@ -139,7 +139,16 @@ export type RemoteInstanceOp =
    *  (backup → replace → read-back; a job). */
   | { op: 'prefssync'; id: string; payload?: { files?: string[]; dryRun?: boolean } }
   | { op: 'delete'; id: string }
+  /** Poll one started job by id (the panel's 1s loop; the reply carries the
+   *  terminal result, the step track and the instance's log tail). */
   | { op: 'job'; jobId: string }
+  /** Re-attach lookup for the SAME op (no new surface): with `id` and no
+   *  jobId it answers that instance's current job — the running one, else the
+   *  most recent terminal one still inside the TTL (prune has already dropped
+   *  older ones). The reply carries the jobId so the panel can resume the
+   *  normal poll loop after a remount had dropped it; the service-side job
+   *  runs to completion regardless of the panel. */
+  | { op: 'job'; id: string }
 
 export interface OpsReply {
   status: number
@@ -736,11 +745,40 @@ export function createRemoteInstanceOps({
         }
 
         case 'job': {
-          const job = jobs.get(op.jobId)
-          if (!job) return { status: 404, body: { error: 'no such instance' } }
+          // One reply shape, two addressing modes: by jobId (the poll) or by
+          // instance id (the re-attach lookup — running first, else the most
+          // recent terminal still in the map). The header comment on the op
+          // union documents the choice to extend `job` instead of adding a
+          // lookup op name.
+          let job: Job | undefined
+          let jobKey: string | undefined
+          if ('jobId' in op) {
+            job = jobs.get(op.jobId)
+            jobKey = op.jobId
+          } else {
+            prune()
+            let running: { key: string; job: Job } | undefined
+            let terminal: { key: string; job: Job } | undefined
+            for (const [key, j] of jobs) {
+              if (j.instanceId !== op.id) continue
+              if (j.state === 'running') {
+                if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j }
+              } else if (!terminal || j.startedAt >= terminal.job.startedAt) {
+                terminal = { key, job: j }
+              }
+            }
+            job = (running ?? terminal)?.job
+            jobKey = (running ?? terminal)?.key
+          }
+          if (!job) {
+            return { status: 404, body: { error: 'jobId' in op ? 'no such instance' : 'no job for this instance' } }
+          }
           return {
             status: 200,
             body: {
+              // The poll already knows its jobId; the re-attach reply needs it
+              // to resume the normal poll loop after a remount.
+              jobId: jobKey,
               job: { state: job.state, result: job.result, error: job.error, startedAt: job.startedAt, steps: job.steps ? { mode: job.stepsMode ?? 'push', items: job.steps } : undefined },
               // The operation console stream: the instance's control-side log while
               // the job runs (and once more on the final poll). This is the same

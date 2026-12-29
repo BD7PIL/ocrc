@@ -255,6 +255,36 @@ describe('remote-instance ops', () => {
     expect(job.steps.items.map((s) => s.state)).toEqual(['done', 'failed', 'pending', 'pending'])
   })
 
+  it('job by instance id (the re-attach lookup): running first, then the most recent terminal; the reply carries the jobId to resume polling', async () => {
+    const manager = makeManager()
+    let release!: (value: Awaited<ReturnType<RemoteInstanceManager['plan']>>) => void
+    const gate = new Promise<Awaited<ReturnType<RemoteInstanceManager['plan']>>>((resolve) => { release = resolve })
+    manager.plan = vi.fn(async () => gate)
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'plan', id: 'user@h' })
+    const jobId = (started.body as { jobId: string }).jobId
+    // While running: the by-id lookup answers the running job with the jobId
+    // (the panel resumes the normal poll loop with it) and the log tail (the
+    // operation console survives the remount).
+    const attach = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(attach.status).toBe(200)
+    const attachBody = attach.body as { jobId: string; job: { state: string }; logTail?: string[] }
+    expect(attachBody.jobId).toBe(jobId)
+    expect(attachBody.job.state).toBe('running')
+    expect(attachBody.logTail).toEqual(['line 1', 'line 2'])
+    // An id without a job is an honest miss — the panel attaches nothing.
+    expect((await ops.handle({ op: 'job', id: 'other@h' })).status).toBe(404)
+    // Settled: the same lookup answers the terminal job with its result.
+    release({ id: 'user@h', target: 'h:22', reachable: true, engineCandidates: [], actions: [], url: 'http://127.0.0.1:4610' })
+    await waitJob(ops, jobId)
+    const done = await ops.handle({ op: 'job', id: 'user@h' })
+    expect(done.status).toBe(200)
+    const doneBody = done.body as { jobId: string; job: { state: string; result?: { reachable?: boolean } } }
+    expect(doneBody.jobId).toBe(jobId)
+    expect(doneBody.job.state).toBe('done')
+    expect(doneBody.job.result).toMatchObject({ reachable: true })
+  })
+
   it('a reuse record seeds the three check steps in reuse mode (no probe row — reuse never probes a pack tier)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance({ provision: 'reuse' })]), manager })

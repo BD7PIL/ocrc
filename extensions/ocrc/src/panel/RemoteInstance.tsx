@@ -565,6 +565,11 @@ interface ServerCards {
    *  a failure never leaves the old observed state behind. A successful
    *  start/stop/check/install/upgrade clears it. */
   lastFail?: { op: 'up'; label: string; message: string }
+  /** The head refresh's live-probe verdict for this card: pass (with the
+   *  check time) or failure with the manager's own reason text. One probe per
+   *  refresh click; never set by the background light poll (that stays
+   *  silent). */
+  check?: { ok: boolean; neutral?: boolean; detail: string; at: string }
   /** The start-consent card (the needsConsent handshake): when up is missing
    *  pieces the bridge answers needsConsent + an actions list (zero writes);
    *  the panel shows the list and waits for explicit confirmation — the
@@ -1404,6 +1409,99 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     return reply.instances ?? []
   }, [request])
 
+  const pollJob = useCallback(
+    /** Drive one started job to its terminal state: 1s ticks, the step track
+     *  and log tail land on the card's console, and every tick reconciles the
+     *  list (the badge tracks the manager's runtime table). Terminal exits
+     *  patch the console (done/error) and return/throw the verdict — the same
+     *  completion path for a fresh 202 (via `op`) and for a re-attached job
+     *  (the re-attach effect below resumes an orphaned service-side job here,
+     *  so a remount never forks the finish-up behavior). */
+    async <T,>(jobId: string, ctx?: { id: string; label: string }, actx?: { jobId?: string; pollFresh?: boolean }): Promise<T> => {
+      const deadline = Date.now() + 10 * 60_000
+      let lastState: string | undefined
+      let pollFailures = 0
+      while (Date.now() < deadline) {
+        // Unmount = suspend forever at the top of the tick (see the
+        // disposedRef note). Suspend, not break/throw: any downstream of this
+        // coroutine (run's catch/finally) writes React state; suspending
+        // freezes it at the most harmless point and never dispatches after
+        // unmount.
+        if (disposedRef.current) await new Promise<never>(() => {})
+        await new Promise((r) => setTimeout(r, 1_000))
+        await suspendIfDisposed()
+        // Start of tick: record "list not yet refreshed" — a throwing poll
+        // request stops here at false.
+        if (actx) actx.pollFresh = false
+        let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        try {
+          reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
+            request, '/remote-instance', { op: 'job', jobId })
+        } catch (err) {
+          // One network hiccup is not a job failure — only 3 consecutive poll
+          // failures count as error; the error is flagged pollLost (result
+          // unknown: the job may still finish on the peer, callers must not
+          // book it as a business failure).
+          pollFailures += 1
+          if (pollFailures < 3) continue
+          const lost = new Error((err as Error).message) as Error & { pollLost?: boolean }
+          lost.pollLost = true
+          // A failed poll request ≠ the job still running — the console moves
+          // to error instead of staying running forever; the error keeps
+          // propagating for run to land as a card-level banner.
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
+            ? { console: { ...c.console, phase: 'error', ok: false, summary: words.pollLost(lost.message) } } : {}))
+          throw lost
+        }
+        pollFailures = 0
+        await suspendIfDisposed()
+        // Unmount inside the tick (microtask window): skip the rest of this
+        // tick's dispatches too.
+        if (ctx && !disposedRef.current) {
+          patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
+          try {
+            const seq = ++rowsSeqRef.current
+            const rowsNow = await fetchRows()
+            await suspendIfDisposed()
+            const rowsCurrent = seq === rowsSeqRef.current
+            if (rowsCurrent) setRows(rowsNow)
+            // This tick's reconciliation happened — every later done/error
+            // exit of this run counts as "already brought up to date".
+            if (actx) actx.pollFresh = true
+            const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
+            if (st && !disposedRef.current) {
+              // Observed state word → semantic phase label (checking /
+              // installing / starting / done / failed). The sampling
+              // limitation of the observation method is documented on
+              // instance-labels.phaseLabel — stated plainly, never faked.
+              const label = phaseLabel(st, locale)
+              if (label !== lastState) {
+                lastState = label
+                const at = Date.now()
+                patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
+                  ? { console: { ...c.console, phases: [...c.console.phases, { text: label, at }] } } : {}))
+              }
+            }
+          } catch { /* a failed list read does not disturb the job poll itself */ }
+        }
+        if (reply.job.state === 'done') {
+          const result = reply.job.result as ({ ok?: boolean; detail?: string } | undefined)
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, phase: 'done', ok: result?.ok !== false, summary: result?.detail } } : {}))
+          return reply.job.result as T
+        }
+        if (reply.job.state === 'error') {
+          if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
+            ? { console: { ...c.console, phase: 'error', ok: false, summary: reply.job.error ?? words.opFailed } } : {}))
+          throw new Error(reply.job.error ?? words.opFailed)
+        }
+      }
+      throw new Error(words.opTimeout)
+    },
+    [request, fetchRows, patchCard, suspendIfDisposed, words, locale],
+  )
+
   const op = useCallback(
     /** `actx` (action context): when an op starts a polled job it writes **this
      *  action's own jobId** back — run's finish-up refresh uses it to decide
@@ -1436,90 +1534,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             console: { label: ctx.label, jobId, startedAt: Date.now(), lines: [], phases: [], phase: 'running', chip: false },
           }))
         }
-        const deadline = Date.now() + 10 * 60_000
-        let lastState: string | undefined
-        let pollFailures = 0
-        while (Date.now() < deadline) {
-          // Unmount = suspend forever at the top of the tick (see the
-          // disposedRef note). Suspend, not break/throw: any downstream of this
-          // coroutine (run's catch/finally) writes React state; suspending
-          // freezes it at the most harmless point and never dispatches after
-          // unmount.
-          if (disposedRef.current) await new Promise<never>(() => {})
-          await new Promise((r) => setTimeout(r, 1_000))
-          await suspendIfDisposed()
-          // Start of tick: record "list not yet refreshed" — a throwing poll
-          // request stops here at false.
-          if (actx) actx.pollFresh = false
-          let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
-          try {
-            reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
-              request, '/remote-instance', { op: 'job', jobId })
-          } catch (err) {
-            // One network hiccup is not a job failure — only 3 consecutive poll
-            // failures count as error; the error is flagged pollLost (result
-            // unknown: the job may still finish on the peer, callers must not
-            // book it as a business failure).
-            pollFailures += 1
-            if (pollFailures < 3) continue
-            const lost = new Error((err as Error).message) as Error & { pollLost?: boolean }
-            lost.pollLost = true
-            // A failed poll request ≠ the job still running — the console moves
-            // to error instead of staying running forever; the error keeps
-            // propagating for run to land as a card-level banner.
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
-              ? { console: { ...c.console, phase: 'error', ok: false, summary: words.pollLost(lost.message) } } : {}))
-            throw lost
-          }
-          pollFailures = 0
-          await suspendIfDisposed()
-          // Unmount inside the tick (microtask window): skip the rest of this
-          // tick's dispatches too.
-          if (ctx && !disposedRef.current) {
-            patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
-            try {
-              const seq = ++rowsSeqRef.current
-              const rowsNow = await fetchRows()
-              await suspendIfDisposed()
-              const rowsCurrent = seq === rowsSeqRef.current
-              if (rowsCurrent) setRows(rowsNow)
-              // This tick's reconciliation happened — every later done/error
-              // exit of this run counts as "already brought up to date".
-              if (actx) actx.pollFresh = true
-              const st = rowsCurrent ? rowsNow.find((r) => r.id === ctx.id)?.status?.state : undefined
-              if (st && !disposedRef.current) {
-                // Observed state word → semantic phase label (checking /
-                // installing / starting / done / failed). The sampling
-                // limitation of the observation method is documented on
-                // instance-labels.phaseLabel — stated plainly, never faked.
-                const label = phaseLabel(st, locale)
-                if (label !== lastState) {
-                  lastState = label
-                  const at = Date.now()
-                  patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId && c.console.phase === 'running'
-                    ? { console: { ...c.console, phases: [...c.console.phases, { text: label, at }] } } : {}))
-                }
-              }
-            } catch { /* a failed list read does not disturb the job poll itself */ }
-          }
-          if (reply.job.state === 'done') {
-            const result = reply.job.result as ({ ok?: boolean; detail?: string } | undefined)
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, phase: 'done', ok: result?.ok !== false, summary: result?.detail } } : {}))
-            return reply.job.result as T
-          }
-          if (reply.job.state === 'error') {
-            if (!disposedRef.current) patchCard(ctx?.id ?? '', (c) => (c.console && c.console.jobId === jobId
-              ? { console: { ...c.console, phase: 'error', ok: false, summary: reply.job.error ?? words.opFailed } } : {}))
-            throw new Error(reply.job.error ?? words.opFailed)
-          }
-        }
-        throw new Error(words.opTimeout)
+        return pollJob<T>(jobId, ctx, actx)
       }
       return first as T
     },
-    [request, fetchRows, patchCard, suspendIfDisposed, words, locale],
+    [request, suspendIfDisposed, patchCard, pollJob],
   )
 
   /** Fetch the list into rows. `silent`: sets no page-level error and clears no
@@ -1587,6 +1606,84 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }, 15_000)
     return () => clearInterval(t)
   }, [host, refresh])
+
+  // Job re-attach (field incident: switching extension panels remounts this
+  // component — the service-side job keeps running to completion, but the
+  // step track and the operation console were lost with the component state).
+  // While a card's record reads as actively working and the card has no
+  // console yet, ask the service — once per id per mount — for that
+  // instance's job ({op:'job', id}: the running one first, else the most
+  // recent terminal one inside the TTL). A hit re-attaches the console (the
+  // service reply carries the jobId) and resumes the normal poll loop, so the
+  // terminal path is the poll's own completion — console verdict + final-tick
+  // list refresh — and a stale "installing" badge is corrected by the same
+  // mechanism as a normally-completed poll. A miss (the common "no job ever
+  // started" case) never re-asks this mount.
+  const attachSig = rows.map((r) => `${r.id}:${r.status?.state ?? ''}:${cards[r.id]?.console ? 1 : 0}`).join('|')
+  const jobAttachTried = useRef<Set<string>>(new Set())
+  // biome-ignore lint/correctness/useExhaustiveDependencies: triggers on the attach signature — rows/cards are new references every frame (same pattern as consoleSig above); the signature carries everything the body reads
+  useEffect(() => {
+    if (disposedRef.current) return
+    for (const row of rows) {
+      const st = row.status?.state
+      if (st !== 'provisioning' && st !== 'checking' && st !== 'starting') continue
+      if (cards[row.id]?.console) continue
+      if (jobAttachTried.current.has(row.id)) continue
+      jobAttachTried.current.add(row.id)
+      const phase = phaseLabel(st, locale)
+      void (async () => {
+        let reply: { jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        try {
+          // Direct post, NOT op(): op auto-polls any jobId-bearing reply, and
+          // this reply carries one — re-attach attaches the console itself and
+          // then hands the jobId to pollJob exactly once.
+          reply = await post<{ jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(request, '/remote-instance', { op: 'job', id: row.id })
+        } catch { return }
+        // A degenerate reply (no jobId/job — the "no job" 404 surfaces as a
+        // thrown error above; this guards stub handlers) attaches nothing.
+        if (disposedRef.current || !reply?.jobId || !reply?.job) return
+        // The attached console resumes where the service job is; the poll
+        // below lands the terminal verdict through the shared completion path.
+        patchCard(row.id, (c) => (c.console ? {} : {
+          console: {
+            label: phase, jobId: reply.jobId, startedAt: reply.job.startedAt ?? Date.now(),
+            lines: reply.logTail ?? [], phases: [], phase: 'running', chip: false,
+            steps: reply.job.steps,
+          },
+        }))
+        void pollJob(reply.jobId, { id: row.id, label: phase }).catch(() => { /* the loop already landed the verdict on the console */ })
+      })()
+    }
+  }, [attachSig, request, pollJob, patchCard, locale, rows])
+
+  /** The head refresh must never be a silent flash (the field incident: the
+   *  peer died mid-install, the user pressed Refresh and got no verdict). After
+   *  the list re-read, every card gets one live status probe — op:'status' is
+   *  the only op that measures the peer — and the verdict lands on the card:
+   *  pass with the time, failure with the manager's own reason text (never a
+   *  generic one). The probes also reconcile the runtime table (the manager
+   *  writes online/offline corrections itself), so the second list read
+   *  reflects them. */
+  const refreshWithVerdict = async () => {
+    await refresh()
+    // Probe the list as it stands NOW, not the click-time snapshot: a click
+    // that raced the initial load must still check every server, never flash
+    // silently.
+    const current = await fetchRows()
+    const probes = await Promise.allSettled(current.map((row) => op<{ status: InstanceStatus }>({ op: 'status', id: row.id })))
+    await refresh({ silent: true })
+    const at = new Date().toLocaleTimeString([], { hour12: false })
+    probes.forEach((p, i) => {
+      const row = current[i]
+      if (!row) return
+      if (p.status === 'fulfilled') {
+        const st = p.value.status
+        patchCard(row.id, { check: { ok: st.state === 'online', neutral: st.state === 'disabled', detail: st.detail ?? '', at } })
+      } else {
+        patchCard(row.id, { check: { ok: false, neutral: false, detail: (p.reason as Error).message, at } })
+      }
+    })
+  }
 
   // The pins and the free local port are needed outside the form too (the plan
   // card names the app version), so they are fetched once on mount. Failures
@@ -1856,8 +1953,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       aliasProgramRef.current = false
     }
     if (alias) probeAlias(alias)
-    else setAliasRes(null)
+    else invalidateAliasProbe()
   }
+
+  /** Kill any in-flight `-G` probe and drop the display answer: the generation
+   *  counter makes a late reply stale, so a probe that outran its own link can
+   *  never land `aliasRes` for an alias that is no longer picked. Called
+   *  wherever the link dies without a new pick — deselect (the key-path pick
+   *  branch above), the ✕ reset, a hand-edit unlink, and the stale-alias
+   *  cleanup. Stable identity (reads only the ref + the state setter) so it
+   *  can join effect dependency lists without re-arming them. */
+  const invalidateAliasProbe = useCallback(() => {
+    aliasProbeSeqRef.current++
+    setAliasRes(null)
+  }, [])
 
   /** Auto-unlink: hand-editing any linked field (host / port / user / key
    *  path) drops the alias — from then on the connection dials exactly what
@@ -1871,6 +1980,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       return
     }
     aliasPickSnapshotRef.current = null
+    invalidateAliasProbe()
     setForm({ ...form, [field]: value, sshAlias: '' })
   }
 
@@ -1901,7 +2011,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     } finally {
       aliasProgramRef.current = false
     }
-    setAliasRes(null)
+    invalidateAliasProbe()
   }
 
   /** Stale-alias cleanup: after the candidate list (re)loads, a selected
@@ -1914,13 +2024,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     if (!sshIdList || sshIdList.error || !form?.sshAlias) return
     if (sshIdList.candidates.some((c) => c.kind === 'alias' && c.value === form.sshAlias)) return
     aliasPickSnapshotRef.current = null
+    invalidateAliasProbe()
     aliasProgramRef.current = true
     try {
       setForm({ ...form, sshAlias: '' })
     } finally {
       aliasProgramRef.current = false
     }
-  }, [sshIdList, form])
+  }, [sshIdList, form, invalidateAliasProbe])
 
   const save = () => run('save', async () => {
     if (!form) return
@@ -2453,7 +2564,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           {!form && rows.length > 0 ? (
             <KitButton size="sm" label={words.addServer} variant="default" loading={busyHas('page', 'defaults')} onClick={() => openForm()} />
           ) : null}
-          {!form ? <KitButton size="sm" label={words.refreshLabel} variant="ghost" loading={busyHas('page', 'refresh')} onClick={() => void run('refresh', async () => refresh())} /> : null}
+          {!form ? <KitButton size="sm" label={words.refreshLabel} variant="ghost" loading={busyHas('page', 'refresh')} onClick={() => void run('refresh', () => refreshWithVerdict())} /> : null}
         </div>
       </div>
 
@@ -2847,6 +2958,17 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               {/* Only states that need human care explain themselves; online
                   does not (its explanation lives in the details). */}
               {st && st.state !== 'online' && st.detail ? <Row lead={words.rowState} title={st.detail} /> : null}
+              {/* The head refresh's check verdict: pass with the time, failure
+                  with the manager's own reason. Lives until the next Refresh —
+                  a deliberate answer to "the page flashed, but what did it
+                  check?". */}
+              {c.check && c.check.ok ? (
+                <Row tone="ok" lead={words.rowCheck} title={words.checkPass} sub={words.checkAt(c.check.at)} />
+              ) : c.check && !c.check.neutral ? (
+                <Row tone="err" lead={words.rowCheck} title={words.checkFail(c.check.detail)} sub={words.checkAt(c.check.at)} />
+              ) : c.check ? (
+                <Row lead={words.rowCheck} title={c.check.detail || words.commonUnknown} sub={words.checkAt(c.check.at)} />
+              ) : null}
               {/* First-run flow: when installed but not started, say the next
                   step — "create pairing link" stays hidden until installed.
                   With a new version available the upgrade is pushed first, but

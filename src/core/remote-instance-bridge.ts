@@ -4549,5 +4549,26 @@ async probe(id) {
     },
   }
 
+  // Terminal status on throw: the bodies above write their own verdict for
+  // business failures (result.ok === false paths land 'error'/'offline'), but
+  // a **thrown** one — the peer going unreachable mid-install is the observed
+  // case (ssh timeout → the transport rejects) — escaped every status write
+  // and left the runtime table stuck on "provisioning"/"starting". The card
+  // badge (sourced from manager.status) then read "installing" forever while
+  // the job had already failed. The wrapper lands the error message in the
+  // table and rethrows unchanged: the job records the same failure as before,
+  // only the badge now tells the truth too.
+  const terminalOnThrow = <T,>(id: string, run: () => Promise<T>): Promise<T> =>
+    run().catch((err: unknown) => {
+      setState(id, 'error', (err as Error).message)
+      throw err
+    })
+  const applyInner = manager.apply.bind(manager)
+  manager.apply = (id, opts) => terminalOnThrow(id, () => applyInner(id, opts))
+  const upgradeInner = manager.upgrade.bind(manager)
+  manager.upgrade = (id, opts) => terminalOnThrow(id, () => upgradeInner(id, opts))
+  const upInner = manager.up.bind(manager)
+  manager.up = (id, opts) => terminalOnThrow(id, () => upInner(id, opts))
+
   return manager
 }

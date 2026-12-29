@@ -132,13 +132,10 @@ export const zhCN: Wordlist = {
   keyRecentSuffix: (name: string) => name + '（最近使用）',
   sshKeyPathLabel: '密钥路径',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 或任意绝对路径…',
-  sshKeyPathAliasHelper: '选了别名时这里留空——连接整体走 ~/.ssh/config 的该别名（HostName/User/IdentityFile 由它自带）。',
+  sshKeyPathAliasHelper: '选别名会自动带出这里的路径；手输任意路径亦可——密钥可以放在任何位置。',
   sshAliasBadge: (name: string) => '已关联 Host ' + name,
   sshAliasUnlink: '解除关联',
-  sshAliasEditHint: '修改任一字段会自动解除关联',
-  sshAliasEscape: '脱离别名直连',
-  sshAliasFromConfig: '自动带出自 ~/.ssh/config：',
-  sshAliasKeyLabel: '密钥',
+  sshAliasEditHint: '编辑任一字段即脱离别名，按所填直连',
 
   // 差异树行
   diffTypeFile: '文件',

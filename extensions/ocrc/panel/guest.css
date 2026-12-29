@@ -373,24 +373,33 @@ html, body {
    opacity: .75`): opacity-only muting, never a --surface-* text token on the
    selection fill. */
 .oc-keyitem[data-on='true'] .oc-muted { color: inherit; opacity: 0.75; }
+/* The selected row's leading check (info color): the colored affordance on
+   top of the host's selection fill — the fill itself stays the host's
+   --interactive-selection language. Unselected rows render no icon, so the
+   check doubles as the "this is the on row" cue in the listbox. */
+.oc-keyitem-head {
+  display: flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+  min-width: 0;
+}
+.oc-keyitem-check { display: inline-flex; flex: 0 0 auto; color: var(--status-info, #2c6ebd); }
 .oc-keypath { display: flex; flex-direction: column; min-width: 0; }
-/* Alias-in-force block (0.27.3 semantics, 0.27.6 shape): the same selection
-   language as the chip that set it (interactive-selection fill + foreground),
-   so "which candidate is on" reads even though the path input below stays
-   empty by design. Three stacked rows, each wrapping independently — the
-   block sits between the candidate list and the path input:
-     row 1  check icon + "Linked to Host X" badge + ✕ unlink
-     row 2  read-only summary (what the alias would supply)
-     row 3  edit-unlink warning + "Dial fields directly" escape
+/* Alias-in-force chip (0.27.6 linked-fields semantics): picking an alias
+   prefills host/user/port/key path with exactly what the alias dials, so the
+   chip no longer repeats those facts — it is a bordered two-row marker on the
+   transparent surface (the old selection-fill slab read as a gray wash):
+     row 1  success check + "Linked to Host X" badge + ✕ reset
+     row 2  edit-unlink hint — editing any field unlinks and dials exactly
+            what is filled; the ✕ resets the whole pick
    Icon/text come from KitIcon + the RM note tier; name is medium-weight. */
 .oc-keyalias {
   display: flex;
   flex-direction: column;
   gap: calc(2rem / 14);
   padding: calc(2rem / 14) calc(8rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
   border-radius: calc(var(--radius, 9px) - 2px);
-  background: var(--interactive-selection, transparent);
-  color: var(--interactive-selection-foreground, inherit);
   font-size: 11px;
   min-width: 0;
 }
@@ -402,14 +411,13 @@ html, body {
   min-width: 0;
 }
 .oc-keyalias .oc-icon { flex: 0 0 auto; }
+.oc-keyalias-check { display: inline-flex; flex: 0 0 auto; color: var(--status-success, #517734); }
 .oc-keyalias-name { font-weight: 600; white-space: nowrap; }
 .oc-keyalias-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.85; }
-/* The unlink ✕ and the escape ("Dial fields directly") ride the same
-   selection-colored row; both are secondary actions, so they stay border-only
-   and let the hover fill speak. Spacing follows the rem/14 density tier —
-   raw px spacing is forbidden by the style gate. */
-.oc-keyalias-x,
-.oc-keyalias-escape {
+/* The reset ✕ rides the bordered chip row; it is a secondary action, so it
+   stays border-only and lets the hover fill speak. Spacing follows the
+   rem/14 density tier — raw px spacing is forbidden by the style gate. */
+.oc-keyalias-x {
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
@@ -423,17 +431,7 @@ html, body {
   font-size: 11px;
   cursor: pointer;
 }
-.oc-keyalias-x:hover,
-.oc-keyalias-escape:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
-/* The read-only "what the alias would supply" summary row (plan B): display
-   only — nothing here is a form field, and the record keeps dialing through
-   the alias. The host head is mono 11px at **full opacity** (the RM .pdetail
-   mono-detail tier; the "· key <basename>" tail rides the same 11px sans) —
-   the summary is the answer to "which machine will this dial?", and it must
-   wrap instead of truncating (a truncated answer defeats the fix at the 354px
-   acceptance width). Muted-on-selection stays opacity-only. */
-.oc-keyalias-summary { white-space: normal; }
-.oc-keyalias-mono { font-family: var(--font-mono, ui-monospace, monospace); }
+.oc-keyalias-x:hover { background-image: linear-gradient(var(--interactive-hover, transparent), var(--interactive-hover, transparent)); }
 /* Filter input for >8-candidate lists: same quiet surface as the chips, full
    width, single line. */
 .oc-keyfilter {

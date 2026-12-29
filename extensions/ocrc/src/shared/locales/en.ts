@@ -146,13 +146,10 @@ export const en = {
   keyRecentSuffix: (name: string) => name + ' — recently used',
   sshKeyPathLabel: 'Key path',
   sshKeyPathPlaceholder: '~/.ssh/id_ed25519 or any absolute path…',
-  sshKeyPathAliasHelper: 'Left empty when an alias is selected — the connection then goes through that alias in ~/.ssh/config (HostName/User/IdentityFile come with it).',
+  sshKeyPathAliasHelper: 'An alias pick fills this path from ~/.ssh/config; typing any path by hand works too — a key may live anywhere.',
   sshAliasBadge: (name: string) => 'Linked to Host ' + name,
   sshAliasUnlink: 'Unlink',
-  sshAliasEditHint: 'Editing any field unlinks it',
-  sshAliasEscape: 'Dial fields directly',
-  sshAliasFromConfig: 'Auto-filled from ~/.ssh/config: ',
-  sshAliasKeyLabel: 'key',
+  sshAliasEditHint: 'Editing any field unlinks the alias and dials exactly what is filled',
 
   // Diff tree rows
   diffTypeFile: 'File',

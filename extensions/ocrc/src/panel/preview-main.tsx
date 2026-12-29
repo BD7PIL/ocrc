@@ -73,9 +73,10 @@ const ADDFORM_SSH_CANDIDATES = [
   { kind: 'alias', value: 'staging-relay', label: 'staging-relay', hostName: '192.0.2.151', user: 'demo', identityFile: 'C:/Users/demo/.ssh/relay_ed25519' },
 ]
 
-/** The lazy `ssh -G` answer for the add-form-picked scenario's probe: it only
- *  ever enriches the summary line (the dial stays alias-driven). Port 22 is
- *  carried on purpose — the rows must not fake ssh's default port. */
+/** The lazy `ssh -G` answer for the add-form-picked scenario's probe: it
+ *  refines the linked host/user/port fields while the alias stays dialing
+ *  (port 22 is carried on purpose — ssh's default is a true refinement
+ *  answer, and the field already shows 22). */
 const ADDFORM_RESOLVE: Record<string, { alias: string; source: 'ssh-g' | 'static'; host?: string; port?: number; user?: string }> = {
   V93000VM: { alias: 'V93000VM', source: 'ssh-g', host: '198.51.100.10', port: 22, user: 'demo' },
 }
@@ -247,9 +248,9 @@ if (scenario === 'upgrade-modal') {
 }
 
 if (scenario === 'edit-alias') {
-  // Edit form → key quick-pick: press the alias candidate chip so the
-  // alias-in-force marker (0.27.3) is the state under inspection — the path
-  // input stays empty by design, the marker line names the alias.
+  // Edit form → key quick-pick: press the alias candidate chip so the linked
+  // chip is the state under inspection — the host/user/port/key-path fields
+  // mirror what the alias dials, the chip names the alias.
   setTimeout(() => {
     click(buttonByText(labels((w) => w.moreLabel)))
     setTimeout(() => {
@@ -305,9 +306,9 @@ if (scenario === 'extensions-card' || scenario === 'prefs-card') {
 if (addFormScenario) {
   // Add-server form (the ssh auto-fill preview batch): open the form like a
   // user (the head button) and let the quick-pick enumeration land; then —
-  // picked: select the V93000VM alias row so the badge + read-only summary +
-  // escape button are the state under inspection (nothing lands in the
-  // host/user fields — that is the design under review); filter: the
+  // picked: select the V93000VM alias row so the linked chip + the four
+  // prefilled fields (host/user/port/key path) are the state under
+  // inspection (the -G answer refines them in place); filter: the
   // 10-candidate stub renders the filter input, type a host substring so a
   // filtered mid-state is visible (the match string is alias + user@host:port);
   // empty: the stub answers no candidates, the honest no-config line shows.

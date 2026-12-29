@@ -510,7 +510,7 @@ describe('remote server cards', () => {
     { kind: 'alias', value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519', identitiesOnly: true },
   ]
 
-  it('key quick-pick ≤5: button-group candidates + recent-used annotation + a hand edit of a linked field unlinks the alias', async () => {
+  it('key quick-pick ≤5: button-group candidates + recent-used annotation + the alias pick prefills the linked fields (a hand edit unlinks)', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
@@ -528,34 +528,32 @@ describe('remote server cards', () => {
     // annotation is on screen; no scrollable list.
     expect(document.querySelectorAll('.oc-keychip')).toHaveLength(KEY_CANDIDATES.length)
     expect(document.querySelector('.oc-keylist')).toBeNull()
-    // Pressing the alias candidate: the host field stays empty (plan B — the
-    // record keeps dialing through the alias) and the read-only summary names
-    // what the alias would supply.
+    // Pressing the alias candidate: the linked-fields prefill writes what the
+    // alias dials into host/user/key path (the candidate carries no explicit
+    // Port, so the port field keeps its default 22), and the badge names it.
     await act(async () => { screen.getByText('demo-vm').click() })
     const hostInput = screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement
-    expect(hostInput.value).toBe('') // the host field was not touched
-    expect(screen.getByTestId('alias-summary').textContent).toContain('demo@192.0.2.101')
-    // Hand-editing a linked field drops the alias: the summary would otherwise
-    // promise values the dial no longer uses. The backfilled key path stays
-    // (unlink removes the badge, not the fields — the path is now visible in
-    // the input and the user can clear it).
+    expect(hostInput.value).toBe('192.0.2.101')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('demo')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
+    // Hand-editing a linked field drops the alias and keeps the typed value:
+    // the connection now dials exactly what is filled. The backfilled key
+    // path stays in its input and the user can clear it too.
     await act(async () => {
-      fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'demo' } })
+      fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'other' } })
     })
     expect(screen.queryByTestId('alias-active')).toBeNull()
     expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
-    await act(async () => {
-      fireEvent.input(hostInput, { target: { value: '192.0.2.101' } })
-    })
     await act(async () => { screen.getByText(en.addLabel).click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
     const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
     expect(add?.body).toMatchObject({
-      payload: { host: '192.0.2.101', user: 'demo', sshAlias: '', sshKeyPath: 'D:/keys/vm_demo_ed25519' },
+      payload: { host: '192.0.2.101', user: 'other', sshAlias: '', sshKeyPath: 'D:/keys/vm_demo_ed25519' },
     })
   })
 
-  it('the alias pick lands as the record: badge + summary render, fields stay empty, the -G answer enriches the summary, save keeps the alias dialing', async () => {
+  it('the alias pick prefills the linked fields and the -G answer refines them in place; save keeps the alias dialing', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
@@ -571,21 +569,24 @@ describe('remote server cards', () => {
     await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
     await act(async () => { screen.getByText(en.addServer).click() })
     // The linked field first (host), the alias second — the pick is the
-    // feature's own write and must not unlink itself.
+    // feature's own write and must not unlink itself; the prefill overwrites
+    // the typed value with what the alias dials.
     await act(async () => {
       fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '192.0.2.101' } })
     })
     await act(async () => { screen.getByText('demo-vm').click() })
     expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
-    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
-    // The lazy -G answer enriches the summary (host/port/user from the probe);
-    // the key path field itself stays empty while the alias is on.
-    await waitFor(() => expect(screen.getByTestId('alias-summary').textContent).toContain('root@198.51.100.7:2200'))
-    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('')
+    // The lazy -G answer refines the still-linked fields in place (the
+    // probe's host/user/port win; the alias badge stays). The fake probe is
+    // fast, so the refined values are the stable end state to wait for.
+    await waitFor(() => expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('198.51.100.7'))
+    expect(screen.getByTestId('alias-active')).toBeTruthy()
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('root')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
     await act(async () => { screen.getByText(en.addLabel).click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
     const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
-    expect(add?.body).toMatchObject({ payload: { host: '192.0.2.101', sshAlias: 'demo-vm', sshKeyPath: '' } })
+    expect(add?.body).toMatchObject({ payload: { host: '198.51.100.7', user: 'root', port: 2200, sshAlias: 'demo-vm', sshKeyPath: '' } })
   })
 
   it('alias rows and summaries compose user@host:port — the port joins only when explicitly known (a bare 22 never fakes it)', async () => {
@@ -752,13 +753,13 @@ describe('remote server cards', () => {
     await act(async () => { fake.emitLocale('en') })
   })
 
-  it('while the candidate list is still loading, the alias block keeps its shape: the summary row shows the alias name alone', async () => {
+  it('while the candidate list is still loading, the alias chip keeps its shape: the badge names the alias alone', async () => {
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key' as const, sshAlias: 'ghost-vm', sshKeyPath: '' }] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
       // The identity enumeration never lands during the assertion window —
-      // exactly the transient state (alias set, no candidate to summarize).
+      // exactly the transient state (alias set, no candidate to consult).
       if (body?.op === 'sshidentities') return new Promise<Reply>(() => {})
       return { status: 200, body: {} }
     })
@@ -767,13 +768,14 @@ describe('remote server cards', () => {
     await act(async () => { screen.getByText(en.moreLabel).click() })
     await act(async () => { screen.getByText(en.editLabel).click() })
     await waitFor(() => expect(screen.getByTestId('alias-active')).toBeTruthy())
-    // No fabricated facts: the alias name alone, no "auto-filled from" line.
-    expect(screen.getByTestId('alias-summary').textContent).toBe('ghost-vm')
-    expect(screen.queryByText(en.sshAliasFromConfig)).toBeNull()
+    // No fabricated facts: the badge names the alias and nothing else renders
+    // (the record's own fields still echo as loaded).
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('ghost-vm'))
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasEditHint)
   })
 
-  it('the linked-Host badge: ✕ unlink + edit hint + read-only summary (fields stay empty); the escape button lands resolved values in the fields once', async () => {
-    const { request, calls } = fakeRequest((call) => {
+  it('the linked-Host badge: success check + ✕ reset + edit hint; the four linked fields prefill; ✕ resets the whole pick; no summary row or escape button render', async () => {
+    const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
@@ -790,37 +792,56 @@ describe('remote server cards', () => {
     const badge = screen.getByTestId('alias-active')
     expect(badge.textContent).toContain(en.sshAliasBadge('demo-vm'))
     expect(badge.textContent).toContain(en.sshAliasEditHint)
-    const summary = screen.getByTestId('alias-summary')
-    expect(summary.textContent).toContain(en.sshAliasFromConfig)
-    expect(summary.textContent).toContain('demo@192.0.2.101')
-    expect(summary.textContent).toContain(`${en.sshAliasKeyLabel} vm_demo_ed25519`)
-    // The host head rides the mono detail tier (a dedicated span inside the
-    // wrapping row); the row itself wraps instead of truncating.
-    expect(summary.querySelector('.oc-keyalias-mono')?.textContent).toContain('demo@192.0.2.101')
-    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
-    // ✕ = the explicit unlink (back to the default identity).
-    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
-    expect(screen.queryByTestId('alias-active')).toBeNull()
+    // Plan B's read-only summary row and the escape button are gone.
     expect(screen.queryByTestId('alias-summary')).toBeNull()
-    // Escape (static values — the probe never answered): the alias's own
-    // fields land once, the alias clears, and save dials the explicit fields.
-    await act(async () => { screen.getByText('demo-vm').click() })
-    expect(screen.getByTestId('alias-active')).toBeTruthy()
-    await act(async () => { screen.getByText(en.sshAliasEscape).click() })
-    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect(document.querySelector('.oc-keyalias-escape')).toBeNull()
+    expect(badge.querySelector('.oc-keyalias-check')).toBeTruthy()
+    // The pick prefills the four linked fields (the candidate carries no
+    // explicit Port, so the port field keeps its default).
     expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
     expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('demo')
     expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
-    await act(async () => { screen.getByText(en.addLabel).click() })
-    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
-    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
-    expect(add?.body).toMatchObject({
-      payload: { host: '192.0.2.101', user: 'demo', port: 22, sshKeyPath: 'D:/keys/vm_demo_ed25519', sshAlias: '' },
-    })
+    // ✕ = reset the whole pick: alias + key path + prefilled host/user clear
+    // (the port was never written by the pick, so it stays). The picker keeps
+    // rendering — the auth mode was never switched by a pick.
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('')
   })
 
-  it('the escape button prefers the -G-corrected values (probe answered → those land; the key path still comes from the static parse only)', async () => {
-    const { request, calls } = fakeRequest((call) => {
+  it('✕ reset restores the port only when the pick wrote it: an explicit candidate port returns the field to 22', async () => {
+    const candidates = [
+      { kind: 'alias' as const, value: 'with-port', label: 'with-port', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('with-port')).toBeTruthy())
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    // The port input, anchored to its label (the advanced section stays open
+    // while the form is open).
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    expect(portInput().value).toBe('22')
+    await act(async () => { screen.getByText('with-port').click() })
+    expect(portInput().value).toBe('2222')
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect(portInput().value).toBe('22')
+  })
+
+  it('✕ reset also undoes a -G-refined port: the refinement was the pick\'s write, so the field returns to 22', async () => {
+    const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [] } }
       if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
@@ -828,21 +849,60 @@ describe('remote server cards', () => {
         return { status: 200, body: { resolution: { alias: body.resolve, source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' } } }
       }
       if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
-      if (body?.op === 'add') return { status: 200, body: { ok: true } }
       return { status: 200, body: {} }
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
     await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('demo-vm')).toBeTruthy())
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    expect(portInput().value).toBe('22')
     await act(async () => { screen.getByText('demo-vm').click() })
-    await waitFor(() => expect(screen.getByTestId('alias-summary').textContent).toContain('root@198.51.100.7:2200'))
-    await act(async () => { screen.getByText(en.sshAliasEscape).click() })
-    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('198.51.100.7')
-    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('root')
-    await act(async () => { screen.getByText(en.addLabel).click() })
-    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'add')).toBe(true))
-    const add = calls.find((c) => (c.body as { op?: string })?.op === 'add')
-    expect(add?.body).toMatchObject({ payload: { host: '198.51.100.7', user: 'root', port: 2200, sshAlias: '' } })
+    // The refinement lands (host + port from the probe).
+    await waitFor(() => expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('198.51.100.7'))
+    expect(portInput().value).toBe('2200')
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect(portInput().value).toBe('22')
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
+  })
+
+  it('clearing the linked key path unlinks too (no longer swallowed): the typed-empty path stays, the chip is gone, save dials the explicit fields', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshKeyPath: 'C:/keys/old' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    // The record's hand-set key path echoes into the input.
+    const pathField = () => screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement
+    await waitFor(() => expect(pathField().value).toBe('C:/keys/old'))
+    // Pick the alias: chip on, the four linked fields mirror what it dials
+    // (the path input shows the alias's own IdentityFile).
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
+    expect(pathField().value).toBe('D:/keys/vm_demo_ed25519')
+    // Clearing the path field is a real edit of a linked field: the alias
+    // unlinks and the empty path stays (0.27.3's swallow guard is gone — the
+    // field shows the truth again, so an empty read is a real clear).
+    await act(async () => { fireEvent.input(pathField(), { target: { value: '' } }) })
+    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('false')
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect(pathField().value).toBe('')
+    // Save: the explicit fields dial — the record keeps its host, the path is
+    // the explicit empty.
+    await act(async () => { screen.getByText(en.saveLabel).click() })
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
+    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
+    expect(patch?.body).toMatchObject({ payload: { host: '192.0.2.101', user: 'demo', sshAlias: '', sshKeyPath: '' } })
   })
 
   it('a record alias missing from the refreshed candidate list unlinks itself (dead names do not dial); read failures never invalidate', async () => {
@@ -958,43 +1018,6 @@ describe('remote server cards', () => {
     expect(patch?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
   })
 
-  it('alias pick survives empty input events on the path field (focus poke / IME / autofill): marker shows, save still patches the alias (0.27.3 regression)', async () => {
-    const { request, calls } = fakeRequest((call) => {
-      const body = call.body as { op?: string } | undefined
-      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, sshAuth: 'key', sshKeyPath: 'C:/keys/old' }] } }
-      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
-      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
-      if (body?.op === 'patch') return { status: 200, body: { ok: true } }
-      return { status: 200, body: {} }
-    })
-    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
-    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByText(en.moreLabel).click() })
-    await act(async () => { screen.getByText(en.editLabel).click() })
-    // The record's hand-set key path echoes into the input.
-    const pathField = () => screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement
-    await waitFor(() => expect(pathField().value).toBe('C:/keys/old'))
-    // Pick the alias: chip on, marker names it, the path input goes empty
-    // (aliases dial through ~/.ssh/config — the field must stay empty).
-    await act(async () => { screen.getByText('demo-vm').click() })
-    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
-    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
-    expect(pathField().value).toBe('')
-    // The observed loss trigger: an input event carrying no text (the user
-    // poking the field, an IME composition, an autofill pass) must not be
-    // read as "back to the default identity".
-    await act(async () => { fireEvent.input(pathField(), { target: { value: '' } }) })
-    expect(screen.getByText('demo-vm').getAttribute('data-on')).toBe('true')
-    expect(screen.getByTestId('alias-active')).toBeTruthy()
-    expect(pathField().value).toBe('')
-    // Save: the alias lands on the patch (the record keeps dialing through
-    // the config), the path is the explicit empty.
-    await act(async () => { screen.getByText(en.saveLabel).click() })
-    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'patch')).toBe(true))
-    const patch = calls.find((c) => (c.body as { op?: string })?.op === 'patch')
-    expect(patch?.body).toMatchObject({ payload: { sshAlias: 'demo-vm', sshKeyPath: '' } })
-  })
-
   it('typing a real path switches the alias pick off: chip off, marker gone, save carries the path and the explicit empty alias', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
@@ -1045,7 +1068,7 @@ describe('remote server cards', () => {
     expect(patch?.body).toMatchObject({ payload: { sshAlias: '', sshKeyPath: '' } })
   })
 
-  it('the linked-Host badge + summary render bilingually (emitLocale zh-CN re-renders the marker line)', async () => {
+  it('the linked-Host chip renders bilingually (emitLocale zh-CN re-renders badge + hint), and the removed summary/escape copy never comes back', async () => {
     const fake = makeHost()
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; resolve?: string } | undefined
@@ -1062,17 +1085,14 @@ describe('remote server cards', () => {
     await act(async () => { screen.getByText('demo-vm').click() })
     expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
     expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasEditHint)
-    expect(screen.getByText(en.sshAliasEscape)).toBeTruthy()
-    expect(screen.getByTestId('alias-summary').textContent).toContain(en.sshAliasFromConfig)
-    expect(screen.getByTestId('alias-summary').textContent).toContain('demo@192.0.2.101')
+    expect(document.querySelector('.oc-keyalias-escape')).toBeNull()
+    expect(screen.queryByTestId('alias-summary')).toBeNull()
     await act(async () => { fake.emitLocale('zh-CN') })
     expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasBadge('demo-vm'))
     expect(screen.getByTestId('alias-active').textContent).toContain(zhCN.sshAliasEditHint)
-    expect(screen.getByText(zhCN.sshAliasEscape)).toBeTruthy()
-    expect(screen.getByTestId('alias-summary').textContent).toContain(zhCN.sshAliasFromConfig)
     await act(async () => { fake.emitLocale('en') })
     expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasBadge('demo-vm'))
-    expect(screen.getByText(en.sshAliasEscape)).toBeTruthy()
+    expect(screen.getByTestId('alias-active').textContent).toContain(en.sshAliasEditHint)
   })
 
   it('password mode does not render the key quick-pick (the picker belongs to key mode only)', async () => {

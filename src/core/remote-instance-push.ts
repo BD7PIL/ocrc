@@ -940,13 +940,15 @@ export function pushFileOverSsh(
  *  thing to get wrong. The tar process's failure has to reach the caller too —
  *  an empty archive still extracts "successfully", so a tar error would
  *  otherwise look like a clean sync. (Transport for the config-sync apply;
- *  exported so tests can intercept the whole sync face at the ssh seam.) */
+ *  exported so tests can intercept the whole sync face at the ssh seam.)
+ *  `onProgress` counts the bytes that entered ssh stdin; the gzipped stream has
+ *  no total, so the callback carries sent-only (no denominator is invented). */
 export function pipeTarOverSsh(
   target: SshTargetRef,
   dir: string,
   script: string,
   timeoutMs = 120_000,
-  opts?: { exclude?: string[] },
+  opts?: { exclude?: string[]; onProgress?: (sent: number) => void },
 ): Promise<SshResult> {
   return new Promise((resolve) => {
     const excludes = (opts?.exclude ?? []).map((pattern) => `--exclude=${pattern}`)
@@ -979,6 +981,13 @@ export function pipeTarOverSsh(
       done({ code: null, stdout, stderr: `${stderr}\ntar: ${err.message}` })
     })
     tar.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    if (opts?.onProgress) {
+      let sent = 0
+      tar.stdout?.on('data', (d: Buffer) => {
+        sent += d.length
+        opts.onProgress?.(sent)
+      })
+    }
     tar.stdout?.pipe(remote.stdin!)
   })
 }

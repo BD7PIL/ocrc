@@ -62,6 +62,8 @@ function makeManager(): RemoteInstanceManager {
     upgrade: vi.fn(async () => ({ ok: true, changed: true, from: '2.2.0', to: '2.3.3', detail: 'upgrade complete' })),
     up: vi.fn(async () => ({ ok: true, detail: 'online' })),
     down: vi.fn(async () => ({ ok: true, detail: 'stopped' })),
+    prune: vi.fn(async () => ({ ok: true, removed: [], kept: ['2.3.3'], detail: 'no old version directories to clear (openchamber/ holds only: 2.3.3)' })),
+    announceState: vi.fn(),
     probe: vi.fn(async () => ({ online: true, version: '2.3.3' })),
     pairLink: vi.fn(async () => ({
       ok: true, detail: 'pairing link created', link: 'openchamber://connect?v=2&p=abc', expiresAt: '2026-10-17T12:00:00Z',
@@ -194,7 +196,7 @@ describe('remote-instance ops', () => {
     expect(started.status).toBe(202)
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
-    expect(manager.apply).toHaveBeenCalledWith('user@h', { force: true, onStep: expect.any(Function) })
+    expect(manager.apply).toHaveBeenCalledWith('user@h', { force: true, onStep: expect.any(Function), onProgress: expect.any(Function) })
   })
 
   it('apply jobs carry live step progress: the expected list is seeded from record facts, flipped by manager events, reconciled at exit', async () => {
@@ -383,8 +385,14 @@ describe('remote-instance ops', () => {
     expect(manager.up).toHaveBeenCalled()
     expect(manager.down).toHaveBeenCalled()
 
+    // delete is a job now (stop alone can outlive the host proxy's budget):
+    // 202 + poll, the record is gone when the job settles, and the verdict
+    // carries the structured stopped outcome.
     const del = await ops.handle({ op: 'delete', id: 'user@h' })
-    expect(del.status).toBe(200)
+    expect(del.status).toBe(202)
+    const delJob = await waitJob(ops, (del.body as { jobId: string }).jobId)
+    expect(delJob.state).toBe('done')
+    expect(delJob.result).toMatchObject({ ok: true, record: 'removed', stopped: { ok: true, detail: 'stopped' } })
     expect(store.get('user@h')).toBeUndefined()
     expect(manager.down).toHaveBeenCalledWith('user@h')
   })
@@ -456,7 +464,9 @@ describe('remote-instance ops', () => {
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
     expect(job.result).toMatchObject({ ok: true, changed: true, from: '2.2.0', to: '2.3.3' })
-    expect(manager.upgrade).toHaveBeenCalledWith('user@h', {})
+    // The step/byte hooks ride the delegation (an upgrade's transfers must be
+    // as visible as an install's); the base payload stays minimal.
+    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { onStep: expect.any(Function), onProgress: expect.any(Function) })
   })
 
   it('upgrade takes an explicit target and refuses a malformed one', async () => {
@@ -467,7 +477,7 @@ describe('remote-instance ops', () => {
     const started = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { to: '2.5.0' } })
     expect(started.status).toBe(202)
     await waitJob(ops, (started.body as { jobId: string }).jobId)
-    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0' })
+    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0', onStep: expect.any(Function), onProgress: expect.any(Function) })
   })
 
   it('upgrade keepOld reaches the manager only when the panel switch is on', async () => {
@@ -480,7 +490,7 @@ describe('remote-instance ops', () => {
     // proves {}): the manager itself cleans up the old version slot after a
     // successful upgrade. With it on, keepOld passes through and the rollback
     // path belongs to the user.
-    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0', keepOld: true })
+    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0', keepOld: true, onStep: expect.any(Function), onProgress: expect.any(Function) })
   })
 
   it('up passes the panel write-consent as yes (the confirm handshake)', async () => {
@@ -756,7 +766,7 @@ describe('remote-instance ops', () => {
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
     expect(job.result).toMatchObject({ ok: true, detail: 'sync-extensions: 1 installed' })
-    expect(manager.syncExtensions).toHaveBeenCalledWith('user@h', { ids: ['resource-monitor'], carryGrants: true, dryRun: true })
+    expect(manager.syncExtensions).toHaveBeenCalledWith('user@h', { ids: ['resource-monitor'], carryGrants: true, dryRun: true, onProgress: expect.any(Function) })
   })
 
   it('prefssync validates files/dryRun against the fixed file set, forwards them, and runs for disabled records', async () => {
@@ -778,7 +788,7 @@ describe('remote-instance ops', () => {
     const job = await waitJob(ops, (started.body as { jobId: string }).jobId)
     expect(job.state).toBe('done')
     expect(job.result).toMatchObject({ ok: true, detail: 'synced 1 file(s)' })
-    expect(manager.syncPrefs).toHaveBeenCalledWith('user@h', { files: ['settings.json', 'plugin-switches.json'], dryRun: false })
+    expect(manager.syncPrefs).toHaveBeenCalledWith('user@h', { files: ['settings.json', 'plugin-switches.json'], dryRun: false, onProgress: expect.any(Function) })
   })
 
   it('unknown op and unknown ids are explicit', async () => {
@@ -908,7 +918,7 @@ describe('remote-instance ops', () => {
       configdiff: true, syncconfig: true, pullfiles: true, ignoreadd: true, ignoreremove: true, syncauth: true, pairlink: true,
       laninfo: true, lanclose: true, sshidentities: true,
       extlist: true, extsync: true, prefsinfo: true, prefssync: true,
-      delete: true, job: true,
+      prune: true, delete: true, job: true,
     }
     const ops = createRemoteInstanceOps({
       store: makeStore([instance()]), manager: makeManager(),

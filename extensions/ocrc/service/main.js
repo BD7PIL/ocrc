@@ -9866,18 +9866,30 @@ function createRemoteInstanceOps({
             jobKey = op.jobId;
           } else {
             prune();
-            let running;
-            let terminal;
-            const reattachOps = /* @__PURE__ */ new Set(["plan", "apply", "upgrade", "up"]);
+            const writeOps = /* @__PURE__ */ new Set(["apply", "upgrade", "up"]);
+            let runningWrite;
+            let runningPlan;
+            let terminalWrite;
+            let terminalPlan;
             for (const [key, j] of jobs) {
               if (j.instanceId !== op.id) continue;
-              if (j.op === void 0 || !reattachOps.has(j.op)) continue;
+              if (j.op === void 0) continue;
+              const isWrite = writeOps.has(j.op);
+              if (!isWrite && j.op !== "plan") continue;
               if (j.state === "running") {
-                if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j };
-              } else if (!terminal || j.startedAt >= terminal.job.startedAt) {
-                terminal = { key, job: j };
+                if (isWrite) {
+                  if (!runningWrite || j.startedAt >= runningWrite.job.startedAt) runningWrite = { key, job: j };
+                } else if (!runningPlan || j.startedAt >= runningPlan.job.startedAt) {
+                  runningPlan = { key, job: j };
+                }
+              } else if (isWrite) {
+                if (!terminalWrite || j.startedAt >= terminalWrite.job.startedAt) terminalWrite = { key, job: j };
+              } else if (!terminalPlan || j.startedAt >= terminalPlan.job.startedAt) {
+                terminalPlan = { key, job: j };
               }
             }
+            const running = runningWrite ?? runningPlan;
+            const terminal = terminalWrite ?? terminalPlan;
             job = (running ?? terminal)?.job;
             jobKey = (running ?? terminal)?.key;
           }

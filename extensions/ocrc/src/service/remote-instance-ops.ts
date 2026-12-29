@@ -143,11 +143,13 @@ export type RemoteInstanceOp =
    *  terminal result, the step track and the instance's log tail). */
   | { op: 'job'; jobId: string }
   /** Re-attach lookup for the SAME op (no new surface): with `id` and no
-   *  jobId it answers that instance's current job — the running one, else the
-   *  most recent terminal one still inside the TTL (prune has already dropped
-   *  older ones). The reply carries the jobId so the panel can resume the
-   *  normal poll loop after a remount had dropped it; the service-side job
-   *  runs to completion regardless of the panel. */
+   *  jobId it answers that instance's current re-attachable job — a running
+   *  write runner (apply / upgrade / up) outranks a running plan ("Check
+   *  updates" is not write-lock blocked and can run mid-install), else the
+   *  most recent terminal one with the same preference, still inside the TTL
+   *  (prune has already dropped older ones). The reply carries the jobId so
+   *  the panel can resume the normal poll loop after a remount had dropped
+   *  it; the service-side job runs to completion regardless of the panel. */
   | { op: 'job'; id: string }
 
 export interface OpsReply {
@@ -763,22 +765,41 @@ export function createRemoteInstanceOps({
             jobKey = op.jobId
           } else {
             prune()
-            let running: { key: string; job: Job } | undefined
-            let terminal: { key: string; job: Job } | undefined
-            // Re-attach cares about the long-lived step-carrying runners only:
-            // a short peerlog/plan-adjacent job (the Logs card polls peerlog
-            // every 5s) must never win the lookup on recency — the re-attached
-            // console would follow the wrong job.
-            const reattachOps = new Set(['plan', 'apply', 'upgrade', 'up'])
+            // Re-attach RANKING, not a flat recency filter. The write runners
+            // (apply / upgrade / up) always outrank plan: "Check updates" is
+            // deliberately exempt from the panel's write lock, so it can run
+            // DURING an install, and a newer running plan must never steal
+            // the re-attached console from the install. plan itself is
+            // read-only and carries no steps — it is in the candidate set
+            // only so a standalone "Check updates" remount still finds its
+            // verdict. Terminal candidates rank the same way (terminal write
+            // runner > terminal plan), because the verdict the card needs is
+            // the install's. Plain/legacy jobs (op undefined — peerlog and
+            // the other short ops) never win.
+            const writeOps = new Set(['apply', 'upgrade', 'up'])
+            let runningWrite: { key: string; job: Job } | undefined
+            let runningPlan: { key: string; job: Job } | undefined
+            let terminalWrite: { key: string; job: Job } | undefined
+            let terminalPlan: { key: string; job: Job } | undefined
             for (const [key, j] of jobs) {
               if (j.instanceId !== op.id) continue
-              if (j.op === undefined || !reattachOps.has(j.op)) continue
+              if (j.op === undefined) continue
+              const isWrite = writeOps.has(j.op)
+              if (!isWrite && j.op !== 'plan') continue
               if (j.state === 'running') {
-                if (!running || j.startedAt >= running.job.startedAt) running = { key, job: j }
-              } else if (!terminal || j.startedAt >= terminal.job.startedAt) {
-                terminal = { key, job: j }
+                if (isWrite) {
+                  if (!runningWrite || j.startedAt >= runningWrite.job.startedAt) runningWrite = { key, job: j }
+                } else if (!runningPlan || j.startedAt >= runningPlan.job.startedAt) {
+                  runningPlan = { key, job: j }
+                }
+              } else if (isWrite) {
+                if (!terminalWrite || j.startedAt >= terminalWrite.job.startedAt) terminalWrite = { key, job: j }
+              } else if (!terminalPlan || j.startedAt >= terminalPlan.job.startedAt) {
+                terminalPlan = { key, job: j }
               }
             }
+            const running = runningWrite ?? runningPlan
+            const terminal = terminalWrite ?? terminalPlan
             job = (running ?? terminal)?.job
             jobKey = (running ?? terminal)?.key
           }

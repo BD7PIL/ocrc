@@ -1333,6 +1333,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  clears the flag in its own `finally`; the async `-G` refinement guards
    *  itself with the alias-still-linked check inside its functional update. */
   const aliasProgramRef = useRef(false)
+  /** The form as it stood before the first linked pick (host / user / port /
+   *  key path / auth): the badge ✕ restores it verbatim, so reset never
+   *  loses a record's pre-pick values. Seeded from the record when an edit
+   *  form opens already alias-linked; cleared when the link dies by any
+   *  other route (hand edit, stale cleanup, reset itself). */
+  const aliasPickSnapshotRef = useRef<{ host: string; user: string; port: string; sshKeyPath: string; sshAuth: 'key' | 'password' } | null>(null)
+  /** Probe generation counter: picking alias B supersedes a still-in-flight
+   *  A probe, and a slow A reply must not clobber B's landed resolution. */
+  const aliasProbeSeqRef = useRef(0)
   /** Ownership model: every server owns all of its attached-card state. Writes
    *  go through patchCard (functional updates), reads through card(id)
    *  (defaulting to EMPTY) — no more `xxxFor?.id === row.id` gatekeeping. */
@@ -1727,6 +1736,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     void run('defaults', async () => {
       const d = await op<Defaults>({ op: 'defaults' })
       setDefaults(d)
+      // The ✕ snapshot is the form as it stood before any pick of this form
+      // session: for a fresh form that is the pristine fields; for an edit
+      // form that opened already alias-linked it is the record itself (the
+      // echo ✕ must restore the record's values, never blank them).
+      aliasPickSnapshotRef.current = row && row.sshAlias
+        ? {
+            host: row.host,
+            user: row.user ?? '',
+            port: String(row.port),
+            sshKeyPath: row.sshKeyPath ?? '',
+            sshAuth: row.sshAuth === 'password' ? 'password' : 'key',
+          }
+        : null
       setForm(row
         ? {
             id: row.id,
@@ -1760,18 +1782,22 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  answer refines the linked fields (the prefill invariant: while linked,
    *  the fields show exactly what the dial will use) — the dial itself stays
    *  alias-driven, and the key path is structurally absent from the reply. A
-   *  failed/slow probe simply never lands. */
+   *  failed/slow probe simply never lands. A generation counter discards
+   *  out-of-order answers: picking another alias supersedes the probe in
+   *  flight, and a slow earlier reply touches neither `aliasRes` nor the
+   *  fields. */
   const probeAlias = (alias: string) => {
+    const seq = ++aliasProbeSeqRef.current
     setAliasRes(null)
     void op<SshAliasResolveReply>({ op: 'sshidentities', resolve: alias })
       .then((r) => {
-        if (disposedRef.current) return
+        if (disposedRef.current || aliasProbeSeqRef.current !== seq) return
         if (!r?.resolution) return
         setAliasRes({ alias, res: r.resolution })
         refineAliasFields(alias, r.resolution)
       })
       .catch(() => {
-        if (!disposedRef.current) setAliasRes(null)
+        if (!disposedRef.current && aliasProbeSeqRef.current === seq) setAliasRes(null)
       })
   }
 
@@ -1797,9 +1823,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  firing on the feature's own writes). Linked-fields prefill: the alias
    *  writes what it dials into host/user/port/key path — host falls back to
    *  the alias name itself (the honest placeholder the `-G` refinement then
-   *  corrects), the port only moves when the config explicitly carries one,
-   *  and the auth mode pins on "key" only when the alias brings its own
-   *  IdentityFile. The record still keeps dialing through the alias (alias
+   *  corrects), the port always mirrors the dialed port (22 when the config
+   *  carries none — the candidate rows' "never fake 22" rule is about detail
+   *  lines, not form fields), and the auth mode pins on "key" only when the
+   *  alias brings its own IdentityFile. The first linked pick snapshots the
+   *  pre-pick form for the ✕ reset; a re-pick while already linked keeps
+   *  that snapshot. The record still keeps dialing through the alias (alias
    *  wins at save). The key-path case is the plain explicit path. */
   const applyAliasPick = (p: { keyPath?: string; alias?: string }) => {
     if (!form) return
@@ -1807,13 +1836,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     const cand = alias ? aliasCandidateOf(alias) : undefined
     aliasProgramRef.current = true
     try {
+      if (alias && !form.sshAlias) {
+        aliasPickSnapshotRef.current = { host: form.host, user: form.user, port: form.port, sshKeyPath: form.sshKeyPath, sshAuth: form.sshAuth }
+      }
       setForm({
         ...form,
         ...(alias
           ? {
               host: cand?.hostName?.trim() || alias,
               user: (cand?.user ?? '').trim(),
-              ...(cand?.port !== undefined ? { port: String(cand.port) } : {}),
+              port: String(cand?.port ?? 22),
               sshKeyPath: cand?.identityFile ?? '',
               sshAuth: cand?.identityFile ? 'key' : form.sshAuth,
             }
@@ -1830,37 +1862,42 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   /** Auto-unlink: hand-editing any linked field (host / port / user / key
    *  path) drops the alias — from then on the connection dials exactly what
    *  is filled. Programmatic writes pass the ref; a write that does not
-   *  change the value is not an edit. */
+   *  change the value is not an edit. The pick snapshot dies with the link:
+   *  once unlinked by hand, the ✕ is unreachable, so undoing is moot. */
   const editLinkedField = (field: 'host' | 'user' | 'port' | 'sshKeyPath', value: string) => {
     if (!form) return
     if (aliasProgramRef.current || form[field] === value) {
       setForm({ ...form, [field]: value })
       return
     }
+    aliasPickSnapshotRef.current = null
     setForm({ ...form, [field]: value, sshAlias: '' })
   }
 
-  /** The badge ✕: reset the whole pick — everything the alias landing wrote
-   *  is undone (alias, key path, prefilled host/user; the port returns to 22
-   *  only when the pick actually wrote one: an explicit candidate port, or a
-   *  `-G` refinement that landed for this alias). The auth mode stays as-is:
-   *  the picker only renders in key mode, so a pick never switched modes.
-   *  Programmatic (the ref). */
+  /** The badge ✕: reset the whole pick — the exact undo of the pick's own
+   *  writes. The pre-pick snapshot (taken on the first linked pick, or seeded
+   *  from the record when the edit form opened already alias-linked) comes
+   *  back verbatim — host/user/port/key path/auth — so ✕ on an edit form
+   *  never loses the record's values; on a fresh form the snapshot is the
+   *  pristine fields, so ✕ clears them. The snapshot should always exist
+   *  while linked; the clearing fallback below only guards a state that
+   *  cannot be produced. Programmatic (the ref). */
   const resetAliasPick = () => {
     if (!form?.sshAlias) return
-    const cand = aliasCandidateOf(form.sshAlias)
-    const refined = aliasRes?.alias === form.sshAlias ? aliasRes.res : null
-    const wrotePort = cand?.port !== undefined || refined?.port !== undefined
+    const snap = aliasPickSnapshotRef.current
+    aliasPickSnapshotRef.current = null
     aliasProgramRef.current = true
     try {
-      setForm({
-        ...form,
-        host: '',
-        user: '',
-        ...(wrotePort ? { port: '22' } : {}),
-        sshKeyPath: '',
-        sshAlias: '',
-      })
+      setForm(snap
+        ? { ...form, ...snap, sshAlias: '' }
+        : {
+            ...form,
+            host: '',
+            user: '',
+            port: '22',
+            sshKeyPath: '',
+            sshAlias: '',
+          })
     } finally {
       aliasProgramRef.current = false
     }
@@ -1869,11 +1906,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
 
   /** Stale-alias cleanup: after the candidate list (re)loads, a selected
    *  alias that no longer exists unlinks itself — the record would otherwise
-   *  dial a dead name. A read failure never invalidates: an unreachable list
-   *  is not evidence the alias is gone. */
+   *  dial a dead name. The resolved field values stay (they are still true
+   *  facts about the machine); the ✕ snapshot dies with the link. A read
+   *  failure never invalidates: an unreachable list is not evidence the
+   *  alias is gone. */
   useEffect(() => {
     if (!sshIdList || sshIdList.error || !form?.sshAlias) return
     if (sshIdList.candidates.some((c) => c.kind === 'alias' && c.value === form.sshAlias)) return
+    aliasPickSnapshotRef.current = null
     aliasProgramRef.current = true
     try {
       setForm({ ...form, sshAlias: '' })

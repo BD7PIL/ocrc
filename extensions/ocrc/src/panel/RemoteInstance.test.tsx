@@ -811,7 +811,7 @@ describe('remote server cards', () => {
     expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('')
   })
 
-  it('✕ reset restores the port only when the pick wrote it: an explicit candidate port returns the field to 22', async () => {
+  it('✕ reset on a fresh form returns the pristine fields: even a 2222 pick ends back at 22 (the snapshot, not a port special case)', async () => {
     const candidates = [
       { kind: 'alias' as const, value: 'with-port', label: 'with-port', hostName: '192.0.2.101', port: 2222, user: 'demo' },
       { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
@@ -865,6 +865,169 @@ describe('remote server cards', () => {
     await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
     expect(portInput().value).toBe('22')
     expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('')
+  })
+
+  it('a portless alias pick mirrors the dialed port 22 even when the form held a different port (linked fields never lie)', async () => {
+    // An edited record at 2022: picking a portless alias must show the 22 the
+    // alias actually dials, not keep the stale record port.
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, port: 2022, sshKeyPath: 'C:/keys/old' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    await waitFor(() => expect(portInput().value).toBe('2022'))
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect(portInput().value).toBe('22')
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
+  })
+
+  it('picking a ported alias and then a portless alias ends at the portless dial 22 (the second pick re-mirrors every field)', async () => {
+    const candidates = [
+      { kind: 'alias' as const, value: 'with-port', label: 'with-port', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      { kind: 'alias' as const, value: 'b-vm', label: 'b-vm', hostName: '192.0.2.102', user: 'bob' },
+      { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('with-port')).toBeTruthy())
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    await act(async () => { screen.getByText('with-port').click() })
+    expect(portInput().value).toBe('2222')
+    await act(async () => { screen.getByText('b-vm').click() })
+    expect(portInput().value).toBe('22')
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.102')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('bob')
+  })
+
+  it('✕ reset on an edit form restores the record\'s own values verbatim (pick then reset is an exact undo)', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [{ ...ROW, port: 2022, user: 'user', sshKeyPath: 'C:/keys/old' }] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates: KEY_CANDIDATES } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.editLabel).click() })
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    await waitFor(() => expect(portInput().value).toBe('2022'))
+    // The pick overwrites the record's fields with what the alias dials…
+    await act(async () => { screen.getByText('demo-vm').click() })
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.101')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('demo')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('D:/keys/vm_demo_ed25519')
+    expect(portInput().value).toBe('22')
+    // …and ✕ brings the record back exactly (the snapshot taken before the
+    // pick — host/user/port/key path/auth; the chip is gone).
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect(screen.queryByTestId('alias-active')).toBeNull()
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.10')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('user')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('C:/keys/old')
+    expect(portInput().value).toBe('2022')
+  })
+
+  it('✕ reset after two picks restores the FIRST pick\'s pre-pick values (a re-pick never clobbers the snapshot)', async () => {
+    const candidates = [
+      { kind: 'alias' as const, value: 'with-port', label: 'with-port', hostName: '192.0.2.101', port: 2222, user: 'demo' },
+      { kind: 'alias' as const, value: 'b-vm', label: 'b-vm', hostName: '192.0.2.102', user: 'bob' },
+      { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
+    ]
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) return { status: 200, body: {} }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('with-port')).toBeTruthy())
+    await act(async () => { (screen.getByTestId('form-advanced-toggle') as HTMLButtonElement).click() })
+    const portInput = () => screen.getByText(en.fieldSshPort).closest('.oc-kit')!.querySelector('input') as HTMLInputElement
+    // Typed before any pick: this is the state the snapshot must keep.
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.hostPlaceholder), { target: { value: '203.0.113.5' } })
+    })
+    await act(async () => {
+      fireEvent.input(screen.getByPlaceholderText(en.userPlaceholder), { target: { value: 'alice' } })
+    })
+    await act(async () => { screen.getByText('with-port').click() })
+    await act(async () => { screen.getByText('b-vm').click() })
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('192.0.2.102')
+    await act(async () => { screen.getByRole('button', { name: en.sshAliasUnlink }).click() })
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('203.0.113.5')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('alice')
+    expect((screen.getByPlaceholderText(en.sshKeyPathPlaceholder) as HTMLInputElement).value).toBe('')
+    expect(portInput().value).toBe('22')
+  })
+
+  it('a late out-of-order -G reply for a dropped pick changes nothing: the current alias keeps its resolution', async () => {
+    const candidates = [
+      { kind: 'alias' as const, value: 'demo-vm', label: 'demo-vm', hostName: '192.0.2.101', user: 'demo', identityFile: 'D:/keys/vm_demo_ed25519' },
+      { kind: 'alias' as const, value: 'b-vm', label: 'b-vm', hostName: '192.0.2.102', user: 'bob' },
+      { kind: 'key' as const, value: 'C:/keys/demo_key', label: 'demo_key' },
+    ]
+    // Deferred replies keyed by alias: the test settles B first, then lets
+    // A's probe land late — the exact out-of-order window.
+    const pending: Record<string, (r: Reply) => void> = {}
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; resolve?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [] } }
+      if (body?.op === 'defaults') return { status: 200, body: DEFAULTS }
+      if (body?.op === 'sshidentities' && body.resolve) {
+        return new Promise<Reply>((res) => { pending[body.resolve as string] = res })
+      }
+      if (body?.op === 'sshidentities') return { status: 200, body: { candidates } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText(en.addServer)).toBeTruthy())
+    await act(async () => { screen.getByText(en.addServer).click() })
+    await waitFor(() => expect(screen.getByText('demo-vm')).toBeTruthy())
+    await act(async () => { screen.getByText('demo-vm').click() })
+    await act(async () => { screen.getByText('b-vm').click() })
+    // B's probe answers first: the fields and B's row title mirror it.
+    await act(async () => {
+      pending['b-vm']({ status: 200, body: { resolution: { alias: 'b-vm', source: 'ssh-g', host: '203.0.113.9', port: 2222, user: 'sue' } } })
+    })
+    await waitFor(() => expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('203.0.113.9'))
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('sue')
+    expect(screen.getByTitle('sue@203.0.113.9:2222')).toBeTruthy()
+    // A's probe lands late (A is no longer picked): aliasRes keeps B, the
+    // fields stay refined, B's row title keeps the resolved head.
+    await act(async () => {
+      pending['demo-vm']({ status: 200, body: { resolution: { alias: 'demo-vm', source: 'ssh-g', host: '198.51.100.7', port: 2200, user: 'root' } } })
+    })
+    expect((screen.getByPlaceholderText(en.hostPlaceholder) as HTMLInputElement).value).toBe('203.0.113.9')
+    expect((screen.getByPlaceholderText(en.userPlaceholder) as HTMLInputElement).value).toBe('sue')
+    expect(screen.getByTitle('sue@203.0.113.9:2222')).toBeTruthy()
+    expect(screen.queryByTitle('demo@192.0.2.101')).toBeNull()
   })
 
   it('clearing the linked key path unlinks too (no longer swallowed): the typed-empty path stays, the chip is gone, save dials the explicit fields', async () => {

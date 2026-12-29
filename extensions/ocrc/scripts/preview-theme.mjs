@@ -77,8 +77,7 @@ const CAPTURE_SET_SET = new Set(CAPTURE_SET)
 const THEMES = ['light', 'dark']
 
 const fail = (message) => {
-  console.error(`preview-theme: ${message}`)
-  process.exit(1)
+  throw new Error(`preview-theme: ${message}`)
 }
 
 /* ── Source 1: theme files inside the installed app's asar ──────────────── */
@@ -213,6 +212,10 @@ const captureLive = async (uiPort) => {
     '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank',
   ], { stdio: 'ignore', detached: true, windowsHide: true })
   proc.unref()
+  // A missing/broken browser binary emits 'error' asynchronously; unhandled,
+  // it would crash the process before the wait loop can fail cleanly and the
+  // finally can remove the throwaway profile.
+  proc.on('error', () => {})
   let ws = null
   let wsClosed = false
   try {
@@ -231,9 +234,18 @@ const captureLive = async (uiPort) => {
     const pending = new Map()
     const send = (method, params) => new Promise((resolve, reject) => {
       const id = ++cdpId
-      pending.set(id, resolve)
-      ws.send(JSON.stringify({ id, method, params }))
-      setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error(`CDP ${method} timed out`)) } }, 20000)
+      // The per-request timer is cleared the moment the reply settles the
+      // request — an un-cleared timer would keep the Node process alive up
+      // to 20 s after the table is written.
+      const timer = setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error(`CDP ${method} timed out`)) } }, 20000)
+      pending.set(id, (msg) => { clearTimeout(timer); resolve(msg) })
+      try {
+        ws.send(JSON.stringify({ id, method, params }))
+      } catch (err) {
+        clearTimeout(timer)
+        pending.delete(id)
+        reject(err)
+      }
     }).then((msg) => msg.result ?? msg)
     const waitAndProbe = async (expr, tries = 60) => {
       for (let i = 0; i < tries; i++) {
@@ -372,4 +384,12 @@ const run = async () => {
   console.log(`preview-theme: regenerated the blocks in ${previewHtml}`)
 }
 
-await run()
+try {
+  await run()
+} catch (err) {
+  // fail() throws so every cleanup finally on the way (live capture: browser
+  // close + throwaway CDP profile removal) has already run by the time the
+  // error surfaces here.
+  console.error(err instanceof Error ? err.message : String(err))
+  process.exit(1)
+}

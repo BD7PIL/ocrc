@@ -176,7 +176,10 @@ const request = async (_path: string, _method = 'GET', body?: unknown) => {
                 : scenario === 'add-form-empty' ? [] : ADDFORM_SSH_CANDIDATES.slice(0, 6),
             })
       : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
-    : op === 'defaults' ? { instancePort: 2610, localPort: 4610 }
+    // latestPack is injected (the same shape the ops tests inject): without
+    // it the channel-latest lookup never resolves, the "Upgrade to X" menu
+    // item never renders and the upgrade-modal scenario cannot be driven.
+    : op === 'defaults' ? { instancePort: 2610, localPort: 4610, latestPack: { version: '2.11.0' } }
     : op === 'apply' ? { jobId: 'job-apply-preview' }
     : op === 'job' && applyScenario ? applyJobReply(scenario === 'apply-progress-done')
     : op === 'extlist' ? EXT_LIST

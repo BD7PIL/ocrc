@@ -32,6 +32,9 @@ const peer = vi.hoisted(() => ({
   responseFor: undefined as undefined | ((step: { tag: string; method: string; urlPath: string; body: string }) => { code: number; body?: unknown } | undefined),
   postInstall: undefined as undefined | ((guest: Record<string, unknown>, id: string) => void),
   pushOverride: undefined as undefined | ((id: string) => { code: number | null; stdout: string; stderr: string }),
+  /** Per-extension byte count the mocked tar push reports via onProgress (the
+   *  accumulation test drives this instead of a real tar stream). */
+  pushProgress: {} as Record<string, number>,
   calls: {
     sshRun: [] as string[],
     stdin: [] as Array<{ script: string; payload: string }>,
@@ -141,6 +144,8 @@ vi.mock('../../src/core/remote-instance-push.js', async (importOriginal) => {
     pipeTarOverSsh: async (_target: unknown, dir: string, script: string, _timeoutMs?: number, opts?: unknown) => {
       const id = /D="\$HOME\/\.ocrc\/extensions\/([^"]+)"/.exec(script)?.[1] ?? ''
       peer.calls.tar.push({ id, dir, script, opts })
+      const progress = (opts as { onProgress?: (sent: number) => void } | undefined)?.onProgress
+      if (peer.pushProgress[id] !== undefined) progress?.(peer.pushProgress[id])
       if (peer.pushOverride) return peer.pushOverride(id)
       return { code: 0, stdout: 'OCRC_EXT_PUSHED\n', stderr: '' }
     },
@@ -211,6 +216,7 @@ beforeEach(() => {
   peer.responseFor = undefined
   peer.postInstall = undefined
   peer.pushOverride = undefined
+  peer.pushProgress = {}
   peer.calls.sshRun = []
   peer.calls.stdin = []
   peer.calls.tar = []
@@ -277,6 +283,21 @@ describe('extensionsList', () => {
 })
 
 describe('syncExtensions', () => {
+  it('byte progress accumulates across extension pushes (never resets per extension)', async () => {
+    writeLocalRegistry([{ id: 'resource-monitor', version: '1.6.0' }, { id: 'ocrc', version: '0.27.4' }])
+    setRemote([]) // both absent on the remote → both push
+    peer.pushProgress = { 'resource-monitor': 500, ocrc: 700 }
+    const { m, id } = manager()
+    const seen: number[] = []
+    const out = await m.syncExtensions(id, { ids: ['resource-monitor', 'ocrc'], onProgress: (sent) => seen.push(sent) })
+    expect(out.ok).toBe(true)
+    expect(peer.calls.tar).toHaveLength(2)
+    // Per-push callbacks restart at 0 internally; the job-facing hook must be
+    // cumulative across the whole job (one open progress segment): 500, then
+    // 500 + 700 = 1200 — not 500 again.
+    expect(seen).toEqual([500, 1200])
+  })
+
   it('default flow installs without grants (carryGrants defaults to false): A1 → tar(exclude .git) → A2 install only → readback', async () => {
     writeLocalRegistry([{ id: 'resource-monitor', version: '1.6.0', grants: ['service'], pkgName: 'Resource Monitor' }, { id: 'ocrc', version: '0.27.4', grants: ['service'] }])
     const logs: string[] = []

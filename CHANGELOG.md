@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.7] - 2026-12-30
+
+### Added
+
+- Five self-drawn confirm popups on the server card, one generalized shell: the alert dialog gains a footer slot (the existing upgrade/remove modals keep working through the compatibility path), a busy state (confirm loading, cancel alive), an explicit initial-focus contract (the footer's cancel-side control, never "the first button in DOM order") and a Tab trap that reaches the kit-painted checkboxes and switches.
+- Install confirmation is a popup now: the plan card's arm button opens an itemized dialog (the three-sentence body variant plus the full "what will happen" action list; FAIL rows render red and disable the confirm). The arm trigger no longer disables while another write runs — popup opens are read-only gestures and only the consent stays gated.
+- Conditional gating for extensions sync and preferences carry: every click first reads a fresh read-only plan (a ctx-less dry-run — the trigger button shows an inline spinner with "Reading the plan…", never a modal). A provably safe plan (everything unchanged / new / same) runs immediately with no popup and no second click; a plan with any destructive row (would install / would update / would grant / changed / merged / unknown / missing-local) opens the popup showing that fresh plan, and the run starts only on confirm. The click-time selection snapshot — both the file set and the carry-grants flag — is what the real op runs, so a checkbox ticked while the gate read is in flight can never join it. The missing-local preference checkbox renders disabled (a file the control side does not have cannot be carried).
+- Standalone "Clean up old versions" (new "···" menu item, every provisioned card): an itemized popup listing the old version directories that will be deleted and the kept slots worded record-faith ("the version this record last installed, and its repair backup"); zero victims is an honest dead end with the confirm disabled; an unreadable peer shows the popup's own failure banner with Retry.
+- Remove-with-cleanup: the removal dialog is itemized in two zones — the record removal (stop first, `~/.ocrc/remote` untouched, forward tunnel and egress relay leg torn down with the stop) and an optional "also clean up old version directories on the remote machine" checkbox, enabled immediately, whose victims list is fetched lazily on first toggle-on. Confirm is disabled while that probe is in flight; a zero-victim landing keeps it enabled beside the honest "nothing to clear" row; an unreachable peer disables the checkbox with plain wording and removal stays available. The removal itself is one service-side job now (stop → prune → record removal, one verdict), and the verdict renders as a page-level banner that survives the card's death — success when cleanup verified, warning with the manager's own reason when the stop or the opted cleanup could not be performed/verified — dismissible with Done, bilingual. A panel switch mid-job recovers the same banner through job re-attach.
+- Byte-weighted transfer progress on the operation console: installs and upgrades report real bytes per transfer (a segment-scoped percent under the active step, the exact per-transfer readout "app pack: 42% of this transfer" as the collapsed chip's middle slot, and an unclamped job aggregate in the console head whose label states its own basis — "of the transfer bytes already underway"); extension/preference syncs report bytes with the honest "total size unknown" line and no percent anywhere. Values are always exactly what the poll carried, never interpolated or clamped.
+
+### Changed
+
+- Extensions/preference gate reads, the cleanup plan and the remove popup's cleanup probe run without the write lock and without touching the operation console (read-only ssh work, the same exemption class as check-updates/logs); popup confirms still carry the write-lock reason, and a safe-plan gate that lands under a lock that appeared mid-read falls through to the popup instead of auto-starting a write.
+
 ## [0.27.6] - 2026-12-29
 
 ### Changed

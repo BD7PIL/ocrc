@@ -28,15 +28,24 @@ import { post, type RequestFn } from '../shared/service-client.js'
  * (high-frequency core actions stay direct, never menued); "stop"
  * (production-safety friction) and "upgrade to X" (asymmetric risk on
  * production machines) live in the "···" menu; the kebab also collects the
- * four low-frequency items (UI password / config diff / edit / remove) plus
- * the state-advancing items (stop / upgrade to X) and "check updates" (the
- * read-only reconciliation exit). Of the writes to the remote machine,
- * install/upgrade/remove take one explicit confirmation each; sync config /
- * sync credentials have **no confirmation dialog** — instead the always-
- * visible "what this sync will do" preview block states up front what is
- * pushed, what is pulled back and where credentials go (pull-back adds a
- * two-stage "arm selected → confirm pull" of its own). Start confirmation
- * rides on the result side: when up is missing pieces the bridge answers
+ * low-frequency items (UI password / config diff / edit / clean up old
+ * versions / remove) plus the state-advancing items (stop / upgrade to X) and
+ * "check updates" (the read-only reconciliation exit). Confirmation scales
+ * with what each flow's plan shows (Art. 0.4: every write gets one explicit
+ * confirmation; the preview is read-only): install / upgrade / remove /
+ * clean-up take one explicit confirmation each — in a popup, itemized;
+ * extensions sync and preferences carry gate every click with a fresh
+ * read-only plan (a ctx-less dry-run) and ask in a popup exactly when that
+ * plan carries a destructive row — a provably safe plan runs directly, no
+ * popup, no second click; sync config / sync credentials keep the
+ * always-visible "what this sync will do" preview block as their consent
+ * surface (pull-back adds a two-stage "arm selected → confirm pull" of its
+ * own); sync credentials has no plan phase to gate — a single stdin push.
+ * The popups themselves are gates, not run surfaces: the long write always
+ * runs in the operation console after the popup closes, and popup-open/gate
+ * reads are write-lock exempt (read-only ssh work) while every consent stays
+ * gated. Start confirmation rides on the result side: when up is missing
+ * pieces the bridge answers
  * needsConsent (zero writes), the card lists "components to push" plus a
  * "stage then start" confirm button, and only the confirmed retry carries
  * confirm:true; the upgrade block's "keep old version slot" switch is the
@@ -319,6 +328,48 @@ interface PrefsSyncOutcome {
   notes: string[]
 }
 
+/** Reply of `ocrc remote prune` (dry-run plan and real run share the shape).
+ *  `wouldRemove` is the deletion plan: the dry-run populates it with the slots
+ *  a real run would delete (`removed` stays empty — nothing was deleted); a
+ *  real run mirrors the actually-deleted set there, so the popups always
+ *  itemize consent from one field. */
+interface PruneOutcome {
+  ok: boolean
+  removed: string[]
+  wouldRemove: string[]
+  kept: string[]
+  dryRun?: boolean
+  detail: string
+}
+
+/** The delete job's structured verdict (top-level ok is true whenever the
+ *  record was removed — sub-outcomes never paint a dishonest red banner for a
+ *  removal that did happen). The human line is composed client-side. */
+interface DeleteVerdict {
+  ok: boolean
+  record: 'removed'
+  stopped: { ok: boolean; detail: string }
+  cleanup?: { ok: boolean; removed: string[]; kept: string[]; verified: boolean; detail: string }
+}
+
+/** Byte-weighted transfer progress, exactly the service's wire shape (the
+ *  panel renders what the poll carried — never interpolates). */
+interface JobProgress {
+  sent: number
+  total: number | null
+  steps: Array<{ key: string; sent: number; total: number | null }>
+}
+
+/** The open (still-counting) segment of a job's progress: the last step whose
+ *  transfer has not reached its total yet. Closed segments freeze at
+ *  sent=total; a null total (tar pushes) never produces a percent. */
+function activeProgressSegment(progress: JobProgress | undefined, activeStepKey: string | undefined): { key: string; sent: number; total: number } | undefined {
+  if (!progress || activeStepKey === undefined) return undefined
+  const seg = progress.steps.find((s) => s.key === activeStepKey)
+  if (!seg || seg.total === null || seg.total <= 0) return undefined
+  return { key: seg.key, sent: Math.min(seg.sent, seg.total), total: seg.total }
+}
+
 /** Extension checkbox map after a list read: previous choices stick, new ids
  *  take their default, ids that disappeared are dropped. */
 function mergeSelected(prev: Record<string, boolean> | undefined, list: ExtensionsListOutcome): Record<string, boolean> {
@@ -395,6 +446,10 @@ interface ConsoleState {
    *  list from record facts and flips states on real manager events — the
    *  panel only renders what the poll carried, never interpolates. */
   steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> }
+  /** Byte-weighted transfer progress (absent until the first transfer starts;
+   *  `total: null` = tar pushes with no known denominator — bytes render, no
+   *  percent anywhere). */
+  progress?: JobProgress
   phase: 'running' | 'done' | 'error'
   ok?: boolean
   summary?: string
@@ -507,6 +562,9 @@ const WRITE_BUSY_WORDS: Record<string, (w: Wordlist) => string> = {
   // write lock like every other store write.
   scope: (w) => w.busyScope,
   extsync: (w) => w.busyExtSync, prefsync: (w) => w.busyPrefs,
+  // prune (the real run — the dry-run preparation read labels itself
+  // `cleanupprobe`, deliberately absent here so popup reads stay lock-exempt).
+  prune: (w) => w.busyPrune,
   patch: (w) => w.busyPatch, save: (w) => w.busySave,
 }
 function busyReason(key: string | undefined, locale: UiLocale): string {
@@ -534,10 +592,27 @@ interface ServerCards {
    *  reset. */
   plan?: { reply: PlanDetail; gen: number }
   /** Install/upgrade/remove second confirmation (a per-card boolean where a
-   *  string-id singleton used to live). */
+   *  string-id singleton used to live). `confirmInstall` opens the install
+   *  popup (0.27.7: the inline confirm row is gone; the arm button is
+   *  write-lock exempt, consent stays gated). */
   confirmInstall?: boolean
   confirmUpgrade?: boolean
   remove?: boolean
+  /** The remove popup's optional remote-cleanup rider (checked state + the
+   *  lazy victims probe). `probe: 'idle'` = not fetched yet (toggle-on starts
+   *  the ctx-less dry-run once); 'failed' disables the checkbox. */
+  removeCleanup?: { checked: boolean; probe: 'idle' | 'running' | 'done' | 'failed'; plan?: PruneOutcome }
+  /** The standalone cleanup popup: the preparation read (ctx-less prune
+   *  dry-run) lands in `plan`; a failure lands in `failed` (the popup's own
+   *  banner + Retry — the popup never closes itself on failure). */
+  cleanup?: { plan?: PruneOutcome; failed?: string }
+  /** Extensions-sync gate verdict (destructive plans): the click-time
+   *  snapshot of BOTH dimensions (ids + carryGrants) plus the gate's fresh
+   *  plan. Confirm runs exactly this snapshot; cancel clears it. */
+  extConfirm?: { ids: string[]; carryGrants: boolean; plan: ExtensionSyncOutcome }
+  /** Preferences-carry gate verdict: the click-time files snapshot + the
+   *  gate's fresh plan. */
+  prefsConfirm?: { files: PrefsCarryFile[]; plan: PrefsSyncOutcome }
   pair?: { reply: PairLink; gen: number }
   lan?: { info: LanInfo }
   lanClose?: { reply?: LanCloseReply; gen: number }
@@ -1082,6 +1157,18 @@ function OperationConsole(props: {
   }, [state.lines, logsOpen, pinned])
 
   const elapsed = elapsedLabel(state.startedAt)
+  // Byte-weighted readouts (all three surfaces read the same poll-carried
+  // state; no separate polling, no interpolation): the segment-scoped percent
+  // is exact per transfer and is the ONLY percent the collapsed chip carries;
+  // the unclamped aggregate lives in the console head with its basis stated
+  // in the label. Unknown totals render bytes + the unknown-total line and no
+  // percent anywhere — no fabricated fill, no fake 0%.
+  const activeStepKey = state.steps?.items.find((s) => s.state === 'active')?.key
+  const seg = activeProgressSegment(state.progress, activeStepKey)
+  const segPct = seg ? Math.floor((seg.sent * 100) / seg.total) : undefined
+  const segLabel = seg ? applyStepLabel(seg.key, state.steps!.mode, words) : undefined
+  const segBar = seg ? Math.min(100, Math.max(0, segPct as number)) / 100 : undefined
+  const bytesMb = state.progress ? (state.progress.sent / 1_048_576).toFixed(1) : undefined
   if (state.chip) {
     // Collapsed state: the chip is one line swapped inside the persistent root;
     // mounting plays 150ms fade+rise (new mounts only).
@@ -1089,8 +1176,10 @@ function OperationConsole(props: {
       <div className="oc-col" data-testid={`console-${state.id}`} data-phase={state.phase} data-chip="true">
         {state.phase === 'running' ? (
           // Collapsing a running console must not make progress vanish — keep
-          // the thin "running · Ns" line; tapping it reopens the console. The
-          // job poll patches the console every second, so the stopwatch ticks.
+          // the thin running line (with the segment-scoped percent as the
+          // middle slot when a known-total transfer is underway); tapping it
+          // reopens the console. The job poll patches the console every
+          // second, so the stopwatch ticks.
           <button
             type="button"
             className="oc-result-chip oc-in"
@@ -1099,7 +1188,7 @@ function OperationConsole(props: {
             onClick={props.onExpand}
           >
             <KitSpinner />
-            <span className="oc-truncate">{words.consoleRunningChip(state.label, elapsed)}</span>
+            <span className="oc-truncate">{words.consoleRunningChip(state.label, seg && segPct !== undefined ? words.progressChipPercent(segLabel as string, segPct) : '', elapsed)}</span>
           </button>
         ) : (
           <button
@@ -1136,6 +1225,20 @@ function OperationConsole(props: {
         <span className="oc-stage-time">{elapsed}</span>
         <KitButton size="xs" variant="ghost" label={words.consoleCollapse} onClick={props.onCollapse} />
       </div>
+      {/* Byte progress line (console head only): the unclamped aggregate
+          percent with its basis disclosed by the label, plus the absolute
+          bytes readout; unknown totals replace the percent with the honest
+          unknown-total line — bytes still count up. */}
+      {state.progress ? (
+        <div className="oc-xs oc-muted" data-testid="console-progress">
+          {state.progress.total !== null && state.progress.total > 0
+            ? `${words.progressJobPercent(Math.floor((state.progress.sent * 100) / state.progress.total))} · `
+            : state.progress.total === null
+              ? `${words.progressBytesUnknownTotal} · `
+              : ''}
+          {words.progressBytes(bytesMb as string)}
+        </div>
+      ) : null}
       {state.phases.length > 0 ? (
         <div className="oc-stage-track">
           {state.phases.map((p, i) => {
@@ -1164,6 +1267,8 @@ function OperationConsole(props: {
         <ul className="oc-stage-track oc-step-track" aria-label={words.stepsTrackLabel} data-testid="console-steps">
           {state.steps.items.map((s) => {
             const kind = s.state === 'pending' ? 'pending' : s.state
+            const rowSeg = s.state === 'active' ? seg : undefined
+            const rowPct = rowSeg ? segPct : undefined
             return (
               <li key={s.key} className="oc-stage-row" data-kind={kind} data-step={s.key}>
                 <span className="oc-stage-icon">
@@ -1171,7 +1276,21 @@ function OperationConsole(props: {
                   <span className="oc-stage-face" data-on={kind === 'done'}><KitIcon name="check" size={9} /></span>
                   <span className="oc-stage-face" data-on={kind === 'failed'}><KitIcon name="close" size={9} /></span>
                 </span>
-                <span className="oc-truncate">{applyStepLabel(s.key, state.steps!.mode, words)}</span>
+                <span className="oc-progress-row">
+                  <span className="oc-truncate">{applyStepLabel(s.key, state.steps!.mode, words)}</span>
+                  {/* Segment-scoped readout for the transfer underway: the
+                      exact percent of THIS transfer (a new segment restarts
+                      the readout under its own label); the bar animates
+                      transform only (kit progress-bar tier). Unknown totals
+                      render neither — the spinner face already says
+                      "moving", and no percent is fabricated. */}
+                  {rowPct !== undefined ? (
+                    <>
+                      <span className="oc-xs oc-muted" data-testid={`progress-${s.key}`}>{words.progressStepPercent(applyStepLabel(s.key, state.steps!.mode, words), rowPct)}</span>
+                      <span className="oc-progress-track" aria-hidden="true"><span className="oc-progress-fill" style={{ transform: `scaleX(${segBar})` }} /></span>
+                    </>
+                  ) : null}
+                </span>
               </li>
             )
           })}
@@ -1305,6 +1424,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  running write job and each finish removes only its own label, never the
    *  write job's lock. Only write actions touch the lock. */
   const [writeLocks, setWriteLocks] = useState<Record<string, string>>({})
+  /** The same table mirrored in a ref, updated inside the setter (single
+   *  writer: `setWriteLock` below is the only writer). The gates need it: they
+   *  check the lock AFTER awaiting the dry-run, and their closures hold the
+   *  click-time render's `writeLocks` state — a write that started mid-gate
+   *  would be invisible to the stale state read, and the safe path would
+   *  auto-start a second write over a held lock. The ref is always current. */
+  const writeLocksRef = useRef<Record<string, string>>({})
+  const setWriteLock = (updater: (m: Record<string, string>) => Record<string, string>) => {
+    setWriteLocks((m) => {
+      const next = updater(m)
+      writeLocksRef.current = next
+      return next
+    })
+  }
   /** **Scoped** error banners: `page` (list read failure) pins to the top; a
    *  server's id pins inside **that card** — with a long list, a failure in a
    *  card mid-screen would otherwise be reported by a top banner that is off
@@ -1315,6 +1448,28 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
    *  scope but are not service problems, so the banner keeps a neutral title
    *  (never mislabeled). */
   const [error, setError] = useState<{ scope: string; message: string; kind?: 'load' } | null>(null)
+  /** Page-scoped remove verdict (the delete job's banner) — card-independent
+   *  on purpose: in the terminal poll tick the ctx block runs first, the list
+   *  reconciles, the removed card unmounts and its state is wiped in the same
+   *  commit, and only afterwards does the verdict land — dead card state,
+   *  batched away, rendered nowhere. The banner lives at the page slot beside
+   *  the page-error banner; Done dismisses it (auto-dismiss after 15s), and a
+   *  second removal completing first overwrites it (latest verdict wins). */
+  const [removeVerdict, setRemoveVerdict] = useState<{ tone: 'success' | 'warning'; line: string } | null>(null)
+  /** One wording source, two surfaces: the confirming mount and the re-attach
+   *  mount compose the same line from the same structured verdict. Tone
+   *  follows the composed verdict: warning whenever the stop or the opted
+   *  cleanup did not verify — never a green "removed, cleaned up" claim for
+   *  an unverified one. */
+  const showRemoveVerdict = useCallback((verdict: DeleteVerdict) => {
+    const warned = !verdict.stopped.ok || (verdict.cleanup !== undefined && !(verdict.cleanup.verified && verdict.cleanup.ok))
+    setRemoveVerdict({ tone: warned ? 'warning' : 'success', line: words.deleteVerdictLine(verdict.stopped, verdict.cleanup) })
+  }, [words])
+  useEffect(() => {
+    if (!removeVerdict) return
+    const t = setTimeout(() => setRemoveVerdict(null), 15_000)
+    return () => clearTimeout(t)
+  }, [removeVerdict])
   /** Whether the first list read is still in flight. Without it, a slow
    *  service flashes "no servers yet" first. */
   const [loading, setLoading] = useState(true)
@@ -1433,9 +1588,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         // Start of tick: record "list not yet refreshed" — a throwing poll
         // request stops here at false.
         if (actx) actx.pollFresh = false
-        let reply: { job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        let reply: { job: { op?: string; state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> }; progress?: JobProgress }; logTail?: string[] }
         try {
-          reply = await post<{ job: { state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(
+          reply = await post<{ job: { op?: string; state: string; result?: T; error?: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> }; progress?: JobProgress }; logTail?: string[] }>(
             request, '/remote-instance', { op: 'job', jobId })
         } catch (err) {
           // One network hiccup is not a job failure — only 3 consecutive poll
@@ -1459,7 +1614,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         // tick's dispatches too.
         if (ctx && !disposedRef.current) {
           patchCard(ctx.id, (c) => (c.console && c.console.jobId === jobId
-            ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps } } : {}))
+            ? { console: { ...c.console, lines: reply.logTail ?? c.console.lines, steps: reply.job.steps ?? c.console.steps, progress: reply.job.progress ?? c.console.progress } } : {}))
           try {
             const seq = ++rowsSeqRef.current
             const rowsNow = await fetchRows()
@@ -1618,7 +1773,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   // terminal path is the poll's own completion — console verdict + final-tick
   // list refresh — and a stale "installing" badge is corrected by the same
   // mechanism as a normally-completed poll. A miss (the common "no job ever
-  // started" case) never re-asks this mount.
+  // started" case) never re-asks this mount. `cleaning` (prune /
+  // delete+cleanup jobs) is in the trigger set: both runners announce the
+  // state at their job-start/mid-job boundaries exactly so this gate can find
+  // them.
   const attachSig = rows.map((r) => `${r.id}:${r.status?.state ?? ''}:${cards[r.id]?.console ? 1 : 0}`).join('|')
   const jobAttachTried = useRef<Set<string>>(new Set())
   // biome-ignore lint/correctness/useExhaustiveDependencies: triggers on the attach signature — rows/cards are new references every frame (same pattern as consoleSig above); the signature carries everything the body reads
@@ -1626,18 +1784,18 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     if (disposedRef.current) return
     for (const row of rows) {
       const st = row.status?.state
-      if (st !== 'provisioning' && st !== 'checking' && st !== 'starting') continue
+      if (st !== 'provisioning' && st !== 'checking' && st !== 'starting' && st !== 'cleaning') continue
       if (cards[row.id]?.console) continue
       if (jobAttachTried.current.has(row.id)) continue
       jobAttachTried.current.add(row.id)
       const phase = phaseLabel(st, locale)
       void (async () => {
-        let reply: { jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
+        let reply: { jobId: string; job: { op?: string; state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }
         try {
           // Direct post, NOT op(): op auto-polls any jobId-bearing reply, and
           // this reply carries one — re-attach attaches the console itself and
           // then hands the jobId to pollJob exactly once.
-          reply = await post<{ jobId: string; job: { state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(request, '/remote-instance', { op: 'job', id: row.id })
+          reply = await post<{ jobId: string; job: { op?: string; state: string; startedAt?: number; steps?: { mode: 'push' | 'reuse'; items: Array<{ key: string; state: 'pending' | 'active' | 'done' | 'failed' }> } }; logTail?: string[] }>(request, '/remote-instance', { op: 'job', id: row.id })
         } catch { return }
         // A degenerate reply (no jobId/job — the "no job" 404 surfaces as a
         // thrown error above; this guards stub handlers) attaches nothing.
@@ -1651,10 +1809,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             steps: reply.job.steps,
           },
         }))
-        void pollJob(reply.jobId, { id: row.id, label: phase }).catch(() => { /* the loop already landed the verdict on the console */ })
+        // The result is consumed, not discarded: a re-attached DELETE job's
+        // verdict renders the same page banner as the confirming mount (the
+        // card dies with the record in the terminal commit, before any
+        // card-scoped verdict could render). `job.op` from the reply selects
+        // the path — a reply without it stays unidentified and claims no
+        // banner.
+        void pollJob<DeleteVerdict>(reply.jobId, { id: row.id, label: phase }).then((result) => {
+          if (reply.job.op === 'delete' && result && typeof result === 'object' && result.record === 'removed') {
+            showRemoveVerdict(result)
+          }
+        }).catch(() => { /* the loop already landed the verdict on the console */ })
       })()
     }
-  }, [attachSig, request, pollJob, patchCard, locale, rows])
+  }, [attachSig, request, pollJob, patchCard, locale, rows, showRemoveVerdict])
 
   /** The head refresh must never be a silent flash (the field incident: the
    *  peer died mid-install, the user pressed Refresh and got no verdict). After
@@ -1758,7 +1926,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // slot.
     const head = label.includes(':') ? label.slice(0, label.indexOf(':')) : label
     const isWrite = WRITE_BUSY_WORDS[head] !== undefined
-    if (isWrite) setWriteLocks((m) => ({ ...m, [scope]: label }))
+    if (isWrite) setWriteLock((m) => ({ ...m, [scope]: label }))
     // Action context: ops inside fn write back the jobId when they start a
     // polled job (see the op note).
     const actx: { jobId?: string; pollFresh?: boolean } = {}
@@ -1808,7 +1976,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           // flight, the next write on the card could interleave, and the old
           // finally's busy/error cleanup would wipe the new action.
           if (isWrite) {
-            setWriteLocks((m) => {
+            setWriteLock((m) => {
               // Release only the lock we took: if the slot was overwritten by
               // another write on the same card (theoretically unreachable while
               // locked), do not release theirs.
@@ -2457,13 +2625,21 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }))
   }, id)
 
-  const syncExtNow = (id: string) => run(`extsync:${id}`, async (actx) => {
+  /** The real extensions sync. `opts` is the click-time snapshot: the gate's
+   *  safe path and the popup confirm both pass it verbatim, so the run set
+   *  equals the classified set in BOTH dimensions by construction (a checkbox
+   *  or the carryGrants flag ticked mid-gate can never join the real op).
+   *  Within opts, an absent field uses the snapshot's value (`false` for
+   *  carryGrants), never the live read; without opts (a direct call) the live
+   *  derivations below are the fallback. */
+  const syncExtNow = (id: string, opts?: { ids?: string[]; carryGrants?: boolean }) => run(`extsync:${id}`, async (actx) => {
     const st = card(id).ext
-    const ids = st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : []
+    const ids = opts?.ids ?? (st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : [])
+    const carryGrants = opts ? opts.carryGrants === true : st?.carryGrants === true
     if (ids.length === 0) return
     try {
       const r = await op<ExtensionSyncOutcome>(
-        { op: 'extsync', id, payload: { ids, carryGrants: st?.carryGrants === true } },
+        { op: 'extsync', id, payload: { ids, carryGrants } },
         { id, label: words.busyExtSync },
         actx,
       )
@@ -2483,6 +2659,43 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }
   }, id)
 
+  /** The extensions gate (conditional gating, primary flow): every click reads
+   *  a fresh plan — a ctx-less dry-run (no console, no write lock) with BOTH
+   *  dimensions snapshotted at click — and classifies it: safe ⟺ every
+   *  selected row is `unchanged`; destructive ⟺ anything else (would install
+   *  / would update / would grant; a selected row missing from the plan asks
+   *  defensively). Safe runs the real sync on the snapshot immediately; a
+   *  write lock that appeared while the gate ran falls through to the popup
+   *  instead (a write is never started by a click that predates the lock). A
+   *  failed read throws into run() — the card-scoped banner — and never opens
+   *  a popup or starts a real op. */
+  const extGate = (id: string) => run(`extgate:${id}`, async () => {
+    const st = card(id).ext
+    const ids = st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : []
+    const carryGrants = st?.carryGrants === true
+    if (ids.length === 0) return
+    // Ctx-less on purpose (the logs-card pattern): the gate read must not
+    // seize the card's operation console.
+    const plan = await op<ExtensionSyncOutcome>({ op: 'extsync', id, payload: { ids, carryGrants, dryRun: true } })
+    if (plan.ok === false) throw new Error(plan.detail || words.opFailed)
+    const destructive = plan.results.some((r) => ids.includes(r.id) && r.action !== 'unchanged')
+      || plan.results.some((r) => ids.includes(r.id) && r.action === 'skipped')
+      || ids.some((extId) => !plan.results.some((r) => r.id === extId))
+    if (!destructive) {
+      // The lock check reads the REF, not the closure-captured state: state is
+      // frozen at the click render, and a write that started while the dry-run
+      // was in flight is invisible to it. The ref is updated inside the
+      // setter, so it is always current (see setWriteLock).
+      if (writeLocksRef.current[id] !== undefined) {
+        patchCard(id, { extConfirm: { ids, carryGrants, plan } })
+        return
+      }
+      await syncExtNow(id, { ids, carryGrants })
+      return
+    }
+    patchCard(id, { extConfirm: { ids, carryGrants, plan } })
+  }, id)
+
   const loadPrefsInfo = (id: string) => run(`prefsinfo:${id}`, async () => {
     const info = await op<PrefsInfoOutcome>({ op: 'prefsinfo', id })
     patchCard(id, (c) => ({
@@ -2495,9 +2708,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }))
   }, id)
 
-  const syncPrefsNow = (id: string) => run(`prefsync:${id}`, async (actx) => {
+  /** The real preferences carry — snapshot discipline identical to
+   *  syncExtNow, one dimension narrower (files only). */
+  const syncPrefsNow = (id: string, opts?: { files?: PrefsCarryFile[] }) => run(`prefsync:${id}`, async (actx) => {
     const st = card(id).prefs
-    const files = st ? PREFS_FILES.filter((file) => st.selected[file]) : []
+    const files = opts?.files ?? (st ? PREFS_FILES.filter((file) => st.selected[file]) : [])
     if (files.length === 0) return
     try {
       const r = await op<PrefsSyncOutcome>(
@@ -2519,6 +2734,98 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       throw err
     }
   }, id)
+
+  /** The preferences gate — mirror of extGate with the carry plan's closed
+   *  state set: safe ⟺ every selected file's state ∈ {new, same}; ask
+   *  (popup) ⟺ anything else — changed, merged, unknown, and missing-local
+   *  (the defensive branch: the checkbox for it renders disabled, but a stale
+   *  card state or a fixture may still land one here, and it is shown
+   *  honestly in the popup, never auto-run — the real run would refuse it
+   *  anyway). */
+  const prefsGate = (id: string) => run(`prefsgate:${id}`, async () => {
+    const st = card(id).prefs
+    const files = st ? PREFS_FILES.filter((file) => st.selected[file]) : []
+    if (files.length === 0) return
+    // Ctx-less (see extGate).
+    const plan = await op<PrefsSyncOutcome>({ op: 'prefssync', id, payload: { files, dryRun: true } })
+    if (plan.ok === false) throw new Error(plan.detail || words.opFailed)
+    const planByFile = new Map((plan.plan ?? []).map((p) => [p.file, p]))
+    const safe = files.every((file) => {
+      const row = planByFile.get(file)
+      return row !== undefined && (row.state === 'new' || row.state === 'same')
+    })
+    if (safe) {
+      // Ref read, not the closure-captured state (see extGate).
+      if (writeLocksRef.current[id] !== undefined) {
+        patchCard(id, { prefsConfirm: { files, plan } })
+        return
+      }
+      await syncPrefsNow(id, { files })
+      return
+    }
+    patchCard(id, { prefsConfirm: { files, plan } })
+  }, id)
+
+  /** Cleanup popup: opens instantly and fires the preparation read (a ctx-less
+   *  prune dry-run — headless poll, no console, no write lock; the `cleanupprobe`
+   *  label is deliberately absent from WRITE_BUSY_WORDS). A failure lands in
+   *  the popup's own banner (never on the card, never a self-close). */
+  const openCleanup = (id: string) => {
+    patchCard(id, { cleanup: {} })
+    void run(`cleanupprobe:${id}`, async () => {
+      try {
+        const plan = await op<PruneOutcome>({ op: 'prune', id, payload: { dryRun: true } })
+        patchCard(id, (c) => (c.cleanup ? { cleanup: { ...c.cleanup, plan } } : {}))
+      } catch (err) {
+        patchCard(id, (c) => (c.cleanup ? { cleanup: { ...c.cleanup, failed: (err as Error).message } } : {}))
+      }
+    }, id)
+  }
+
+  /** Cleanup confirm: the one explicit write — op `prune` without dryRun, a
+   *  job with the `prune` kind under the write lock, carried by the operation
+   *  console (the popup is a gate, not a run surface). */
+  const pruneNow = (id: string) => run(`prune:${id}`, async (actx) => {
+    const r = await op<PruneOutcome>({ op: 'prune', id }, { id, label: words.busyPrune }, actx)
+    if (r && r.ok === false) throw new Error(r.detail || words.opFailed)
+    patchCard(id, { cleanup: undefined })
+  }, id)
+
+  /** Remove confirm: one op, one job — stop → prune (when opted) → record
+   *  removal service-side, one verdict. The card cannot host the terminal
+   *  verdict (the terminal tick reconciles the list first and the card
+   *  unmounts), so pollJob's RETURN value renders the page-scoped banner.
+   *  dropCard stays as belt-and-braces hygiene. */
+  const deleteNow = (id: string, cleanup: boolean) => run(`delete:${id}`, async (actx) => {
+    const verdict = await op<DeleteVerdict>(
+      { op: 'delete', id, ...(cleanup ? { payload: { cleanup: true } } : {}) },
+      { id, label: cleanup ? words.busyDeleteCleanup : words.busyDelete },
+      actx,
+    )
+    dropCard(id)
+    if (verdict && (verdict as DeleteVerdict).record === 'removed') showRemoveVerdict(verdict)
+  }, id)
+
+  /** The remove popup's lazy victims probe: fires on first toggle-on (and
+   *  again after a failed probe — idle semantics); a settled plan is reused,
+   *  never re-probed. The response settles `probe` on EVERY landing,
+   *  regardless of the checkbox's current state: unchecking mid-probe must not
+   *  drop the response (a stuck 'running' would block confirm until the popup
+   *  is reopened — checked governs opt-in, probe governs the fetch lifecycle).
+   *  A failure disables the checkbox UNCHECKED (cleanup is not offered — the
+   *  wording says only the record is removed; removal itself stays available).
+   *  Ctx-less, same read class as the cleanup popup's plan. */
+  const probeRemoveCleanup = (id: string) => {
+    patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { ...c.removeCleanup, probe: 'running' } } : {}))
+    void run(`cleanupprobe:${id}`, async () => {
+      try {
+        const plan = await op<PruneOutcome>({ op: 'prune', id, payload: { dryRun: true } })
+        patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { ...c.removeCleanup, probe: 'done', plan } } : {}))
+      } catch {
+        patchCard(id, (c) => (c.removeCleanup ? { removeCleanup: { checked: false, probe: 'failed' } } : {}))
+      }
+    }, id)
+  }
 
   const copy = async (label: string, text: string, scope = 'page') => {
     if (!host) throw new Error(words.noHostClipboard)
@@ -2550,6 +2857,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         ) : (
           <KitBanner tone="error" title={words.errorTitle} body={error.message} />
         )
+      ) : null}
+
+      {/* Remove verdict banner (page-scoped, card-independent — the removed
+          card dies with the record before any card-scoped verdict could
+          render; see showRemoveVerdict). Success when cleanup verified;
+          warning when the stop or the opted cleanup did not verify — the
+          plain wording of what did and did not happen, never a green claim
+          for an unverified one. */}
+      {removeVerdict ? (
+        <KitBanner tone={removeVerdict.tone} title={words.removeVerdictTitle} body={removeVerdict.line} action={{ label: words.removeVerdictDone, onClick: () => setRemoveVerdict(null) }} />
       ) : null}
 
       <span className="oc-muted oc-sm">{words.pageIntro}</span>
@@ -2893,6 +3210,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
          *  job and each finish removes only its own label. */
         const writeBusy = writeLocks[row.id]
         const writeLockTitle = writeBusy ? words.writeLockTitle(busyReason(writeBusy, locale)) : undefined
+        /** The remove popup's cleanup rider: while the victims probe is in
+         *  flight confirm is disabled (the consent must see the list it
+         *  consents to); a landed plan (zero victims included) or an
+         *  unreachable peer keeps confirm alive — removal is the primary
+         *  action the user has already decided on. */
+        const rc = c.removeCleanup
+        const confirmBlockedByProbe = rc?.checked === true && rc.probe === 'running'
+        const cleanupOpted = rc?.checked === true && rc.probe === 'done'
         const startLockTitle = startFail
           ? words.startLockTitle(startFailMessage)
           : writeLockTitle
@@ -2930,6 +3255,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
           { id: 'configdiff', label: words.configDiffLabel },
           { id: 'secret', label: words.uiPasswordLabel },
           { id: 'edit', label: words.editLabel },
+          // Standalone cleanup (CLI parity: `ocrc remote prune`); the popup
+          // answers "nothing to clear" honestly for a peer with no old slots.
+          ...(provisioned ? [{ id: 'cleanup', label: words.cleanupMenuLabel }] : []),
           { separator: true },
           { id: 'remove', label: words.removeServer, destructive: true },
         ]
@@ -3180,7 +3508,8 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     else if (id === 'configdiff') void showConfigDiff(row.id)
                     else if (id === 'secret') void showSecret(row.id)
                     else if (id === 'edit') openForm(row)
-                    else if (id === 'remove') patchCard(row.id, { remove: true })
+                    else if (id === 'cleanup') openCleanup(row.id)
+                    else if (id === 'remove') patchCard(row.id, { remove: true, removeCleanup: { checked: false, probe: 'idle' } })
                   }}
                 />
               </span>
@@ -3220,22 +3549,104 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             ) : null}
 
             {/* Removal is destructive: ask once in an alert-dialog modal
-                (opened from the menu; only the controller-side record goes —
-                the instance on the remote machine is stopped first and left
-                in place). */}
-            {c.remove ? (
+                (opened from the menu). Itemized, two zones: the record
+                removal (always) and the optional remote old-version cleanup
+                (checkbox enabled immediately, victims fetched lazily on the
+                first toggle-on). The popup opens instantly — no preparation
+                ssh on open; a mandatory probe would tax every removal, opted
+                or not. Confirm is disabled while the lazy probe is in flight
+                (the consent must see the list it consents to) but stays
+                enabled on a zero-victim landing (checked-but-no-op beside the
+                honest "nothing to clear" row) and when the peer was
+                unreachable (cleanup simply not offered — removal remains the
+                primary action). */}
+            {c.remove && rc ? (
               <KitModal
                 title={words.removeTitle}
-                body={words.removeBody}
-                confirmLabel={words.removeConfirm}
-                cancelLabel={words.cancelLabel}
-                onConfirm={() => void run(`delete:${row.id}`, async () => {
-                  await op({ op: 'delete', id: row.id })
-                  // Ownership cleanup: this server's cards and sub-states
-                  // (including console leftovers) die immediately.
-                  dropCard(row.id)
-                }, row.id)}
-                onCancel={() => patchCard(row.id, { remove: false })}
+                body={(
+                  <div className="oc-col oc-in">
+                    <span>{words.removeBody}</span>
+                    <span className="oc-xs oc-muted">{words.removeStopDetail}</span>
+                    <KitSeparator label={words.cleanupMenuLabel} />
+                    <KitCheck
+                      label={words.removeCleanupSwitch}
+                      checked={rc.checked}
+                      disabled={rc.probe === 'failed'}
+                      onChange={(v) => {
+                        // First toggle-on AND a re-check after a failed probe
+                        // (idle semantics) start the probe; a re-check over a
+                        // settled plan just opts back in (no second probe);
+                        // unchecking only drops the opt-in — the fetch
+                        // lifecycle (probe) settles independently of it.
+                        if (v && (rc.probe === 'idle' || rc.probe === 'failed')) {
+                          patchCard(row.id, { removeCleanup: { checked: true, probe: 'running' } })
+                          probeRemoveCleanup(row.id)
+                        } else {
+                          patchCard(row.id, (cur) => (cur.removeCleanup ? { removeCleanup: { ...cur.removeCleanup, checked: v } } : {}))
+                        }
+                      }}
+                    />
+                    {/* The standing rule renders before and regardless of any
+                        fetch — consent covers the unreachable case too. */}
+                    <span className="oc-xs oc-muted">{words.removeCleanupRule}</span>
+                    {rc.probe === 'running' ? <span className="oc-xs oc-muted">{words.popupPreparing}</span> : null}
+                    {rc.probe === 'failed' ? (
+                      <>
+                        <KitBanner tone="warning" title={words.removeCleanupUnavailable} />
+                        <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
+                      </>
+                    ) : null}
+                    {rc.probe === 'done' && rc.plan ? (
+                      rc.plan.wouldRemove.length > 0 ? (
+                        <div className="oc-col oc-in">
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
+                            <div className="oc-rows">
+                              {rc.plan.wouldRemove.map((slot) => (
+                                <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                            <div className="oc-rows">
+                              {rc.plan.kept.map((slot) => (
+                                <Row key={slot} lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                          <div className="oc-xs oc-muted">{rc.plan.detail}</div>
+                        </div>
+                      ) : (
+                        <div className="oc-col oc-in">
+                          <span className="oc-sm">{words.cleanupNothing}</span>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                            <div className="oc-rows">
+                              {rc.plan.kept.map((slot) => (
+                                <Row key={slot} lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    ) : null}
+                  </div>
+                )}
+                footer={(
+                  <div className="oc-row">
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { remove: false, removeCleanup: undefined })} />
+                    <KitButton
+                      size="sm"
+                      variant="destructive"
+                      label={words.removeConfirm}
+                      disabled={confirmBlockedByProbe || writeBusy !== undefined}
+                      title={confirmBlockedByProbe ? words.popupPreparing : writeLockTitle}
+                      onClick={() => { patchCard(row.id, { remove: false, removeCleanup: undefined }); void deleteNow(row.id, cleanupOpted) }}
+                    />
+                  </div>
+                )}
+                onCancel={() => patchCard(row.id, { remove: false, removeCleanup: undefined })}
               />
             ) : null}
 
@@ -4158,13 +4569,20 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                         loading={busyHas(row.id, `extlist:${row.id}`)}
                         onClick={() => void loadExtList(row.id)}
                       />
+                      {/* Conditional gating (primary flow): every click reads
+                          a fresh plan first — lock-exempt (a read), the busy
+                          surface is this button itself (spinner +
+                          popupPreparing), never a modal. The write lock gates
+                          only consent (popup confirm) and the safe path
+                          refuses to auto-start into a lock that appeared mid-
+                          gate (it falls through to the popup instead). */}
                       <KitButton
                         size="sm"
                         label={words.extSyncBtn(selectedCount)}
-                        disabled={selectedCount === 0 || writeBusy !== undefined}
-                        title={writeLockTitle}
-                        loading={busyHas(row.id, `extsync:${row.id}`)}
-                        onClick={() => void syncExtNow(row.id)}
+                        disabled={selectedCount === 0}
+                        title={busyHas(row.id, `extgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
+                        loading={busyHas(row.id, `extgate:${row.id}`) || busyHas(row.id, `extsync:${row.id}`)}
+                        onClick={() => void extGate(row.id)}
                       />
                     </div>
                     {extList.notes.map((note, i) => (
@@ -4174,6 +4592,49 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 )
               })()}
             </SubCard>
+
+            {/* Extensions-sync popup (destructive plans only): the gate's
+                fresh plan is the shown data — consent lands on fresh
+                destructive rows, never on the stale on-screen render. No
+                popup-internal read. Confirm runs the consented snapshot (ids
+                AND carryGrants, both dimensions); cancel sends nothing. */}
+            {c.extConfirm ? (
+              <KitModal
+                title={words.extPopupTitle(c.extConfirm.ids.length)}
+                body={(
+                  <div className="oc-col oc-in">
+                    <div className="oc-preview">
+                      <div className="oc-preview-head">{words.extPopupHead}</div>
+                      <div className="oc-rows">
+                        {c.extConfirm.plan.results.filter((r) => c.extConfirm!.ids.includes(r.id)).map((r) => {
+                          const word = r.action === 'unchanged' ? words.extStateSame(r.version)
+                            : r.detail ?? r.action
+                          return (
+                            <Row key={r.id} tone={r.action === 'unchanged' ? undefined : 'warn'} lead={r.id} title={word} />
+                          )
+                        })}
+                      </div>
+                    </div>
+                    <span className="oc-xs oc-muted">{words.extPopupNeverRegistry}</span>
+                  </div>
+                )}
+                footer={(
+                  <div className="oc-row">
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { extConfirm: undefined })} />
+                    <KitButton
+                      size="sm"
+                      variant="destructive"
+                      label={words.extSyncBtn(c.extConfirm.ids.length)}
+                      disabled={writeBusy !== undefined}
+                      title={writeLockTitle}
+                      loading={busyHas(row.id, `extsync:${row.id}`)}
+                      onClick={() => { const snapshot = c.extConfirm!; patchCard(row.id, { extConfirm: undefined }); void syncExtNow(row.id, { ids: snapshot.ids, carryGrants: snapshot.carryGrants }) }}
+                    />
+                  </div>
+                )}
+                onCancel={() => patchCard(row.id, { extConfirm: undefined })}
+              />
+            ) : null}
 
             {/* OpenChamber preferences carry (SubCard, unconditional): the four
                 control-side files and what a sync would do; refresh is explicit
@@ -4231,9 +4692,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                                   : words.prefsStateUnknown
                         return (
                           <div className="oc-row oc-row-wrap" key={plan.file}>
+                            {/* missing-local renders disabled: you cannot carry
+                                a file the control side does not have — a popup
+                                path for it would only end in the service's own
+                                refusal with an extra click. (The gate still
+                                keeps missing-local in the ask set defensively.) */}
                             <KitCheck
                               label={plan.file}
                               checked={prefsState.selected[plan.file] ?? plan.local}
+                              disabled={plan.state === 'missing-local'}
                               onChange={(v) => patchCard(row.id, (cur) => (cur.prefs
                                 ? { prefs: { ...cur.prefs, selected: { ...cur.prefs.selected, [plan.file]: v } } }
                                 : {}))}
@@ -4253,13 +4720,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                         loading={busyHas(row.id, `prefsinfo:${row.id}`)}
                         onClick={() => void loadPrefsInfo(row.id)}
                       />
+                      {/* Same gate rule as the extensions sync: fresh plan on
+                          every click, popup exactly on a destructive plan. */}
                       <KitButton
                         size="sm"
                         label={words.prefsSyncBtn(selectedCount)}
-                        disabled={selectedCount === 0 || writeBusy !== undefined}
-                        title={writeLockTitle}
-                        loading={busyHas(row.id, `prefsync:${row.id}`)}
-                        onClick={() => void syncPrefsNow(row.id)}
+                        disabled={selectedCount === 0}
+                        title={busyHas(row.id, `prefsgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
+                        loading={busyHas(row.id, `prefsgate:${row.id}`) || busyHas(row.id, `prefsync:${row.id}`)}
+                        onClick={() => void prefsGate(row.id)}
                       />
                     </div>
                     {prefsInfo.notes.map((note, i) => (
@@ -4269,6 +4738,133 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 )
               })()}
             </SubCard>
+
+            {/* Preferences-carry popup (destructive plans only): the gate's
+                fresh plan rows plus the standing guarantees — backup first,
+                atomic write, zero-writes refusal on corrupt remote JSON; the
+                plugin-switches restart note when selected. Confirm runs the
+                consented files snapshot. */}
+            {c.prefsConfirm ? (
+              <KitModal
+                title={words.prefsPopupTitle(c.prefsConfirm.files.length)}
+                body={(
+                  <div className="oc-col oc-in">
+                    <div className="oc-preview">
+                      <div className="oc-preview-head">{words.prefsPopupHead}</div>
+                      <div className="oc-rows">
+                        {c.prefsConfirm.plan.plan?.filter((p) => c.prefsConfirm!.files.includes(p.file)).map((p) => {
+                          const word = p.state === 'new' ? words.prefsStateNew
+                            : p.state === 'same' ? words.prefsStateSame
+                              : p.state === 'changed' ? words.prefsStateChanged
+                                : p.state === 'merged' ? words.prefsStateMerged((p.settings?.changed ?? 0) + (p.settings?.added ?? 0))
+                                  : p.state === 'missing-local' ? words.prefsStateMissing
+                                    : words.prefsStateUnknown
+                          return (
+                            <Row key={p.file} tone={p.state === 'new' || p.state === 'same' ? undefined : 'warn'} lead={p.file} title={word} sub={p.detail} />
+                          )
+                        })}
+                      </div>
+                    </div>
+                    {c.prefsConfirm.files.includes('plugin-switches.json') ? (
+                      <span className="oc-xs oc-muted">{words.prefsPopupSwitchesNote}</span>
+                    ) : null}
+                    <span className="oc-xs oc-muted">{words.prefsPopupBackupNote}</span>
+                    <span className="oc-xs oc-muted">{words.prefsPopupCorruptNote}</span>
+                  </div>
+                )}
+                footer={(
+                  <div className="oc-row">
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { prefsConfirm: undefined })} />
+                    <KitButton
+                      size="sm"
+                      variant="destructive"
+                      label={words.prefsSyncBtn(c.prefsConfirm.files.length)}
+                      disabled={writeBusy !== undefined}
+                      title={writeLockTitle}
+                      loading={busyHas(row.id, `prefsync:${row.id}`)}
+                      onClick={() => { const snapshot = c.prefsConfirm!; patchCard(row.id, { prefsConfirm: undefined }); void syncPrefsNow(row.id, { files: snapshot.files }) }}
+                    />
+                  </div>
+                )}
+                onCancel={() => patchCard(row.id, { prefsConfirm: undefined })}
+              />
+            ) : null}
+
+            {/* Standalone cleanup popup ("Clean up old versions"): opens with
+                the preparation read already in flight (the menu handler fired
+                it). Confirm is a gated write — the job joins the write lock
+                and the operation console carries the run. Zero victims is an
+                honest dead end (confirm disabled), never a hidden no-op; a
+                failed read keeps the popup open with its own banner + Retry. */}
+            {c.cleanup ? (
+              <KitModal
+                title={words.cleanupPopupTitle}
+                body={(
+                  <div className="oc-col oc-in">
+                    {c.cleanup.failed ? (
+                      <>
+                        <KitBanner tone="error" title={words.popupPrepFailed} body={c.cleanup.failed} action={{ label: words.popupRetry, onClick: () => openCleanup(row.id) }} />
+                        <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
+                      </>
+                    ) : c.cleanup.plan ? (
+                      c.cleanup.plan.wouldRemove.length > 0 ? (
+                        <>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
+                            <div className="oc-rows">
+                              {c.cleanup.plan.wouldRemove.map((slot) => (
+                                <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                            <div className="oc-rows">
+                              {c.cleanup.plan.kept.map((slot) => (
+                                <Row key={slot} lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                          <div className="oc-xs oc-muted">{c.cleanup.plan.detail}</div>
+                        </>
+                      ) : (
+                        <>
+                          <span className="oc-sm">{words.cleanupNothing}</span>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                            <div className="oc-rows">
+                              {c.cleanup.plan.kept.map((slot) => (
+                                <Row key={slot} lead={words.rowStep} title={slot} mono />
+                              ))}
+                            </div>
+                          </div>
+                        </>
+                      )
+                    ) : (
+                      <div className="oc-row">
+                        <KitSpinner />
+                        <span className="oc-xs oc-muted">{words.popupPreparing}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                footer={(
+                  <div className="oc-row">
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { cleanup: undefined })} />
+                    <KitButton
+                      size="sm"
+                      variant="destructive"
+                      label={words.cleanupConfirmBtn}
+                      disabled={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 || writeBusy !== undefined}
+                      title={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 ? undefined : writeLockTitle}
+                      loading={busyHas(row.id, `prune:${row.id}`)}
+                      onClick={() => { patchCard(row.id, { cleanup: undefined }); void pruneNow(row.id) }}
+                    />
+                  </div>
+                )}
+                onCancel={() => patchCard(row.id, { cleanup: undefined })}
+              />
+            ) : null}
 
             {/* Logs (SubCard + tabs): collapsed by default; the collapsed
                 summary carries each group's newest line (truncated). gen = the
@@ -4342,6 +4938,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               const engineErrorInFail = Boolean(engineError) && planFails.some((a) => a.includes(engineError ?? ''))
               const pushWillWrite = plan.provision !== 'reuse' && plan.actions.some((a) => a.startsWith('push ') || a.startsWith('install the pinned OpenCode '))
               return (
+                <>
                 <SubCard
                   key={c.plan.gen}
                   title={words.planTitle}
@@ -4446,41 +5043,76 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   <div className="oc-xs oc-muted">{words.planUnreachableFoot}</div>
                 )}
                 <KitSeparator />
-                {c.confirmInstall ? (
-                  <div className="oc-row oc-in">
-                    <span className="oc-muted">{isReusePlan
-                      ? words.confirmReuseText
-                      : pushWillWrite
-                        ? words.confirmWriteText
-                        : words.confirmNoWriteText}</span>
-                    {/* applyNow joins the busy set and the write lock with
-                        scope=row.id — installs are not confirmable while a
-                        sync/start-stop is running. */}
-                    <KitButton
-                      size="sm"
-                      label={isReusePlan ? words.confirmCheck : words.confirmInstall}
-                      disabled={writeBusy !== undefined || Boolean(failGate)}
-                      title={failGate ?? writeLockTitle}
-                      loading={busyHas(row.id, `apply:${row.id}`)}
-                      onClick={() => void applyNow(row, isReusePlan)}
-                    />
-                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { confirmInstall: false })} />
-                  </div>
-                ) : (
-                  <div className="oc-row">
-                    <KitButton
-                      size="sm"
-                      variant={upgradeTo ? 'outline' : 'default'}
-                      label={isReusePlan ? words.armReuseBtn : words.armInstallBtn(row.appVersion)}
-                      disabled={!plan.reachable || writeBusy !== undefined || Boolean(failGate)}
-                      title={!plan.reachable ? words.armUnreachableTitle : (failGate ?? writeLockTitle)}
-                      onClick={() => patchCard(row.id, { confirmInstall: true, confirmUpgrade: false })}
-                    />
-                  </div>
-                )}
+                {/* The arm trigger is write-lock exempt (§ the popup shell:
+                    opens are user gestures on read-only facts; only consent
+                    stays gated). The FAIL gate still blocks: a plan with
+                    failing rows cannot be armed into a popup. */}
+                <div className="oc-row">
+                  <KitButton
+                    size="sm"
+                    variant={upgradeTo ? 'outline' : 'default'}
+                    label={isReusePlan ? words.armReuseBtn : words.armInstallBtn(row.appVersion)}
+                    disabled={!plan.reachable || Boolean(failGate)}
+                    title={!plan.reachable ? words.armUnreachableTitle : failGate}
+                    onClick={() => patchCard(row.id, { confirmInstall: true, confirmUpgrade: false })}
+                  />
+                </div>
                 </SubCard>
-              )
-            })() : null}
+                {/* Install popup: the three-sentence variant logic + the
+                    plan's itemized action rows (the same rows the "What will
+                    happen" preview shows), so the consent sees the write list
+                    without scrolling the card. FAIL rows render tone=err and
+                    disable confirm with the gate text. Confirm runs the
+                    unchanged applyNow; the popup closes and the operation
+                    console takes over. */}
+                {c.confirmInstall && plan.reachable ? (
+                  <KitModal
+                    title={words.installPopupTitle}
+                    body={(
+                      <div className="oc-col oc-in">
+                        <span>{isReusePlan
+                          ? words.confirmReuseText
+                          : pushWillWrite
+                            ? words.confirmWriteText
+                            : words.confirmNoWriteText}</span>
+                        <div className="oc-preview">
+                          <div className="oc-preview-head">{words.planActionsHead}</div>
+                          <div className="oc-rows">
+                            {plan.actions.map((a, i) => {
+                              const fail = a.startsWith('FAIL')
+                              const pass = a.startsWith('checks passed')
+                              return fail ? (
+                                <Row key={String(i)} tone="err" lead={words.actionFailedLead} title={a.replace(/^FAIL\s*/, '')} />
+                              ) : pass ? (
+                                <Row key={String(i)} tone="ok" lead={words.actionPassLead} title={a} />
+                              ) : (
+                                <Row key={String(i)} lead={words.rowStep} title={a} />
+                              )
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    footer={(
+                      <div className="oc-row">
+                        <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { confirmInstall: false })} />
+                        <KitButton
+                          size="sm"
+                          variant="destructive"
+                          label={isReusePlan ? words.confirmCheck : words.confirmInstall}
+                          disabled={writeBusy !== undefined || Boolean(failGate)}
+                          title={failGate ?? writeLockTitle}
+                          loading={busyHas(row.id, `apply:${row.id}`)}
+                          onClick={() => { patchCard(row.id, { confirmInstall: false }); void applyNow(row, isReusePlan) }}
+                        />
+                      </div>
+                    )}
+                    onCancel={() => patchCard(row.id, { confirmInstall: false })}
+                  />
+                ) : null}
+              </>
+            )
+          })() : null}
           </div>
         )
       })}

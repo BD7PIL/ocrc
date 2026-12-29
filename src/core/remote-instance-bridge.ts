@@ -96,7 +96,7 @@ const EXTERNAL_MONITOR_MS = 20_000
 
 export type InstanceState =
   | 'unknown' | 'checking' | 'provisioning' | 'starting' | 'online'
-  | 'offline' | 'error' | 'disabled'
+  | 'offline' | 'error' | 'disabled' | 'cleaning'
 
 export interface InstanceStatus {
   id: string
@@ -267,7 +267,7 @@ export interface RemoteInstanceManager {
    *  read goes through the manager-level localConfigDir. `onStep`: install
    *  sub-step progress, fired at real deploy boundaries only (never a timer or
    *  a percentage — an unobservable stretch simply emits no events). */
-  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void }): Promise<InstanceOutcome>
+  apply(id: string, opts?: { force?: boolean; engineVersion?: string; guard?: boolean; trace?: string; onLog?: (line: string) => void; tier?: AppPackTier; components?: string[]; componentsFromConfig?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void; onProgress?: (sent: number, total: number) => void }): Promise<InstanceOutcome>
   /** Move this server onto the latest pack published on the release channel
    *  (`--to`/`payload.to` pins an exact version). If the target has no pack,
    *  say so and write nothing; an instance that was online before the upgrade
@@ -280,8 +280,10 @@ export interface RemoteInstanceManager {
    *  health check), prune removes the old version slots by default; `keepOld`
    *  (CLI --keep-old) keeps them explicitly.
    *  When the health check fails the old slots remain and rollback is the way
-   *  back — only the success path cleans up. */
-  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number; keepOld?: boolean }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
+   *  back — only the success path cleans up.
+   *  `onStep`/`onProgress`: the upgrade delegates to apply — both hooks are
+   *  forwarded, so an upgrade's transfers are as visible as an install's. */
+  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number; keepOld?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void; onProgress?: (sent: number, total: number) => void }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
   /** Roll back to a retained old version slot (`openchamber/<old-version>`) —
    *  the pin flips back, and an instance that was online before the upgrade
    *  restarts to load it and runs the health check. With no old version to
@@ -289,8 +291,12 @@ export interface RemoteInstanceManager {
   rollback(id: string, opts?: { healthTimeoutMs?: number }): Promise<InstanceOutcome & { from: string; to?: string; changed: boolean }>
   /** Delete retained old version slots. Only version-shaped slots are removed;
    *  the running version itself and its same-version repair backup
-   *  (`<version>.ocrc-bak`) are never touched. `--dry-run` only reports. */
-  prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; kept: string[]; dryRun?: boolean }>
+   *  (`<version>.ocrc-bak`) are never touched. `--dry-run` only reports.
+   *  `wouldRemove` is the deletion plan: the dry-run populates it with the
+   *  slots a real run would delete (`removed` stays empty — nothing was
+   *  deleted); a real run mirrors the actually-deleted set there, so a consumer
+   *  can always read the victim list from one field. */
+  prune(id: string, opts?: { dryRun?: boolean }): Promise<InstanceOutcome & { removed: string[]; wouldRemove: string[]; kept: string[]; dryRun?: boolean }>
   /** Ensure the instance is serving on the far side and the tunnel is up.
    *  `guard` starts it under the poisoned-egress env (offline proof).
    *  `healthTimeoutMs` is a test seam (real-machine calls omit it; the
@@ -388,13 +394,19 @@ export interface RemoteInstanceManager {
    *  update them through the remote OpenChamber's own guest API (grants only
    *  ever grow; an empty `granted` array is never sent). `dryRun` maps the plan
    *  without writing a byte. */
-  syncExtensions(id: string, opts?: { ids?: string[]; carryGrants?: boolean; dryRun?: boolean; onLog?: (line: string) => void }): Promise<ExtensionSyncOutcome>
+  syncExtensions(id: string, opts?: { ids?: string[]; carryGrants?: boolean; dryRun?: boolean; onLog?: (line: string) => void; onProgress?: (sent: number) => void }): Promise<ExtensionSyncOutcome>
   /** Control-side openchamber preference files vs the remote
    *  `~/.config/openchamber` copies + the carry plan (read-only). */
   prefsInfo(id: string): Promise<PrefsInfoOutcome>
   /** Carry the selected preference files to the remote (backup → atomic
    *  replace → read-back verification). `dryRun` writes nothing. */
-  syncPrefs(id: string, opts?: { files?: PrefsCarryFile[]; dryRun?: boolean; onLog?: (line: string) => void }): Promise<PrefsSyncOutcome>
+  syncPrefs(id: string, opts?: { files?: PrefsCarryFile[]; dryRun?: boolean; onLog?: (line: string) => void; onProgress?: (sent: number) => void }): Promise<PrefsSyncOutcome>
+  /** Announce an instance state from outside the manager's own flows (the
+   *  service layer's prune / delete+cleanup jobs announce `cleaning` at their
+   *  job-start and mid-job boundaries so a remounted panel's re-attach gate can
+   *  find the job). The manager owns the state table; this is the one
+   *  sanctioned write path for callers that do not run inside the bridge. */
+  announceState(id: string, state: InstanceState, detail?: string): void
   /** Boot restore: bring up every enabled record. */
   ensureAll(): void
   /** Cold-state detection: after the service (re)starts, in-memory state is
@@ -2709,7 +2721,15 @@ export function createRemoteInstanceManager(opts: {
       // engine-only/app+engine carry the channel target; app (engine already
       // latest) explicitly continues the installed pin.
       const engineTo = 'engineTo' in run ? run.engineTo : instance.engineVersion
-      const result = await manager.apply(id, { force: false, engineVersion: engineTo })
+      // The upgrade's transfers must be as visible as an install's: both hooks
+      // ride the delegation (the apply call used to drop them, leaving the
+      // longest transfers silent to step events and byte progress alike).
+      const result = await manager.apply(id, {
+        force: false,
+        engineVersion: engineTo,
+        ...(upgradeOpts.onStep ? { onStep: upgradeOpts.onStep } : {}),
+        ...(upgradeOpts.onProgress ? { onProgress: upgradeOpts.onProgress } : {}),
+      })
       if (!result.ok) return { ...result, changed: false, from, to }
       // The sweep runs only on the success path: old version slots may be
       // deleted only after the health check passes; on failure the old slots
@@ -2825,23 +2845,25 @@ export function createRemoteInstanceManager(opts: {
       if (!victims.length) {
         const detail = `no old version directories to clear (openchamber/ holds only: ${kept.join(', ') || 'nothing'})`
         pushLog(id, detail)
-        return { ok: true, removed: [], kept, detail }
+        return { ok: true, removed: [], wouldRemove: [], kept, detail }
       }
       if (pruneOpts.dryRun) {
         const detail = `--dry-run: would delete ${victims.join(', ')}; keeping ${kept.join(', ')} (the running version ${instance.appVersion} is untouched) — nothing was deleted`
         pushLog(id, detail)
-        return { ok: true, removed: [], kept, dryRun: true, detail }
+        // `removed` stays empty (nothing was deleted); the deletion plan lives
+        // in `wouldRemove` — the popups itemize the consent from this field.
+        return { ok: true, removed: [], wouldRemove: [...victims], kept, dryRun: true, detail }
       }
       const r = await ssh(instance, buildPruneAppSlotsCommand(victims), 60_000)
       if (r.code !== 0) {
         const detail = `failed to clear old version directories: ${cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}`}`
         pushLog(id, detail)
-        return { ok: false, removed: [], kept, detail }
+        return { ok: false, removed: [], wouldRemove: [], kept, detail }
       }
       const removed = victims.filter((v) => r.stdout.includes(`pruned: ${v}`))
       const detail = `cleared ${removed.join(', ')}; kept ${kept.join(', ')} (running version ${instance.appVersion} untouched)`
       pushLog(id, detail)
-      return { ok: true, removed, kept, detail }
+      return { ok: true, removed, wouldRemove: [...removed], kept, detail }
     },
 
     async apply(id, applyOpts = {}) {
@@ -2958,6 +2980,7 @@ export function createRemoteInstanceManager(opts: {
         tier,
         onLog: (line) => { pushLog(id, line); applyOpts.onLog?.(line) },
         onStep: applyOpts.onStep,
+        onProgress: applyOpts.onProgress,
       })
       const enginePath = (result.engine as { path?: string }).path ?? ourEngine
       if (result.engine.ok && !foreignPin) {
@@ -3840,6 +3863,11 @@ async probe(id) {
       say(`$ sync-extensions ${selected.map((ext) => ext.id).join(' ')}`)
       const resultById = new Map<string, ExtensionSyncResult>()
       const toInstall: LocalOpenchamberExtension[] = []
+      // Byte progress is cumulative across the whole job: every extension push
+      // counts from 0 internally, so each callback adds the bytes already sent
+      // by the pushes before it (the job's one open progress segment would
+      // otherwise jump backwards at every extension boundary).
+      let sentBase = 0
       for (let index = 0; index < selected.length; index += 1) {
         const ext = selected[index]
         const guest = remoteById.get(ext.id)
@@ -3852,7 +3880,16 @@ async probe(id) {
           }
           continue
         }
-        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 120_000, { exclude: ['.git'] })
+        let pushSent = 0
+        const push = await pipeTarOverSsh(instance, ext.path, buildExtensionPushScript(ext.id), 120_000, {
+          exclude: ['.git'],
+          // The hook rides opts only when someone listens (the push layer's
+          // opts shape stays byte-identical for callers without progress).
+          ...(syncOpts.onProgress ? {
+            onProgress: (sent: number) => { pushSent = sent; syncOpts.onProgress?.(sentBase + sent) },
+          } : {}),
+        })
+        sentBase += pushSent
         if (push.code !== 0 || !push.stdout.includes('OCRC_EXT_PUSHED')) {
           const reason = lastOutputLine(push.stderr) ?? (push.code === 0 ? 'missing OCRC_EXT_PUSHED marker' : `exit ${push.code}`)
           resultById.set(ext.id, { id: ext.id, version: ext.version, action: 'failed', detail: `push failed: ${reason}` })
@@ -4150,7 +4187,7 @@ async probe(id) {
       say(`$ sync-prefs ${selected.join(' ')}`)
       try {
         for (const file of applyFiles) writeFileSync(join(staging, file), content.get(file) ?? '', 'utf8')
-        const res = await pipeTarOverSsh(instance, staging, buildPrefsApplyScript({ applyFiles, backupTag }), 120_000)
+        const res = await pipeTarOverSsh(instance, staging, buildPrefsApplyScript({ applyFiles, backupTag }), 120_000, { onProgress: syncOpts.onProgress })
         const echoed = res.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
         const wroteAll = echoed.filter((line) => line.startsWith('wrote: ')).map((line) => line.slice('wrote: '.length).trim())
         const wrote = wroteAll.filter((file): file is PrefsCarryFile => (PREFS_CARRY_FILES as readonly string[]).includes(file))
@@ -4495,6 +4532,13 @@ async probe(id) {
         return { ...parsed, ok: false, error: cleanSshNoise(r.stderr || r.stdout).trim().split('\n').pop() ?? `exit ${r.code}` }
       }
       return { ...parsed, ok: true }
+    },
+
+    /** The one sanctioned outside write path into the state table (see the
+     *  interface note): the service layer's prune / delete+cleanup jobs
+     *  announce `cleaning` so a remounted panel can re-attach. */
+    announceState(id, state, detail) {
+      setState(id, state, detail)
     },
 
     ensureAll() {

@@ -23,6 +23,7 @@ docs/WEB_DESIGN.md
 docs/reviews/
 docs/superpowers/
 .agent/
+evidence/
 
 # TypeScript incremental build cache — never commit
 tsconfig.tsbuildinfo

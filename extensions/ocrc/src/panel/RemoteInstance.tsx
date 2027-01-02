@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import type { HostClient } from '@openchamber/sdk'
 import type { MenuItem } from '@openchamber/sdk/ui'
@@ -21,44 +21,67 @@ import { post, type RequestFn } from '../shared/service-client.js'
  * Card head = name + state badge + at most 1 action badge (≤2 badges total);
  * the body opens with the structured fact rows (address/version/network/
  * state/next step — one fact per Row, no more 60–100 character prose lines);
- * titles use the token type scale (calc(16rem/14)≈16px/600; class
- * `.oc-card-title` unchanged). Action row: **at most 3 solid buttons per
- * card** — the primary action advances with state (not installed → check &
- * install; stopped → start; online → open UI) + create pairing link + logs
- * (high-frequency core actions stay direct, never menued); "stop"
- * (production-safety friction) and "upgrade to X" (asymmetric risk on
- * production machines) live in the "···" menu; the kebab also collects the
+ * card titles use the RM density tier (13px/600, class `.oc-card-title`),
+ * while modal titles sit one tier higher (`calc(15rem / 14)` / 600).
+ * Action row: **at most 3 solid buttons per card** — the primary action
+ * advances with state (not installed → check & install; stopped → start;
+ * online → open UI) + create pairing link + logs (high-frequency core actions
+ * stay direct, never menued); "stop" (production-safety friction) and
+ * upgrade actions live in the "···" menu, and Details also exposes direct
+ * in-row upgrade buttons for both OpenChamber and OpenCode. The kebab collects
  * low-frequency items (UI password / config diff / edit / clean up old
- * versions / remove) plus the state-advancing items (stop / upgrade to X) and
- * "check updates" (the read-only reconciliation exit). Confirmation scales
- * with what each flow's plan shows (Art. 0.4: every write gets one explicit
- * confirmation; the preview is read-only): install / upgrade / remove /
- * clean-up take one explicit confirmation each — in a popup, itemized;
- * extensions sync and preferences carry gate every click with a fresh
- * read-only plan (a ctx-less dry-run) and ask in a popup exactly when that
- * plan carries a destructive row — a provably safe plan runs directly, no
- * popup, no second click; sync config / sync credentials keep the
- * always-visible "what this sync will do" preview block as their consent
- * surface (pull-back adds a two-stage "arm selected → confirm pull" of its
- * own); sync credentials has no plan phase to gate — a single stdin push.
- * The popups themselves are gates, not run surfaces: the long write always
- * runs in the operation console after the popup closes, and popup-open/gate
- * reads are write-lock exempt (read-only ssh work) while every consent stays
- * gated. Start confirmation rides on the result side: when up is missing
- * pieces the bridge answers
- * needsConsent (zero writes), the card lists "components to push" plus a
- * "stage then start" confirm button, and only the confirmed retry carries
- * confirm:true; the upgrade block's "keep old version slot" switch is the
- * panel equivalent of CLI --keep-old (default off = the old slot is swept
- * automatically after a successful upgrade).
+ * versions / remove), state-advancing items (stop / upgrade), and "check
+ * updates" (the read-only reconciliation exit).
  *
- * Operation console: while a plan/apply/upgrade/up/down job runs, the card
- * expands a live console — a phase track (state transitions actually
- * observed between job polls, never invented) + a monospace log stream
- * collapsed by default (auto-expands on failure; auto-follows only while the
- * user reads at the bottom); success collapses into a result chip after 3s,
- * failure stays expanded. The check result and the upgrade entry converge in
- * the console's closing block.
+ * Compact management summary rows at the bottom of each card replace inline
+ * config/extensions/preferences accordions: three single-line rows (Config &
+ * credentials, OpenChamber extensions, OpenChamber preferences) with `Manage`
+ * buttons open dedicated `size="lg"` management dialogs (`role="dialog"`).
+ * Zero SSH runs on mount; first `Manage` open auto-fetches once and lifts
+ * fetched data and drafted edits onto per-server `ServerCards` so closing and
+ * reopening preserves state without redundant SSH.
+ *
+ * Panel-wide single-dialog exclusivity + monotonic sequence guards: one
+ * `dialog` union slot per server cleared atomically across all other cards on
+ * open (nested/stacked modals are structurally impossible), paired with
+ * per-card sequence refs (`configDiffSeqRef`, `extGateSeqRef`,
+ * `prefsGateSeqRef`) and synchronous `cardsRef` checks so stale in-flight
+ * reads/gates bail cleanly on close, refresh, edit, or dialog switch.
+ *
+ * Confirmation scales with what each flow's plan shows (every write gets one
+ * explicit confirmation; previews are read-only):
+ *   - install / app upgrade / engine-only upgrade / remove / cleanup open
+ *     dedicated `size="sm"` confirm gates (`role="alertdialog"`); OpenChamber
+ *     app upgrade and OpenCode engine-only upgrade have distinct rows, modals,
+ *     and wire payloads (`{ to }` vs `{ engineOnly: true }`, where the backend
+ *     refuses if channel latest moved ahead of `appVersion` or the store pin
+ *     already matches and never sweeps OpenChamber version slots);
+ *   - extensions sync and preferences carry gate every click inside their
+ *     management dialog with a fresh ctx-less dry-run: safe plans close the
+ *     dialog and run directly (unless a write lock appeared mid-gate, which
+ *     arms inline with a lock note); destructive plans render an inline
+ *     `.oc-modal-confirm` panel as the first content block inside scrollable
+ *     `.oc-modal-body` (never a nested alertdialog) and arm the pinned footer
+ *     with `[Cancel]` + `[Confirm sync (...)]`;
+ *   - config diff & sync keeps the always-visible "What this sync will do"
+ *     preview block (including pending deletions) as consent for push/creds
+ *     and two-stage arming for overwriting pull-back; read-only dry-runs stay
+ *     in-dialog while all writes close the dialog and hand off to the card's
+ *     OperationConsole.
+ *
+ * Popups and management dialogs are gates/workspaces, never run surfaces:
+ * every write closes its dialog immediately upon acceptance and runs in the
+ * card's OperationConsole, while header Refresh buttons and gate reads remain
+ * write-lock exempt and disarm stale armed confirmations.
+ *
+ * Operation console: while a plan/apply/upgrade/up/down/sync job runs, the
+ * card expands a live console — a phase track (state transitions actually
+ * observed between job polls, never invented) + step/byte progress + a
+ * monospace log stream collapsed by default (auto-expands on failure;
+ * auto-follows only while the user reads at the bottom); success collapses
+ * into a result chip after 3s, failure stays expanded. Start confirmation
+ * rides on the result side (`needsConsent` → "stage then start" with
+ * `confirm: true`).
  */
 
 interface InstanceStatus {
@@ -510,6 +533,8 @@ function Row(props: {
   title: ReactNode
   sub?: ReactNode
   meta?: ReactNode
+  /** Optional trailing control (e.g. in-row Upgrade button inside Details). */
+  action?: ReactNode
   /** `info` = an informational hint row (e.g. "upgradable to X" in the
    *  details) — no status icon, never blends with the ok/warn/err verdict
    *  voices. */
@@ -533,6 +558,7 @@ function Row(props: {
         {props.sub ? <span className="oc-sdk-row-sub" title={typeof props.sub === 'string' ? props.sub : undefined}>{props.sub}</span> : null}
       </span>
       {props.meta ? <span className="oc-sdk-row-meta">{props.meta}</span> : null}
+      {props.action ? <span className="oc-row-action">{props.action}</span> : null}
     </div>
   )
 }
@@ -584,6 +610,22 @@ function busyReason(key: string | undefined, locale: UiLocale): string {
  * pullArmed / sudoPw lingered). Ownership fixes all three at once: keys live
  * and die with the server.
  */
+type DialogKind =
+  | 'config'
+  | 'extensions'
+  | 'prefs'
+  | 'upgrade'
+  | 'upgrade-engine'
+  | 'install'
+  | 'remove'
+  | 'cleanup'
+
+function bumpSeq(ref: { current: Record<string, number> }, id: string): number {
+  const next = (ref.current[id] ?? 0) + 1
+  ref.current[id] = next
+  return next
+}
+
 interface ServerCards {
   /** Check result (read-only) — `gen` = the action generation: when an action
    *  re-opens the card the SubCard remounts by key, so a collapsed state never
@@ -591,13 +633,12 @@ interface ServerCards {
    *  re-read / log polling) keep the old gen — no remount, no collapsed-state
    *  reset. */
   plan?: { reply: PlanDetail; gen: number }
-  /** Install/upgrade/remove second confirmation (a per-card boolean where a
-   *  string-id singleton used to live). `confirmInstall` opens the install
-   *  popup (0.27.7: the inline confirm row is gone; the arm button is
-   *  write-lock exempt, consent stays gated). */
-  confirmInstall?: boolean
-  confirmUpgrade?: boolean
-  remove?: boolean
+  /** Single modal slot per card (panel-wide single-dialog exclusivity enforced
+   *  in openDialog so stacking two modals is structurally impossible). */
+  dialog?: DialogKind
+  /** Load/refresh error for the Config diff dialog (swallowed out of run() so
+   *  card-scoped error and in-dialog error never duplicate). */
+  configError?: string
   /** The remove popup's optional remote-cleanup rider (checked state + the
    *  lazy victims probe). `probe: 'idle'` = not fetched yet (toggle-on starts
    *  the ctx-less dry-run once); 'failed' disables the checkbox. */
@@ -606,13 +647,15 @@ interface ServerCards {
    *  dry-run) lands in `plan`; a failure lands in `failed` (the popup's own
    *  banner + Retry — the popup never closes itself on failure). */
   cleanup?: { plan?: PruneOutcome; failed?: string }
-  /** Extensions-sync gate verdict (destructive plans): the click-time
-   *  snapshot of BOTH dimensions (ids + carryGrants) plus the gate's fresh
-   *  plan. Confirm runs exactly this snapshot; cancel clears it. */
-  extConfirm?: { ids: string[]; carryGrants: boolean; plan: ExtensionSyncOutcome }
-  /** Preferences-carry gate verdict: the click-time files snapshot + the
-   *  gate's fresh plan. */
-  prefsConfirm?: { files: PrefsCarryFile[]; plan: PrefsSyncOutcome }
+  /** Extensions-sync gate verdict (destructive plans or safe plan landing
+   *  under a held write lock): the click-time snapshot of BOTH dimensions
+   *  (ids + carryGrants) plus the gate's fresh plan. Confirm runs exactly this
+   *  snapshot; Cancel disarms in-place while keeping the dialog open. */
+  extConfirm?: { ids: string[]; carryGrants: boolean; plan: ExtensionSyncOutcome; lockBlocked?: boolean }
+  /** Preferences-carry gate verdict (destructive plans or safe plan landing
+   *  under a held write lock): the click-time files snapshot + the gate's
+   *  fresh plan. */
+  prefsConfirm?: { files: PrefsCarryFile[]; plan: PrefsSyncOutcome; lockBlocked?: boolean }
   pair?: { reply: PairLink; gen: number }
   lan?: { info: LanInfo }
   lanClose?: { reply?: LanCloseReply; gen: number }
@@ -1342,12 +1385,12 @@ function OperationConsole(props: {
   )
 }
 
-/** Is the channel version newer than the installed one (x.y.z three-part
- *  comparison; invalid input is always false — the panel only raises "OpenCode
- *  is upgradable"; the real decision lives in core's decideEngineTarget). */
-function isNewerEngine(channel: string | undefined, installed: string | undefined): boolean {
-  const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(channel ?? '')
-  const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(installed ?? '')
+/** Strict 3-part semver comparison: returns true iff `candidate` is strictly
+ *  newer than `current` (invalid inputs return false — the panel only raises
+ *  upgrade affordances; the real decision lives in core). */
+function isNewerSemver(candidate: string | undefined, current: string | undefined): boolean {
+  const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(candidate ?? '')
+  const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(current ?? '')
   if (!a || !b) return false
   for (let i = 1; i <= 3; i++) {
     const d = Number(a[i]) - Number(b[i])
@@ -1504,8 +1547,32 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   const aliasProbeSeqRef = useRef(0)
   /** Ownership model: every server owns all of its attached-card state. Writes
    *  go through patchCard (functional updates), reads through card(id)
-   *  (defaulting to EMPTY) — no more `xxxFor?.id === row.id` gatekeeping. */
-  const [cards, setCards] = useState<Record<string, ServerCards>>({})
+   *  (defaulting to EMPTY) — no more `xxxFor?.id === row.id` gatekeeping.
+   *  `cardsRef` mirrors `cards` synchronously inside the single-writer setter
+   *  so post-await guards inspect live card state rather than stale closures. */
+  const [cards, setCardsState] = useState<Record<string, ServerCards>>({})
+  const cardsRef = useRef<Record<string, ServerCards>>({})
+  const setCards = useCallback((updater: Record<string, ServerCards> | ((prev: Record<string, ServerCards>) => Record<string, ServerCards>)) => {
+    setCardsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater
+      cardsRef.current = next
+      return next
+    })
+  }, [])
+  /** Monotonic per-card sequence guards for async management reads/gates so
+   *  closing, refreshing, editing, or switching dialogs cancels stale replies. */
+  const configDiffSeqRef = useRef<Record<string, number>>({})
+  const extGateSeqRef = useRef<Record<string, number>>({})
+  const prefsGateSeqRef = useRef<Record<string, number>>({})
+  /** Scroll-into-view ref for inline `.oc-modal-confirm` panels inside
+   *  scrollable `.oc-modal-body` (Extensions & Preferences dialogs). */
+  const confirmRef = useRef<HTMLDivElement | null>(null)
+  /** Card-scoped error banner rendered as the first child inside scrollable
+   *  `.oc-modal-body` so `.oc-modal-confirm` remains the immediate next sibling
+   *  with no redundant wrapper div. */
+  const renderCardErrorBanner = (scope: string) => error?.scope === scope ? (
+    <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={error.message} /></div>
+  ) : null
   /** Unmount flag: the job-poll coroutine is the only background activity not
    *  hosted by an effect — a bare async loop (1s ticks, jobs up to 10 minutes)
    *  survives component unmount in tests and in the real host. After unmount
@@ -1532,14 +1599,91 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       if (!next.tree) next.tree = EMPTY_TREE
       return { ...prev, [id]: next }
     })
-  }, [])
+  }, [setCards])
   const dropCard = useCallback((id: string) => {
     setCards((prev) => {
       if (!(id in prev)) return prev
       const { [id]: _gone, ...rest } = prev
       return rest
     })
-  }, [])
+  }, [setCards])
+  /** Panel-wide single-dialog opener: atomically clears dialog / confirm /
+   *  armed state on every other server card (and bumps their seq refs so
+   *  in-flight reads/gates on other cards bail cleanly), while giving
+   *  `extra.tree` precedence over the `pullArmed` reset on the target card. */
+  const openDialog = useCallback((id: string, kind: DialogKind, extra?: Partial<ServerCards>) => {
+    setCards((prev) => {
+      const out: Record<string, ServerCards> = {}
+      for (const [otherId, other] of Object.entries(prev)) {
+        if (otherId === id) continue
+        if (other.dialog || other.extConfirm || other.prefsConfirm || other.tree.pullArmed || other.removeCleanup || other.cleanup) {
+          bumpSeq(configDiffSeqRef, otherId)
+          bumpSeq(extGateSeqRef, otherId)
+          bumpSeq(prefsGateSeqRef, otherId)
+          out[otherId] = {
+            ...other,
+            dialog: undefined,
+            extConfirm: undefined,
+            prefsConfirm: undefined,
+            configError: undefined,
+            removeCleanup: undefined,
+            cleanup: undefined,
+            tree: other.tree.pullArmed ? { ...other.tree, pullArmed: false } : other.tree,
+          }
+        } else {
+          out[otherId] = other
+        }
+      }
+      const cur = prev[id] ?? EMPTY_CARDS
+      const nextTree = extra?.tree !== undefined
+        ? extra.tree
+        : (cur.tree.pullArmed ? { ...cur.tree, pullArmed: false } : cur.tree)
+      out[id] = {
+        ...cur,
+        dialog: kind,
+        extConfirm: undefined,
+        prefsConfirm: undefined,
+        configError: undefined,
+        ...extra,
+        tree: nextTree,
+      }
+      return out
+    })
+  }, [setCards])
+  /** Kind-guarded dialog closer: bumps all three per-card sequence refs for
+   *  `id` and clears transient dialog / confirm / armed state while preserving
+   *  lifted data and drafted selections. */
+  const closeDialog = useCallback((id: string, expectedKind?: DialogKind) => {
+    bumpSeq(configDiffSeqRef, id)
+    bumpSeq(extGateSeqRef, id)
+    bumpSeq(prefsGateSeqRef, id)
+    setCards((prev) => {
+      const cur = prev[id]
+      if (!cur) return prev
+      if (expectedKind !== undefined && cur.dialog !== expectedKind) return prev
+      return {
+        ...prev,
+        [id]: {
+          ...cur,
+          dialog: undefined,
+          extConfirm: undefined,
+          prefsConfirm: undefined,
+          configError: undefined,
+          removeCleanup: undefined,
+          cleanup: undefined,
+          tree: cur.tree.pullArmed ? { ...cur.tree, pullArmed: false } : cur.tree,
+        },
+      }
+    })
+  }, [setCards])
+  useEffect(() => {
+    const armed = Object.values(cards).some((c) => (c.dialog === 'extensions' && c.extConfirm) || (c.dialog === 'prefs' && c.prefsConfirm))
+    if (!armed) return
+    const node = confirmRef.current
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' })
+    }
+  }, [cards])
   /** Small setters for one config tree (reads and writes both land in the
    *  card-local tree). */
   const patchTree = useCallback((id: string, patch: Partial<ServerCards['tree']>) => {
@@ -1547,7 +1691,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       const cur = prev[id] ?? EMPTY_CARDS
       return { ...prev, [id]: { ...cur, tree: { ...cur.tree, ...patch } } }
     })
-  }, [])
+  }, [setCards])
   /** Read one server's card state; missing = EMPTY (stable reference, render
    *  gates just check `c.pair`). */
   const card = (id: string): ServerCards => cards[id] ?? EMPTY_CARDS
@@ -1738,7 +1882,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     } finally {
       if (!disposedRef.current && seq === rowsSeqRef.current) setLoading(false)
     }
-  }, [fetchRows])
+  }, [fetchRows, setCards])
 
   // The host bridge must be ready first: on Panel's first render host is still
   // null and requests would only get "bridge not ready" — normally overwritten
@@ -2271,13 +2415,14 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // reachable:false) — that is not "the cause was found", so the start-fail
     // gate must not be released by an unfulfilled reconciliation; only a
     // reachable one clears.
-    patchCard(id, {
-      plan: { reply, gen: nextGen() }, confirmInstall: false, confirmUpgrade: false,
+    patchCard(id, (cur) => ({
+      plan: { reply, gen: nextGen() },
+      ...(cur.dialog === 'install' ? { dialog: undefined } : {}),
       // The check is a reconciliation exit: a reachable reconciliation retires
       // both "last start failed" and the consent card (its list came from the
       // previous up's facts and may be stale after a check).
       ...(reply.reachable ? { lastFail: undefined, upConsent: undefined } : {}),
-    })
+    }))
   }, id)
 
   const applyNow = (row: InstanceRow, reuse = false) => run(`apply:${row.id}`, async (actx) => {
@@ -2285,7 +2430,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     // ok:false used to be dropped silently (only a badge footnote) — it is
     // exactly what this card must shout about.
     if (r && r.ok === false) throw new Error(r.detail || (reuse ? words.reuseCheckFailed : words.applyFailed))
-    patchCard(row.id, { confirmInstall: false, plan: undefined, lastFail: undefined, upConsent: undefined })
+    patchCard(row.id, (cur) => ({
+      ...(cur.dialog === 'install' ? { dialog: undefined } : {}),
+      plan: undefined,
+      lastFail: undefined,
+      upConsent: undefined,
+    }))
   }, row.id)
 
   const upgradeNow = (row: InstanceRow, to: string, keepOld = false) => run(`upgrade:${row.id}`, async (actx) => {
@@ -2295,7 +2445,25 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       // path stays {} and the manager sweeps the old slot automatically).
       { op: 'upgrade', id: row.id, payload: { to, ...(keepOld ? { keepOld: true } : {}) } }, { id: row.id, label: words.upgradeTo(to) }, actx)
     if (r && r.ok === false) throw new Error(r.detail || words.upgradeFailed)
-    patchCard(row.id, { confirmUpgrade: false, plan: undefined, lastFail: undefined })
+    patchCard(row.id, (cur) => ({
+      plan: undefined,
+      lastFail: undefined,
+      ...(cur.dialog === 'upgrade' || cur.dialog === 'upgrade-engine' ? { dialog: undefined } : {}),
+    }))
+  }, row.id)
+
+  const upgradeEngineNow = (row: InstanceRow, target: string) => run(`upgrade:${row.id}`, async (actx) => {
+    const r = await op<{ ok: boolean; detail: string } & { from?: string; to?: string }>(
+      { op: 'upgrade', id: row.id, payload: { engineOnly: true } },
+      { id: row.id, label: words.upgradeEngineTo(target) },
+      actx,
+    )
+    if (r && r.ok === false) throw new Error(r.detail || words.upgradeFailed)
+    patchCard(row.id, (cur) => ({
+      plan: undefined,
+      lastFail: undefined,
+      ...(cur.dialog === 'upgrade-engine' ? { dialog: undefined } : {}),
+    }))
   }, row.id)
 
   const upNow = (id: string, confirm = false) => run(`up:${id}`, async (actx) => {
@@ -2356,7 +2524,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     patchCard(id, (c) => ({
       lastFail: undefined,
       upConsent: undefined,
-      ...(verifyLine && c.config ? { syncResult: verifyLine } : {}),
+      ...(verifyLine && (c.config || c.dialog === 'config') ? { syncResult: verifyLine } : {}),
     }))
   }, id)
 
@@ -2436,14 +2604,70 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     patchCard(id, { secret: { url: reply.url, uiPassword: reply.uiPassword, gen: nextGen() }, secretShown: false })
   }, id)
 
-  const showConfigDiff = (id: string) => run(`configdiff:${id}`, async () => {
-    const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-    // Opening resets the card-local tree state (checks/directions/collapse/
-    // pull arming) — collapsing already cleared them with the card; this is
-    // the fallback for "the same card reopened". New gen = action re-opened,
-    // SubCard remounts and re-expands.
-    patchCard(id, { config: { diff, gen: nextGen() }, syncResult: '', tree: { ...EMPTY_TREE } })
-  }, id)
+  /** Open the Config diff & sync management dialog. `fresh: true` (menu entry
+   *  or first Manage click) resets the tree and fetches a fresh diff; reopening
+   *  after a close shows the cached diff and drafted selections without SSH.
+   *  Calls openDialog first, then bumpSeq immediately before await op(...) so
+   *  openDialog never self-invalidates. Errors swallow into `configError` when
+   *  seq and dialog still match so run() never duplicates the banner on the card. */
+  const openConfigDiff = (id: string, opts?: { fresh?: boolean }) => {
+    const fresh = opts?.fresh === true
+    openDialog(id, 'config', fresh
+      ? { configError: undefined, syncResult: '', tree: { ...EMPTY_TREE } }
+      : { configError: undefined })
+    if (!fresh && cardsRef.current[id]?.config) return Promise.resolve()
+    const seq = bumpSeq(configDiffSeqRef, id)
+    return run(`configdiff:${id}`, async () => {
+      try {
+        const diff = await op<ConfigDiff>({ op: 'configdiff', id })
+        if (disposedRef.current || configDiffSeqRef.current[id] !== seq) return
+        patchCard(id, (cur) => ({
+          config: { diff, gen: nextGen() },
+          configError: undefined,
+          ...(fresh
+            ? {
+                syncResult: '',
+                ...(cur.dialog !== 'config' ? { tree: { ...EMPTY_TREE } } : {}),
+              }
+            : {}),
+        }))
+      } catch (err) {
+        if (disposedRef.current || configDiffSeqRef.current[id] !== seq) return
+        if (cardsRef.current[id]?.dialog === 'config') {
+          patchCard(id, { configError: (err as Error).message })
+        }
+        // Swallow: configdiff failure renders in the dialog's own banner + Retry;
+        // letting it rethrow into run() would also set card-scoped error and duplicate banners.
+      }
+    }, id)
+  }
+
+  /** Refresh the Config diff inside an already-open dialog: keeps previously
+   *  loaded diff visible while spinning (never replaces it with a spinner),
+   *  preserves drafted checks/directions, disarms pullArmed, and swallows
+   *  errors into `configError` above the still-visible diff. */
+  const refreshConfigDiff = (id: string) => {
+    patchCard(id, (cur) => ({
+      configError: undefined,
+      tree: cur.tree.pullArmed ? { ...cur.tree, pullArmed: false } : cur.tree,
+    }))
+    const seq = bumpSeq(configDiffSeqRef, id)
+    return run(`configdiff:${id}`, async () => {
+      try {
+        const diff = await op<ConfigDiff>({ op: 'configdiff', id })
+        if (disposedRef.current || configDiffSeqRef.current[id] !== seq) return
+        patchCard(id, (cur) => ({
+          config: { diff, gen: cur.config?.gen ?? nextGen() },
+          configError: undefined,
+        }))
+      } catch (err) {
+        if (disposedRef.current || configDiffSeqRef.current[id] !== seq) return
+        if (cardsRef.current[id]?.dialog === 'config') {
+          patchCard(id, { configError: (err as Error).message })
+        }
+      }
+    }, id)
+  }
 
   /** Three region trees + push/pull minimal cover + cover counts: all derived
    *  from the **card-local** config card state. Pure functions (module-level
@@ -2518,6 +2742,9 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     const treeTouched = Object.keys(c0.tree.checkedPush).length > 0
       || Object.keys(c0.tree.checkedPull).length > 0
       || Object.keys(c0.tree.directions).length > 0
+    // Writes close the Config dialog immediately upon acceptance and hand off
+    // to the card's OperationConsole; read-only dry-runs stay in-dialog.
+    if (!dryRun) closeDialog(id, 'config')
     // When op throws (job error / initial POST failure / poll interruption)
     // the config card's previous syncResult (an old OK or another action's OK)
     // must be cleared — otherwise an old OK and the card-level error banner
@@ -2525,7 +2752,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     try {
       const r = await op<{ ok: boolean; detail: string }>({ op: 'syncconfig', id, payload: { deletes, keyDeletes, only: treeTouched ? only : undefined, dryRun } }, { id, label: dryRun ? words.busyDryRun : words.busySyncConfig }, actx)
       const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-      patchCard(id, { syncResult: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail), config: { diff, gen: card(id).config?.gen ?? nextGen() } })
+      patchCard(id, (cur) => ({
+        syncResult: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail),
+        config: { diff, gen: cur.config?.gen ?? nextGen() },
+      }))
     } catch (err) {
       clearSyncResult(id)
       throw err
@@ -2535,10 +2765,15 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   const pullNow = (id: string, dryRun: boolean) => run(`${dryRun ? 'pulldry' : 'pullfiles'}:${id}`, async (actx) => {
     const paths = cfgViews(card(id))?.pull ?? []
     if (paths.length === 0) return
+    if (!dryRun) closeDialog(id, 'config')
     try {
       const r = await op<{ ok: boolean; detail: string }>({ op: 'pullfiles', id, payload: { paths, dryRun } }, { id, label: dryRun ? words.busyPullDry : words.busyPullFiles }, actx)
       const diff = await op<ConfigDiff>({ op: 'configdiff', id })
-      patchCard(id, { syncResult: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail), config: { diff, gen: card(id).config?.gen ?? nextGen() }, tree: { ...card(id).tree, pullArmed: false } })
+      patchCard(id, (cur) => ({
+        syncResult: words.resultLine(r.ok ? words.syncOk : words.syncFail, r.detail),
+        config: { diff, gen: cur.config?.gen ?? nextGen() },
+        tree: { ...cur.tree, pullArmed: false },
+      }))
     } catch (err) {
       clearSyncResult(id)
       throw err
@@ -2594,10 +2829,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       clearSyncResult(id)
       throw err
     }
-    // The syncResult slot renders only in the config card's action area; while
-    // the config card is closed it is not written (the drift-row direct
-    // button's success feedback is the badge disappearing after the next
-    // refresh).
+    // When triggered from the drift row directly (no config loaded and dialog
+    // not open), syncResult is not written — success feedback is the drift
+    // badge disappearing on refresh, failure is the card error banner. When
+    // triggered from the Config dialog (which closes on accept) or when config
+    // is loaded, syncResult lands once in the mutually-exclusive slot (card
+    // summary row while closed, inside dialog if reopened).
     if (!r.ok) {
       clearSyncResult(id)
       throw new Error(r.detail || words.syncAuthNoReason)
@@ -2609,29 +2846,29 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
       : state === 'partial' ? words.credPartial
         : state === 'unknown' ? words.credUnknown
           : words.syncOk
-    patchCard(id, (c) => (c.config ? { syncResult: words.resultLine(word, r.detail) } : {}))
+    patchCard(id, (c) => (c.config || c.dialog === 'config' ? { syncResult: words.resultLine(word, r.detail) } : {}))
   }, id)
 
-  const loadExtList = (id: string) => run(`extlist:${id}`, async () => {
-    const list = await op<ExtensionsListOutcome>({ op: 'extlist', id })
-    patchCard(id, (c) => ({
-      ext: {
-        gen: c.ext?.gen ?? 0,
-        list,
-        selected: mergeSelected(c.ext?.selected, list),
-        carryGrants: c.ext?.carryGrants ?? false,
-        result: c.ext?.result,
-      },
-    }))
-  }, id)
+  const loadExtList = (id: string) => {
+    bumpSeq(extGateSeqRef, id)
+    patchCard(id, { extConfirm: undefined })
+    return run(`extlist:${id}`, async () => {
+      const list = await op<ExtensionsListOutcome>({ op: 'extlist', id })
+      patchCard(id, (c) => ({
+        ext: {
+          gen: c.ext?.gen ?? 0,
+          list,
+          selected: mergeSelected(c.ext?.selected, list),
+          carryGrants: c.ext?.carryGrants ?? false,
+          result: c.ext?.result,
+        },
+      }))
+    }, id)
+  }
 
   /** The real extensions sync. `opts` is the click-time snapshot: the gate's
-   *  safe path and the popup confirm both pass it verbatim, so the run set
-   *  equals the classified set in BOTH dimensions by construction (a checkbox
-   *  or the carryGrants flag ticked mid-gate can never join the real op).
-   *  Within opts, an absent field uses the snapshot's value (`false` for
-   *  carryGrants), never the live read; without opts (a direct call) the live
-   *  derivations below are the fallback. */
+   *  safe path and the armed confirm both pass it verbatim, so the run set
+   *  equals the classified set in BOTH dimensions by construction. */
   const syncExtNow = (id: string, opts?: { ids?: string[]; carryGrants?: boolean }) => run(`extsync:${id}`, async (actx) => {
     const st = card(id).ext
     const ids = opts?.ids ?? (st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : [])
@@ -2659,54 +2896,55 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }
   }, id)
 
-  /** The extensions gate (conditional gating, primary flow): every click reads
-   *  a fresh plan — a ctx-less dry-run (no console, no write lock) with BOTH
-   *  dimensions snapshotted at click — and classifies it: safe ⟺ every
-   *  selected row is `unchanged`; destructive ⟺ anything else (would install
-   *  / would update / would grant; a selected row missing from the plan asks
-   *  defensively). Safe runs the real sync on the snapshot immediately; a
-   *  write lock that appeared while the gate ran falls through to the popup
-   *  instead (a write is never started by a click that predates the lock). A
-   *  failed read throws into run() — the card-scoped banner — and never opens
-   *  a popup or starts a real op. */
+  /** The extensions gate (conditional gating): captures a monotonic sequence
+   *  number and snapshots BOTH dimensions (`ids` + `carryGrants`) at click
+   *  time, runs a ctx-less dry-run, and bails cleanly if the user closed the
+   *  dialog, switched dialogs, refreshed, or edited a checkbox/grant toggle
+   *  mid-gate. Provably safe plans close the dialog and run immediately unless
+   *  a write lock appeared mid-gate (which arms inline with `lockBlocked`);
+   *  destructive plans arm inline `.oc-modal-confirm` inside `.oc-modal-body`. */
   const extGate = (id: string) => run(`extgate:${id}`, async () => {
     const st = card(id).ext
     const ids = st ? Object.entries(st.selected).filter(([, v]) => v).map(([k]) => k) : []
     const carryGrants = st?.carryGrants === true
     if (ids.length === 0) return
+    const seq = bumpSeq(extGateSeqRef, id)
     // Ctx-less on purpose (the logs-card pattern): the gate read must not
     // seize the card's operation console.
     const plan = await op<ExtensionSyncOutcome>({ op: 'extsync', id, payload: { ids, carryGrants, dryRun: true } })
+    if (disposedRef.current || extGateSeqRef.current[id] !== seq || cardsRef.current[id]?.dialog !== 'extensions') return
     if (plan.ok === false) throw new Error(plan.detail || words.opFailed)
     const destructive = plan.results.some((r) => ids.includes(r.id) && r.action !== 'unchanged')
       || plan.results.some((r) => ids.includes(r.id) && r.action === 'skipped')
       || ids.some((extId) => !plan.results.some((r) => r.id === extId))
     if (!destructive) {
-      // The lock check reads the REF, not the closure-captured state: state is
-      // frozen at the click render, and a write that started while the dry-run
-      // was in flight is invisible to it. The ref is updated inside the
-      // setter, so it is always current (see setWriteLock).
+      // The lock check reads the REF, not the closure-captured state.
       if (writeLocksRef.current[id] !== undefined) {
-        patchCard(id, { extConfirm: { ids, carryGrants, plan } })
+        patchCard(id, { extConfirm: { ids, carryGrants, plan, lockBlocked: true } })
         return
       }
+      closeDialog(id, 'extensions')
       await syncExtNow(id, { ids, carryGrants })
       return
     }
-    patchCard(id, { extConfirm: { ids, carryGrants, plan } })
+    patchCard(id, { extConfirm: { ids, carryGrants, plan, lockBlocked: false } })
   }, id)
 
-  const loadPrefsInfo = (id: string) => run(`prefsinfo:${id}`, async () => {
-    const info = await op<PrefsInfoOutcome>({ op: 'prefsinfo', id })
-    patchCard(id, (c) => ({
-      prefs: {
-        gen: c.prefs?.gen ?? 0,
-        info,
-        selected: mergePrefsSelected(c.prefs?.selected, info),
-        result: c.prefs?.result,
-      },
-    }))
-  }, id)
+  const loadPrefsInfo = (id: string) => {
+    bumpSeq(prefsGateSeqRef, id)
+    patchCard(id, { prefsConfirm: undefined })
+    return run(`prefsinfo:${id}`, async () => {
+      const info = await op<PrefsInfoOutcome>({ op: 'prefsinfo', id })
+      patchCard(id, (c) => ({
+        prefs: {
+          gen: c.prefs?.gen ?? 0,
+          info,
+          selected: mergePrefsSelected(c.prefs?.selected, info),
+          result: c.prefs?.result,
+        },
+      }))
+    }, id)
+  }
 
   /** The real preferences carry — snapshot discipline identical to
    *  syncExtNow, one dimension narrower (files only). */
@@ -2735,19 +2973,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     }
   }, id)
 
-  /** The preferences gate — mirror of extGate with the carry plan's closed
-   *  state set: safe ⟺ every selected file's state ∈ {new, same}; ask
-   *  (popup) ⟺ anything else — changed, merged, unknown, and missing-local
-   *  (the defensive branch: the checkbox for it renders disabled, but a stale
-   *  card state or a fixture may still land one here, and it is shown
-   *  honestly in the popup, never auto-run — the real run would refuse it
-   *  anyway). */
+  /** The preferences gate — mirror of extGate using prefsGateSeqRef and
+   *  cardsRef.current[id]?.dialog === 'prefs'. */
   const prefsGate = (id: string) => run(`prefsgate:${id}`, async () => {
     const st = card(id).prefs
     const files = st ? PREFS_FILES.filter((file) => st.selected[file]) : []
     if (files.length === 0) return
+    const seq = bumpSeq(prefsGateSeqRef, id)
     // Ctx-less (see extGate).
     const plan = await op<PrefsSyncOutcome>({ op: 'prefssync', id, payload: { files, dryRun: true } })
+    if (disposedRef.current || prefsGateSeqRef.current[id] !== seq || cardsRef.current[id]?.dialog !== 'prefs') return
     if (plan.ok === false) throw new Error(plan.detail || words.opFailed)
     const planByFile = new Map((plan.plan ?? []).map((p) => [p.file, p]))
     const safe = files.every((file) => {
@@ -2757,21 +2992,36 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
     if (safe) {
       // Ref read, not the closure-captured state (see extGate).
       if (writeLocksRef.current[id] !== undefined) {
-        patchCard(id, { prefsConfirm: { files, plan } })
+        patchCard(id, { prefsConfirm: { files, plan, lockBlocked: true } })
         return
       }
+      closeDialog(id, 'prefs')
       await syncPrefsNow(id, { files })
       return
     }
-    patchCard(id, { prefsConfirm: { files, plan } })
+    patchCard(id, { prefsConfirm: { files, plan, lockBlocked: false } })
   }, id)
+
+  const openExtDialog = (id: string) => {
+    openDialog(id, 'extensions')
+    if (!cardsRef.current[id]?.ext?.list && !busyHas(id, `extlist:${id}`)) {
+      void loadExtList(id)
+    }
+  }
+
+  const openPrefsDialog = (id: string) => {
+    openDialog(id, 'prefs')
+    if (!cardsRef.current[id]?.prefs?.info && !busyHas(id, `prefsinfo:${id}`)) {
+      void loadPrefsInfo(id)
+    }
+  }
 
   /** Cleanup popup: opens instantly and fires the preparation read (a ctx-less
    *  prune dry-run — headless poll, no console, no write lock; the `cleanupprobe`
    *  label is deliberately absent from WRITE_BUSY_WORDS). A failure lands in
    *  the popup's own banner (never on the card, never a self-close). */
   const openCleanup = (id: string) => {
-    patchCard(id, { cleanup: {} })
+    openDialog(id, 'cleanup', { cleanup: {} })
     void run(`cleanupprobe:${id}`, async () => {
       try {
         const plan = await op<PruneOutcome>({ op: 'prune', id, payload: { dryRun: true } })
@@ -2788,7 +3038,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
   const pruneNow = (id: string) => run(`prune:${id}`, async (actx) => {
     const r = await op<PruneOutcome>({ op: 'prune', id }, { id, label: words.busyPrune }, actx)
     if (r && r.ok === false) throw new Error(r.detail || words.opFailed)
-    patchCard(id, { cleanup: undefined })
+    patchCard(id, (cur) => ({
+      cleanup: undefined,
+      ...(cur.dialog === 'cleanup' ? { dialog: undefined } : {}),
+    }))
   }, id)
 
   /** Remove confirm: one op, one job — stop → prune (when opted) → record
@@ -3183,11 +3436,12 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
         /** The plan card's channel latest wins (fresher); otherwise the copy
          *  fetched at mount. */
         const planLatest = c.plan && c.plan.reply.latestPack && 'version' in c.plan.reply.latestPack ? c.plan.reply.latestPack.version : channelLatest
-        const upgradeTo = !isDisabled && provisioned && planLatest && planLatest !== row.appVersion ? planLatest : undefined
+        const upgradeTo = !isDisabled && provisioned && isNewerSemver(planLatest, row.appVersion) ? planLatest : undefined
         /** The engine follows the channel too — when the installed OpenCode is
          *  older than the npm channel latest, hint it (the real decision lives
          *  in upgrade, never downgrades). */
-        const engineUpgradeTo = !isDisabled && provisioned && isNewerEngine(channelEngineLatest, st?.engine?.version) ? channelEngineLatest : undefined
+        const engineUpgradeTo = !isDisabled && provisioned && isNewerSemver(channelEngineLatest, st?.engine?.version) ? channelEngineLatest : undefined
+        const isMgmtDialogOpen = c.dialog === 'config' || c.dialog === 'extensions' || c.dialog === 'prefs'
         /** Credential drift: a badge only when a verdict exists and says
          *  drift; match is good news and stays quiet, unknown is "not probed",
          *  not bad news. */
@@ -3249,6 +3503,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
             are display:contents), visible on hover. */
         const menuItems: MenuItem[] = [
           ...(upgradeTo ? [{ id: 'upgrade', label: words.upgradeTo(upgradeTo), disabled: writeBusy !== undefined }] : []),
+          ...(engineUpgradeTo && !upgradeTo ? [{ id: 'upgrade-engine', label: words.upgradeEngineTo(engineUpgradeTo), disabled: writeBusy !== undefined }] : []),
           ...(isUp ? [{ id: 'stop', label: words.stop, disabled: writeBusy !== undefined }] : []),
           ...(provisioned && !isUp && !isDisabled ? [{ id: 'plan', label: words.checkUpdates }] : []),
           { separator: true },
@@ -3290,10 +3545,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               />
               <Row lead={words.rowOpencode} title={st?.engine?.version ?? words.commonUnknown} />
               <Row lead={words.rowNetwork} title={networkLabel(st?.egress, locale)} />
-              {/* Errors this card itself produced land here: in a long list the
-                  user cannot see the page-top banner. New mounts play a 150ms
-                  fade+rise (same below, marked once). */}
-              {error?.scope === row.id ? (
+              {/* Errors this card itself produced land here unless a management
+                  dialog is open (single-source rule: inside the open management
+                  dialog body while open, on the card otherwise). */}
+              {error?.scope === row.id && !isMgmtDialogOpen ? (
                 <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={error.message} /></div>
               ) : null}
               {/* Only states that need human care explain themselves; online
@@ -3502,160 +3757,242 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                   size="sm"
                   items={menuItems}
                   onSelect={(id) => {
-                    if (id === 'upgrade') patchCard(row.id, { confirmUpgrade: !c.confirmUpgrade, confirmInstall: false, upgradeKeepOld: false })
+                    if (id === 'upgrade') openDialog(row.id, 'upgrade', { upgradeKeepOld: false })
+                    else if (id === 'upgrade-engine') openDialog(row.id, 'upgrade-engine')
                     else if (id === 'stop') void downNow(row.id)
                     else if (id === 'plan') void plan(row.id)
-                    else if (id === 'configdiff') void showConfigDiff(row.id)
+                    else if (id === 'configdiff') void openConfigDiff(row.id, { fresh: true })
                     else if (id === 'secret') void showSecret(row.id)
                     else if (id === 'edit') openForm(row)
                     else if (id === 'cleanup') openCleanup(row.id)
-                    else if (id === 'remove') patchCard(row.id, { remove: true, removeCleanup: { checked: false, probe: 'idle' } })
+                    else if (id === 'remove') openDialog(row.id, 'remove', { removeCleanup: { checked: false, probe: 'idle' } })
                   }}
                 />
               </span>
             </div>
 
-            {/* Upgrade confirmation (a disk write + instance restart → one
-                explicit confirmation, an alert-dialog modal like removal).
-                The "keep old version slot" switch is the panel equivalent of
-                CLI upgrade --keep-old: off by default (the old slot is swept
-                automatically after a successful upgrade — the CLI/panel
-                convention), on keeps it with rollback as the escape hatch;
-                the body wording follows the switch instead of a static
-                sentence. */}
-            {c.confirmUpgrade && upgradeTo ? (
+            {/* OpenChamber app (+ optional engine) upgrade confirmation modal:
+                itemized KV rows replace run-on prose, and the rollback switch
+                sits inside a bordered `.oc-modal-block` with live KV updates. */}
+            {c.dialog === 'upgrade' && upgradeTo ? (
               <KitModal
+                size="sm"
+                role="alertdialog"
                 title={words.upgradeConfirmTitle(upgradeTo)}
                 body={(
                   <div className="oc-col oc-in">
-                    <span>{words.upgradeConfirmBody(
-                      c.upgradeKeepOld ? words.upgradeSlotKeep : words.upgradeSlotClean,
-                      row.appVersion,
-                      engineUpgradeTo ? words.upgradeEngineFollowTo(engineUpgradeTo) : words.upgradeEngineLatest,
-                    )}</span>
-                    <KitSwitch
-                      label={words.keepOldSwitch}
-                      checked={c.upgradeKeepOld === true}
-                      title={c.upgradeKeepOld ? words.keepOldOn : words.keepOldOff}
-                      onChange={(v) => patchCard(row.id, { upgradeKeepOld: v })}
-                    />
-                  </div>
-                )}
-                confirmLabel={words.upgradeConfirmBtn(upgradeTo)}
-                cancelLabel={words.cancelLabel}
-                onConfirm={() => void upgradeNow(row, upgradeTo, c.upgradeKeepOld === true)}
-                onCancel={() => patchCard(row.id, { confirmUpgrade: false })}
-              />
-            ) : null}
-
-            {/* Removal is destructive: ask once in an alert-dialog modal
-                (opened from the menu). Itemized, two zones: the record
-                removal (always) and the optional remote old-version cleanup
-                (checkbox enabled immediately, victims fetched lazily on the
-                first toggle-on). The popup opens instantly — no preparation
-                ssh on open; a mandatory probe would tax every removal, opted
-                or not. Confirm is disabled while the lazy probe is in flight
-                (the consent must see the list it consents to) but stays
-                enabled on a zero-victim landing (checked-but-no-op beside the
-                honest "nothing to clear" row) and when the peer was
-                unreachable (cleanup simply not offered — removal remains the
-                primary action). */}
-            {c.remove && rc ? (
-              <KitModal
-                title={words.removeTitle}
-                body={(
-                  <div className="oc-col oc-in">
-                    <span>{words.removeBody}</span>
-                    <span className="oc-xs oc-muted">{words.removeStopDetail}</span>
-                    <KitSeparator label={words.cleanupMenuLabel} />
-                    <KitCheck
-                      label={words.removeCleanupSwitch}
-                      checked={rc.checked}
-                      disabled={rc.probe === 'failed'}
-                      onChange={(v) => {
-                        // First toggle-on AND a re-check after a failed probe
-                        // (idle semantics) start the probe; a re-check over a
-                        // settled plan just opts back in (no second probe);
-                        // unchecking only drops the opt-in — the fetch
-                        // lifecycle (probe) settles independently of it.
-                        if (v && (rc.probe === 'idle' || rc.probe === 'failed')) {
-                          patchCard(row.id, { removeCleanup: { checked: true, probe: 'running' } })
-                          probeRemoveCleanup(row.id)
-                        } else {
-                          patchCard(row.id, (cur) => (cur.removeCleanup ? { removeCleanup: { ...cur.removeCleanup, checked: v } } : {}))
-                        }
-                      }}
-                    />
-                    {/* The standing rule renders before and regardless of any
-                        fetch — consent covers the unreachable case too. */}
-                    <span className="oc-xs oc-muted">{words.removeCleanupRule}</span>
-                    {rc.probe === 'running' ? <span className="oc-xs oc-muted">{words.popupPreparing}</span> : null}
-                    {rc.probe === 'failed' ? (
-                      <>
-                        <KitBanner tone="warning" title={words.removeCleanupUnavailable} />
-                        <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
-                      </>
-                    ) : null}
-                    {rc.probe === 'done' && rc.plan ? (
-                      rc.plan.wouldRemove.length > 0 ? (
-                        <div className="oc-col oc-in">
-                          <div className="oc-preview">
-                            <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
-                            <div className="oc-rows">
-                              {rc.plan.wouldRemove.map((slot) => (
-                                <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
-                              ))}
-                            </div>
-                          </div>
-                          <div className="oc-preview">
-                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
-                            <div className="oc-rows">
-                              {rc.plan.kept.map((slot) => (
-                                <Row key={slot} lead={words.rowStep} title={slot} mono />
-                              ))}
-                            </div>
-                          </div>
-                          <div className="oc-xs oc-muted">{rc.plan.detail}</div>
-                        </div>
-                      ) : (
-                        <div className="oc-col oc-in">
-                          <span className="oc-sm">{words.cleanupNothing}</span>
-                          <div className="oc-preview">
-                            <div className="oc-preview-head">{words.cleanupKeptHead}</div>
-                            <div className="oc-rows">
-                              {rc.plan.kept.map((slot) => (
-                                <Row key={slot} lead={words.rowStep} title={slot} mono />
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-                      )
-                    ) : null}
+                    <span className="oc-sm">{words.upgradeLead}</span>
+                    <div className="oc-modal-kv">
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.rowOpenchamber}</span>
+                        <span className="oc-modal-kv-value">{words.upgradeKvTransition(row.appVersion, upgradeTo)}</span>
+                      </div>
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.rowOpencode}</span>
+                        <span className="oc-modal-kv-value">
+                          {engineUpgradeTo
+                            ? words.upgradeEngineFollowShort(words.upgradeKvTransition(st?.engine?.version ?? words.commonUnknown, engineUpgradeTo))
+                            : words.upgradeEngineLatestShort}
+                        </span>
+                      </div>
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.upgradeKvSlot}</span>
+                        <span className="oc-modal-kv-value">{c.upgradeKeepOld ? words.upgradeSlotKeepShort : words.upgradeSlotCleanShort}</span>
+                      </div>
+                    </div>
+                    <div className="oc-modal-block">
+                      <div className="oc-modal-block-head">{words.upgradeOptionHead}</div>
+                      <KitSwitch
+                        label={words.keepOldSwitch}
+                        description={c.upgradeKeepOld ? words.keepOldOn : words.keepOldOff}
+                        checked={c.upgradeKeepOld === true}
+                        title={c.upgradeKeepOld ? words.keepOldOn : words.keepOldOff}
+                        onChange={(v) => patchCard(row.id, { upgradeKeepOld: v })}
+                      />
+                    </div>
                   </div>
                 )}
                 footer={(
                   <div className="oc-row">
-                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { remove: false, removeCleanup: undefined })} />
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => closeDialog(row.id, 'upgrade')} />
                     <KitButton
                       size="sm"
                       variant="destructive"
-                      label={words.removeConfirm}
-                      disabled={confirmBlockedByProbe || writeBusy !== undefined}
-                      title={confirmBlockedByProbe ? words.popupPreparing : writeLockTitle}
-                      onClick={() => { patchCard(row.id, { remove: false, removeCleanup: undefined }); void deleteNow(row.id, cleanupOpted) }}
+                      label={words.upgradeConfirmBtn(upgradeTo)}
+                      disabled={writeBusy !== undefined}
+                      title={writeLockTitle}
+                      loading={busyHas(row.id, `upgrade:${row.id}`)}
+                      onClick={() => { closeDialog(row.id, 'upgrade'); void upgradeNow(row, upgradeTo, c.upgradeKeepOld === true) }}
                     />
                   </div>
                 )}
-                onCancel={() => patchCard(row.id, { remove: false, removeCleanup: undefined })}
+                onCancel={() => closeDialog(row.id, 'upgrade')}
               />
             ) : null}
 
+            {/* OpenCode engine-only upgrade confirmation modal: dedicated
+                payload `{ engineOnly: true }`, hides keepOldSwitch (OpenChamber
+                slots are untouched), and matches the App modal KV row order. */}
+            {c.dialog === 'upgrade-engine' && engineUpgradeTo ? (
+              <KitModal
+                size="sm"
+                role="alertdialog"
+                title={words.upgradeEngineConfirmTitle(engineUpgradeTo)}
+                body={(
+                  <div className="oc-col oc-in">
+                    <span className="oc-sm">{words.upgradeLeadEngineOnly}</span>
+                    <div className="oc-modal-kv">
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.rowOpenchamber}</span>
+                        <span className="oc-modal-kv-value">{words.upgradeKvUnchanged(row.appVersion)}</span>
+                      </div>
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.rowOpencode}</span>
+                        <span className="oc-modal-kv-value">
+                          {words.upgradeEngineFollowShort(words.upgradeKvTransition(st?.engine?.version ?? words.commonUnknown, engineUpgradeTo))}
+                        </span>
+                      </div>
+                      <div className="oc-modal-kv-row">
+                        <span className="oc-modal-kv-label">{words.upgradeKvSlot}</span>
+                        <span className="oc-modal-kv-value">{words.upgradeSlotNotTouched}</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                footer={(
+                  <div className="oc-row">
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => closeDialog(row.id, 'upgrade-engine')} />
+                    <KitButton
+                      size="sm"
+                      variant="destructive"
+                      label={words.upgradeEngineConfirmBtn(engineUpgradeTo)}
+                      disabled={writeBusy !== undefined}
+                      title={writeLockTitle}
+                      loading={busyHas(row.id, `upgrade:${row.id}`)}
+                      onClick={() => { closeDialog(row.id, 'upgrade-engine'); void upgradeEngineNow(row, engineUpgradeTo) }}
+                    />
+                  </div>
+                )}
+                onCancel={() => closeDialog(row.id, 'upgrade-engine')}
+              />
+            ) : null}
+
+            {/* Removal is destructive: ask once in an alert-dialog modal
+                (opened from the menu). Render gate is `c.dialog === 'remove'`
+                alone with safe defaults for `removeCleanup` so concurrent
+                cleanup clears can never prevent the modal from mounting. */}
+            {c.dialog === 'remove' ? (() => {
+              const rcChecked = rc?.checked ?? false
+              const rcProbe = rc?.probe ?? 'idle'
+              const rcPlan = rc?.plan
+              return (
+                <KitModal
+                  size="sm"
+                  role="alertdialog"
+                  title={words.removeTitle}
+                  body={(
+                    <div className="oc-col oc-in">
+                      <span className="oc-sm">{words.removeBody}</span>
+                      <div className="oc-modal-kv">
+                        <div className="oc-modal-kv-row">
+                          <span className="oc-modal-kv-label">{words.removeKvInstance}</span>
+                          <span className="oc-modal-kv-value">{address}</span>
+                        </div>
+                        <div className="oc-modal-kv-row">
+                          <span className="oc-modal-kv-label">{words.stop}</span>
+                          <span className="oc-modal-kv-value">{words.removeStopDetail}</span>
+                        </div>
+                      </div>
+                      <div className="oc-modal-block">
+                        <div className="oc-modal-block-head">{words.cleanupMenuLabel}</div>
+                        <KitCheck
+                          label={words.removeCleanupSwitch}
+                          checked={rcChecked}
+                          disabled={rcProbe === 'failed'}
+                          onChange={(v) => {
+                            // First toggle-on AND a re-check after a failed probe
+                            // (idle semantics) start the probe; a re-check over a
+                            // settled plan just opts back in (no second probe);
+                            // unchecking only drops the opt-in — the fetch
+                            // lifecycle (probe) settles independently of it.
+                            if (v && (rcProbe === 'idle' || rcProbe === 'failed')) {
+                              patchCard(row.id, { removeCleanup: { checked: true, probe: 'running' } })
+                              probeRemoveCleanup(row.id)
+                            } else {
+                              patchCard(row.id, (cur) => (cur.removeCleanup ? { removeCleanup: { ...cur.removeCleanup, checked: v } } : {}))
+                            }
+                          }}
+                        />
+                        {/* The standing rule renders before and regardless of any
+                            fetch — consent covers the unreachable case too. */}
+                        <span className="oc-xs oc-muted">{words.removeCleanupRule}</span>
+                        {rcProbe === 'running' ? <span className="oc-xs oc-muted">{words.popupPreparing}</span> : null}
+                        {rcProbe === 'failed' ? (
+                          <>
+                            <KitBanner tone="warning" title={words.removeCleanupUnavailable} />
+                            <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
+                          </>
+                        ) : null}
+                        {rcProbe === 'done' && rcPlan ? (
+                          rcPlan.wouldRemove.length > 0 ? (
+                            <div className="oc-col oc-in">
+                              <div className="oc-preview">
+                                <div className="oc-preview-head">{words.cleanupVictimsHead}</div>
+                                <div className="oc-rows">
+                                  {rcPlan.wouldRemove.map((slot) => (
+                                    <Row key={slot} tone="warn" lead={words.rowStep} title={slot} mono />
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="oc-preview">
+                                <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                                <div className="oc-rows">
+                                  {rcPlan.kept.map((slot) => (
+                                    <Row key={slot} lead={words.rowStep} title={slot} mono />
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="oc-xs oc-muted">{rcPlan.detail}</div>
+                            </div>
+                          ) : (
+                            <div className="oc-col oc-in">
+                              <span className="oc-sm">{words.cleanupNothing}</span>
+                              <div className="oc-preview">
+                                <div className="oc-preview-head">{words.cleanupKeptHead}</div>
+                                <div className="oc-rows">
+                                  {rcPlan.kept.map((slot) => (
+                                    <Row key={slot} lead={words.rowStep} title={slot} mono />
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+                  footer={(
+                    <div className="oc-row">
+                      <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => closeDialog(row.id, 'remove')} />
+                      <KitButton
+                        size="sm"
+                        variant="destructive"
+                        label={words.removeConfirm}
+                        disabled={confirmBlockedByProbe || writeBusy !== undefined}
+                        title={confirmBlockedByProbe ? words.popupPreparing : writeLockTitle}
+                        onClick={() => { closeDialog(row.id, 'remove'); void deleteNow(row.id, cleanupOpted) }}
+                      />
+                    </div>
+                  )}
+                  onCancel={() => closeDialog(row.id, 'remove')}
+                />
+              )
+            })() : null}
+
             {/* Details (SubCard): facts + two switches (settings, not actions).
                 Row grammar = .oc-sdk-row (values align on one line no matter how
-                long the labels are). The upgrade fact moved here from the head
-                badge (tone=info structured Row); the credential mechanism note
-                moved here from the credentials row sub. Collapsed by default;
-                the title row is the toggle. */}
+                long the labels are). Both OpenChamber and OpenCode upgrade rows
+                expose direct in-row action buttons via Row.action. */}
             <SubCard
               title={words.detailsTitle}
               summary={words.detailsSummary}
@@ -3664,7 +4001,22 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     outside it, keeping the SubCard body's section gap. */}
                 <div className="oc-rows">
                   {upgradeTo ? (
-                    <Row tone="info" lead={words.rowOpenchamber} title={words.upgradableTo(upgradeTo)} sub={words.upgradableSub} />
+                    <Row
+                      tone="info"
+                      lead={words.rowOpenchamber}
+                      title={words.upgradableTo(upgradeTo)}
+                      sub={words.upgradableSub}
+                      action={(
+                        <KitButton
+                          size="xs"
+                          variant="outline"
+                          label={words.upgradeAction}
+                          disabled={writeBusy !== undefined}
+                          title={writeLockTitle}
+                          onClick={() => openDialog(row.id, 'upgrade', { upgradeKeepOld: false })}
+                        />
+                      )}
+                    />
                   ) : null}
                   {/* The UI compares the channel latest against the **measured
                       peer engine version** while the server-side upgrade
@@ -3677,6 +4029,16 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                       title={words.upgradableTo(engineUpgradeTo)}
                       sub={words.engineUpgradeSub}
                       titleAttr={words.engineUpgradeTitleAttr(st?.engine?.version ?? words.commonUnknown)}
+                      action={(
+                        <KitButton
+                          size="xs"
+                          variant="outline"
+                          label={words.upgradeEngineAction}
+                          disabled={writeBusy !== undefined}
+                          title={writeLockTitle}
+                          onClick={() => openDialog(row.id, 'upgrade-engine')}
+                        />
+                      )}
                     />
                   ) : null}
                   {/* The credential verdict reads the **most recent probe**
@@ -3732,14 +4094,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 </div>
             </SubCard>
 
-            {/* syncResult lands in exactly one place — the config card's action
-                area (a second landing below the card was removed). While the
-                config card is collapsed the result is invisible with its
-                content (collapse keeps the card); showConfigDiff clears it on
-                reopen. While the config card is **not open** (the drift row's
-                direct sync button) syncResult is not written — success is
-                judged by the drift row disappearing after refresh, failure by
-                this card's error banner. */}
+            {/* syncResult, ext.result, and prefs.result each land in exactly
+                one mutually-exclusive place: inside the open management dialog
+                when open, or as a single compact `.oc-mgmt-result` line under
+                the corresponding card summary row while closed. */}
 
             {/* The lan → loopback port cleanup: the rule does not vanish on its
                 own, so show the close path. Action (save) opens the SubCard
@@ -4041,754 +4399,885 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
               </SubCard>
             ) : null}
 
-            {/* Config diff (SubCard): the action opens it expanded via
-                defaultOpen; collapsing keeps the summary row (push/pull/
-                credential counts), gen = the action generation (reopening from
-                the menu remounts and re-expands), diff re-reads keep the old
-                gen without remounting. */}
-            {c.config && cfg ? (
-              <SubCard
-                key={c.config.gen}
-                title={words.configTitle}
-                summary={words.configSummary(
-                  cfg.push.length,
-                  c.config.diff.plan.configChanged ? words.configDocTail : '',
-                  cfg.pull.length,
-                  c.config.diff.auth.local && c.config.diff.auth.peer ? words.authBoth : c.config.diff.auth.local ? words.authLocalOnly : c.config.diff.auth.peer ? words.authPeerOnly : words.authNone,
-                ) + (Object.keys(c.config.diff.syncScope ?? {}).length > 0
-                  ? ' · ' + words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)
-                  : '')}
-                defaultOpen
-              >
-                {/* Summary pill strip (direction A): the first row of status
-                    capsules under the card head; counts update live with
-                    checks/direction switches — same source as the action-area
-                    buttons (cfg.*). Delete/no-effect appear only when they
-                    happen; "same on both sides" completes the old count string's
-                    information. */}
-                <div className="oc-row oc-chip-row">
-                  <span className="oc-diff-pill oc-ok">{words.pillPush(cfg.push.length)}</span>
-                  <span className="oc-diff-pill oc-info">{words.pillPull(cfg.pull.length)}</span>
-                  {cfg.deleteCount > 0 ? (
-                    <span className="oc-diff-pill oc-warn"><KitIcon name="close" size={10} />{words.pillDelete(cfg.deleteCount)}</span>
-                  ) : null}
-                  {c.config.diff.plan.shadowed.length > 0 ? (
-                    <span className="oc-diff-pill oc-warn"><KitIcon name="warn" size={10} />{words.pillShadowed(c.config.diff.plan.shadowed.length)}</span>
-                  ) : null}
-                  <span className="oc-diff-pill">{words.pillSame(c.config.diff.same.length)}</span>
-                  <span className="oc-diff-pill">{words.pillAuth(c.config.diff.auth.local && c.config.diff.auth.peer ? words.authShortBoth : c.config.diff.auth.local ? words.authShortLocal : c.config.diff.auth.peer ? words.authShortPeer : words.authShortNone)}</span>
-                </div>
-                {c.config.diff.peerError ? <KitBanner tone="error" title={words.peerErrorTitle} body={c.config.diff.peerError} /> : null}
-                {/* Sync preview block: "what this sync will do" moved from a
-                    divider + scattered lines into one nested box stating the
-                    three facts up front (push/pull/credentials); mechanism
-                    vocabulary (deep merge / streaming tar / git clean) is
-                    translated into plain words here. */}
-                <div className="oc-preview">
-                  <div className="oc-preview-head">{words.syncPreviewHead}</div>
-                  {/* Preview rows live in the zero-gap stack (spacing from row
-                      padding only). */}
-                  <div className="oc-rows">
-                    <Row
-                      lead={words.pushLead}
-                      title={words.pushFilesTitle(cfg.push.length, c.config.diff.plan.configChanged ? words.configDocNamed(c.config.diff.plan.basename) : '')}
-                      sub={cfg.push.length === 0 && !c.config.diff.plan.configChanged
-                        ? words.pushNone
-                        : c.config.diff.plan.configChanged
-                          ? words.pushMerge(c.config.diff.plan.basename)
-                          : words.pushNoDocChange(c.config.diff.plan.basename)}
-                    />
-                    <Row
-                      lead={words.pullLead}
-                      title={cfg.pull.length === 0 ? words.pullNone : words.pullCount(cfg.pull.length)}
-                      sub={cfg.pull.length === 0
-                        ? undefined
-                        : cfg.overwrite > 0
-                          ? words.pullOverwriteSub(cfg.overwrite)
-                          : words.pullNewOnlySub}
-                    />
-                    <Row
-                      lead={words.rowAuth}
-                      title={words.authPresence(c.config.diff.auth.local, c.config.diff.auth.peer)}
-                      sub={words.authSyncSub(c.config.diff.auth.local && c.config.diff.auth.peer)}
-                    />
-                    {c.config.diff.plan.shadowed.length > 0 ? (
-                      <Row
-                        tone="warn"
-                        lead={words.shadowedLead}
-                        title={words.shadowedTitle(c.config.diff.plan.shadowed.join(words.listJoiner))}
-                        sub={words.shadowedSub}
-                      />
-                    ) : null}
+            {/* Compact 1-line management summary rows (Config & credentials,
+                OpenChamber extensions, OpenChamber preferences). Zero SSH on
+                mount; Manage opens the dedicated size="lg" management dialog
+                and auto-fetches once if unread. Post-action results render
+                once: inside the dialog when open, or as a compact muted line
+                under the card row when closed. */}
+            <div className="oc-mgmt-list">
+              <div className="oc-mgmt-row" data-testid={`mgmt-row-config-${row.id}`}>
+                <div className="oc-mgmt-main">
+                  <div className="oc-mgmt-line">
+                    <span className="oc-mgmt-title">{words.configRowTitle}</span>
+                    <span className="oc-mgmt-sep" aria-hidden="true">·</span>
+                    <span
+                      className="oc-mgmt-summary oc-truncate"
+                      title={c.config && cfg
+                        ? words.configSummary(
+                            cfg.push.length,
+                            c.config.diff.plan.configChanged ? words.configDocTail : '',
+                            cfg.pull.length,
+                            c.config.diff.auth.local && c.config.diff.auth.peer ? words.authBoth : c.config.diff.auth.local ? words.authLocalOnly : c.config.diff.auth.peer ? words.authPeerOnly : words.authNone,
+                          ) + (Object.keys(c.config.diff.syncScope ?? {}).length > 0
+                            ? ' · ' + words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)
+                            : '')
+                        : words.configSummaryUnread}
+                    >
+                      {c.config && cfg
+                        ? words.configSummary(
+                            cfg.push.length,
+                            c.config.diff.plan.configChanged ? words.configDocTail : '',
+                            cfg.pull.length,
+                            c.config.diff.auth.local && c.config.diff.auth.peer ? words.authBoth : c.config.diff.auth.local ? words.authLocalOnly : c.config.diff.auth.peer ? words.authPeerOnly : words.authNone,
+                          ) + (Object.keys(c.config.diff.syncScope ?? {}).length > 0
+                            ? ' · ' + words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)
+                            : '')
+                        : words.configSummaryUnread}
+                    </span>
                   </div>
+                  {c.dialog !== 'config' && c.syncResult ? (
+                    <div className="oc-mgmt-result oc-truncate" title={c.syncResult}>{c.syncResult}</div>
+                  ) : null}
                 </div>
+                <span className="oc-mgmt-action">
+                  <KitButton
+                    size="xs"
+                    variant="outline"
+                    label={words.manageLabel}
+                    loading={c.dialog !== 'config' && busyHas(row.id, `configdiff:${row.id}`)}
+                    onClick={() => void openConfigDiff(row.id, { fresh: !c.config })}
+                  />
+                </span>
+              </div>
 
-                <KitSeparator label={words.diffSection} />
-                {/* Paths use body sans per the official git-row convention (mono
-                    only for code/key names/credential values). (The old prose
-                    count string was retired — the pill strip owns totals, the
-                    region head badges own per-region counts.) */}
-                <div className="oc-xs oc-muted">{words.localDirLine(c.config.diff.localDir)}</div>
-
-                {c.config.diff.ignore.patterns.length > 0 ? (
-                  <div className="oc-row oc-chip-row">
-                    <span className="oc-xs oc-muted">{words.ignoreLine(c.config.diff.ignore.filtered)}</span>
-                    {c.config.diff.ignore.patterns.map((p) => (
-                      <span key={p} className="oc-row oc-row-nowrap">
-                        <span className="oc-xs oc-sdk-mono">{p}</span>
-                        <button
-                          type="button"
-                          className="oc-tree-caret"
-                          disabled={writeBusy !== undefined}
-                          aria-label={words.removeIgnoreRule(p)}
-                          title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)}
-                          onClick={() => void unignorePattern(row.id, p)}
-                        >
-                          <KitIcon name="close" size={10} />
-                        </button>
-                      </span>
-                    ))}
+              <div className="oc-mgmt-row" data-testid={`mgmt-row-ext-${row.id}`}>
+                <div className="oc-mgmt-main">
+                  <div className="oc-mgmt-line">
+                    <span className="oc-mgmt-title">{words.extTitle}</span>
+                    <span className="oc-mgmt-sep" aria-hidden="true">·</span>
+                    <span
+                      className="oc-mgmt-summary oc-truncate"
+                      title={extList && extList.ok
+                        ? words.extSummary(
+                            extList.entries.length,
+                            extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
+                          )
+                        : words.extSummaryUnread}
+                    >
+                      {extList && extList.ok
+                        ? words.extSummary(
+                            extList.entries.length,
+                            extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
+                          )
+                        : words.extSummaryUnread}
+                    </span>
                   </div>
-                ) : null}
-
-                {c.config.diff.add.length > 0 ? (
-                  <>
-                    {/* Region head: region name ui-header/600 + kit count badge
-                        (the official ChangesGroupHeader shape). In the add
-                        region checking = pushing (the only action, no action
-                        column control — with one option no control is needed);
-                        the ignore entry stays (the only UI channel for
-                        ignoreadd, in the official ActionLane ghost shape). */}
-                    <div className="oc-region-head">
-                      <span className="oc-truncate">{words.regionAdd}</span>
-                      <KitBadge label={words.badgePush(c.config.diff.add.length)} tone="info" />
-                    </div>
-                    <DiffTree
-                      tree={cfg.trees.add}
-                      words={words}
-                      region="add"
-                      depth={0}
-                      defaultOpen={cfg.defaultOpen}
-                      expanded={c.tree.cfgExpanded}
-                      toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`add:${p}`]: !(c.tree.cfgExpanded[`add:${p}`] ?? true) } })}
-                      overrides={c.tree.checkedPush}
-                      defaultOn
-                      onCheck={(node, v) => patchTree(row.id, { checkedPush: setSubtree(node, { ...c.tree.checkedPush }, v) })}
-                      onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
-                      ignoreDisabled={writeBusy !== undefined}
-                      ignoreTitle={writeLockTitle}
-                    />
-                    {/* Official convention: the operating note is a footnote
-                        under the table (settings-description style), not in the
-                        header area — "two note lines right under the header" is
-                        where the old hierarchy noise came from. */}
-                    <div className="oc-diff-note">{words.noteAddRegion}</div>
-                  </>
-                ) : null}
-
-                {c.config.diff.change.length > 0 ? (
-                  <>
-                    <div className="oc-region-head">
-                      <span className="oc-truncate">{words.regionChange}</span>
-                      <KitBadge label={words.badgePush(cfg.pushCount)} tone="info" />
-                      <KitBadge label={words.badgePull(cfg.pullCount)} tone="info" />
-                    </div>
-                    <DiffTree
-                      tree={cfg.trees.change}
-                      words={words}
-                      region="change"
-                      depth={0}
-                      defaultOpen={cfg.defaultOpen}
-                      expanded={c.tree.cfgExpanded}
-                      toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`change:${p}`]: !(c.tree.cfgExpanded[`change:${p}`] ?? true) } })}
-                      overrides={cfg.changeChecked}
-                      defaultOn
-                      onCheck={(node, v) => {
-                        // Direction-aware: a pull-side leaf writes checkedPull,
-                        // a push-side leaf writes checkedPush.
-                        const nextPush = { ...c.tree.checkedPush }
-                        const nextPull = { ...c.tree.checkedPull }
-                        for (const leaf of leafPaths(node)) {
-                          if (c.tree.directions[leaf] === true) nextPull[leaf] = v
-                          else nextPush[leaf] = v
-                        }
-                        patchTree(row.id, { checkedPush: nextPush, checkedPull: nextPull })
-                      }}
-                      directions={c.tree.directions}
-                      onDirection={(node, pull) => {
-                        const nextPush = { ...c.tree.checkedPush }
-                        const nextPull = { ...c.tree.checkedPull }
-                        for (const leaf of leafPaths(node)) {
-                          const wasPull = c.tree.directions[leaf] === true
-                          const checked = wasPull ? (c.tree.checkedPull[leaf] ?? true) : (c.tree.checkedPush[leaf] ?? true)
-                          if (pull) nextPull[leaf] = checked
-                          else nextPush[leaf] = checked
-                        }
-                        patchTree(row.id, {
-                          directions: setSubtree(node, { ...c.tree.directions }, pull),
-                          checkedPush: nextPush,
-                          checkedPull: nextPull,
-                        })
-                      }}
-                      onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
-                      ignoreDisabled={writeBusy !== undefined}
-                      ignoreTitle={writeLockTitle}
-                    />
-                    <div className="oc-diff-note">{words.noteChangeRegion}</div>
-                  </>
-                ) : null}
-
-                {c.config.diff.peerOnly.length > 0 ? (
-                  <>
-                    <div className="oc-region-head">
-                      <span className="oc-truncate">{words.regionPeer}</span>
-                      <KitBadge label={words.badgePull(c.config.diff.peerOnly.length)} tone="info" />
-                      {cfg.deleteCount > 0 ? <KitBadge label={words.badgeDelete(cfg.deleteCount)} tone="warning" /> : null}
-                    </div>
-                    <DiffTree
-                      tree={cfg.trees.peer}
-                      words={words}
-                      region="peer"
-                      depth={0}
-                      defaultOpen={cfg.defaultOpen}
-                      expanded={c.tree.cfgExpanded}
-                      toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`peer:${p}`]: !(c.tree.cfgExpanded[`peer:${p}`] ?? true) } })}
-                      overrides={cfg.peerMerged}
-                      defaultOn={false}
-                      onCheck={(node, v) => {
-                        // ☑ = include via the "pull only" segment (the default
-                        // segment); unchecking clears both the pull and delete
-                        // flags.
-                        const paths = leafPaths(node)
-                        const nextPull = { ...c.tree.checkedPull }
-                        const nextDel = { ...c.tree.checkedDeletes }
-                        for (const p of paths) {
-                          if (v) nextPull[p] = true
-                          else { delete nextPull[p]; delete nextDel[p] }
-                        }
-                        patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
-                      }}
-                      segOf={(node) => !leafPaths(node).some((p) => c.tree.checkedDeletes[p] ?? false)}
-                      onSegment={(node, pull) => {
-                        // A segment flip rewrites the subtree's action
-                        // (mutually exclusive: picking pull clears delete,
-                        // picking delete clears pull).
-                        const paths = leafPaths(node)
-                        const nextPull = { ...c.tree.checkedPull }
-                        const nextDel = { ...c.tree.checkedDeletes }
-                        for (const p of paths) {
-                          if (pull) { nextPull[p] = true; delete nextDel[p] }
-                          else { nextDel[p] = true; delete nextPull[p] }
-                        }
-                        patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
-                      }}
-                      onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
-                      ignoreDisabled={writeBusy !== undefined}
-                      ignoreTitle={writeLockTitle}
-                    />
-                    <div className="oc-diff-note">{words.notePeerRegion}</div>
-                  </>
-                ) : null}
-
-                {c.config.diff.unknown.length > 0 ? (
-                  <>
-                    <div className="oc-region-head">
-                      <span className="oc-truncate">{words.regionUnknown}</span>
-                      <KitBadge label={`${c.config.diff.unknown.length}`} />
-                    </div>
-                    <pre className="oc-pre">{c.config.diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
-                    <div className="oc-diff-note">{words.noteUnknownRegion}</div>
-                  </>
-                ) : null}
-
-                {/* The "what the sync will do" section moved into the card-top
-                    preview block, and the shadowed warning went with it — no
-                    repetition here. */}
-
-                {/* Config-key deletions require an explicit check: the diff only
-                    proposes candidates. Key names use the official code style
-                    (--text-code 12px mono; monospace only for code/key-name
-                    contexts); the "config key" context is carried by the
-                    section title, the label keeps the bare collection:key. */}
-                {c.config.diff.plan.keyDeleteCandidates.length > 0 ? (
-                  <>
-                    <KitSeparator label={words.keyDeleteHead} />
-                    <div className="oc-col">
-                      {c.config.diff.plan.keyDeleteCandidates.map((kc) => (
-                        <div key={`key:${kc.collection}:${kc.key}`} className="oc-diff-row oc-diff-cols-add" data-code="true">
-                          <span className="oc-diff-path">
-                            <KitCheck
-                              label={`${kc.collection}:${kc.key}`}
-                              checked={c.tree.checkedDeletes[`key:${kc.collection}:${kc.key}`] === true}
-                              onChange={(v) => patchTree(row.id, { checkedDeletes: { ...c.tree.checkedDeletes, [`key:${kc.collection}:${kc.key}`]: v } })}
-                            />
-                          </span>
-                          <span className="oc-diff-type" />
-                          <span className="oc-diff-ctl" />
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                ) : null}
-
-                {c.config.diff.plan.notes.length > 0 ? (
-                  <>
-                    <KitSeparator label={words.notesHead} />
-                    <div className="oc-col">
-                      {c.config.diff.plan.notes.map((n, i) => (
-                        <div key={String(i)} className="oc-xs oc-muted">{`· ${n}`}</div>
-                      ))}
-                    </div>
-                  </>
-                ) : null}
-
-                {/* Sync scope (SubCard, default collapsed): the standing
-                    per-entry default for syncs that carry no explicit
-                    selection. Entries render from the diff's syncEntries —
-                    the whitelist order, so the card can never offer an entry
-                    the whitelist does not own (the scope never grows the sync
-                    surface). A direction flip patches the record at once
-                    (ignore-table pattern) and takes effect on the next
-                    default-scope sync; the tree above stays the per-run
-                    override. */}
-                {c.config.diff.syncEntries ? (
-                  <SubCard
-                    title={words.scopeSectionTitle}
-                    summary={words.scopeSummary(Object.keys(c.config.diff.syncScope ?? {}).length)}
-                  >
-                    <div className="oc-xs oc-muted">{words.scopeHint}</div>
-                    <div className="oc-xs oc-muted">{words.scopeGroupEngineSettings}</div>
-                    <div className="oc-col">
-                      {c.config.diff.syncEntries.map((entry) => (
-                        // fieldset IS the a11y group primitive (biome's
-                        // useSemanticElements rule); the UA chrome is stripped
-                        // back by .oc-scope-entry.
-                        <fieldset key={entry} className="oc-col oc-scope-entry" aria-label={words.scopeEntryAriaLabel(entry)}>
-                          <span className="oc-xs oc-sdk-mono">{entry}</span>
-                          <KitSegmented
-                            size="xs"
-                            label={words.scopeDirectionAriaLabel(entry)}
-                            value={c.config!.diff.syncScope?.[entry] ?? 'both'}
-                            options={[
-                              { id: 'both', label: words.scopeDirBoth },
-                              { id: 'push', label: words.scopeDirPush },
-                              { id: 'pull', label: words.scopeDirPull },
-                              { id: 'skip', label: words.scopeDirSkip },
-                            ]}
-                            onChange={(dir) => void setScopeDirection(row.id, entry, dir)}
-                          />
-                        </fieldset>
-                      ))}
-                    </div>
-                    <div className="oc-xs oc-muted">{words.scopeApplyNote}</div>
-                    <div className="oc-row">
-                      <KitButton
-                        size="sm"
-                        variant="outline"
-                        label={words.scopeResetBtn}
-                        disabled={Object.keys(c.config.diff.syncScope ?? {}).length === 0 || writeBusy !== undefined}
-                        title={writeLockTitle}
-                        loading={busyHas(row.id, `scope:${row.id}`)}
-                        onClick={() => void resetScope(row.id)}
-                      />
-                    </div>
-                  </SubCard>
-                ) : null}
-                <KitSeparator label={words.actionsHead} />
-                {/* The result line uses body sans: syncResult is a prose
-                    sentence (including the verify echo line); the old
-                    oc-sdk-mono pushed CJK into a monospace fallback causing
-                    mixed baseline drift — monospace stays reserved for paths/
-                    key names/code. */}
-                {c.syncResult ? <div className="oc-sm">{c.syncResult}</div> : null}
-                <div className="oc-row">
-                  <KitButton
-                    size="sm"
-                    variant="outline"
-                    label={words.dryRunBtn}
-                    disabled={writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `dryrun:${row.id}`)}
-                    onClick={() => void syncConfigNow(row.id, true)}
-                  />
-                  <KitButton
-                    size="sm"
-                    label={words.syncConfigBtn(cfg.push.length)}
-                    disabled={(cfg.push.length === 0 && !c.config.diff.plan.configChanged) || writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `syncconfig:${row.id}`)}
-                    onClick={() => void syncConfigNow(row.id, false)}
-                  />
-                  <KitButton
-                    size="sm"
-                    variant="outline"
-                    label={words.syncAuthBtn}
-                    disabled={writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `syncauth:${row.id}`)}
-                    onClick={() => void syncAuthNow(row.id)}
-                  />
+                  {c.dialog !== 'extensions' && extState?.result ? (
+                    <div className="oc-mgmt-result oc-truncate" title={extState.result}>{extState.result}</div>
+                  ) : null}
                 </div>
-                <div className="oc-row">
+                <span className="oc-mgmt-action">
                   <KitButton
-                    size="sm"
+                    size="xs"
                     variant="outline"
-                    label={words.pullDryBtn}
-                    disabled={cfg.pull.length === 0 || writeBusy !== undefined}
-                    title={writeLockTitle}
-                    loading={busyHas(row.id, `pulldry:${row.id}`)}
-                    onClick={() => void pullNow(row.id, true)}
+                    label={words.manageLabel}
+                    loading={c.dialog !== 'extensions' && busyHas(row.id, `extlist:${row.id}`)}
+                    onClick={() => openExtDialog(row.id)}
                   />
-                  {c.tree.pullArmed && cfg.pull.length > 0 ? (
-                    <>
-                      <KitButton
-                        size="sm"
-                        label={words.pullConfirmBtn(cfg.pull.length, cfg.overwrite > 0 ? words.pullOverwriteTail(cfg.overwrite) : '')}
-                        disabled={writeBusy !== undefined}
-                        title={writeLockTitle}
-                        loading={busyHas(row.id, `pullfiles:${row.id}`)}
-                        onClick={() => void pullNow(row.id, false)}
-                      />
-                      <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchTree(row.id, { pullArmed: false })} />
-                    </>
-                  ) : (
+                </span>
+              </div>
+
+              <div className="oc-mgmt-row" data-testid={`mgmt-row-prefs-${row.id}`}>
+                <div className="oc-mgmt-main">
+                  <div className="oc-mgmt-line">
+                    <span className="oc-mgmt-title">{words.prefsTitle}</span>
+                    <span className="oc-mgmt-sep" aria-hidden="true">·</span>
+                    <span
+                      className="oc-mgmt-summary oc-truncate"
+                      title={prefsInfo && prefsInfo.ok
+                        ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
+                        : words.prefsSummaryUnread}
+                    >
+                      {prefsInfo && prefsInfo.ok
+                        ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
+                        : words.prefsSummaryUnread}
+                    </span>
+                  </div>
+                  {c.dialog !== 'prefs' && prefsState?.result ? (
+                    <div className="oc-mgmt-result oc-truncate" title={prefsState.result}>{prefsState.result}</div>
+                  ) : null}
+                </div>
+                <span className="oc-mgmt-action">
+                  <KitButton
+                    size="xs"
+                    variant="outline"
+                    label={words.manageLabel}
+                    loading={c.dialog !== 'prefs' && busyHas(row.id, `prefsinfo:${row.id}`)}
+                    onClick={() => openPrefsDialog(row.id)}
+                  />
+                </span>
+              </div>
+            </div>
+
+            {/* Management dialog 1: Config diff & sync (`size="lg"`, role="dialog").
+                Exact 4-branch body order: card error -> configError+Retry ->
+                initial loading spinner -> loaded diff UI (kept visible during
+                Refresh). Actions live in `.oc-modal-actions` inside scrollable
+                `.oc-modal-body`; pinned `.oc-modal-foot` holds only `[Close]`.
+                Writes close the dialog and hand off to OperationConsole;
+                read-only dry-runs stay in-dialog. */}
+            {c.dialog === 'config' ? (() => {
+              const diff = c.config?.diff
+              const scopeCount = Object.keys(diff?.syncScope ?? {}).length
+              return (
+                <KitModal
+                  size="lg"
+                  role="dialog"
+                  title={words.configDialogTitle}
+                  subtitle={words.configTitle}
+                  headerAction={(
                     <KitButton
-                      size="sm"
+                      size="xs"
                       variant="outline"
-                      label={words.pullBtn(cfg.pull.length)}
-                      disabled={cfg.pull.length === 0 || writeBusy !== undefined}
-                      title={writeLockTitle}
-                      onClick={() => (cfg.overwrite > 0 ? patchTree(row.id, { pullArmed: true }) : void pullNow(row.id, false))}
+                      label={words.refreshLabel}
+                      loading={busyHas(row.id, `configdiff:${row.id}`)}
+                      onClick={() => void refreshConfigDiff(row.id)}
                     />
                   )}
-                </div>
-                {/* Mechanism vocabulary (deep merge / streaming tar / git clean /
-                    0600 permissions) moved into the preview block in plain words;
-                    "the commit makes it official, commit before git clean"
-                    described an older semantics (the local config dir is no
-                    longer a git work tree; the escape hatch is the
-                    ~/.ocrc/pull-backup-<time> snapshot) and was corrected in
-                    passing. */}
-              </SubCard>
-            ) : null}
-
-            {/* OpenChamber extensions (SubCard, unconditional): the control-side
-                registry plus the remote guest state. Nothing is fetched until
-                Refresh is pressed (no automatic ssh on mount); a failed read
-                shows only the banner/notes — never state words pretending the
-                remote is unreachable-but-empty. */}
-            <SubCard
-              key={`ext:${extState?.gen ?? 0}`}
-              title={words.extTitle}
-              summary={extList && extList.ok
-                ? words.extSummary(
-                    extList.entries.length,
-                    extList.entries.filter((entry) => entry.state === 'installed' || entry.state === 'differs').length,
-                  )
-                : words.extSummaryUnread}
-              defaultOpen={false}
-            >
-              {!extState || !extList ? (
-                <>
-                  <div className="oc-xs oc-muted">{words.extHint}</div>
-                  <div className="oc-row">
-                    <KitButton
-                      size="sm"
-                      variant="outline"
-                      label={words.extRefresh}
-                      loading={busyHas(row.id, `extlist:${row.id}`)}
-                      onClick={() => void loadExtList(row.id)}
-                    />
-                  </div>
-                </>
-              ) : !extList.ok ? (
-                <>
-                  <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={extList.detail ?? words.commonUnknown} /></div>
-                  {extList.notes.map((note, i) => (
-                    <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
-                  ))}
-                  <div className="oc-row">
-                    <KitButton
-                      size="sm"
-                      variant="outline"
-                      label={words.extRefresh}
-                      loading={busyHas(row.id, `extlist:${row.id}`)}
-                      onClick={() => void loadExtList(row.id)}
-                    />
-                  </div>
-                </>
-              ) : (() => {
-                const entries = extList.entries
-                const selectedCount = entries.filter((entry) => extState.selected[entry.id] ?? entry.defaultSelected).length
-                return (
-                  <>
-                    <div className="oc-xs oc-muted">{words.extHint}</div>
-                    {entries.length === 0 ? (
-                      <div className="oc-xs oc-muted">{words.extNone}</div>
-                    ) : (
-                      <div className="oc-col">
-                        {entries.map((entry) => {
-                          const stateWord = entry.state === 'absent' ? words.extStateAbsent
-                            : entry.state === 'installed' ? words.extStateSame(entry.remote?.version ?? entry.version)
-                              : entry.state === 'differs' ? words.extStateDiffers(entry.remote?.version ?? '?', entry.version)
-                                : words.extUnknown
-                          const grantsWord = extState.carryGrants === false ? words.extGrantsNotCarried
-                            : entry.grants.length > 0 ? words.extGrants(entry.grants.join(', '))
-                              : words.extNoGrants
-                          return (
-                            <div className="oc-row oc-row-wrap" key={entry.id}>
-                              <KitCheck
-                                label={entry.name}
-                                checked={extState.selected[entry.id] ?? entry.defaultSelected}
-                                onChange={(v) => patchCard(row.id, (cur) => (cur.ext
-                                  ? { ext: { ...cur.ext, selected: { ...cur.ext.selected, [entry.id]: v } } }
-                                  : {}))}
-                              />
-                              <span className="oc-xs oc-sdk-mono">v{entry.version}</span>
-                              <span className="oc-xs oc-muted">{stateWord}{entry.disabled ? ` · ${words.extStateDisabled}` : ''}</span>
-                              <span className="oc-xs oc-muted">{grantsWord}</span>
-                              {entry.id === 'ocrc' ? <span className="oc-xs oc-muted">{words.extOcrcNote}</span> : null}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                    <div className="oc-col">
-                      <KitCheck
-                        label={words.extCarryGrants}
-                        checked={extState.carryGrants === true}
-                        onChange={(v) => patchCard(row.id, (cur) => (cur.ext ? { ext: { ...cur.ext, carryGrants: v } } : {}))}
-                      />
-                    </div>
-                    {extState.result ? <div className="oc-sm">{extState.result}</div> : null}
-                    <div className="oc-row">
-                      <KitButton
-                        size="sm"
-                        variant="outline"
-                        label={words.extRefresh}
-                        loading={busyHas(row.id, `extlist:${row.id}`)}
-                        onClick={() => void loadExtList(row.id)}
-                      />
-                      {/* Conditional gating (primary flow): every click reads
-                          a fresh plan first — lock-exempt (a read), the busy
-                          surface is this button itself (spinner +
-                          popupPreparing), never a modal. The write lock gates
-                          only consent (popup confirm) and the safe path
-                          refuses to auto-start into a lock that appeared mid-
-                          gate (it falls through to the popup instead). */}
-                      <KitButton
-                        size="sm"
-                        label={words.extSyncBtn(selectedCount)}
-                        disabled={selectedCount === 0}
-                        title={busyHas(row.id, `extgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
-                        loading={busyHas(row.id, `extgate:${row.id}`) || busyHas(row.id, `extsync:${row.id}`)}
-                        onClick={() => void extGate(row.id)}
-                      />
-                    </div>
-                    {extList.notes.map((note, i) => (
-                      <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
-                    ))}
-                  </>
-                )
-              })()}
-            </SubCard>
-
-            {/* Extensions-sync popup (destructive plans only): the gate's
-                fresh plan is the shown data — consent lands on fresh
-                destructive rows, never on the stale on-screen render. No
-                popup-internal read. Confirm runs the consented snapshot (ids
-                AND carryGrants, both dimensions); cancel sends nothing. */}
-            {c.extConfirm ? (
-              <KitModal
-                title={words.extPopupTitle(c.extConfirm.ids.length)}
-                body={(
-                  <div className="oc-col oc-in">
-                    <div className="oc-preview">
-                      <div className="oc-preview-head">{words.extPopupHead}</div>
-                      <div className="oc-rows">
-                        {c.extConfirm.plan.results.filter((r) => c.extConfirm!.ids.includes(r.id)).map((r) => {
-                          const word = r.action === 'unchanged' ? words.extStateSame(r.version)
-                            : r.detail ?? r.action
-                          return (
-                            <Row key={r.id} tone={r.action === 'unchanged' ? undefined : 'warn'} lead={r.id} title={word} />
-                          )
-                        })}
-                      </div>
-                    </div>
-                    <span className="oc-xs oc-muted">{words.extPopupNeverRegistry}</span>
-                  </div>
-                )}
-                footer={(
-                  <div className="oc-row">
-                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { extConfirm: undefined })} />
-                    <KitButton
-                      size="sm"
-                      variant="destructive"
-                      label={words.extSyncBtn(c.extConfirm.ids.length)}
-                      disabled={writeBusy !== undefined}
-                      title={writeLockTitle}
-                      loading={busyHas(row.id, `extsync:${row.id}`)}
-                      onClick={() => { const snapshot = c.extConfirm!; patchCard(row.id, { extConfirm: undefined }); void syncExtNow(row.id, { ids: snapshot.ids, carryGrants: snapshot.carryGrants }) }}
-                    />
-                  </div>
-                )}
-                onCancel={() => patchCard(row.id, { extConfirm: undefined })}
-              />
-            ) : null}
-
-            {/* OpenChamber preferences carry (SubCard, unconditional): the four
-                control-side files and what a sync would do; refresh is explicit
-                (no automatic ssh on mount). */}
-            <SubCard
-              key={`prefs:${prefsState?.gen ?? 0}`}
-              title={words.prefsTitle}
-              summary={prefsInfo && prefsInfo.ok
-                ? words.prefsSummary(prefsInfo.files.filter((plan) => plan.local).length)
-                : words.prefsSummaryUnread}
-              defaultOpen={false}
-            >
-              {!prefsState || !prefsInfo ? (
-                <>
-                  <div className="oc-xs oc-muted">{words.prefsHint}</div>
-                  <div className="oc-row">
-                    <KitButton
-                      size="sm"
-                      variant="outline"
-                      label={words.prefsRefresh}
-                      loading={busyHas(row.id, `prefsinfo:${row.id}`)}
-                      onClick={() => void loadPrefsInfo(row.id)}
-                    />
-                  </div>
-                </>
-              ) : !prefsInfo.ok ? (
-                <>
-                  <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={prefsInfo.detail ?? words.commonUnknown} /></div>
-                  {prefsInfo.notes.map((note, i) => (
-                    <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
-                  ))}
-                  <div className="oc-row">
-                    <KitButton
-                      size="sm"
-                      variant="outline"
-                      label={words.prefsRefresh}
-                      loading={busyHas(row.id, `prefsinfo:${row.id}`)}
-                      onClick={() => void loadPrefsInfo(row.id)}
-                    />
-                  </div>
-                </>
-              ) : (() => {
-                const files = prefsInfo.files
-                const selectedCount = PREFS_FILES.filter((file) => prefsState.selected[file] ?? files.find((plan) => plan.file === file)?.local ?? false).length
-                return (
-                  <>
-                    <div className="oc-xs oc-muted">{words.prefsHint}</div>
-                    <div className="oc-col">
-                      {files.map((plan) => {
-                        const stateWord = plan.state === 'new' ? words.prefsStateNew
-                          : plan.state === 'same' ? words.prefsStateSame
-                            : plan.state === 'changed' ? words.prefsStateChanged
-                              : plan.state === 'merged' ? words.prefsStateMerged((plan.settings?.changed ?? 0) + (plan.settings?.added ?? 0))
-                                : plan.state === 'missing-local' ? words.prefsStateMissing
-                                  : words.prefsStateUnknown
-                        return (
-                          <div className="oc-row oc-row-wrap" key={plan.file}>
-                            {/* missing-local renders disabled: you cannot carry
-                                a file the control side does not have — a popup
-                                path for it would only end in the service's own
-                                refusal with an extra click. (The gate still
-                                keeps missing-local in the ask set defensively.) */}
-                            <KitCheck
-                              label={plan.file}
-                              checked={prefsState.selected[plan.file] ?? plan.local}
-                              disabled={plan.state === 'missing-local'}
-                              onChange={(v) => patchCard(row.id, (cur) => (cur.prefs
-                                ? { prefs: { ...cur.prefs, selected: { ...cur.prefs.selected, [plan.file]: v } } }
-                                : {}))}
+                  body={(
+                    <>
+                      {renderCardErrorBanner(row.id)}
+                      <div key="config-body-content" className="oc-col">
+                        {c.configError ? (
+                          <div className="oc-in">
+                            <KitBanner
+                              tone="error"
+                              title={words.configLoadFailed}
+                              body={c.configError}
+                              action={{ label: words.retryLabel, onClick: () => void openConfigDiff(row.id, { fresh: true }) }}
                             />
-                            <span className="oc-xs oc-muted">{stateWord}</span>
-                            {plan.detail ? <span className="oc-xs oc-muted">{plan.detail}</span> : null}
                           </div>
-                        )
-                      })}
-                    </div>
-                    {prefsState.result ? <div className="oc-sm">{prefsState.result}</div> : null}
-                    <div className="oc-row">
-                      <KitButton
-                        size="sm"
-                        variant="outline"
-                        label={words.prefsRefresh}
-                        loading={busyHas(row.id, `prefsinfo:${row.id}`)}
-                        onClick={() => void loadPrefsInfo(row.id)}
-                      />
-                      {/* Same gate rule as the extensions sync: fresh plan on
-                          every click, popup exactly on a destructive plan. */}
-                      <KitButton
-                        size="sm"
-                        label={words.prefsSyncBtn(selectedCount)}
-                        disabled={selectedCount === 0}
-                        title={busyHas(row.id, `prefsgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
-                        loading={busyHas(row.id, `prefsgate:${row.id}`) || busyHas(row.id, `prefsync:${row.id}`)}
-                        onClick={() => void prefsGate(row.id)}
-                      />
-                    </div>
-                    {prefsInfo.notes.map((note, i) => (
-                      <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
-                    ))}
-                  </>
-                )
-              })()}
-            </SubCard>
+                        ) : null}
+                        {!c.config || !cfg || !diff ? (
+                          <div className="oc-row">
+                            <KitSpinner />
+                            <span className="oc-xs oc-muted">{words.configLoading}</span>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="oc-row oc-chip-row">
+                              <span className="oc-diff-pill oc-ok">{words.pillPush(cfg.push.length)}</span>
+                              <span className="oc-diff-pill oc-info">{words.pillPull(cfg.pull.length)}</span>
+                              {cfg.deleteCount > 0 ? (
+                                <span key="pill-delete" className="oc-diff-pill oc-warn"><KitIcon name="close" size={10} />{words.pillDelete(cfg.deleteCount)}</span>
+                              ) : null}
+                              {diff.plan.shadowed.length > 0 ? (
+                                <span key="pill-shadowed" className="oc-diff-pill oc-warn"><KitIcon name="warn" size={10} />{words.pillShadowed(diff.plan.shadowed.length)}</span>
+                              ) : null}
+                              <span className="oc-diff-pill">{words.pillSame(diff.same.length)}</span>
+                              <span className="oc-diff-pill">{words.pillAuth(diff.auth.local && diff.auth.peer ? words.authShortBoth : diff.auth.local ? words.authShortLocal : diff.auth.peer ? words.authShortPeer : words.authShortNone)}</span>
+                            </div>
+                            {diff.peerError ? <KitBanner tone="error" title={words.peerErrorTitle} body={diff.peerError} /> : null}
+                            <div className="oc-preview">
+                              <div className="oc-preview-head">{words.syncPreviewHead}</div>
+                              <div className="oc-rows">
+                                <Row
+                                  lead={words.pushLead}
+                                  title={words.pushFilesTitle(cfg.push.length, diff.plan.configChanged ? words.configDocNamed(diff.plan.basename) : '')}
+                                  sub={cfg.push.length === 0 && !diff.plan.configChanged
+                                    ? words.pushNone
+                                    : diff.plan.configChanged
+                                      ? words.pushMerge(diff.plan.basename)
+                                      : words.pushNoDocChange(diff.plan.basename)}
+                                />
+                                <Row
+                                  lead={words.pullLead}
+                                  title={cfg.pull.length === 0 ? words.pullNone : words.pullCount(cfg.pull.length)}
+                                  sub={cfg.pull.length === 0
+                                    ? undefined
+                                    : cfg.overwrite > 0
+                                      ? words.pullOverwriteSub(cfg.overwrite)
+                                      : words.pullNewOnlySub}
+                                />
+                                <Row
+                                  lead={words.rowAuth}
+                                  title={words.authPresence(diff.auth.local, diff.auth.peer)}
+                                  sub={words.authSyncSub(diff.auth.local && diff.auth.peer)}
+                                />
+                                {(() => {
+                                  const checkedKeyDeletes = Object.entries(c.tree.checkedDeletes)
+                                    .filter(([k, v]) => v && k.startsWith('key:'))
+                                    .map(([k]) => k.slice(4))
+                                  return cfg.deleteCount > 0 || checkedKeyDeletes.length > 0 ? (
+                                    <Row
+                                      key="preview-delete"
+                                      tone="warn"
+                                      lead={words.configDeleteLead}
+                                      title={words.configDeleteSummary(cfg.deleteCount, checkedKeyDeletes.length)}
+                                    />
+                                  ) : null
+                                })()}
+                                {diff.plan.shadowed.length > 0 ? (
+                                  <Row
+                                    key="preview-shadowed"
+                                    tone="warn"
+                                    lead={words.shadowedLead}
+                                    title={words.shadowedTitle(diff.plan.shadowed.join(words.listJoiner))}
+                                    sub={words.shadowedSub}
+                                  />
+                                ) : null}
+                              </div>
+                            </div>
 
-            {/* Preferences-carry popup (destructive plans only): the gate's
-                fresh plan rows plus the standing guarantees — backup first,
-                atomic write, zero-writes refusal on corrupt remote JSON; the
-                plugin-switches restart note when selected. Confirm runs the
-                consented files snapshot. */}
-            {c.prefsConfirm ? (
-              <KitModal
-                title={words.prefsPopupTitle(c.prefsConfirm.files.length)}
-                body={(
-                  <div className="oc-col oc-in">
-                    <div className="oc-preview">
-                      <div className="oc-preview-head">{words.prefsPopupHead}</div>
-                      <div className="oc-rows">
-                        {c.prefsConfirm.plan.plan?.filter((p) => c.prefsConfirm!.files.includes(p.file)).map((p) => {
-                          const word = p.state === 'new' ? words.prefsStateNew
-                            : p.state === 'same' ? words.prefsStateSame
-                              : p.state === 'changed' ? words.prefsStateChanged
-                                : p.state === 'merged' ? words.prefsStateMerged((p.settings?.changed ?? 0) + (p.settings?.added ?? 0))
-                                  : p.state === 'missing-local' ? words.prefsStateMissing
-                                    : words.prefsStateUnknown
-                          return (
-                            <Row key={p.file} tone={p.state === 'new' || p.state === 'same' ? undefined : 'warn'} lead={p.file} title={word} sub={p.detail} />
-                          )
-                        })}
+                            <KitSeparator label={words.diffSection} />
+                            <div className="oc-xs oc-muted">{words.localDirLine(diff.localDir)}</div>
+
+                            {diff.ignore.patterns.length > 0 ? (
+                              <div className="oc-row oc-chip-row">
+                                <span className="oc-xs oc-muted">{words.ignoreLine(diff.ignore.filtered)}</span>
+                                {diff.ignore.patterns.map((p) => (
+                                  <span key={p} className="oc-row oc-row-nowrap">
+                                    <span className="oc-xs oc-sdk-mono">{p}</span>
+                                    <button
+                                      type="button"
+                                      className="oc-tree-caret"
+                                      disabled={writeBusy !== undefined}
+                                      aria-label={words.removeIgnoreRule(p)}
+                                      title={writeBusy ? writeLockTitle : words.removeIgnoreRule(p)}
+                                      onClick={() => void unignorePattern(row.id, p)}
+                                    >
+                                      <KitIcon name="close" size={10} />
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {diff.add.length > 0 ? (
+                              <Fragment key="cfg-region-add">
+                                <div className="oc-region-head">
+                                  <span className="oc-truncate">{words.regionAdd}</span>
+                                  <KitBadge label={words.badgePush(diff.add.length)} tone="info" />
+                                </div>
+                                <DiffTree
+                                  tree={cfg.trees.add}
+                                  words={words}
+                                  region="add"
+                                  depth={0}
+                                  defaultOpen={cfg.defaultOpen}
+                                  expanded={c.tree.cfgExpanded}
+                                  toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`add:${p}`]: !(c.tree.cfgExpanded[`add:${p}`] ?? true) } })}
+                                  overrides={c.tree.checkedPush}
+                                  defaultOn
+                                  onCheck={(node, v) => patchTree(row.id, { checkedPush: setSubtree(node, { ...c.tree.checkedPush }, v) })}
+                                  onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                                  ignoreDisabled={writeBusy !== undefined}
+                                  ignoreTitle={writeLockTitle}
+                                />
+                                <div className="oc-diff-note">{words.noteAddRegion}</div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.change.length > 0 ? (
+                              <Fragment key="cfg-region-change">
+                                <div className="oc-region-head">
+                                  <span className="oc-truncate">{words.regionChange}</span>
+                                  <KitBadge label={words.badgePush(cfg.pushCount)} tone="info" />
+                                  <KitBadge label={words.badgePull(cfg.pullCount)} tone="info" />
+                                </div>
+                                <DiffTree
+                                  tree={cfg.trees.change}
+                                  words={words}
+                                  region="change"
+                                  depth={0}
+                                  defaultOpen={cfg.defaultOpen}
+                                  expanded={c.tree.cfgExpanded}
+                                  toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`change:${p}`]: !(c.tree.cfgExpanded[`change:${p}`] ?? true) } })}
+                                  overrides={cfg.changeChecked}
+                                  defaultOn
+                                  onCheck={(node, v) => {
+                                    const nextPush = { ...c.tree.checkedPush }
+                                    const nextPull = { ...c.tree.checkedPull }
+                                    for (const leaf of leafPaths(node)) {
+                                      if (c.tree.directions[leaf] === true) nextPull[leaf] = v
+                                      else nextPush[leaf] = v
+                                    }
+                                    patchTree(row.id, { checkedPush: nextPush, checkedPull: nextPull })
+                                  }}
+                                  directions={c.tree.directions}
+                                  onDirection={(node, pull) => {
+                                    const nextPush = { ...c.tree.checkedPush }
+                                    const nextPull = { ...c.tree.checkedPull }
+                                    for (const leaf of leafPaths(node)) {
+                                      const wasPull = c.tree.directions[leaf] === true
+                                      const checked = wasPull ? (c.tree.checkedPull[leaf] ?? true) : (c.tree.checkedPush[leaf] ?? true)
+                                      if (pull) nextPull[leaf] = checked
+                                      else nextPush[leaf] = checked
+                                    }
+                                    patchTree(row.id, {
+                                      directions: setSubtree(node, { ...c.tree.directions }, pull),
+                                      checkedPush: nextPush,
+                                      checkedPull: nextPull,
+                                    })
+                                  }}
+                                  onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                                  ignoreDisabled={writeBusy !== undefined}
+                                  ignoreTitle={writeLockTitle}
+                                />
+                                <div className="oc-diff-note">{words.noteChangeRegion}</div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.peerOnly.length > 0 ? (
+                              <Fragment key="cfg-region-peer">
+                                <div className="oc-region-head">
+                                  <span className="oc-truncate">{words.regionPeer}</span>
+                                  <KitBadge label={words.badgePull(diff.peerOnly.length)} tone="info" />
+                                  {cfg.deleteCount > 0 ? <KitBadge key="peer-del-badge" label={words.badgeDelete(cfg.deleteCount)} tone="warning" /> : null}
+                                </div>
+                                <DiffTree
+                                  tree={cfg.trees.peer}
+                                  words={words}
+                                  region="peer"
+                                  depth={0}
+                                  defaultOpen={cfg.defaultOpen}
+                                  expanded={c.tree.cfgExpanded}
+                                  toggleExpanded={(p) => patchTree(row.id, { cfgExpanded: { ...c.tree.cfgExpanded, [`peer:${p}`]: !(c.tree.cfgExpanded[`peer:${p}`] ?? true) } })}
+                                  overrides={cfg.peerMerged}
+                                  defaultOn={false}
+                                  onCheck={(node, v) => {
+                                    const paths = leafPaths(node)
+                                    const nextPull = { ...c.tree.checkedPull }
+                                    const nextDel = { ...c.tree.checkedDeletes }
+                                    for (const p of paths) {
+                                      if (v) nextPull[p] = true
+                                      else { delete nextPull[p]; delete nextDel[p] }
+                                    }
+                                    patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
+                                  }}
+                                  segOf={(node) => !leafPaths(node).some((p) => c.tree.checkedDeletes[p] ?? false)}
+                                  onSegment={(node, pull) => {
+                                    const paths = leafPaths(node)
+                                    const nextPull = { ...c.tree.checkedPull }
+                                    const nextDel = { ...c.tree.checkedDeletes }
+                                    for (const p of paths) {
+                                      if (pull) { nextPull[p] = true; delete nextDel[p] }
+                                      else { nextDel[p] = true; delete nextPull[p] }
+                                    }
+                                    patchTree(row.id, { checkedPull: nextPull, checkedDeletes: nextDel })
+                                  }}
+                                  onIgnore={(dir) => void ignorePattern(row.id, `${dir}/`)}
+                                  ignoreDisabled={writeBusy !== undefined}
+                                  ignoreTitle={writeLockTitle}
+                                />
+                                <div className="oc-diff-note">{words.notePeerRegion}</div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.unknown.length > 0 ? (
+                              <Fragment key="cfg-region-unknown">
+                                <div className="oc-region-head">
+                                  <span className="oc-truncate">{words.regionUnknown}</span>
+                                  <KitBadge label={`${diff.unknown.length}`} />
+                                </div>
+                                <pre className="oc-pre">{diff.unknown.map((f) => `? ${f}`).join('\n')}</pre>
+                                <div className="oc-diff-note">{words.noteUnknownRegion}</div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.plan.keyDeleteCandidates.length > 0 ? (
+                              <Fragment key="cfg-key-deletes">
+                                <KitSeparator label={words.keyDeleteHead} />
+                                <div className="oc-col">
+                                  {diff.plan.keyDeleteCandidates.map((kc) => (
+                                    <div key={`key:${kc.collection}:${kc.key}`} className="oc-diff-row oc-diff-cols-add" data-code="true">
+                                      <span className="oc-diff-path">
+                                        <KitCheck
+                                          label={`${kc.collection}:${kc.key}`}
+                                          checked={c.tree.checkedDeletes[`key:${kc.collection}:${kc.key}`] === true}
+                                          onChange={(v) => patchTree(row.id, { checkedDeletes: { ...c.tree.checkedDeletes, [`key:${kc.collection}:${kc.key}`]: v } })}
+                                        />
+                                      </span>
+                                      <span className="oc-diff-type" />
+                                      <span className="oc-diff-ctl" />
+                                    </div>
+                                  ))}
+                                </div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.plan.notes.length > 0 ? (
+                              <Fragment key="cfg-notes">
+                                <KitSeparator label={words.notesHead} />
+                                <div className="oc-col">
+                                  {diff.plan.notes.map((n, i) => (
+                                    <div key={String(i)} className="oc-xs oc-muted">{`· ${n}`}</div>
+                                  ))}
+                                </div>
+                              </Fragment>
+                            ) : null}
+
+                            {diff.syncEntries ? (
+                              <SubCard
+                                title={words.scopeSectionTitle}
+                                summary={words.scopeSummary(scopeCount)}
+                              >
+                                <div className="oc-xs oc-muted">{words.scopeHint}</div>
+                                <div className="oc-xs oc-muted">{words.scopeGroupEngineSettings}</div>
+                                <div className="oc-col">
+                                  {diff.syncEntries.map((entry) => (
+                                    <fieldset key={entry} className="oc-col oc-scope-entry" aria-label={words.scopeEntryAriaLabel(entry)}>
+                                      <span className="oc-xs oc-sdk-mono">{entry}</span>
+                                      <KitSegmented
+                                        size="xs"
+                                        label={words.scopeDirectionAriaLabel(entry)}
+                                        value={diff.syncScope?.[entry] ?? 'both'}
+                                        options={[
+                                          { id: 'both', label: words.scopeDirBoth },
+                                          { id: 'push', label: words.scopeDirPush },
+                                          { id: 'pull', label: words.scopeDirPull },
+                                          { id: 'skip', label: words.scopeDirSkip },
+                                        ]}
+                                        onChange={(dir) => void setScopeDirection(row.id, entry, dir)}
+                                      />
+                                    </fieldset>
+                                  ))}
+                                </div>
+                                <div className="oc-xs oc-muted">{words.scopeApplyNote}</div>
+                                <div className="oc-row">
+                                  <KitButton
+                                    size="sm"
+                                    variant="outline"
+                                    label={words.scopeResetBtn}
+                                    disabled={scopeCount === 0 || writeBusy !== undefined}
+                                    title={writeLockTitle}
+                                    loading={busyHas(row.id, `scope:${row.id}`)}
+                                    onClick={() => void resetScope(row.id)}
+                                  />
+                                </div>
+                              </SubCard>
+                            ) : null}
+
+                            {c.syncResult ? <div className="oc-sm">{c.syncResult}</div> : null}
+
+                            <div className="oc-modal-actions">
+                              <div className="oc-row">
+                                <KitButton
+                                  size="sm"
+                                  variant="outline"
+                                  label={words.dryRunBtn}
+                                  disabled={writeBusy !== undefined}
+                                  title={writeLockTitle}
+                                  loading={busyHas(row.id, `dryrun:${row.id}`)}
+                                  onClick={() => void syncConfigNow(row.id, true)}
+                                />
+                                <KitButton
+                                  size="sm"
+                                  label={words.syncConfigBtn(cfg.push.length)}
+                                  disabled={(cfg.push.length === 0 && !diff.plan.configChanged) || writeBusy !== undefined}
+                                  title={writeLockTitle}
+                                  loading={busyHas(row.id, `syncconfig:${row.id}`)}
+                                  onClick={() => void syncConfigNow(row.id, false)}
+                                />
+                                <KitButton
+                                  size="sm"
+                                  variant="outline"
+                                  label={words.syncAuthBtn}
+                                  disabled={writeBusy !== undefined}
+                                  title={writeLockTitle}
+                                  loading={busyHas(row.id, `syncauth:${row.id}`)}
+                                  onClick={() => { closeDialog(row.id, 'config'); void syncAuthNow(row.id) }}
+                                />
+                              </div>
+                              <div className="oc-row">
+                                <KitButton
+                                  size="sm"
+                                  variant="outline"
+                                  label={words.pullDryBtn}
+                                  disabled={cfg.pull.length === 0 || writeBusy !== undefined}
+                                  title={writeLockTitle}
+                                  loading={busyHas(row.id, `pulldry:${row.id}`)}
+                                  onClick={() => void pullNow(row.id, true)}
+                                />
+                                {c.tree.pullArmed && cfg.pull.length > 0 ? (
+                                  <>
+                                    <KitButton
+                                      key="cfg-pull-confirm"
+                                      size="sm"
+                                      variant="destructive"
+                                      label={words.pullConfirmBtn(cfg.pull.length, cfg.overwrite > 0 ? words.pullOverwriteTail(cfg.overwrite) : '')}
+                                      disabled={writeBusy !== undefined}
+                                      title={writeLockTitle}
+                                      loading={busyHas(row.id, `pullfiles:${row.id}`)}
+                                      onClick={() => void pullNow(row.id, false)}
+                                    />
+                                    <KitButton key="cfg-pull-cancel" size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchTree(row.id, { pullArmed: false })} />
+                                  </>
+                                ) : (
+                                  <KitButton
+                                    key="cfg-pull-trigger"
+                                    size="sm"
+                                    variant="outline"
+                                    label={words.pullBtn(cfg.pull.length)}
+                                    disabled={cfg.pull.length === 0 || writeBusy !== undefined}
+                                    title={writeLockTitle}
+                                    onClick={() => (cfg.overwrite > 0 ? patchTree(row.id, { pullArmed: true }) : void pullNow(row.id, false))}
+                                  />
+                                )}
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  footer={(
+                    <div className="oc-row oc-modal-footer-split">
+                      <KitButton size="sm" variant="ghost" label={words.closeLabel} onClick={() => closeDialog(row.id, 'config')} />
+                    </div>
+                  )}
+                  onCancel={() => closeDialog(row.id, 'config')}
+                />
+              )
+            })() : null}
+
+            {/* Management dialog 2: OpenChamber extensions (`size="lg"`, role="dialog").
+                Exact 5-branch body order: card error -> inline `.oc-modal-confirm`
+                (first content child inside scrollable `.oc-modal-body`, never a
+                nested alertdialog) -> initial loading spinner -> `!ok` error
+                banner + notes -> loaded structured checklist + grants block +
+                result + notes. Header Refresh stays write-lock exempt. */}
+            {c.dialog === 'extensions' ? (() => {
+              const entries = extList?.ok ? extList.entries : []
+              const selectedMap = extState?.selected ?? {}
+              const selectedCount = entries.filter((entry) => selectedMap[entry.id] ?? entry.defaultSelected).length
+              const extChangedCount = c.extConfirm
+                ? c.extConfirm.ids.filter((id) => {
+                    const r = c.extConfirm!.plan.results.find((x) => x.id === id)
+                    return !r || r.action !== 'unchanged'
+                  }).length
+                : 0
+              return (
+                <KitModal
+                  size="lg"
+                  role="dialog"
+                  title={words.extTitle}
+                  subtitle={words.extHint}
+                  headerAction={(
+                    <KitButton
+                      size="xs"
+                      variant="outline"
+                      label={words.extRefresh}
+                      loading={busyHas(row.id, `extlist:${row.id}`)}
+                      onClick={() => void loadExtList(row.id)}
+                    />
+                  )}
+                  body={(
+                    <>
+                      {renderCardErrorBanner(row.id)}
+                      {c.extConfirm ? (
+                        <div key="ext-confirm" ref={confirmRef} className="oc-modal-confirm oc-in">
+                          <div className="oc-modal-confirm-head">{words.extPopupTitle(c.extConfirm.ids.length)}</div>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.extPopupHead}</div>
+                            <div className="oc-rows">
+                              {c.extConfirm.plan.results.filter((r) => c.extConfirm!.ids.includes(r.id)).map((r) => {
+                                const word = r.action === 'unchanged' ? words.extStateSame(r.version)
+                                  : r.detail ?? r.action
+                                return (
+                                  <Row key={r.id} tone={r.action === 'unchanged' ? undefined : 'warn'} lead={r.id} title={word} />
+                                )
+                              })}
+                            </div>
+                          </div>
+                          <span className="oc-xs oc-muted">{words.extPopupNeverRegistry}</span>
+                          {c.extConfirm.lockBlocked ? (
+                            <span className="oc-xs oc-muted">{words.extConfirmLockNote}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <div key="ext-body-content" className="oc-col">
+                        {!extState || !extList ? (
+                          busyHas(row.id, `extlist:${row.id}`) ? (
+                            <div className="oc-row">
+                              <KitSpinner />
+                              <span className="oc-xs oc-muted">{words.extLoading}</span>
+                            </div>
+                          ) : null
+                        ) : !extList.ok ? (
+                          <>
+                            <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={extList.detail ?? words.commonUnknown} /></div>
+                            {extList.notes.map((note, i) => (
+                              <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                            ))}
+                          </>
+                        ) : (
+                          <>
+                            {entries.length === 0 ? (
+                              <div className="oc-xs oc-muted">{words.extNone}</div>
+                            ) : (
+                              <div className="oc-mgmt-item-list">
+                                {entries.map((entry) => {
+                                  const stateWord = entry.state === 'absent' ? words.extStateAbsent
+                                    : entry.state === 'installed' ? words.extStateSame(entry.remote?.version ?? entry.version)
+                                      : entry.state === 'differs' ? words.extStateDiffers(entry.remote?.version ?? '?', entry.version)
+                                        : words.extUnknown
+                                  const grantsWord = extState.carryGrants === false ? words.extGrantsNotCarried
+                                    : entry.grants.length > 0 ? words.extGrants(entry.grants.join(', '))
+                                      : words.extNoGrants
+                                  return (
+                                    <div className="oc-mgmt-item-row" key={entry.id}>
+                                      <div className="oc-mgmt-item-top">
+                                        <KitCheck
+                                          label={entry.name}
+                                          checked={selectedMap[entry.id] ?? entry.defaultSelected}
+                                          onChange={(v) => {
+                                            bumpSeq(extGateSeqRef, row.id)
+                                            patchCard(row.id, (cur) => ({
+                                              extConfirm: undefined,
+                                              ...(cur.ext ? { ext: { ...cur.ext, selected: { ...cur.ext.selected, [entry.id]: v } } } : {}),
+                                            }))
+                                          }}
+                                        />
+                                        <span className="oc-xs oc-sdk-mono">v{entry.version}</span>
+                                        <span className="oc-xs oc-muted">{stateWord}{entry.disabled ? ` · ${words.extStateDisabled}` : ''}</span>
+                                      </div>
+                                      <div className="oc-mgmt-item-meta">
+                                        <span className="oc-xs oc-muted">{grantsWord}</span>
+                                        {entry.id === 'ocrc' ? <span className="oc-xs oc-muted">{words.extOcrcNote}</span> : null}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            )}
+                            <div className="oc-modal-block">
+                              <KitCheck
+                                label={words.extCarryGrants}
+                                checked={extState.carryGrants === true}
+                                onChange={(v) => {
+                                  bumpSeq(extGateSeqRef, row.id)
+                                  patchCard(row.id, (cur) => ({
+                                    extConfirm: undefined,
+                                    ...(cur.ext ? { ext: { ...cur.ext, carryGrants: v } } : {}),
+                                  }))
+                                }}
+                              />
+                            </div>
+                            {extState.result ? <div className="oc-sm">{extState.result}</div> : null}
+                            {extList.notes.map((note, i) => (
+                              <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  footer={(
+                    <div className="oc-row oc-modal-footer-split">
+                      <KitButton size="sm" variant="ghost" label={words.closeLabel} onClick={() => closeDialog(row.id, 'extensions')} />
+                      <div className="oc-row">
+                        {c.extConfirm ? (
+                          <>
+                            <KitButton key="ext-cancel-arm" size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { extConfirm: undefined })} />
+                            <KitButton
+                              key="ext-confirm-arm"
+                              size="sm"
+                              variant="destructive"
+                              label={c.extConfirm.lockBlocked ? words.extSyncBtn(c.extConfirm.ids.length) : words.extConfirmArmBtn(extChangedCount)}
+                              disabled={writeBusy !== undefined}
+                              title={writeLockTitle}
+                              loading={busyHas(row.id, `extsync:${row.id}`)}
+                              onClick={() => {
+                                const snap = c.extConfirm!
+                                closeDialog(row.id, 'extensions')
+                                void syncExtNow(row.id, { ids: snap.ids, carryGrants: snap.carryGrants })
+                              }}
+                            />
+                          </>
+                        ) : extList?.ok ? (
+                          <KitButton
+                            key="ext-sync-trigger"
+                            size="sm"
+                            label={words.extSyncBtn(selectedCount)}
+                            disabled={selectedCount === 0}
+                            title={busyHas(row.id, `extgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
+                            loading={busyHas(row.id, `extgate:${row.id}`) || busyHas(row.id, `extsync:${row.id}`)}
+                            onClick={() => void extGate(row.id)}
+                          />
+                        ) : null}
                       </div>
                     </div>
-                    {c.prefsConfirm.files.includes('plugin-switches.json') ? (
-                      <span className="oc-xs oc-muted">{words.prefsPopupSwitchesNote}</span>
-                    ) : null}
-                    <span className="oc-xs oc-muted">{words.prefsPopupBackupNote}</span>
-                    <span className="oc-xs oc-muted">{words.prefsPopupCorruptNote}</span>
-                  </div>
-                )}
-                footer={(
-                  <div className="oc-row">
-                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { prefsConfirm: undefined })} />
+                  )}
+                  onCancel={() => closeDialog(row.id, 'extensions')}
+                />
+              )
+            })() : null}
+
+            {/* Management dialog 3: OpenChamber preferences (`size="lg"`, role="dialog").
+                Exact mirror of Extensions: 5-branch body order, inline
+                `.oc-modal-confirm` inside scrollable body, structured 4-file
+                list, lock-exempt Refresh plan, and single-row pinned footer. */}
+            {c.dialog === 'prefs' ? (() => {
+              const files = prefsInfo?.ok ? prefsInfo.files : []
+              const selectedMap = prefsState?.selected ?? {} as Partial<Record<PrefsCarryFile, boolean>>
+              const selectedCount = PREFS_FILES.filter((file) => selectedMap[file] ?? files.find((plan) => plan.file === file)?.local ?? false).length
+              const prefsDestructiveCount = c.prefsConfirm
+                ? c.prefsConfirm.files.filter((file) => {
+                    const p = c.prefsConfirm!.plan.plan?.find((x) => x.file === file)
+                    return !p || (p.state !== 'new' && p.state !== 'same')
+                  }).length
+                : 0
+              return (
+                <KitModal
+                  size="lg"
+                  role="dialog"
+                  title={words.prefsTitle}
+                  subtitle={words.prefsHint}
+                  headerAction={(
                     <KitButton
-                      size="sm"
-                      variant="destructive"
-                      label={words.prefsSyncBtn(c.prefsConfirm.files.length)}
-                      disabled={writeBusy !== undefined}
-                      title={writeLockTitle}
-                      loading={busyHas(row.id, `prefsync:${row.id}`)}
-                      onClick={() => { const snapshot = c.prefsConfirm!; patchCard(row.id, { prefsConfirm: undefined }); void syncPrefsNow(row.id, { files: snapshot.files }) }}
+                      size="xs"
+                      variant="outline"
+                      label={words.prefsRefresh}
+                      loading={busyHas(row.id, `prefsinfo:${row.id}`)}
+                      onClick={() => void loadPrefsInfo(row.id)}
                     />
-                  </div>
-                )}
-                onCancel={() => patchCard(row.id, { prefsConfirm: undefined })}
-              />
-            ) : null}
+                  )}
+                  body={(
+                    <>
+                      {renderCardErrorBanner(row.id)}
+                      {c.prefsConfirm ? (
+                        <div key="prefs-confirm" ref={confirmRef} className="oc-modal-confirm oc-in">
+                          <div className="oc-modal-confirm-head">{words.prefsPopupTitle(c.prefsConfirm.files.length)}</div>
+                          <div className="oc-preview">
+                            <div className="oc-preview-head">{words.prefsPopupHead}</div>
+                            <div className="oc-rows">
+                              {c.prefsConfirm.plan.plan?.filter((p) => c.prefsConfirm!.files.includes(p.file)).map((p) => {
+                                const word = p.state === 'new' ? words.prefsStateNew
+                                  : p.state === 'same' ? words.prefsStateSame
+                                    : p.state === 'changed' ? words.prefsStateChanged
+                                      : p.state === 'merged' ? words.prefsStateMerged((p.settings?.changed ?? 0) + (p.settings?.added ?? 0))
+                                        : p.state === 'missing-local' ? words.prefsStateMissing
+                                          : words.prefsStateUnknown
+                                return (
+                                  <Row key={p.file} tone={p.state === 'new' || p.state === 'same' ? undefined : 'warn'} lead={p.file} title={word} sub={p.detail} />
+                                )
+                              })}
+                            </div>
+                          </div>
+                          {c.prefsConfirm.files.includes('plugin-switches.json') ? (
+                            <span className="oc-xs oc-muted">{words.prefsPopupSwitchesNote}</span>
+                          ) : null}
+                          <span className="oc-xs oc-muted">{words.prefsPopupBackupNote}</span>
+                          <span className="oc-xs oc-muted">{words.prefsPopupCorruptNote}</span>
+                          {c.prefsConfirm.lockBlocked ? (
+                            <span className="oc-xs oc-muted">{words.extConfirmLockNote}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <div key="prefs-body-content" className="oc-col">
+                        {!prefsState || !prefsInfo ? (
+                          busyHas(row.id, `prefsinfo:${row.id}`) ? (
+                            <div className="oc-row">
+                              <KitSpinner />
+                              <span className="oc-xs oc-muted">{words.prefsLoading}</span>
+                            </div>
+                          ) : null
+                        ) : !prefsInfo.ok ? (
+                          <>
+                            <div className="oc-in"><KitBanner tone="error" title={words.errorTitle} body={prefsInfo.detail ?? words.commonUnknown} /></div>
+                            {prefsInfo.notes.map((note, i) => (
+                              <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                            ))}
+                          </>
+                        ) : (
+                          <>
+                            <div className="oc-mgmt-item-list">
+                              {files.map((plan) => {
+                                const stateWord = plan.state === 'new' ? words.prefsStateNew
+                                  : plan.state === 'same' ? words.prefsStateSame
+                                    : plan.state === 'changed' ? words.prefsStateChanged
+                                      : plan.state === 'merged' ? words.prefsStateMerged((plan.settings?.changed ?? 0) + (plan.settings?.added ?? 0))
+                                        : plan.state === 'missing-local' ? words.prefsStateMissing
+                                          : words.prefsStateUnknown
+                                return (
+                                  <div className="oc-mgmt-item-row" key={plan.file}>
+                                    <div className="oc-mgmt-item-top">
+                                      {/* missing-local renders disabled: you cannot carry
+                                          a file the control side does not have. */}
+                                      <KitCheck
+                                        label={plan.file}
+                                        checked={selectedMap[plan.file] ?? plan.local}
+                                        disabled={plan.state === 'missing-local'}
+                                        onChange={(v) => {
+                                          bumpSeq(prefsGateSeqRef, row.id)
+                                          patchCard(row.id, (cur) => ({
+                                            prefsConfirm: undefined,
+                                            ...(cur.prefs ? { prefs: { ...cur.prefs, selected: { ...cur.prefs.selected, [plan.file]: v } } } : {}),
+                                          }))
+                                        }}
+                                      />
+                                      <span className="oc-xs oc-muted">{stateWord}</span>
+                                    </div>
+                                    {plan.detail ? (
+                                      <div className="oc-mgmt-item-meta">
+                                        <span className="oc-xs oc-muted">{plan.detail}</span>
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                )
+                              })}
+                            </div>
+                            {prefsState.result ? <div className="oc-sm">{prefsState.result}</div> : null}
+                            {prefsInfo.notes.map((note, i) => (
+                              <div key={String(i)} className="oc-xs oc-muted">{`· ${note}`}</div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  footer={(
+                    <div className="oc-row oc-modal-footer-split">
+                      <KitButton size="sm" variant="ghost" label={words.closeLabel} onClick={() => closeDialog(row.id, 'prefs')} />
+                      <div className="oc-row">
+                        {c.prefsConfirm ? (
+                          <>
+                            <KitButton key="prefs-cancel-arm" size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { prefsConfirm: undefined })} />
+                            <KitButton
+                              key="prefs-confirm-arm"
+                              size="sm"
+                              variant="destructive"
+                              label={c.prefsConfirm.lockBlocked ? words.prefsSyncBtn(c.prefsConfirm.files.length) : words.prefsConfirmArmBtn(prefsDestructiveCount)}
+                              disabled={writeBusy !== undefined}
+                              title={writeLockTitle}
+                              loading={busyHas(row.id, `prefsync:${row.id}`)}
+                              onClick={() => {
+                                const snap = c.prefsConfirm!
+                                closeDialog(row.id, 'prefs')
+                                void syncPrefsNow(row.id, { files: snap.files })
+                              }}
+                            />
+                          </>
+                        ) : prefsInfo?.ok ? (
+                          <KitButton
+                            key="prefs-sync-trigger"
+                            size="sm"
+                            label={words.prefsSyncBtn(selectedCount)}
+                            disabled={selectedCount === 0}
+                            title={busyHas(row.id, `prefsgate:${row.id}`) ? words.popupPreparing : writeLockTitle}
+                            loading={busyHas(row.id, `prefsgate:${row.id}`) || busyHas(row.id, `prefsync:${row.id}`)}
+                            onClick={() => void prefsGate(row.id)}
+                          />
+                        ) : null}
+                      </div>
+                    </div>
+                  )}
+                  onCancel={() => closeDialog(row.id, 'prefs')}
+                />
+              )
+            })() : null}
 
             {/* Standalone cleanup popup ("Clean up old versions"): opens with
                 the preparation read already in flight (the menu handler fired
@@ -4796,17 +5285,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 and the operation console carries the run. Zero victims is an
                 honest dead end (confirm disabled), never a hidden no-op; a
                 failed read keeps the popup open with its own banner + Retry. */}
-            {c.cleanup ? (
+            {c.dialog === 'cleanup' ? (
               <KitModal
+                size="sm"
+                role="alertdialog"
                 title={words.cleanupPopupTitle}
                 body={(
                   <div className="oc-col oc-in">
-                    {c.cleanup.failed ? (
+                    {c.cleanup?.failed ? (
                       <>
                         <KitBanner tone="error" title={words.popupPrepFailed} body={c.cleanup.failed} action={{ label: words.popupRetry, onClick: () => openCleanup(row.id) }} />
                         <span className="oc-xs oc-muted">{words.cleanupUnreachable}</span>
                       </>
-                    ) : c.cleanup.plan ? (
+                    ) : c.cleanup?.plan ? (
                       c.cleanup.plan.wouldRemove.length > 0 ? (
                         <>
                           <div className="oc-preview">
@@ -4850,19 +5341,19 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                 )}
                 footer={(
                   <div className="oc-row">
-                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { cleanup: undefined })} />
+                    <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => closeDialog(row.id, 'cleanup')} />
                     <KitButton
                       size="sm"
                       variant="destructive"
                       label={words.cleanupConfirmBtn}
-                      disabled={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 || writeBusy !== undefined}
-                      title={!c.cleanup.plan || c.cleanup.plan.wouldRemove.length === 0 ? undefined : writeLockTitle}
+                      disabled={!c.cleanup?.plan || c.cleanup.plan.wouldRemove.length === 0 || writeBusy !== undefined}
+                      title={!c.cleanup?.plan || c.cleanup.plan.wouldRemove.length === 0 ? undefined : writeLockTitle}
                       loading={busyHas(row.id, `prune:${row.id}`)}
-                      onClick={() => { patchCard(row.id, { cleanup: undefined }); void pruneNow(row.id) }}
+                      onClick={() => { closeDialog(row.id, 'cleanup'); void pruneNow(row.id) }}
                     />
                   </div>
                 )}
-                onCancel={() => patchCard(row.id, { cleanup: undefined })}
+                onCancel={() => closeDialog(row.id, 'cleanup')}
               />
             ) : null}
 
@@ -5054,7 +5545,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     label={isReusePlan ? words.armReuseBtn : words.armInstallBtn(row.appVersion)}
                     disabled={!plan.reachable || Boolean(failGate)}
                     title={!plan.reachable ? words.armUnreachableTitle : failGate}
-                    onClick={() => patchCard(row.id, { confirmInstall: true, confirmUpgrade: false })}
+                    onClick={() => openDialog(row.id, 'install')}
                   />
                 </div>
                 </SubCard>
@@ -5065,8 +5556,10 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     disable confirm with the gate text. Confirm runs the
                     unchanged applyNow; the popup closes and the operation
                     console takes over. */}
-                {c.confirmInstall && plan.reachable ? (
+                {c.dialog === 'install' && plan.reachable ? (
                   <KitModal
+                    size="sm"
+                    role="alertdialog"
                     title={words.installPopupTitle}
                     body={(
                       <div className="oc-col oc-in">
@@ -5095,7 +5588,7 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                     )}
                     footer={(
                       <div className="oc-row">
-                        <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => patchCard(row.id, { confirmInstall: false })} />
+                        <KitButton size="sm" variant="ghost" label={words.cancelLabel} onClick={() => closeDialog(row.id, 'install')} />
                         <KitButton
                           size="sm"
                           variant="destructive"
@@ -5103,11 +5596,11 @@ export function RemoteInstance(props: { request: RequestFn; host: HostClient | n
                           disabled={writeBusy !== undefined || Boolean(failGate)}
                           title={failGate ?? writeLockTitle}
                           loading={busyHas(row.id, `apply:${row.id}`)}
-                          onClick={() => { patchCard(row.id, { confirmInstall: false }); void applyNow(row, isReusePlan) }}
+                          onClick={() => { closeDialog(row.id, 'install'); void applyNow(row, isReusePlan) }}
                         />
                       </div>
                     )}
-                    onCancel={() => patchCard(row.id, { confirmInstall: false })}
+                    onCancel={() => closeDialog(row.id, 'install')}
                   />
                 ) : null}
               </>

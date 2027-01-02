@@ -13,6 +13,61 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
+// ../../src/core/remote-common.ts
+function parseGlibcVersion(firstLine) {
+  const m = firstLine?.match(/(\d+\.\d+)/);
+  return m?.[1];
+}
+function nextRetryDelay(attempt) {
+  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
+}
+function compareSemver(a, b) {
+  const toSegs = (v) => {
+    const noBuild = v.trim().split("+")[0] ?? "";
+    const dash = noBuild.indexOf("-");
+    const corePart = dash === -1 ? noBuild : noBuild.slice(0, dash);
+    const prePart = dash === -1 ? null : noBuild.slice(dash + 1);
+    const core = [0, 1, 2].map((i) => {
+      const n = Number(corePart.split(".")[i]);
+      return Number.isFinite(n) ? n : 0;
+    });
+    return { core, pre: prePart === null ? null : prePart.split(".") };
+  };
+  const pa = toSegs(a);
+  const pb = toSegs(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1;
+  }
+  if (pa.pre === null && pb.pre === null) return 0;
+  if (pa.pre !== null && pb.pre === null) return -1;
+  if (pa.pre === null && pb.pre !== null) return 1;
+  const xa = pa.pre;
+  const xb = pb.pre;
+  for (let i = 0; i < Math.max(xa.length, xb.length); i += 1) {
+    const ia = xa[i];
+    const ib = xb[i];
+    if (ia === void 0) return -1;
+    if (ib === void 0) return 1;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) {
+      const va = Number(ia);
+      const vb = Number(ib);
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else if (na !== nb) {
+      return na ? -1 : 1;
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
+}
+var init_remote_common = __esm({
+  "../../src/core/remote-common.ts"() {
+    "use strict";
+  }
+});
+
 // ../../src/core/remote-instance.ts
 function engineErrorLine(reason) {
   const why = reason?.trim() || "unknown reason";
@@ -125,6 +180,9 @@ function decideUpgrade(o) {
   }
   if (o.from === target) {
     return { action: "noop", to: target, detail: `already on this version: ${target}` };
+  }
+  if (/^\d+\.\d+\.\d+$/.test(o.from) && /^\d+\.\d+\.\d+$/.test(target) && compareSemver(target, o.from) < 0) {
+    return { action: "refuse", to: o.from, detail: `cannot downgrade from ${o.from} to ${target} \u2014 writing nothing; use rollback to revert to an older version` };
   }
   return { action: "upgrade", to: target };
 }
@@ -532,6 +590,7 @@ var PROXY_DEFAULTS, EGRESS_DEFAULT, EGRESS_PROBE_URL, RECONNECT_DEFAULTS, DEFAUL
 var init_remote_instance = __esm({
   "../../src/core/remote-instance.ts"() {
     "use strict";
+    init_remote_common();
     PROXY_DEFAULTS = { enabled: true, localPort: 4711, remotePort: 2711, allow: [] };
     EGRESS_DEFAULT = "auto";
     EGRESS_PROBE_URL = "https://models.dev/api.json";
@@ -981,61 +1040,6 @@ var init_bin_cache = __esm({
     init_tar();
     log = createLogger("bin-cache");
     REGISTRY = "https://registry.npmjs.org";
-  }
-});
-
-// ../../src/core/remote-common.ts
-function parseGlibcVersion(firstLine) {
-  const m = firstLine?.match(/(\d+\.\d+)/);
-  return m?.[1];
-}
-function nextRetryDelay(attempt) {
-  return Math.min(6e4, 2e3 * 2 ** Math.max(0, attempt - 1));
-}
-function compareSemver(a, b) {
-  const toSegs = (v) => {
-    const noBuild = v.trim().split("+")[0] ?? "";
-    const dash = noBuild.indexOf("-");
-    const corePart = dash === -1 ? noBuild : noBuild.slice(0, dash);
-    const prePart = dash === -1 ? null : noBuild.slice(dash + 1);
-    const core = [0, 1, 2].map((i) => {
-      const n = Number(corePart.split(".")[i]);
-      return Number.isFinite(n) ? n : 0;
-    });
-    return { core, pre: prePart === null ? null : prePart.split(".") };
-  };
-  const pa = toSegs(a);
-  const pb = toSegs(b);
-  for (let i = 0; i < 3; i += 1) {
-    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1;
-  }
-  if (pa.pre === null && pb.pre === null) return 0;
-  if (pa.pre !== null && pb.pre === null) return -1;
-  if (pa.pre === null && pb.pre !== null) return 1;
-  const xa = pa.pre;
-  const xb = pb.pre;
-  for (let i = 0; i < Math.max(xa.length, xb.length); i += 1) {
-    const ia = xa[i];
-    const ib = xb[i];
-    if (ia === void 0) return -1;
-    if (ib === void 0) return 1;
-    const na = /^\d+$/.test(ia);
-    const nb = /^\d+$/.test(ib);
-    if (na && nb) {
-      const va = Number(ia);
-      const vb = Number(ib);
-      if (va !== vb) return va < vb ? -1 : 1;
-    } else if (na !== nb) {
-      return na ? -1 : 1;
-    } else if (ia !== ib) {
-      return ia < ib ? -1 : 1;
-    }
-  }
-  return 0;
-}
-var init_remote_common = __esm({
-  "../../src/core/remote-common.ts"() {
-    "use strict";
   }
 });
 
@@ -7792,38 +7796,93 @@ ${hint}` : ""}`);
       const instance = need(id);
       const from = instance.appVersion;
       if (instance.enabled === false) return { ok: false, changed: false, from, to: upgradeOpts.to?.trim() ?? "", detail: `the instance is disabled \u2014 run ocrc remote set ${id} --enabled true first, then upgrade` };
-      const explicit = upgradeOpts.to?.trim();
-      const latest = explicit ? void 0 : await latestPublishedPack();
-      const decision = decideUpgrade({
-        from,
-        to: explicit,
-        latest: latest ? latest.ok ? { version: latest.pack.version } : { error: latest.error } : void 0
-      });
-      if (decision.action === "refuse") {
-        return { ok: false, changed: false, from, to: decision.to, detail: decision.detail };
-      }
-      const engineLatest = await latestEngineVersion();
-      const run = planUpgradeRun({
-        decision,
-        engineCurrent: instance.engineVersion,
-        enginePin: resolveEnginePin(),
-        engineLatest: engineLatest.ok ? engineLatest.version : void 0
-      });
-      if (run.kind === "refuse" || run.kind === "noop") {
-        return { ok: run.kind === "noop", changed: false, from, to: run.to, detail: run.detail };
+      let run;
+      let engineLatest;
+      let engineOnlyMode = false;
+      if (upgradeOpts.engineOnly === true) {
+        if (upgradeOpts.to?.trim()) {
+          return { ok: false, changed: false, from, to: "", detail: "engineOnly upgrade cannot be combined with an explicit target version \u2014 writing nothing" };
+        }
+        if (upgradeOpts.keepOld === true) {
+          return { ok: false, changed: false, from, to: from, detail: "engineOnly upgrade cannot be combined with keepOld \u2014 writing nothing" };
+        }
+        const latest = await latestPublishedPack({ bust: true });
+        if (!latest.ok) {
+          return { ok: false, changed: false, from, to: from, detail: `cannot verify the channel's latest OpenChamber pack (${latest.error}) \u2014 writing nothing` };
+        }
+        if (latest.pack.version !== from) {
+          return { ok: false, changed: false, from, to: from, detail: `OpenChamber channel latest is ${latest.pack.version}, but this record is pinned to ${from} \u2014 upgrade OpenChamber instead; writing nothing` };
+        }
+        engineLatest = await latestEngineVersion({ bust: true });
+        if (!engineLatest.ok) {
+          return { ok: false, changed: false, from, to: from, detail: `cannot read the latest OpenCode version (${engineLatest.error}) \u2014 writing nothing` };
+        }
+        const decision = decideUpgrade({ from, to: from });
+        if (decision.action === "refuse") {
+          return { ok: false, changed: false, from, to: decision.to, detail: decision.detail };
+        }
+        if (!instance.engineVersion) {
+          return { ok: false, changed: false, from, to: from, detail: 'remote OpenCode version is not recorded in the store pin \u2014 run "Check updates" or a full upgrade instead; writing nothing' };
+        }
+        const planned = planUpgradeRun({
+          decision,
+          engineCurrent: instance.engineVersion,
+          enginePin: resolveEnginePin(),
+          engineLatest: engineLatest.version
+        });
+        if (planned.kind === "refuse") {
+          return { ok: false, changed: false, from, to: planned.to, detail: planned.detail };
+        }
+        if (planned.kind === "noop") {
+          return {
+            ok: false,
+            changed: false,
+            from,
+            to: from,
+            detail: `OpenCode is already at channel latest (${engineLatest.version}) per the store pin (${instance.engineVersion}); if the remote machine reports an older version, run "Check updates" to reconcile the record`
+          };
+        }
+        if (planned.kind !== "engine-only") {
+          return { ok: false, changed: false, from, to: from, detail: `engineOnly upgrade resolved unexpected kind ${planned.kind} \u2014 writing nothing` };
+        }
+        engineOnlyMode = true;
+        run = planned;
+        pushLog(id, `engine-only upgrade: ${instance.engineVersion} \u2192 ${run.engineTo}`);
+      } else {
+        const explicit = upgradeOpts.to?.trim();
+        const latest = explicit ? void 0 : await latestPublishedPack();
+        const decision = decideUpgrade({
+          from,
+          to: explicit,
+          latest: latest ? latest.ok ? { version: latest.pack.version } : { error: latest.error } : void 0
+        });
+        if (decision.action === "refuse") {
+          return { ok: false, changed: false, from, to: decision.to, detail: decision.detail };
+        }
+        engineLatest = await latestEngineVersion();
+        const planned = planUpgradeRun({
+          decision,
+          engineCurrent: instance.engineVersion,
+          enginePin: resolveEnginePin(),
+          engineLatest: engineLatest.ok ? engineLatest.version : void 0
+        });
+        if (planned.kind === "refuse" || planned.kind === "noop") {
+          return { ok: planned.kind === "noop", changed: false, from, to: planned.to, detail: planned.detail };
+        }
+        run = planned;
       }
       const to = run.to;
       if (run.kind !== "engine-only" && !await packReleaseAvailable(to)) {
         return { ok: false, changed: false, from, to, detail: `the pack for ${to} is not published yet (ocrc-openchamber-pack-${to} missing or incomplete) \u2014 writing nothing` };
       }
       const wasOnline = rt(id).state === "online" || await remoteHealth(instance).catch(() => "000") === "200";
-      if (run.kind === "engine-only" || run.kind === "app+engine") {
+      if (!engineOnlyMode && (run.kind === "engine-only" || run.kind === "app+engine")) {
         pushLog(id, `engine follows the channel: ${instance.engineVersion ?? "(unset)"} \u2192 ${run.engineTo}${engineLatest.ok ? "" : " (channel probe failed; keeping the effective pin)"}`);
       }
       if (run.kind === "app" || run.kind === "app+engine") {
         pushLog(id, `upgrade: ${from} \u2192 ${to} (old version slots cleaned automatically on success; --keep-old keeps them)`);
         opts.store.update(id, { appVersion: to });
-      } else {
+      } else if (!engineOnlyMode) {
         pushLog(id, `OpenChamber is already ${to} \u2014 installing only the engine, not reinstalling the app`);
       }
       const engineTo = "engineTo" in run ? run.engineTo : instance.engineVersion;
@@ -7835,6 +7894,9 @@ ${hint}` : ""}`);
       });
       if (!result.ok) return { ...result, changed: false, from, to };
       const sweep = async () => {
+        if (run.kind === "engine-only") {
+          return "; OpenChamber unchanged (old version slots untouched)";
+        }
         if (upgradeOpts.keepOld) {
           pushLog(id, "--keep-old: keeping old version slots (rollback / prune still available)");
           return "; old version slots kept per --keep-old";
@@ -9747,7 +9809,17 @@ function createRemoteInstanceOps({
           const inst = store.get(op.id);
           if (!inst) return { status: 404, body: { error: "no such instance" } };
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled \u2014 run ocrc remote set ${op.id} --enabled true first, then upgrade` } };
-          const to = typeof op.payload?.to === "string" ? op.payload.to.trim() : "";
+          const engineOnly = op.payload?.engineOnly;
+          if (engineOnly !== void 0 && typeof engineOnly !== "boolean") {
+            return { status: 400, body: { error: "invalid engineOnly: expected a boolean" } };
+          }
+          if (engineOnly === true && op.payload?.to !== void 0) {
+            return { status: 400, body: { error: "engineOnly cannot be combined with an explicit target version" } };
+          }
+          if (engineOnly === true && op.payload?.keepOld === true) {
+            return { status: 400, body: { error: "engineOnly cannot be combined with keepOld" } };
+          }
+          const to = !engineOnly && typeof op.payload?.to === "string" ? op.payload.to.trim() : "";
           if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
             return { status: 400, body: { error: `invalid to: ${to} (expected x.y.z)` } };
           }
@@ -9758,8 +9830,7 @@ function createRemoteInstanceOps({
             const bytes = createJobProgress();
             job.progress = bytes.progress;
             return manager.upgrade(op.id, {
-              ...to ? { to } : {},
-              ...op.payload?.keepOld === true ? { keepOld: true } : {},
+              ...engineOnly ? { engineOnly: true } : { ...to ? { to } : {}, ...op.payload?.keepOld === true ? { keepOld: true } : {} },
               onStep: (key, phase) => {
                 applyStepEvent(job, key, phase);
                 bytes.onStep(key, phase);

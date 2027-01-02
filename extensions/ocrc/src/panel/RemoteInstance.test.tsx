@@ -20,9 +20,15 @@ import { RemoteInstance } from './RemoteInstance.js'
  *     machines must never look like two different products;
  *   · the primary action advances with state (not installed → check & install;
  *     stopped → start; online → open UI), at most 3 solid buttons per card
- *     (primary + create pairing link + logs); "stop", "upgrade to X" and
- *     "check updates" live in the "···" menu (production-safety friction /
- *     asymmetric risk);
+ *     (primary + create pairing link + logs); "stop", "upgrade to X" /
+ *     "upgrade OpenCode to Y" and "check updates" live in the "···" menu, and
+ *     Details also surfaces direct in-row upgrade buttons for OpenChamber and
+ *     OpenCode;
+ *   · Config & credentials, OpenChamber extensions, and OpenChamber
+ *     preferences live as 1-line compact management summary rows on the card
+ *     opening dedicated `size="lg"` management dialogs (`role="dialog"`);
+ *     popups and dialogs are gates/workspaces, never run surfaces — every
+ *     write closes its dialog on accept and runs in OperationConsole;
  *   · installing takes two steps: check (read-only) first, then an explicit
  *     confirmation;
  *   · removing a server asks once; an unreachable service is reported as
@@ -411,7 +417,9 @@ describe('remote server cards', () => {
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await act(async () => { screen.getByText(en.moreLabel).click() })
     await act(async () => { screen.getByText(en.configDiffLabel).click() })
-    await waitFor(() => expect(screen.getByText(/Config diff \(controller/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
+    expect(screen.getByText(en.configDialogTitle)).toBeTruthy()
+    expect(screen.getByText(en.configTitle)).toBeTruthy()
     // Table (direction A): leaves render by file name, directory rows are bold
     // + a gray "N files" note; peer rows get the "pull only | delete" segment.
     expect(screen.getByText('new.md')).toBeTruthy()
@@ -438,53 +446,70 @@ describe('remote server cards', () => {
 
     // The dry-run carries the tree checks' minimal cover (whole checked
     // directories are sent as directories); changed.md is now "pull" and out
-    // of the push set.
+    // of the push set. Dry-runs stay inside the Config dialog and refresh the
+    // diff once settled.
     await act(async () => { screen.getByText(en.dryRunBtn).click() })
-    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncconfig')).toBe(true))
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'synced 2 files'))).toBeTruthy())
+    expect(screen.getByRole('dialog')).toBeTruthy()
     let last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect(last).toBeTruthy()
     expect((last as { body: { payload: { dryRun: boolean; deletes: string[]; keyDeletes: string[]; only: string[] } } }).body.payload)
       .toEqual({ dryRun: true, deletes: [], keyDeletes: [], only: ['skill'] })
 
-    // A pull that overwrites local values → two-stage confirmation.
+    // Helper to reopen the Config dialog via its card Manage button (cached
+    // diff + lifted tree state — zero redundant configdiff SSH).
+    const reopenConfigDialog = async () => {
+      const before = calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff').length
+      const rowEl = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+      await act(async () => { within(rowEl).getByRole('button', { name: en.manageLabel }).click() })
+      await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
+      expect(calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff')).toHaveLength(before)
+    }
+
+    // A pull that overwrites local values → two-stage confirmation; confirming
+    // closes the dialog and runs in OperationConsole.
     await act(async () => { screen.getByText(en.pullBtn(1)).click() })
     await act(async () => { screen.getByText(en.pullConfirmBtn(1, en.pullOverwriteTail(1))).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'pullfiles')).toBe(true))
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'pulled back 1 file'))).toBeTruthy())
     const pull = calls.filter((c) => (c.body as { op?: string })?.op === 'pullfiles').pop()
     // A whole-directory check compresses to the directory path (the bridge
     // expands by prefix).
     expect((pull as { body: { payload: { paths: string[]; dryRun: boolean } } }).body.payload)
       .toEqual({ paths: ['command'], dryRun: false })
 
-    // Config-key deletion + sync (the label keeps the bare collection:key in
-    // the mono column).
+    // Reopen #1 (cached diff, zero SSH) -> Config-key deletion + sync.
+    await reopenConfigDialog()
     await act(async () => { screen.getByText('provider:acc-provider').click() })
     await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(2))
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'synced 2 files'))).toBeTruthy())
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect(last).toBeTruthy()
     expect((last as { body: { payload: { dryRun: boolean; keyDeletes: string[]; deletes: string[] } } }).body.payload)
       .toMatchObject({ dryRun: false, keyDeletes: ['provider:acc-provider'], deletes: [] })
 
-    // ── File-deletion round trip (regression for a historical defect): deletes
-    //    carry bare relative paths ──
-    // The peer leaf's segment flips to "delete" → on screen together with the
-    // checked config-key deletion, both arrays correct at once (key families
-    // split: a `key:` prefix goes to keyDeletes, bare paths to deletes — the
-    // service matches deletes exactly against peerOnly).
+    // Reopen #2 -> File-deletion round trip: peer leaf flips to "delete".
+    await reopenConfigDialog()
     const delSegs = screen.getAllByRole('radio', { name: en.segDelete })
     await act(async () => { delSegs[delSegs.length - 1]!.click() })
     expect(screen.getByText(en.pillDelete(1))).toBeTruthy()
     await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(3))
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'synced 2 files'))).toBeTruthy())
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect((last as { body: { payload: { dryRun: boolean; deletes: string[]; keyDeletes: string[]; only: string[] } } }).body.payload)
       .toEqual({ dryRun: false, deletes: ['agent/old.md'], keyDeletes: ['provider:acc-provider'], only: ['skill'] })
 
-    // Dry-run sends the same payload: deletes go out too (a dry-run must not
-    // lose deletions).
+    // Reopen #3 -> Dry-run stays in-dialog (no reopen needed before final sync).
+    await reopenConfigDialog()
     await act(async () => { screen.getByText(en.dryRunBtn).click() })
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(4))
+    await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'synced 2 files'))).toBeTruthy())
+    expect(screen.getByRole('dialog')).toBeTruthy()
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect((last as { body: { payload: { dryRun: boolean; deletes: string[] } } }).body.payload)
       .toMatchObject({ dryRun: true, deletes: ['agent/old.md'] })
@@ -495,6 +520,7 @@ describe('remote server cards', () => {
     const dirDelSegs = screen.getAllByRole('radio', { name: en.segDelete })
     await act(async () => { dirDelSegs[0]!.click() })
     await act(async () => { screen.getByText(en.syncConfigBtn(1)).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig')).toHaveLength(5))
     last = calls.filter((c) => (c.body as { op?: string })?.op === 'syncconfig').pop()
     expect((last as { body: { payload: { deletes: string[] } } }).body.payload)
@@ -1790,7 +1816,7 @@ describe('upgrade path & operation console', () => {
     await waitFor(() => expect(screen.getByText(en.upgradeTo('2.5.0'))).toBeTruthy())
     await act(async () => { screen.getByText(en.upgradeTo('2.5.0')).click() })
     await waitFor(() => expect(screen.getByText(en.upgradeConfirmBtn('2.5.0'))).toBeTruthy())
-    expect(screen.getByText(/OpenCode will follow the channel to 2\.1\.4/)).toBeTruthy()
+    expect(screen.getByText(en.upgradeEngineFollowShort(en.upgradeKvTransition('2.0.27', '2.1.4')))).toBeTruthy()
   })
 
   it('never-downgrade display: no engine info row when the channel is not newer (equal / older / lookup failed)', async () => {
@@ -3257,26 +3283,42 @@ describe('R3 regressions', () => {
     const ignoreBtn = screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement
     expect(ignoreBtn.disabled).toBe(false)
 
-    // (a) ignore itself is a write: while ignoreadd is held, the start button
-    // is mutex-disabled by the write lock.
+    // (a) ignore itself is a write: while ignoreadd is held, dialog write
+    // buttons disable while header Refresh stays enabled (read-exempt).
     await act(async () => { ignoreBtn.click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'ignoreadd')).toBe(true))
+    await waitFor(() => expect((screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement).disabled).toBe(true))
+    expect((screen.getByRole('button', { name: en.syncAuthBtn }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: en.dryRunBtn }) as HTMLButtonElement).disabled).toBe(true)
+    expect(xBtn.disabled).toBe(true)
+    expect((within(screen.getByRole('dialog')).getByRole('button', { name: en.refreshLabel }) as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { releaseIgnore!() })
+    await waitFor(() => expect((screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement).disabled).toBe(false))
+
+    // (b) clicking syncConfigBtn closes the dialog and starts the write job:
+    // card's start button disables with the lock reason, and reopening Config
+    // via Manage (cached diff, zero SSH) shows dialog write buttons disabled
+    // while header Refresh remains enabled (read-exempt).
+    const configDiffCountBeforeSync = calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff').length
+    await act(async () => { screen.getByText(/Sync config \(push/).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncconfig')).toBe(true))
     const startBtn = screen.getByRole('button', { name: en.start }) as HTMLButtonElement
     await waitFor(() => expect(startBtn.disabled).toBe(true))
-    expect(startBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Add ignore rule"/)
-    await act(async () => { releaseIgnore!() })
-    await waitFor(() => expect(startBtn.disabled).toBe(false))
-
-    // (b) while another write job (sync config) runs: both ignore entries
-    // disable + reason title.
-    await act(async () => { screen.getByText(/Sync config \(push/).click() })
-    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'syncconfig')).toBe(true))
-    await waitFor(() => expect((screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement).disabled).toBe(true))
+    expect(startBtn.closest('[title]')?.getAttribute('title')).toMatch(/"Sync config"/)
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${STOPPED.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'configdiff')).toHaveLength(configDiffCountBeforeSync)
     const ignoreBtnLocked = screen.getByRole('button', { name: en.diffIgnore }) as HTMLButtonElement
+    await waitFor(() => expect(ignoreBtnLocked.disabled).toBe(true))
     expect(ignoreBtnLocked.closest('[title]')?.getAttribute('title')).toMatch(/"Sync config"/)
     const xBtnLocked = screen.getByText('**/__pycache__/').parentElement!.querySelector('button') as HTMLButtonElement
     expect(xBtnLocked.disabled).toBe(true)
     expect(xBtnLocked.getAttribute('title')).toMatch(/"Sync config"/)
+    expect((screen.getByRole('button', { name: en.syncConfigBtn(1) }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: en.syncAuthBtn }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(screen.getByRole('dialog')).getByRole('button', { name: en.refreshLabel }) as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('engineError appears exactly once: the reuse-mode FAIL row carries it and no extra "OpenCode version requirement" banner stacks', async () => {
@@ -3365,10 +3407,15 @@ describe('R3 regressions', () => {
     await act(async () => { screen.getByText(en.configDiffLabel).click() })
     await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy())
-    // The second attempt fails: the old OK line must be cleared, leaving only
-    // the card-level error banner with the failure detail.
+    // Reopen via Manage (cached diff, zero SSH): the second attempt fails and
+    // clears the previous OK line, leaving only the card-level error banner.
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
     expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
     expect(screen.getByText(/ssh write failed: Permission denied/)).toBeTruthy()
@@ -3394,8 +3441,13 @@ describe('R5 regressions', () => {
     await act(async () => { screen.getByText(en.configDiffLabel).click() })
     await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy())
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy())
     expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
     expect(screen.getAllByText(/background service unreachable/).length).toBeGreaterThan(0)
@@ -3817,10 +3869,15 @@ describe('R7 regressions (sync echo / concurrent busy / reuse confirmation / dup
     await act(async () => { screen.getByText(en.configDiffLabel).click() })
     await waitFor(() => expect(screen.getByText(en.syncAuthBtn)).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeTruthy(), { timeout: 5000 })
     expect(screen.getByTestId('console-' + ROW.id)).toBeTruthy()
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'job')).toBe(true)
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
     await act(async () => { screen.getByText(en.syncAuthBtn).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy(), { timeout: 4000 })
     expect(screen.queryByText(en.resultLine(en.syncOk, 'credentials written to the remote (0600)'))).toBeNull()
     expect(screen.queryByTestId('console-' + ROW.id)).toBeNull()
@@ -4057,15 +4114,17 @@ describe('start consent card & upgrade keep-old', () => {
 
     // Default off = sweep the old version slot automatically (CLI/panel
     // convention).
-    expect(screen.getByText(/the old version slot is cleaned up automatically/)).toBeTruthy()
-    expect(screen.queryByText(/roll back to the old version/)).toBeNull()
-    const keepSwitch = screen.getByRole('switch', { name: en.keepOldSwitch }) as HTMLInputElement
+    expect(screen.getByText(en.upgradeSlotCleanShort)).toBeTruthy()
+    expect(screen.getByText(en.keepOldOff)).toBeTruthy()
+    expect(screen.queryByText(en.upgradeSlotKeepShort)).toBeNull()
+    const keepSwitch = screen.getByRole('switch', { name: new RegExp(en.keepOldSwitch) }) as HTMLButtonElement
     expect(keepSwitch.getAttribute('aria-checked')).toBe('false')
 
-    // Switch on: the banner re-voices the "kept" wording; confirming sends
-    // keepOld:true.
+    // Switch on: the KV row and switch description re-voice to "kept";
+    // confirming sends keepOld:true.
     await act(async () => { fireEvent.click(keepSwitch) })
-    await waitFor(() => expect(screen.getByText(/the old version slot is kept — roll back to the old version if something breaks/)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(en.upgradeSlotKeepShort)).toBeTruthy())
+    expect(screen.getByText(en.keepOldOn)).toBeTruthy()
     await act(async () => { screen.getByText(en.upgradeConfirmBtn('2.5.0')).click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
     const upgrade = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
@@ -4560,7 +4619,7 @@ describe('OpenChamber extensions card', () => {
     ],
   }
 
-  it('renders unconditionally without ssh; refresh loads the list; defaults select ocrc off, grants off, and toggling grants shows them', async () => {
+  it('renders unconditionally without ssh; Manage auto-loads the list; defaults select ocrc off, grants off, and toggling grants shows them', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -4569,25 +4628,23 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    // Both new SubCards render collapsed and ask for nothing on mount.
-    expect(screen.getByRole('button', { name: new RegExp(en.extTitle) })).toBeTruthy()
-    expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
+    // Both management summary rows render on the card and ask for nothing on mount.
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    expect(within(extRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
+    expect(within(prefsRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
-    // Collapsed resting summary says "not read yet" (never "unknown" —
-    // nothing was fetched), and the head names the body it toggles.
+    // Resting summary says "not read yet" (never "unknown").
     expect(screen.getAllByText(en.extSummaryUnread).length).toBeGreaterThan(0)
-    const extHead = screen.getByRole('button', { name: new RegExp(en.extTitle) })
-    const extBodyId = extHead.getAttribute('aria-controls') ?? ''
-    expect(extBodyId).toBeTruthy()
 
-    await act(async () => { extHead.click() })
-    expect(document.getElementById(extBodyId)).toBeTruthy()
-    expect(screen.getByRole('button', { name: en.extRefresh })).toBeTruthy()
-    expect(calls.some((c) => (c.body as { op?: string })?.op === 'extlist')).toBe(false)
-
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    // Clicking Manage opens the management dialog and auto-fetches extlist once.
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(within(dialog).getByRole('button', { name: en.extRefresh })).toBeTruthy()
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy())
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'extlist')).toHaveLength(1)
     expect((screen.getByRole('checkbox', { name: 'Resource Monitor' }) as HTMLElement).getAttribute('aria-checked')).toBe('true')
     expect((screen.getByRole('checkbox', { name: 'OCRC' }) as HTMLElement).getAttribute('aria-checked')).toBe('false')
     expect(screen.getByText(en.extStateSame('1.6.0'))).toBeTruthy()
@@ -4604,7 +4661,7 @@ describe('OpenChamber extensions card', () => {
     expect(screen.queryByText(en.extGrantsNotCarried)).toBeNull()
   })
 
-  it('extsync gate-then-run on a safe plan: one click issues a ctx-less dry-run (no popup) then the real 202 job with ctx; the write lock holds the real run', { timeout: 20_000 }, async () => {
+  it('extsync gate-then-run on a safe plan: one click issues a ctx-less dry-run (no alertdialog), closes the dialog, then runs the real 202 job with ctx', { timeout: 20_000 }, async () => {
     let jobTicks = 0
     const syncPayloads: Array<Record<string, unknown> | undefined> = []
     let extlistCalls = 0
@@ -4618,9 +4675,6 @@ describe('OpenChamber extensions card', () => {
       if (body?.op === 'extsync') {
         syncPayloads.push(body.payload)
         if (body.payload?.dryRun === true) {
-          // The gate's fresh plan: the selected extension is unchanged (safe).
-          // A plain reply keeps the unit shortcut; the real run below is the
-          // 202 job the service always returns.
           return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor unchanged', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
         }
         return { status: 202, body: { jobId: 'job-extsync-safe' } }
@@ -4634,31 +4688,29 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(extlistCalls).toBe(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
 
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // One click ran the gate read and then the real op (safe plan): the
-    // recorded payload sequence is exactly [dry-run snapshot, real snapshot],
-    // no popup mounts anywhere on the safe path, and the console mounts only
-    // for the real run (the gate read is ctx-less).
+    // One click ran the gate read, closed the dialog, and started the real op:
+    // recorded payload sequence is [dry-run snapshot, real snapshot], no
+    // alertdialog or dialog remains open, and the card console + write lock
+    // carry the real run.
     await waitFor(() => expect(syncPayloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(syncPayloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: false, dryRun: true })
     expect(syncPayloads[1]).toEqual({ ids: ['resource-monitor'], carryGrants: false })
     expect(screen.queryByRole('alertdialog')).toBeNull()
     await waitFor(() => expect(document.querySelector('[data-testid^="console-"]')).toBeTruthy(), { timeout: 8000 })
-    // The safe path's real run keeps the trigger loading (the gate's run
-    // encompasses it) with the preparing title; the write lock lands on the
-    // card's OTHER write controls with the sync busy wording.
-    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.popupPreparing))
     await waitFor(() => expect(screen.getByRole('button', { name: en.createPairLink }).closest('.oc-kit')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyExtSync)))
     await act(async () => { await Promise.resolve() })
     await waitFor(() => expect(extlistCalls).toBe(2), { timeout: 8000 })
     await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy(), { timeout: 8000 })
   })
 
-  it('a destructive gate plan opens the popup; confirm sends the consented snapshot with ctx, cancel sends nothing (en → zh-CN)', async () => {
+  it('a destructive gate plan arms inline inside role="dialog" (zero nested alertdialog); Cancel disarms in-place, Confirm sends snapshot with ctx (en → zh-CN)', async () => {
     const fake = makeHost()
     const payloads: Array<Record<string, unknown> | undefined> = []
     let realJobTicks = 0
@@ -4669,11 +4721,8 @@ describe('OpenChamber extensions card', () => {
       if (body?.op === 'extsync') {
         payloads.push(body.payload)
         if (body.payload?.dryRun === true) {
-          // The gate's fresh plan says the SELECTED extension would update —
-          // destructive, while the rendered list row still says "installed".
           return { status: 200, body: { ok: true, detail: 'dry run: resource-monitor would update v1.5.0 -> v1.6.0', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'dry-run', detail: 'would update v1.5.0 -> v1.6.0' }] } }
         }
-        // The real run is a 202 job; the console carries it.
         return { status: 202, body: { jobId: 'job-extsync-destructive' } }
       }
       if (body?.op === 'job') {
@@ -4685,33 +4734,36 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'OCRC' })).toBeTruthy())
-    // The rendered list row says "installed", but the gate's fresh plan says
-    // destructive → the popup MUST appear (consent reads the dry-run, never
-    // the SubCard rows).
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // The gate's fresh plan says destructive → the popup renders THE GATE'S
-    // plan rows (would update), not the stale on-screen state.
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    // Destructive plan arms inline `.oc-modal-confirm` inside role="dialog" —
+    // never a nested role="alertdialog".
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(dialog.querySelector('.oc-modal-body .oc-modal-confirm')).toBeTruthy()
     expect(screen.getByText(en.extPopupTitle(1))).toBeTruthy()
     expect(screen.getByText(/would update v1\.5\.0 -> v1\.6\.0/)).toBeTruthy()
     expect(screen.getByText(en.extPopupNeverRegistry)).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: en.extConfirmArmBtn(1) })).toBeTruthy()
     // Bilingual: switch mid-open.
     await act(async () => { fake.emitLocale('zh-CN') })
     expect(screen.getByText(zhCN.extPopupTitle(1))).toBeTruthy()
     expect(screen.getByText(zhCN.extPopupHead)).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: zhCN.extConfirmArmBtn(1) })).toBeTruthy()
     await act(async () => { fake.emitLocale('en') })
-    // Cancel sends nothing.
-    await act(async () => { screen.getByRole('button', { name: en.cancelLabel }).click() })
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    // Cancel disarms in-place while the management dialog stays open.
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: en.cancelLabel })) })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeNull())
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy()
     expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(0)
-    // Re-open, confirm → the real op runs the consented snapshot with ctx
-    // (the confirm lives inside the dialog — same label as the card trigger).
+    // Re-arm, confirm → closes dialog and runs the consented snapshot with ctx.
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
-    await act(async () => { within(dialog).getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => document.querySelector('.oc-modal-confirm'))
+    await act(async () => { within(screen.getByRole('dialog')).getByRole('button', { name: en.extConfirmArmBtn(1) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
     const real = payloads.find((p) => p?.dryRun !== true)
     expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
@@ -4720,7 +4772,8 @@ describe('OpenChamber extensions card', () => {
     await waitFor(() => expect(screen.getByText(new RegExp(en.resultLine(en.syncOk, 'sync-extensions: 1 installed')))).toBeTruthy(), { timeout: 8000 })
   })
 
-  it('ticking carry grants before the click lands carryGrants:true in BOTH gate and real op (snapshot flows through)', async () => {    const payloads: Array<Record<string, unknown> | undefined> = []
+  it('ticking carry grants before the click lands carryGrants:true in BOTH gate and real op (snapshot flows through)', async () => {
+    const payloads: Array<Record<string, unknown> | undefined> = []
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -4736,8 +4789,8 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
     await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
@@ -4747,14 +4800,13 @@ describe('OpenChamber extensions card', () => {
     expect(payloads[1]).toEqual({ ids: ['resource-monitor'], carryGrants: true })
   })
 
-  // ── The classified set is the run set (invariant, pinned) ────────────────
-  // These tests are written pre-fix-failing: the pre-fix delegation
-  // (parameter-less syncExtNow/syncPrefsNow at classification time) re-derived
-  // the set from live card state, so a control ticked while the gate read was
-  // in flight joined the real op absent from the classified plan. The
-  // divergence is asserted, not assumed.
+  // ── Mid-gate edit cancellation & snapshot invariants ─────────────────────
+  // Editing a checkbox or carryGrants while the gate read is in flight bumps
+  // extGateSeqRef and cancels the stale gate cleanly (zero unintended writes,
+  // no stale arm); an unedited confirm path still runs the exact classified
+  // snapshot { ids, carryGrants }.
 
-  it('invariant: a checkbox ticked mid-gate never joins the real op — the recorded extsync ids equal the click-time snapshot', { timeout: 20_000 }, async () => {
+  it('invariant: a checkbox ticked mid-gate cancels the stale in-flight gate (zero unintended writes)', { timeout: 20_000 }, async () => {
     let release!: () => void
     const holdGate = new Promise<void>((resolve) => { release = resolve })
     const payloads: Array<Record<string, unknown> | undefined> = []
@@ -4774,23 +4826,19 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'OCRC' })).toBeTruthy())
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // The gate read is now in flight. Tick the OCRC checkbox UNDER it — a
-    // checkbox the classified plan never saw.
+    // Tick OCRC mid-gate -> bumps extGateSeqRef and cancels the stale dry-run.
     await act(async () => { screen.getByRole('checkbox', { name: 'OCRC' }).click() })
-    await act(async () => { release(); await holdGate })
-    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
-    // The real op carries exactly the click-time ids — the late-ticked row is
-    // absent. (Pre-fix delegation re-derived from live state and would send
-    // both ids.)
-    const real = payloads.find((p) => p?.dryRun !== true)
-    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+    await act(async () => { release(); await Promise.resolve() })
+    expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(0)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
   })
 
-  it('invariant: flipping carryGrants mid-gate is ignored — the recorded extsync carryGrants equals the click-time snapshot (false)', { timeout: 20_000 }, async () => {
+  it('invariant: flipping carryGrants mid-gate cancels the stale in-flight gate (zero unintended grant writes)', { timeout: 20_000 }, async () => {
     let release!: () => void
     const holdGate = new Promise<void>((resolve) => { release = resolve })
     const payloads: Array<Record<string, unknown> | undefined> = []
@@ -4810,21 +4858,18 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // Flip carryGrants ON while the gate spinner runs (carry OFF at click):
-    // the pre-fix live read would push the grants — a peer capability write
-    // with no ask.
     await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
-    await act(async () => { release(); await holdGate })
-    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
-    const real = payloads.find((p) => p?.dryRun !== true)
-    expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
+    await act(async () => { release(); await Promise.resolve() })
+    expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(0)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
   })
 
-  it('invariant (destructive path): the popup consents to { ids, carryGrants } as ONE snapshot and the op runs exactly that pair, even when the checkboxes changed under it', { timeout: 20_000 }, async () => {
+  it('invariant (destructive path): unedited gate consents to { ids, carryGrants } as ONE snapshot and confirm runs that exact pair', { timeout: 20_000 }, async () => {
     let release!: () => void
     const holdGate = new Promise<void>((resolve) => { release = resolve })
     const payloads: Array<Record<string, unknown> | undefined> = []
@@ -4844,16 +4889,18 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('checkbox', { name: en.extCarryGrants })).toBeTruthy())
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // Pre-scrim window: flip carryGrants ON mid-gate on a DESTRUCTIVE plan.
-    await act(async () => { screen.getByRole('checkbox', { name: en.extCarryGrants }).click() })
     await act(async () => { release(); await holdGate })
-    // The popup consents to the click-time pair.
-    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
-    await act(async () => { within(dialog).getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    // Unedited destructive dry-run arms inline `.oc-modal-confirm` inside role="dialog".
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(dialog.querySelector('.oc-modal-confirm')).toBeTruthy()
+    expect(payloads[0]).toEqual({ ids: ['resource-monitor'], carryGrants: false, dryRun: true })
+    await act(async () => { within(dialog).getByRole('button', { name: en.extConfirmArmBtn(1) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
     const real = payloads.find((p) => p?.dryRun !== true)
     expect(real).toEqual({ ids: ['resource-monitor'], carryGrants: false })
@@ -4870,14 +4917,14 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText('login to the remote OpenChamber failed (HTTP 401)')).toBeTruthy())
     expect(screen.getByText(/note from list/)).toBeTruthy()
     expect(screen.queryByText(en.extStateSame('1.6.0'))).toBeNull()
     expect(screen.queryByText(en.extStateAbsent)).toBeNull()
     expect(screen.queryByText(/Sync selected extensions/)).toBeNull()
-    // Refresh stays available to retry.
+    // Refresh stays available in headerAction to retry.
     expect(screen.getByRole('button', { name: en.extRefresh })).toBeTruthy()
   })
 
@@ -4890,8 +4937,8 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText(en.extNone)).toBeTruthy())
     const sync = screen.getByRole('button', { name: en.extSyncBtn(0) }) as HTMLButtonElement
     expect(sync.disabled).toBe(true)
@@ -4907,9 +4954,9 @@ describe('OpenChamber extensions card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    expect(screen.getByRole('button', { name: new RegExp(en.extTitle) })).toBeTruthy()
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    expect(within(extRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText(en.extHint)).toBeTruthy())
     expect(screen.getByText(en.extCarryGrants)).toBeTruthy()
     expect(screen.getByText(en.extStateAbsent)).toBeTruthy()
@@ -4923,7 +4970,7 @@ describe('OpenChamber extensions card', () => {
     expect(screen.getByText(en.extHint)).toBeTruthy()
   })
 
-  it('the resting SubCard summaries say "not read yet" in both locales', async () => {
+  it('the resting management summary rows say "not read yet" in both locales', async () => {
     const fake = makeHost()
     const { request } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
@@ -4952,7 +4999,7 @@ describe('OpenChamber preferences card', () => {
     ],
   }
 
-  it('renders unconditionally without ssh; refresh fills the plan (default selection local-present) and merged counts', async () => {
+  it('renders unconditionally without ssh; Manage auto-loads the plan (default selection local-present) and merged counts', async () => {
     const { request, calls } = fakeRequest((call) => {
       const body = call.body as { op?: string } | undefined
       if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
@@ -4961,15 +5008,17 @@ describe('OpenChamber preferences card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    expect(screen.getByRole('button', { name: new RegExp(en.prefsTitle) })).toBeTruthy()
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    expect(within(prefsRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
     expect(screen.getAllByText(en.prefsSummaryUnread).length).toBeGreaterThan(0)
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
 
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
-    expect(screen.getByRole('button', { name: en.prefsRefresh })).toBeTruthy()
-    expect(calls.some((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toBe(false)
-    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(within(dialog).getByRole('button', { name: en.prefsRefresh })).toBeTruthy()
     await waitFor(() => expect(screen.getByText(en.prefsStateMerged(41))).toBeTruthy())
+    expect(calls.filter((c) => (c.body as { op?: string })?.op === 'prefsinfo')).toHaveLength(1)
     expect(screen.getByText('changed 41, added 0, keptRemote 3')).toBeTruthy()
     expect(screen.getByText(en.prefsStateChanged)).toBeTruthy()
     expect(screen.getAllByText(en.prefsStateNew)).toHaveLength(2)
@@ -4979,7 +5028,7 @@ describe('OpenChamber preferences card', () => {
     expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) })).toBeTruthy()
   })
 
-  it('prefssync gate-then-run on a destructive plan: the fresh-plan popup shows the carry rows + guarantees; confirm runs the consented snapshot', { timeout: 20_000 }, async () => {
+  it('prefssync gate-then-run on a destructive plan: inline confirm shows carry rows + guarantees inside role="dialog"; confirm closes dialog and runs snapshot', { timeout: 20_000 }, async () => {
     const payloads: Array<Record<string, unknown> | undefined> = []
     let infoCalls = 0
     let realJobTicks = 0
@@ -4993,7 +5042,6 @@ describe('OpenChamber preferences card', () => {
       if (body?.op === 'prefssync') {
         payloads.push(body.payload)
         if (body.payload?.dryRun === true) {
-          // The gate's fresh plan — destructive (merged/changed rows).
           return { status: 200, body: { ok: true, detail: 'dry run', wrote: [], notes: [], plan: PREFS_INFO.files } }
         }
         return { status: 202, body: { jobId: 'job-prefsync-destructive' } }
@@ -5007,14 +5055,17 @@ describe('OpenChamber preferences card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(infoCalls).toBe(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: en.prefsSyncBtn(4) })).toBeTruthy())
 
     await act(async () => { screen.getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
-    // The gate plan is destructive → the popup renders the carry rows plus
-    // the standing guarantees; the real op waits for consent.
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    // Destructive plan arms inline `.oc-modal-confirm` inside role="dialog"
+    // (zero nested alertdialog); armed confirm button shows overwrite count (2).
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(dialog.querySelector('.oc-modal-body .oc-modal-confirm')).toBeTruthy()
     expect(screen.getByText(en.prefsPopupTitle(4))).toBeTruthy()
     expect(screen.getByText(en.prefsPopupHead)).toBeTruthy()
     expect(screen.getByText(en.prefsPopupBackupNote)).toBeTruthy()
@@ -5022,10 +5073,9 @@ describe('OpenChamber preferences card', () => {
     expect(screen.getByText(en.prefsPopupSwitchesNote)).toBeTruthy()
     expect(payloads).toHaveLength(1)
     expect(payloads[0]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'], dryRun: true })
-    // Confirm → the real op runs the consented snapshot with ctx (the confirm
-    // button lives inside the dialog — same label as the card trigger).
-    const dialog = screen.getByRole('alertdialog')
-    await act(async () => { within(dialog).getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
+    // Confirm → closes dialog and runs the consented snapshot with ctx.
+    await act(async () => { within(dialog).getByRole('button', { name: en.prefsConfirmArmBtn(2) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
     expect(payloads[1]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json', 'plugin-switches.json'], dryRun: false })
     await waitFor(() => expect(document.querySelector('[data-testid^="console-"]')).toBeTruthy(), { timeout: 8000 })
@@ -5033,7 +5083,7 @@ describe('OpenChamber preferences card', () => {
     await waitFor(() => expect(infoCalls).toBe(2), { timeout: 8000 })
   })
 
-  it('a safe carry plan (all rows new/same) runs with no popup; the missing-local checkbox renders disabled', async () => {
+  it('a safe carry plan (all rows new/same) closes dialog and runs with no inline confirm; the missing-local checkbox renders disabled', async () => {
     const payloads: Array<Record<string, unknown> | undefined> = []
     const SAFE_INFO = {
       ok: true, detail: '4 preference file(s) checked', notes: [],
@@ -5059,21 +5109,19 @@ describe('OpenChamber preferences card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText(en.prefsStateMissing)).toBeTruthy())
-    // missing-local renders disabled: it cannot be ticked at all (§ the
-    // corrected classification facts).
     const missing = screen.getByRole('checkbox', { name: 'plugin-switches.json' }) as HTMLButtonElement & { disabled: boolean }
     expect(missing.getAttribute('aria-disabled') === 'true' || missing.disabled === true).toBe(true)
-    // Selected = the three local-present files, default-checked.
     const sync = screen.getByRole('button', { name: en.prefsSyncBtn(3) })
     await act(async () => { sync.click() })
-    // Safe plan: the real op runs with NO popup and no second click.
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
     expect(payloads[0]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json'], dryRun: true })
     expect(payloads[1]).toEqual({ files: ['settings.json', 'preferences.json', 'routing.json'], dryRun: false })
     expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
   })
 
   it('info.ok === false renders only the banner + notes (no plan rows, no sync button)', async () => {
@@ -5087,8 +5135,8 @@ describe('OpenChamber preferences card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText('failed to read the remote OpenChamber preference files: refused')).toBeTruthy())
     expect(screen.getByText(/plan note/)).toBeTruthy()
     expect(screen.queryByText(en.prefsStateMerged(41))).toBeNull()
@@ -5106,8 +5154,8 @@ describe('OpenChamber preferences card', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.prefsTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.prefsRefresh }).click() })
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByText(en.prefsHint)).toBeTruthy())
     expect(screen.getByText(en.prefsStateMerged(41))).toBeTruthy()
 
@@ -5657,14 +5705,15 @@ describe('gate reads are console-silent and lock-exempt (§2.0)', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
     // Mid-gate: the trigger shows the inline spinner + preparing title; NO
-    // modal anywhere on the safe path; NO console mounts.
+    // alertdialog or inline confirm mounts; NO console mounts.
     await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) }).closest('.oc-kit')?.getAttribute('title')).toBe(en.popupPreparing))
     expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
     expect(document.querySelector('[data-testid^="console-"][data-phase="running"]')).toBeNull()
     await act(async () => { release(); await holdGate })
   })
@@ -5714,22 +5763,28 @@ describe('lock-state split (§2.0 behavior change)', () => {
     // offline so the primary action is Start.
     await act(async () => { screen.getByRole('button', { name: en.start }).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    // Header Refresh stays read-exempt (never disabled under held write lock).
+    expect((screen.getByRole('button', { name: en.extRefresh }) as HTMLButtonElement).disabled).toBe(false)
     // Lock-exempt trigger: enabled under the lock.
     expect((screen.getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement).disabled).toBe(false)
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
-    // The safe plan landed under the lock → fall through to the popup; no
-    // write was auto-started by the click that predates the lock.
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
-    const confirm = within(screen.getByRole('alertdialog')).getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement
+    // The safe plan landed under the lock → arms inline `.oc-modal-confirm`
+    // inside role="dialog" with lock note and disabled Confirm; zero nested
+    // alertdialog and zero write auto-started.
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(dialog.querySelector('.oc-modal-confirm')).toBeTruthy())
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(screen.getByText(en.extConfirmLockNote)).toBeTruthy()
+    const confirm = within(dialog).getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
     expect(confirm.closest('[title]')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyUp))
     expect(calls.some((c) => (c.body as { op?: string })?.op === 'extsync' && (c.body as { payload?: Record<string, unknown> })?.payload?.dryRun !== true)).toBe(false)
   })
 
-  it('a write that starts MID-GATE is seen: the safe plan falls through to the popup instead of auto-starting, and the existing lock slot survives', { timeout: 20_000 }, async () => {
+  it('a write that starts MID-GATE is seen: the safe plan falls through to inline confirm instead of auto-starting, and the existing lock slot survives', { timeout: 20_000 }, async () => {
     let release!: () => void
     const holdGate = new Promise<void>((resolve) => { release = resolve })
     const { request, calls } = fakeRequest(async (call) => {
@@ -5749,9 +5804,11 @@ describe('lock-state split (§2.0 behavior change)', () => {
     })
     await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
     await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
-    await act(async () => { screen.getByRole('button', { name: new RegExp(en.extTitle) }).click() })
-    await act(async () => { screen.getByRole('button', { name: en.extRefresh }).click() })
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    const refreshBtn = screen.getByRole('button', { name: en.extRefresh }) as HTMLButtonElement
+    expect(refreshBtn.disabled).toBe(false)
     // Click the sync button FIRST (the gate read starts, no lock yet)…
     await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
     await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'extsync' && (c.body as { payload?: Record<string, unknown> })?.payload?.dryRun === true)).toBe(true))
@@ -5761,10 +5818,12 @@ describe('lock-state split (§2.0 behavior change)', () => {
     await act(async () => { screen.getByRole('button', { name: en.start }).click() })
     await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
     await act(async () => { release(); await holdGate })
-    // The safe plan landed under the now-held lock: fall through to the popup,
-    // never an auto-start.
-    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
-    const confirm = within(screen.getByRole('alertdialog')).getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement
+    // The safe plan landed under the now-held lock: fall through to inline
+    // confirm inside role="dialog", never an auto-start.
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(dialog.querySelector('.oc-modal-confirm')).toBeTruthy())
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    const confirm = within(dialog).getByRole('button', { name: en.extSyncBtn(1) }) as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
     // The lock slot still names the START job (the gate's fall-through did not
     // overwrite it — one write lock per card).
@@ -5853,5 +5912,909 @@ describe('install popup (§2.1)', () => {
     await waitFor(() => expect(screen.getByText(en.planActionsHead)).toBeTruthy())
     expect((screen.getByRole('button', { name: en.armReuseBtn }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+})
+
+// ── 0.27.8 upgrade affordances, management dialogs, races & exclusivity ─────
+
+describe('0.27.8 upgrade affordance & engine-only path', () => {
+  const ENGINE_ONLY_ROW = {
+    ...STOPPED,
+    appVersion: '2.11.0',
+    status: { ...STOPPED.status, app: '2.11.0', engine: { path: '/home/user/.ocrc/remote/engine/opencode', version: '2.0.27' } },
+  }
+
+  const EXT_LIST_SAMPLE = {
+    ok: true, notes: [], detail: '1 local extension(s), 1 on the remote',
+    entries: [
+      {
+        id: 'resource-monitor', name: 'Resource Monitor', version: '1.6.0', source: 'git',
+        path: '/home/demo/.config/openchamber/extensions/resource-monitor', grants: ['service'], defaultSelected: true,
+        remote: {
+          id: 'resource-monitor', version: '1.6.0', enabled: true,
+          path: '/home/demo/.ocrc/extensions/resource-monitor',
+          capabilities: { requested: ['service'], granted: ['service'] },
+        },
+        remoteGrants: ['service'], disabled: false, state: 'installed',
+      },
+    ],
+  }
+
+  const CONFIG_DIFF_SAMPLE = {
+    localDir: '/home/u/.config/opencode',
+    add: ['skill/new.md'],
+    change: ['opencode.json'],
+    same: [],
+    peerOnly: ['agent/old.md'],
+    unknown: [],
+    auth: { local: true, peer: false },
+    ignore: { patterns: [], filtered: 0 },
+    syncEntries: ['opencode.json', 'skills', 'agents'],
+    syncScope: {},
+    plan: {
+      basename: 'opencode.json', configChanged: true, files: ['opencode.json', 'skill/new.md'], deletes: [],
+      keyDeletes: { requested: [], removed: [] },
+      keyDeleteCandidates: [{ collection: 'provider', key: 'old-prov' }],
+      droppedManagedKeys: [], secretsReplaced: [], baseUrlRewrites: [], shadowed: [], notes: [],
+    },
+  }
+
+  const PREFS_SAMPLE = {
+    ok: true, detail: '4 preference file(s) checked', notes: [],
+    files: [
+      { file: 'settings.json', local: true, remote: true, state: 'merged', detail: 'changed 2, added 0, keptRemote 1', settings: { changed: 2, added: 0, keptRemote: 1 } },
+      { file: 'preferences.json', local: true, remote: true, state: 'changed' },
+      { file: 'routing.json', local: true, remote: false, state: 'new' },
+      { file: 'plugin-switches.json', local: true, remote: false, state: 'new' },
+    ],
+  }
+
+  it('1. semver-newer guard: local appVersion newer than channel latest shows no false OpenChamber upgrade row or menu item', async () => {
+    const NEWER_APP_ROW = { ...STOPPED, appVersion: '2.12.0', status: { ...STOPPED.status, app: '2.12.0' } }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [NEWER_APP_ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.0.27' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await openDetails()
+    expect(screen.queryByRole('button', { name: en.upgradeAction })).toBeNull()
+    expect(screen.queryByText(en.upgradableTo('2.11.0'))).toBeNull()
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    expect(screen.queryByText(en.upgradeTo('2.11.0'))).toBeNull()
+  })
+
+  it('2. OpenCode-only upgrade: Details row + menu open engine-only alertdialog (matching KV order, no keepOldSwitch), confirm sends { engineOnly: true }', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ENGINE_ONLY_ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } } }
+      if (body?.op === 'upgrade') return { status: 202, body: { jobId: 'job-eng-only' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'done', result: { ok: true, changed: true, from: '2.11.0', to: '2.11.0', detail: 'engine upgraded' } } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.7.0'))).toBeTruthy())
+    expect(screen.getByText(en.engineUpgradeSub)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: en.upgradeAction })).toBeNull()
+    expect(screen.getByRole('button', { name: en.upgradeEngineAction })).toBeTruthy()
+
+    // Menu surfaces "Upgrade OpenCode to 2.7.0" when only OpenCode trails.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await waitFor(() => expect(screen.getByText(en.upgradeEngineTo('2.7.0'))).toBeTruthy())
+    await act(async () => { screen.getByText(en.upgradeEngineTo('2.7.0')).click() })
+
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    expect(screen.getByText(en.upgradeEngineConfirmTitle('2.7.0'))).toBeTruthy()
+    expect(screen.getByText(en.upgradeLeadEngineOnly)).toBeTruthy()
+    // KV row order matches App modal: OpenChamber, OpenCode, Old version slot.
+    const kvLabels = [...dialog.querySelectorAll('.oc-modal-kv-label')].map((el) => el.textContent)
+    expect(kvLabels).toEqual([en.rowOpenchamber, en.rowOpencode, en.upgradeKvSlot])
+    const kvValues = [...dialog.querySelectorAll('.oc-modal-kv-value')].map((el) => el.textContent)
+    expect(kvValues).toEqual([
+      en.upgradeKvUnchanged('2.11.0'),
+      en.upgradeEngineFollowShort(en.upgradeKvTransition('2.0.27', '2.7.0')),
+      en.upgradeSlotNotTouched,
+    ])
+    // Keep-old switch is hidden on engine-only upgrade.
+    expect(screen.queryByRole('switch', { name: new RegExp(en.keepOldSwitch) })).toBeNull()
+
+    await act(async () => { within(dialog).getByRole('button', { name: en.upgradeEngineConfirmBtn('2.7.0') }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await waitFor(() => expect(calls.some((c) => (c.body as { op?: string })?.op === 'upgrade')).toBe(true))
+    const upgradeCall = calls.find((c) => (c.body as { op?: string })?.op === 'upgrade')
+    expect(upgradeCall?.body).toEqual({ op: 'upgrade', id: ENGINE_ONLY_ROW.id, payload: { engineOnly: true } })
+    await waitFor(() => expect(screen.getByTestId(`console-${ENGINE_ONLY_ROW.id}`)).toBeTruthy())
+    expect(screen.getByText(new RegExp(en.upgradeEngineTo('2.7.0')))).toBeTruthy()
+  })
+
+  it('3. engine-only refusal ({ ok: false }) renders card error banner without green Done chip and preserves plan/lastFail', { timeout: 20_000 }, async () => {
+    const REFUSAL = 'OpenCode is already at channel latest (2.7.0) per the store pin (2.7.0); if the remote machine reports an older version, run "Check updates" to reconcile the record'
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ENGINE_ONLY_ROW] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } } }
+      if (body?.op === 'plan') return { status: 200, body: PLAN }
+      if (body?.op === 'upgrade') return { status: 200, body: { ok: false, changed: false, from: '2.11.0', to: '2.11.0', detail: REFUSAL } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    // Seed a plan card first so we prove refusal does NOT wipe plan/lastFail.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    await waitFor(() => expect(screen.getByText(en.planTitle)).toBeTruthy())
+
+    await openDetails()
+    await act(async () => { screen.getByRole('button', { name: en.upgradeEngineAction }).click() })
+    const dialog = await waitFor(() => screen.getByRole('alertdialog'))
+    await act(async () => { within(dialog).getByRole('button', { name: en.upgradeEngineConfirmBtn('2.7.0') }).click() })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await waitFor(() => expect(screen.getByText(en.errorTitle)).toBeTruthy(), { timeout: 5000 })
+    expect(screen.getByText(REFUSAL)).toBeTruthy()
+    expect(screen.getByText(en.planTitle)).toBeTruthy()
+    expect(document.querySelector('[data-phase="done"]')).toBeNull()
+  })
+
+  it('4. dual upgrade: Details shows both OpenChamber and OpenCode rows with trailing buttons opening app+engine modal', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByText(en.upgradableTo('2.11.0'))).toBeTruthy())
+    expect(screen.getByText(en.upgradableTo('2.7.0'))).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.upgradeAction })).toBeTruthy()
+    expect(screen.getByRole('button', { name: en.upgradeEngineAction })).toBeTruthy()
+
+    // OpenChamber in-row Upgrade button opens the combined app+engine modal showing both transitions + switch.
+    await act(async () => { screen.getByRole('button', { name: en.upgradeAction }).click() })
+    const dlg = await waitFor(() => screen.getByRole('alertdialog'))
+    expect(within(dlg).getByText(en.upgradeConfirmTitle('2.11.0'))).toBeTruthy()
+    expect(within(dlg).getByText(en.upgradeKvTransition('2.3.3', '2.11.0'))).toBeTruthy()
+    expect(within(dlg).getByText(en.upgradeEngineFollowShort(en.upgradeKvTransition('2.0.27', '2.7.0')))).toBeTruthy()
+    expect(within(dlg).getByRole('switch', { name: new RegExp(en.keepOldSwitch) })).toBeTruthy()
+
+    // OpenCode in-row Upgrade OpenCode button opens the engine-only modal showing OpenChamber unchanged.
+    await act(async () => { fireEvent.keyDown(dlg, { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    await act(async () => { screen.getByRole('button', { name: en.upgradeEngineAction }).click() })
+    const dlg2 = await waitFor(() => screen.getByRole('alertdialog'))
+    expect(within(dlg2).getByText(en.upgradeEngineConfirmTitle('2.7.0'))).toBeTruthy()
+    expect(within(dlg2).getByText(en.upgradeKvUnchanged('2.3.3'))).toBeTruthy()
+  })
+
+  it('5. write-lock gating disables in-row upgrade buttons and mid-open upgrade confirm button with writeLockTitle', { timeout: 20_000 }, async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-lock-upg' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByRole('button', { name: en.upgradeAction })).toBeTruthy())
+
+    // Open app modal BEFORE write lock starts -> Start button accessible -> write lock starts mid-open -> Confirm disables.
+    await act(async () => { screen.getByRole('button', { name: en.upgradeAction }).click() })
+    const dlg = await waitFor(() => screen.getByRole('alertdialog'))
+    const confirmBtn = within(dlg).getByRole('button', { name: en.upgradeConfirmBtn('2.11.0') }) as HTMLButtonElement
+    expect(confirmBtn.disabled).toBe(false)
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    await waitFor(() => expect(confirmBtn.disabled).toBe(true))
+    expect(confirmBtn.closest('[title]')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyUp))
+
+    // Close modal -> both in-row upgrade buttons disable under write lock with writeLockTitle.
+    await act(async () => { fireEvent.keyDown(dlg, { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+    const appBtn = screen.getByRole('button', { name: en.upgradeAction }) as HTMLButtonElement
+    const engBtn = screen.getByRole('button', { name: en.upgradeEngineAction }) as HTMLButtonElement
+    expect(appBtn.disabled).toBe(true)
+    expect(engBtn.disabled).toBe(true)
+    expect(appBtn.closest('[title]')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyUp))
+    expect(engBtn.closest('[title]')?.getAttribute('title')).toBe(en.writeLockTitle(en.busyUp))
+  })
+
+  it('6. bilingual switching (en -> zh-CN -> en) for app-upgrade and engine-only modals + Details rows + Remove KV label', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await openDetails()
+    await waitFor(() => expect(screen.getByRole('button', { name: en.upgradeAction })).toBeTruthy())
+    expect(screen.getByText(en.upgradableSub)).toBeTruthy()
+    expect(screen.getByText(en.engineUpgradeSub)).toBeTruthy()
+
+    // Open app modal and toggle en -> zh-CN -> en.
+    await act(async () => { screen.getByRole('button', { name: en.upgradeAction }).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.upgradeLead)).toBeTruthy()
+    expect(screen.getByText(en.upgradeOptionHead)).toBeTruthy()
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.upgradeLead)).toBeTruthy()
+    expect(screen.getByText(zhCN.upgradeOptionHead)).toBeTruthy()
+    expect(screen.getByText(zhCN.upgradeKvSlot)).toBeTruthy()
+    expect(screen.getByRole('button', { name: zhCN.upgradeAction })).toBeTruthy()
+    expect(screen.getByRole('button', { name: zhCN.upgradeEngineAction })).toBeTruthy()
+    await act(async () => { fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' }) })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+
+    // Open engine-only modal in zh-CN then switch back to en.
+    await act(async () => { screen.getByRole('button', { name: zhCN.upgradeEngineAction }).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(zhCN.upgradeEngineConfirmTitle('2.7.0'))).toBeTruthy()
+    expect(screen.getByText(zhCN.upgradeLeadEngineOnly)).toBeTruthy()
+    expect(screen.getByText(zhCN.upgradeSlotNotTouched)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByText(en.upgradeEngineConfirmTitle('2.7.0'))).toBeTruthy()
+    expect(screen.getByText(en.upgradeLeadEngineOnly)).toBeTruthy()
+    await act(async () => { fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' }) })
+
+    // Remove modal uses dedicated removeKvInstance in both locales.
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.removeServer).click() })
+    await waitFor(() => expect(screen.getByRole('alertdialog')).toBeTruthy())
+    expect(screen.getByText(en.removeKvInstance)).toBeTruthy()
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.removeKvInstance)).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    expect(screen.getByText(en.removeKvInstance)).toBeTruthy()
+  })
+
+  it('7. never-downgrade display: equal/older/failed engineLatest renders neither OpenCode upgrade row nor menu item', async () => {
+    for (const engineLatest of [{ version: '2.0.27' }, { version: '2.0.10' }, { error: 'offline' }]) {
+      const { request } = fakeRequest((call) => {
+        const body = call.body as { op?: string } | undefined
+        if (body?.op === 'list') return { status: 200, body: { instances: [ENGINE_ONLY_ROW] } }
+        if (body?.op === 'defaults') return { status: 200, body: { ...DEFAULTS, latestPack: { version: '2.11.0' }, engineLatest } }
+        return { status: 200, body: {} }
+      })
+      await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+      await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+      await openDetails()
+      expect(screen.queryByRole('button', { name: en.upgradeEngineAction })).toBeNull()
+      await act(async () => { screen.getByText(en.moreLabel).click() })
+      expect(screen.queryByText(/Upgrade OpenCode/)).toBeNull()
+      cleanup()
+    }
+  })
+
+  it('8. compact resting card renders 3 single-line management rows with unread summaries, zero inline trees/checkboxes, and zero SSH on mount', async () => {
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${ROW.id}`)
+    expect(within(cfgRow).getByText(en.configRowTitle)).toBeTruthy()
+    expect(within(cfgRow).getByText(en.configSummaryUnread)).toBeTruthy()
+    expect(within(cfgRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
+    expect(within(extRow).getByText(en.extSummaryUnread)).toBeTruthy()
+    expect(within(extRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
+    expect(within(prefsRow).getByText(en.prefsSummaryUnread)).toBeTruthy()
+    expect(within(prefsRow).getByRole('button', { name: en.manageLabel })).toBeTruthy()
+    expect(screen.queryByText(en.syncConfigBtn(0))).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: en.extCarryGrants })).toBeNull()
+    for (const opName of ['configdiff', 'extlist', 'prefsinfo']) {
+      expect(calls.some((c) => (c.body as { op?: string })?.op === opName)).toBe(false)
+    }
+  })
+
+  it('9. Config diff dialog lifecycle: auto-fetch once, lifted draft state across close/reopen, lock-exempt Refresh preserving diff & drafts, initial failure Retry without duplicate banner, Refresh failure keeps diff visible', async () => {
+    let configDiffCalls = 0
+    let failNext = false
+    let holdRefresh: (() => void) | undefined
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-lock-cfg' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'configdiff') {
+        configDiffCalls += 1
+        if (configDiffCalls === 1) throw new Error('ssh timeout reading config')
+        if (holdRefresh) {
+          const wait = new Promise<void>((r) => { const prev = holdRefresh!; holdRefresh = () => { prev(); r() } })
+          await wait
+        }
+        if (failNext) {
+          failNext = false
+          throw new Error('refresh failed: transient EOF')
+        }
+        return { status: 200, body: CONFIG_DIFF_SAMPLE }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+
+    // Open via Manage -> initial failure lands in configError banner + Retry (no duplicate card error banner).
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${STOPPED.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    expect(dlg.className).toContain('oc-modal-lg')
+    expect(within(dlg).getByText(en.configDialogTitle)).toBeTruthy()
+    expect(within(dlg).getByText(en.configTitle)).toBeTruthy()
+    await waitFor(() => expect(within(dlg).getByText(en.configLoadFailed)).toBeTruthy())
+    expect(screen.getByText('ssh timeout reading config')).toBeTruthy()
+    // Single landing: error is inside dialog, NOT duplicated outside on card.
+    expect(screen.getAllByText('ssh timeout reading config')).toHaveLength(1)
+
+    // Retry succeeds and loads diff.
+    await act(async () => { within(dlg).getByRole('button', { name: en.retryLabel }).click() })
+    await waitFor(() => expect(within(dlg).getByText('new.md')).toBeTruthy())
+    expect(configDiffCalls).toBe(2)
+
+    // Draft an edit (uncheck new.md), close, reopen -> draft survives with ZERO extra configdiff SSH.
+    await act(async () => { within(dlg).getByRole('checkbox', { name: 'new.md' }).click() })
+    expect((within(dlg).getByRole('checkbox', { name: 'new.md' }).getAttribute('aria-checked'))).toBe('false')
+    await act(async () => { within(dlg).getByRole('button', { name: en.closeLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(within(cfgRow).getByText(/Push 1 \+ config document/)).toBeTruthy()
+
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg2 = await waitFor(() => screen.getByRole('dialog'))
+    expect(configDiffCalls).toBe(2)
+    expect((within(dlg2).getByRole('checkbox', { name: 'new.md' }).getAttribute('aria-checked'))).toBe('false')
+
+    // Header Refresh stays enabled under write lock, keeps diff visible while spinning, preserves drafted check, and surfaces error above diff on failure.
+    let releaseRef: (() => void) | undefined
+    holdRefresh = () => new Promise<void>((r) => { releaseRef = r })
+    failNext = true
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    const refreshBtn = within(dlg2).getByRole('button', { name: en.refreshLabel }) as HTMLButtonElement
+    expect(refreshBtn.disabled).toBe(false)
+    await act(async () => { refreshBtn.click() })
+    await waitFor(() => expect(configDiffCalls).toBe(3))
+    // Existing diff remains visible while Refresh spins!
+    expect(within(dlg2).getByText('new.md')).toBeTruthy()
+    await act(async () => { holdRefresh?.() })
+    await waitFor(() => expect(within(dlg2).getByText(en.configLoadFailed)).toBeTruthy())
+    expect(within(dlg2).getByText('new.md')).toBeTruthy()
+    expect((within(dlg2).getByRole('checkbox', { name: 'new.md' }).getAttribute('aria-checked'))).toBe('false')
+    void releaseRef
+  })
+
+  it('10. Config diff pending deletions row (singular/plural/zero en+zh), pullArmed reset on Close/Refresh, writes close dialog, dry-runs stay open', async () => {
+    const fake = makeHost()
+    const { request, calls } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') return { status: 200, body: CONFIG_DIFF_SAMPLE }
+      if (body?.op === 'syncconfig') return { status: 200, body: { ok: true, detail: 'dry ok' } }
+      if (body?.op === 'syncauth') return { status: 200, body: { ok: true, detail: 'auth ok' } }
+      if (body?.op === 'pullfiles') return { status: 200, body: { ok: true, detail: 'pulled ok' } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const cfgRow = screen.getByTestId(`mgmt-row-config-${ROW.id}`)
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlg).getByText('new.md')).toBeTruthy())
+    // Zero deletions initially -> Delete preview row absent (scoped to `.oc-preview` since segmented buttons also read "Delete").
+    expect(within(dlg.querySelector('.oc-preview') as HTMLElement).queryByText(en.configDeleteLead)).toBeNull()
+
+    // Arm overwriting pull -> Close resets pullArmed; re-arm -> Refresh resets pullArmed.
+    // CONFIG_DIFF_SAMPLE has 1 change file (opencode.json -> minCover = ['opencode.json']) -> pull count = 1.
+    await act(async () => { within(dlg).getByRole('radio', { name: en.segPull }).click() })
+    await act(async () => { within(dlg).getByRole('button', { name: en.pullBtn(1) }).click() })
+    expect(within(dlg).getByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeTruthy()
+    await act(async () => { within(dlg).getByRole('button', { name: en.closeLabel }).click() })
+    await act(async () => { within(cfgRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg2 = await waitFor(() => screen.getByRole('dialog'))
+    expect(within(dlg2).queryByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeNull()
+    await act(async () => { within(dlg2).getByRole('button', { name: en.pullBtn(1) }).click() })
+    expect(within(dlg2).getByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeTruthy()
+    await act(async () => { within(dlg2).getByRole('button', { name: en.refreshLabel }).click() })
+    await waitFor(() => expect(within(dlg2).queryByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeNull())
+
+    // Check key deletion + peer file deletion -> Delete row shows singular file + key in EN and ZH.
+    await act(async () => { within(dlg2).getByRole('radio', { name: en.segPush }).click() })
+    const delSegs = within(dlg2).getAllByRole('radio', { name: en.segDelete })
+    await act(async () => { delSegs[delSegs.length - 1]!.click() })
+    await act(async () => { within(dlg2).getByText('provider:old-prov').click() })
+    expect(within(dlg2.querySelector('.oc-preview') as HTMLElement).getByText(en.configDeleteLead, { exact: true })).toBeTruthy()
+    expect(within(dlg2).getByText(en.configDeleteSummary(1, 1))).toBeTruthy()
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(within(dlg2).getByText(zhCN.configDeleteSummary(1, 1))).toBeTruthy()
+    // Key only (uncheck file delete).
+    await act(async () => { fireEvent.click(within(dlg2).getByRole('checkbox', { name: 'old.md' })) })
+    expect(within(dlg2).getByText(zhCN.configDeleteSummary(0, 1))).toBeTruthy()
+    // Singular file only (re-check file delete via Delete radio, uncheck key).
+    const oldBox = within(dlg2).getByRole('checkbox', { name: 'old.md' })
+    await act(async () => { fireEvent.click(oldBox) })
+    await act(async () => { within(dlg2).getAllByRole('radio', { name: zhCN.segDelete })[1]!.click() })
+    await act(async () => { within(dlg2).getByRole('checkbox', { name: 'provider:old-prov' }).click() })
+    expect(within(dlg2).getByText(zhCN.configDeleteSummary(1, 0))).toBeTruthy()
+    // Zero summary contract + plural files check after restoring EN locale.
+    expect(en.configDeleteSummary(2, 0)).toBe('2 remote files — remote files are backed up first')
+    expect(en.configDeleteSummary(0, 2)).toBe('2 config keys — removed during config merge')
+    expect(en.configDeleteSummary(0, 0)).toBe('Nothing queued for deletion')
+    expect(zhCN.configDeleteSummary(0, 0)).toBe(zhCN.configDeleteSummary(0, 0))
+    expect(zhCN.configDeleteSummary(0, 0).length).toBeGreaterThan(0)
+    await act(async () => { fake.emitLocale('en') })
+
+    // Dry-run stays in-dialog and echoes into dialog.
+    await act(async () => { within(dlg2).getByRole('button', { name: en.dryRunBtn }).click() })
+    await waitFor(() => expect(within(dlg2).getByText(en.resultLine(en.syncOk, 'dry ok'))).toBeTruthy())
+    expect(screen.getByRole('dialog')).toBeTruthy()
+
+    // Sync config closes dialog and runs in OperationConsole.
+    await act(async () => { within(dlg2).getByRole('button', { name: en.syncConfigBtn(2) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(calls.some((c) => {
+      const b = c.body as { op?: string; payload?: { dryRun?: boolean } }
+      return b?.op === 'syncconfig' && b?.payload?.dryRun === false
+    })).toBe(true)
+  })
+
+  it('11. Extensions dialog: auto-fetch once, selections & carryGrants survive close/reopen, Refresh disarms extConfirm under lock, thrown initial fetch stops spinner', async () => {
+    let extListCalls = 0
+    let releaseInitial: (() => void) | undefined
+    const holdInitial = new Promise<void>((r) => { releaseInitial = r })
+    let releaseRefresh: (() => void) | undefined
+    const holdRefresh = new Promise<void>((r) => { releaseRefresh = r })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-ext-lock' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'extlist') {
+        extListCalls += 1
+        if (extListCalls === 1) {
+          await holdInitial
+          throw new Error('ext api unreachable')
+        }
+        if (extListCalls === 3) {
+          await holdRefresh
+        }
+        return { status: 200, body: EXT_LIST_SAMPLE }
+      }
+      if (body?.op === 'extsync' && body.payload?.dryRun === true) {
+        return { status: 200, body: { ok: true, detail: 'dry', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'updated', detail: 'would update' }] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    const extRow = screen.getByTestId(`mgmt-row-ext-${STOPPED.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    // Spinner + extLoading visible while initial fetch is in flight.
+    await waitFor(() => expect(within(dlg).getByText(en.extLoading)).toBeTruthy())
+    // Reject initial fetch -> stops spinner, leaves error banner + header Refresh list as retry exit.
+    await act(async () => { releaseInitial?.(); await holdInitial })
+    await waitFor(() => expect(within(dlg).getByText('ext api unreachable')).toBeTruthy())
+    await waitFor(() => expect(within(dlg).queryByText(en.extLoading)).toBeNull())
+
+    await act(async () => { within(dlg).getByRole('button', { name: en.extRefresh }).click() })
+    await waitFor(() => expect(within(dlg).getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy())
+    // Edit selection + carryGrants, close, reopen -> preserved with zero extra SSH.
+    await act(async () => { within(dlg).getByRole('checkbox', { name: 'Resource Monitor' }).click() })
+    await act(async () => { within(dlg).getByRole('checkbox', { name: en.extCarryGrants }).click() })
+    await act(async () => { within(dlg).getByRole('button', { name: en.closeLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg2 = await waitFor(() => screen.getByRole('dialog'))
+    expect(extListCalls).toBe(2)
+    expect(within(dlg2).getByRole('checkbox', { name: 'Resource Monitor' }).getAttribute('aria-checked')).toBe('false')
+    expect(within(dlg2).getByRole('checkbox', { name: en.extCarryGrants }).getAttribute('aria-checked')).toBe('true')
+
+    // Arm destructive confirm, then click Refresh list under write lock -> Refresh stays enabled & disarms extConfirm.
+    await act(async () => { within(dlg2).getByRole('checkbox', { name: 'Resource Monitor' }).click() })
+    await act(async () => { within(dlg2).getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    const refreshBtn = within(dlg2).getByRole('button', { name: en.extRefresh }) as HTMLButtonElement
+    expect(refreshBtn.disabled).toBe(false)
+    await act(async () => { refreshBtn.click() })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeNull())
+    await act(async () => { releaseRefresh?.(); await holdRefresh })
+  })
+
+  it('12. Extensions destructive two-stage arm: inline confirm as first content child inside .oc-modal-body, zero alertdialog, Cancel disarms in-place, checkbox edit disarms, armed Confirm runs snapshot', async () => {
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') {
+        return {
+          status: 200,
+          body: {
+            ok: true, notes: [], detail: '2 local',
+            entries: [
+              { id: 'a', name: 'Ext A', version: '1.0.0', source: 'git', path: '/a', grants: [], defaultSelected: true, remoteGrants: [], disabled: false, state: 'installed', remote: { id: 'a', version: '1.0.0', enabled: true, path: '/ra' } },
+              { id: 'b', name: 'Ext B', version: '2.0.0', source: 'git', path: '/b', grants: [], defaultSelected: true, remoteGrants: [], disabled: false, state: 'installed', remote: { id: 'b', version: '2.0.0', enabled: true, path: '/rb' } },
+            ],
+          },
+        }
+      }
+      if (body?.op === 'extsync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          return {
+            status: 200,
+            body: {
+              ok: true, detail: 'dry', notes: [],
+              results: [
+                { id: 'a', version: '1.0.0', action: 'unchanged' },
+                { id: 'b', version: '2.0.0', action: 'updated', detail: 'would update b' },
+              ],
+            },
+          }
+        }
+        return { status: 200, body: { ok: true, detail: 'synced', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Ext B' })).toBeTruthy())
+
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(2) }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    // extChangedCount counts only changing item (b, not unchanged a) -> "Confirm sync (1 changing)".
+    expect(within(dlg).getByRole('button', { name: en.extConfirmArmBtn(1) })).toBeTruthy()
+    // `.oc-modal-confirm` is first content child inside `.oc-modal-body` (no error banner above it).
+    const bodyEl = dlg.querySelector('.oc-modal-body')!
+    expect(bodyEl.firstElementChild?.classList.contains('oc-modal-confirm')).toBe(true)
+
+    // Checkbox edit disarms in-place.
+    await act(async () => { within(dlg).getByRole('checkbox', { name: 'Ext B' }).click() })
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
+    await act(async () => { within(dlg).getByRole('checkbox', { name: 'Ext B' }).click() })
+
+    // Re-arm, Cancel disarms in-place, re-arm, Confirm closes dialog & runs snapshotted { ids, carryGrants }.
+    await act(async () => { within(dlg).getByRole('button', { name: en.extSyncBtn(2) }).click() })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeTruthy())
+    await act(async () => { fireEvent.click(within(dlg).getByRole('button', { name: en.cancelLabel })) })
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
+    expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(0)
+
+    await act(async () => { within(dlg).getByRole('button', { name: en.extSyncBtn(2) }).click() })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeTruthy())
+    await act(async () => { within(dlg).getByRole('button', { name: en.extConfirmArmBtn(1) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(payloads.filter((p) => p?.dryRun !== true)).toHaveLength(1))
+    expect(payloads.find((p) => p?.dryRun !== true)).toEqual({ ids: ['a', 'b'], carryGrants: false })
+  })
+
+  it('13. Preferences dialog: auto-load, destructive arm with exact overwrite count, Cancel disarm, lockBlocked fallback to prefsSyncBtn(n), thrown initial fetch recovery, write closes dialog', { timeout: 20_000 }, async () => {
+    let infoCalls = 0
+    const payloads: Array<Record<string, unknown> | undefined> = []
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-prefs-lock' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'prefsinfo') {
+        infoCalls += 1
+        if (infoCalls === 1) throw new Error('prefs read failed')
+        return { status: 200, body: PREFS_SAMPLE }
+      }
+      if (body?.op === 'prefssync') {
+        payloads.push(body.payload)
+        if (body.payload?.dryRun === true) {
+          // Only settings.json (merged) + preferences.json (changed) are destructive -> count = 2.
+          return { status: 200, body: { ok: true, detail: 'dry', wrote: [], notes: [], plan: PREFS_SAMPLE.files } }
+        }
+        return { status: 200, body: { ok: true, detail: 'prefs synced', wrote: ['settings.json', 'preferences.json'], notes: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    const prefsRow = screen.getByTestId(`mgmt-row-prefs-${STOPPED.id}`)
+    await act(async () => { within(prefsRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlg).getByText('prefs read failed')).toBeTruthy())
+    expect(within(dlg).queryByText(en.prefsLoading)).toBeNull()
+
+    await act(async () => { within(dlg).getByRole('button', { name: en.prefsRefresh }).click() })
+    await waitFor(() => expect(within(dlg).getByRole('checkbox', { name: 'settings.json' })).toBeTruthy())
+    // Arm destructive plan -> prefsDestructiveCount = 2 (singular/plural verified too).
+    await act(async () => { within(dlg).getByRole('button', { name: en.prefsSyncBtn(4) }).click() })
+    await waitFor(() => expect(document.querySelector('.oc-modal-confirm')).toBeTruthy())
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(within(dlg).getByRole('button', { name: en.prefsConfirmArmBtn(2) })).toBeTruthy()
+    expect(en.prefsConfirmArmBtn(1)).toBe('Confirm sync (1 overwrite)')
+    expect(zhCN.prefsConfirmArmBtn(2)).toBe(zhCN.prefsConfirmArmBtn(2))
+    expect(zhCN.prefsConfirmArmBtn(2)).toContain('2')
+
+    // Cancel disarms in-place.
+    await act(async () => { fireEvent.click(within(dlg).getByRole('button', { name: en.cancelLabel })) })
+    expect(document.querySelector('.oc-modal-confirm')).toBeNull()
+
+    // Start a write lock mid-gate on a safe plan -> lockBlocked falls back to prefsSyncBtn(n).
+    let releaseSafe: (() => void) | undefined
+    const holdSafe = new Promise<void>((r) => { releaseSafe = r })
+    const { request: req2 } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'up') return { status: 202, body: { jobId: 'job-prefs-lock-2' } }
+      if (body?.op === 'job') return { status: 200, body: { job: { state: 'running' } } }
+      if (body?.op === 'prefsinfo') return { status: 200, body: { ok: true, detail: 'ok', notes: [], files: [{ file: 'routing.json', local: true, remote: false, state: 'new' }] } }
+      if (body?.op === 'prefssync') {
+        if (body.payload?.dryRun === true) {
+          await holdSafe
+          return { status: 200, body: { ok: true, detail: 'dry', wrote: [], notes: [], plan: [{ file: 'routing.json', local: true, remote: false, state: 'new' }] } }
+        }
+        return { status: 200, body: { ok: true, detail: 'done', wrote: ['routing.json'], notes: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    cleanup()
+    await act(async () => { render(<RemoteInstance request={req2} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await act(async () => { within(screen.getByTestId(`mgmt-row-prefs-${STOPPED.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.prefsSyncBtn(1) })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.prefsSyncBtn(1) }).click() })
+    await act(async () => { screen.getByRole('button', { name: en.start }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.start }).getAttribute('aria-busy')).toBe('true'))
+    await act(async () => { releaseSafe?.(); await holdSafe })
+    const dlgLock = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(dlgLock.querySelector('.oc-modal-confirm')).toBeTruthy())
+    expect(within(dlgLock).getByText(en.extConfirmLockNote)).toBeTruthy()
+    const fallbackBtn = within(dlgLock).getByRole('button', { name: en.prefsSyncBtn(1) }) as HTMLButtonElement
+    expect(fallbackBtn.disabled).toBe(true)
+    void payloads
+  })
+
+  it('14. panel-wide single-dialog exclusivity across multiple servers clears open dialog, armed confirm, pullArmed, removeCleanup, and cleanup atomically', async () => {
+    const ROW_B = { ...STOPPED, id: 'demo@198.51.100.22', host: '198.51.100.22', user: 'demo', name: 'Box B' }
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW, ROW_B] } }
+      if (body?.op === 'configdiff') return { status: 200, body: CONFIG_DIFF_SAMPLE }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_SAMPLE }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Box B')).toBeTruthy())
+
+    // Open Config dialog on Server A and arm pullArmed (1 change file -> pull count = 1).
+    await act(async () => { within(screen.getByTestId(`mgmt-row-config-${ROW.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    const dlgA = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlgA).getByRole('radio', { name: en.segPull })).toBeTruthy())
+    await act(async () => { within(dlgA).getByRole('radio', { name: en.segPull }).click() })
+    await act(async () => { within(dlgA).getByRole('button', { name: en.pullBtn(1) }).click() })
+    expect(within(dlgA).getByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeTruthy()
+
+    // Programmatically invoke Manage on Server B (testing exclusivity even if triggered behind scrim).
+    await act(async () => { within(screen.getByTestId(`mgmt-row-ext-${ROW_B.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy())
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(screen.queryByText(en.configDialogTitle)).toBeNull()
+
+    // Reopen Server A Config -> pullArmed was cleared atomically when Server B opened.
+    await act(async () => { within(screen.getByTestId(`mgmt-row-config-${ROW.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    const dlgA2 = await waitFor(() => screen.getByRole('dialog'))
+    expect(within(dlgA2).queryByRole('button', { name: en.pullConfirmBtn(1, en.pullOverwriteTail(1)) })).toBeNull()
+  })
+
+  it('15. async race guards: closing dialog mid-gate cancels stale dry-run, closing mid-configdiff bails cleanly, and menu fresh open resets tree', async () => {
+    let releaseExt: (() => void) | undefined
+    const holdExt = new Promise<void>((r) => { releaseExt = r })
+    let releaseCfg: (() => void) | undefined
+    const holdCfg = new Promise<void>((r) => { releaseCfg = r })
+    let cfgCalls = 0
+    const extWrites: unknown[] = []
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_SAMPLE }
+      if (body?.op === 'extsync') {
+        if (body.payload?.dryRun === true) {
+          await holdExt
+          return { status: 200, body: { ok: true, detail: 'dry safe', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        extWrites.push(body.payload)
+        return { status: 200, body: { ok: true, detail: 'wrote', notes: [], results: [] } }
+      }
+      if (body?.op === 'configdiff') {
+        cfgCalls += 1
+        if (cfgCalls === 2) {
+          await holdCfg
+        }
+        return { status: 200, body: CONFIG_DIFF_SAMPLE }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+
+    // (a) Closing Extensions dialog while safe dry-run is in flight cancels auto-run!
+    await act(async () => { within(screen.getByTestId(`mgmt-row-ext-${ROW.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await act(async () => { within(screen.getByRole('dialog')).getByRole('button', { name: en.closeLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(async () => { releaseExt?.(); await Promise.resolve() })
+    expect(extWrites).toHaveLength(0)
+
+    // (b) Closing Config dialog while menu fresh openConfigDiff is in flight -> stale reply ignored cleanly; fresh menu open also resets drafted tree.
+    await act(async () => { within(screen.getByTestId(`mgmt-row-config-${ROW.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    const dlgCfg = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlgCfg).getByRole('checkbox', { name: 'new.md' })).toBeTruthy())
+    await act(async () => { within(dlgCfg).getByRole('checkbox', { name: 'new.md' }).click() })
+    expect(within(dlgCfg).getByRole('checkbox', { name: 'new.md' }).getAttribute('aria-checked')).toBe('false')
+    await act(async () => { within(dlgCfg).getByRole('button', { name: en.closeLabel }).click() })
+
+    // Menu openConfigDiff({ fresh: true }) resets tree cleanly (`extra.tree` precedence).
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.configDiffLabel).click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
+    // Close before this in-flight configdiff (#2) settles.
+    await act(async () => { within(screen.getByRole('dialog')).getByRole('button', { name: en.closeLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await act(async () => { releaseCfg?.(); await holdCfg })
+    // Stale reply bailed -> dialog stays closed and tree stayed reset.
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await act(async () => { within(screen.getByTestId(`mgmt-row-config-${ROW.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    const dlgAfter = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlgAfter).getByRole('checkbox', { name: 'new.md' })).toBeTruthy())
+    expect(within(dlgAfter).getByRole('checkbox', { name: 'new.md' }).getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('16. kind-guarded async completions: plan() finishing while extensions dialog is open does NOT dismiss the dialog', async () => {
+    let releasePlan: (() => void) | undefined
+    const holdPlan = new Promise<void>((r) => { releasePlan = r })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [STOPPED] } }
+      if (body?.op === 'plan') {
+        await holdPlan
+        return { status: 200, body: PLAN }
+      }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_SAMPLE }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('Ubuntu 26.04')).toBeTruthy())
+    await act(async () => { screen.getByText(en.moreLabel).click() })
+    await act(async () => { screen.getByText(en.checkUpdates).click() })
+    // While plan() is in flight, open Extensions dialog.
+    await act(async () => { within(screen.getByTestId(`mgmt-row-ext-${STOPPED.id}`)).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    await waitFor(() => expect(within(dlg).getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy())
+    // plan() finishes -> must NOT close Extensions dialog.
+    await act(async () => { releasePlan?.(); await holdPlan })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(within(screen.getByRole('dialog')).getByRole('checkbox', { name: 'Resource Monitor' })).toBeTruthy()
+  })
+
+  it('17. card Manage loading indicator spins only while dialog is closed and load is in flight; closing mid-load falls back safely without focusing disabled Manage button', async () => {
+    let releaseExt: (() => void) | undefined
+    const holdExt = new Promise<void>((r) => { releaseExt = r })
+    const { request } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') {
+        await holdExt
+        return { status: 200, body: EXT_LIST_SAMPLE }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    const manageBtn = within(extRow).getByRole('button', { name: en.manageLabel }) as HTMLButtonElement
+    await act(async () => { manageBtn.click() })
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeTruthy())
+    // While dialog is open and load is in flight: Manage button does NOT spin behind the scrim.
+    expect(manageBtn.getAttribute('aria-busy')).toBe('false')
+    // Close dialog while load is still in flight -> Manage button now spins, and focus restore skips disabled trigger safely.
+    await act(async () => { within(screen.getByRole('dialog')).getByRole('button', { name: en.closeLabel }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(manageBtn.getAttribute('aria-busy')).toBe('true'))
+    expect(manageBtn.disabled).toBe(true)
+    expect(document.activeElement).toBe(document.body)
+    await act(async () => { releaseExt?.(); await holdExt })
+    await waitFor(() => expect(manageBtn.getAttribute('aria-busy')).toBe('false'))
+  })
+
+  it('18. single-landing card result echo: closed dialog renders .oc-mgmt-result once under card row; reopening moves it into dialog without duplication', async () => {
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string; payload?: Record<string, unknown> } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'extlist') return { status: 200, body: EXT_LIST_SAMPLE }
+      if (body?.op === 'extsync') {
+        if (body.payload?.dryRun === true) {
+          return { status: 200, body: { ok: true, detail: 'safe', notes: [], results: [{ id: 'resource-monitor', version: '1.6.0', action: 'unchanged' }] } }
+        }
+        return { status: 200, body: { ok: true, detail: 'synced 1 extension cleanly', notes: [], results: [] } }
+      }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={STUB_HOST} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    const extRow = screen.getByTestId(`mgmt-row-ext-${ROW.id}`)
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    await waitFor(() => expect(screen.getByRole('button', { name: en.extSyncBtn(1) })).toBeTruthy())
+    await act(async () => { screen.getByRole('button', { name: en.extSyncBtn(1) }).click() })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    const expectedLine = en.resultLine(en.syncOk, 'synced 1 extension cleanly')
+    await waitFor(() => expect(screen.getByText(expectedLine)).toBeTruthy())
+    expect(screen.getAllByText(expectedLine)).toHaveLength(1)
+    expect(extRow.querySelector('.oc-mgmt-result')?.textContent).toBe(expectedLine)
+
+    // Reopen dialog -> moves inside dialog, still appears exactly once.
+    await act(async () => { within(extRow).getByRole('button', { name: en.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    expect(within(dlg).getByText(expectedLine)).toBeTruthy()
+    expect(screen.getAllByText(expectedLine)).toHaveLength(1)
+    expect(extRow.querySelector('.oc-mgmt-result')).toBeNull()
+  })
+
+  it('19. full bilingual assertions (en / zh-CN) for all new 0.27.8 copy keys', async () => {
+    const fake = makeHost()
+    const { request } = fakeRequest((call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      return { status: 200, body: {} }
+    })
+    await act(async () => { render(<RemoteInstance request={request} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    // Card rows in EN -> ZH -> EN.
+    expect(screen.getByText(en.configRowTitle)).toBeTruthy()
+    expect(screen.getByText(en.configSummaryUnread)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: en.manageLabel })).toHaveLength(3)
+    await act(async () => { fake.emitLocale('zh-CN') })
+    expect(screen.getByText(zhCN.configRowTitle)).toBeTruthy()
+    expect(screen.getByText(zhCN.configSummaryUnread)).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: zhCN.manageLabel })).toHaveLength(3)
+
+    // Config loading + dialog title + Close in ZH -> EN.
+    let releaseLoad: (() => void) | undefined
+    const holdLoad = new Promise<void>((r) => { releaseLoad = r })
+    const { request: reqCfg } = fakeRequest(async (call) => {
+      const body = call.body as { op?: string } | undefined
+      if (body?.op === 'list') return { status: 200, body: { instances: [ROW] } }
+      if (body?.op === 'configdiff') {
+        await holdLoad
+        return { status: 200, body: CONFIG_DIFF_SAMPLE }
+      }
+      return { status: 200, body: {} }
+    })
+    cleanup()
+    await act(async () => { render(<RemoteInstance request={reqCfg} host={fake.client} />) })
+    await waitFor(() => expect(screen.getByText('EL7 box')).toBeTruthy())
+    await act(async () => { within(screen.getByTestId(`mgmt-row-config-${ROW.id}`)).getByRole('button', { name: zhCN.manageLabel }).click() })
+    const dlg = await waitFor(() => screen.getByRole('dialog'))
+    expect(within(dlg).getByText(zhCN.configDialogTitle)).toBeTruthy()
+    expect(within(dlg).getByText(zhCN.configLoading)).toBeTruthy()
+    expect(within(dlg).getByRole('button', { name: zhCN.closeLabel })).toBeTruthy()
+    await act(async () => { fake.emitLocale('en') })
+    expect(within(dlg).getByText(en.configDialogTitle)).toBeTruthy()
+    expect(within(dlg).getByText(en.configLoading)).toBeTruthy()
+    expect(within(dlg).getByRole('button', { name: en.closeLabel })).toBeTruthy()
+    await act(async () => { releaseLoad?.(); await holdLoad })
+    await waitFor(() => expect(within(dlg).getByText('new.md')).toBeTruthy())
   })
 })

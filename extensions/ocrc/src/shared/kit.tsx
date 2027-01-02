@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import {
   mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountMenu,
   mountSeparator, mountSpinner, mountSwitch, mountTabs, mountTextField,
@@ -258,15 +258,18 @@ export function KitModal(props: {
     }
   }, [])
 
-  const onKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key === 'Tab') {
+  useEffect(() => {
+    const dlg = dialogRef.current
+    if (!dlg) return
+    const onDialogKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
       // Always preventDefault first so focus can never escape the dialog even
       // when zero enabled focusables exist.
       e.preventDefault()
       const focusables = Array.from(
-        dialogRef.current?.querySelectorAll<HTMLElement>(
+        dlg.querySelectorAll<HTMLElement>(
           'button, input, textarea, select, [tabindex]',
-        ) ?? [],
+        ),
       ).filter((el) => {
         if (el.hasAttribute('disabled')) return false
         if (el.getAttribute('aria-disabled') === 'true') return false
@@ -284,7 +287,9 @@ export function KitModal(props: {
       }
       focusables[(current + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length]?.focus()
     }
-  }
+    dlg.addEventListener('keydown', onDialogKeyDown)
+    return () => dlg.removeEventListener('keydown', onDialogKeyDown)
+  }, [])
 
   const footerNode = props.footer ?? (
     // Compat pair: Cancel (the escape hatch) left, destructive confirm right —
@@ -309,36 +314,57 @@ export function KitModal(props: {
   const hasHeadBar = hasSubtitle || (props.headerAction !== undefined && props.headerAction !== null && props.headerAction !== false)
   const dialogClass = size === 'lg' ? 'oc-sdk-popup oc-modal oc-modal-lg oc-in' : 'oc-sdk-popup oc-modal oc-in'
 
+  const dialogProps = {
+    'aria-modal': 'true' as const,
+    'aria-labelledby': titleId,
+    'aria-describedby': hasSubtitle ? `${subtitleId} ${bodyId}` : bodyId,
+    tabIndex: -1,
+    className: dialogClass,
+  }
+
   return (
     <div ref={overlayRef} className="oc-modal-overlay">
-      <div
-        ref={dialogRef}
-        role={role}
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={hasSubtitle ? `${subtitleId} ${bodyId}` : bodyId}
-        tabIndex={-1}
-        className={dialogClass}
-        onKeyDown={onKeyDown}
-      >
-        <div className="oc-modal-head">
-          {hasHeadBar ? (
-            <div className="oc-modal-head-bar">
-              <div className="oc-modal-head-text">
-                <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
-                {hasSubtitle ? <p id={subtitleId} className="oc-modal-subtitle">{props.subtitle}</p> : null}
+      {role === 'dialog' ? (
+        <div ref={dialogRef} role="dialog" {...dialogProps}>
+          <div className="oc-modal-head">
+            {hasHeadBar ? (
+              <div className="oc-modal-head-bar">
+                <div className="oc-modal-head-text">
+                  <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+                  {hasSubtitle ? <p id={subtitleId} className="oc-modal-subtitle">{props.subtitle}</p> : null}
+                </div>
+                {props.headerAction ? <div className="oc-modal-head-action">{props.headerAction}</div> : null}
               </div>
-              {props.headerAction ? <div className="oc-modal-head-action">{props.headerAction}</div> : null}
-            </div>
-          ) : (
-            <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
-          )}
+            ) : (
+              <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+            )}
+          </div>
+          <div id={bodyId} className="oc-modal-body">{props.body}</div>
+          <div className="oc-modal-foot">
+            <div className="oc-modal-footer">{footerNode}</div>
+          </div>
         </div>
-        <div id={bodyId} className="oc-modal-body">{props.body}</div>
-        <div className="oc-modal-foot">
-          <div className="oc-modal-footer">{footerNode}</div>
+      ) : (
+        <div ref={dialogRef} role="alertdialog" {...dialogProps}>
+          <div className="oc-modal-head">
+            {hasHeadBar ? (
+              <div className="oc-modal-head-bar">
+                <div className="oc-modal-head-text">
+                  <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+                  {hasSubtitle ? <p id={subtitleId} className="oc-modal-subtitle">{props.subtitle}</p> : null}
+                </div>
+                {props.headerAction ? <div className="oc-modal-head-action">{props.headerAction}</div> : null}
+              </div>
+            ) : (
+              <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+            )}
+          </div>
+          <div id={bodyId} className="oc-modal-body">{props.body}</div>
+          <div className="oc-modal-foot">
+            <div className="oc-modal-footer">{footerNode}</div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   )
 }

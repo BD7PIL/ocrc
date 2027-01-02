@@ -25,6 +25,13 @@ import {
 } from '../../../../src/remote-instance/index.js'
 import { ocrcHome } from '../../../../src/utils/paths.js'
 import { createRemoteInstanceOps, type RemoteInstanceOp } from './remote-instance-ops.js'
+import { parkProcessCwd } from './park-cwd.js'
+
+// Update-swap safety: the host spawns us with the package root as CWD, and
+// its updater renames that directory to swap a checkout in — a rename Windows
+// refuses while any process holds it as CWD. Park the CWD on the ocrc data
+// root first; see park-cwd.ts for the full mechanism.
+parkProcessCwd()
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? 0)
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? ''

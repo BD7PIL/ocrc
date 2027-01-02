@@ -10173,7 +10173,25 @@ function createRemoteInstanceOps({
   };
 }
 
+// src/service/park-cwd.ts
+init_paths();
+import { mkdirSync as mkdirSync11 } from "node:fs";
+import { homedir as homedir6 } from "node:os";
+function parkProcessCwd() {
+  const preferred = ocrcHome();
+  const candidates = [preferred, homedir6()];
+  for (const dir of candidates) {
+    try {
+      if (dir === preferred) mkdirSync11(dir, { recursive: true });
+      process.chdir(dir);
+      return;
+    } catch {
+    }
+  }
+}
+
 // src/service/main.ts
+parkProcessCwd();
 var PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? 0);
 var TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
 var INSECURE_NO_AUTH = process.env.OCRC_SERVICE_INSECURE_NO_AUTH === "1" || process.env.OCRC_SERVICE_INSECURE_NO_AUTH === "true";

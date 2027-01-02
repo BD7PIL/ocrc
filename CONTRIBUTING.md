@@ -48,7 +48,7 @@ For panel or status changes, the **UI acceptance contract** applies:
 
 - Unit tests live in `tests/unit/*.test.ts` (Vitest): `npm test`, 915 tests
   (one runtime-conditional skip).
-- The extension suite runs separately: `npm --prefix extensions/ocrc test` — 323 tests, including the `en` / `zh-CN` rendering assertions.
+- The extension suite runs separately: `npm --prefix extensions/ocrc test` — 325 tests, including the `en` / `zh-CN` rendering assertions.
 - The release-gate logic is a zero-dependency `node --test` suite:
   `node --test tests/release/ocrc-release.test.mjs`, 124 tests — the same
   modules the release workflows call; CI and `preflight` run it too.

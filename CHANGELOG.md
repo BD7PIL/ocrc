@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.9] - 2027-01-03
+
+### Fixed
+
+- Extension updates no longer fail with "cannot replace the installed files" while the panel service is running. The panel host spawns the service with its CWD on the package root and swaps update checkouts in by renaming that directory — a rename Windows refuses while any process holds it as CWD — and the update flow's stop-then-swap window races the panel's status polls, which re-spawn the service mid-update and re-take the lock. The service now parks its CWD on the ocrc data root at startup (home directory as the last-resort fallback, never throwing), so the rename succeeds under a running service and the next spawn picks up the new checkout.
+
 ## [0.27.8] - 2027-01-02
 
 ### Added

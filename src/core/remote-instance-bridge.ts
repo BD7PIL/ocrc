@@ -42,7 +42,7 @@ import {
   type RemoteInstance, type SshTargetRef,
 } from './remote-instance.js'
 import { appPackTierForGlibc, buildAppProbeCommand, buildListAppSlotsCommand, buildOfflineGuardExports, buildPruneAppSlotsCommand, buildRuntimeProbeCommand, engineGlibcHintLine, enginePinLine, enginePinSourceNote, parseAppSlots, pickRollbackTarget, pipeTarOverSsh, provisionOffline, pruneVictims, resolveEnginePin, resolveEnginePinWithSource, sshRun, sshRunWithStdin, stdinRunTransport, type AppPackTier, type SshResult } from './remote-instance-push.js'
-import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun } from './app-pack-registry.js'
+import { latestPublishedPack, latestEngineVersion, packReleaseAvailable, planUpgradeRun, type LatestEngineResult, type UpgradeRun } from './app-pack-registry.js'
 import {
   BINDING_REASON_TEXT, buildAuthSyncRunScript, buildConfigApplyScript, buildPeerConfigReadScript,
   buildPeerPullScript, decideAuthSyncV2, enginePushEntries, extractConfigTar, gunzipCapped, isSafeConfigRel,
@@ -282,8 +282,13 @@ export interface RemoteInstanceManager {
    *  When the health check fails the old slots remain and rollback is the way
    *  back — only the success path cleans up.
    *  `onStep`/`onProgress`: the upgrade delegates to apply — both hooks are
-   *  forwarded, so an upgrade's transfers are as visible as an install's. */
-  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number; keepOld?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void; onProgress?: (sent: number, total: number) => void }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
+   *  forwarded, so an upgrade's transfers are as visible as an install's.
+   *  `engineOnly`: upgrade only the OpenCode engine when OpenChamber already
+   *  matches the channel's latest pack (refuses with zero writes if the channel
+   *  moved ahead of `appVersion`, if the store pin already matches channel
+   *  latest, or if combined with `to` or `keepOld`); never sweeps OpenChamber
+   *  version slots. */
+  upgrade(id: string, opts?: { to?: string; healthTimeoutMs?: number; keepOld?: boolean; engineOnly?: boolean; onStep?: (key: ApplyStepKey, phase: ApplyStepPhase) => void; onProgress?: (sent: number, total: number) => void }): Promise<InstanceOutcome & { from: string; to: string; changed: boolean }>
   /** Roll back to a retained old version slot (`openchamber/<old-version>`) —
    *  the pin flips back, and an instance that was online before the upgrade
    *  restarts to load it and runs the health check. With no old version to
@@ -2673,32 +2678,87 @@ export function createRemoteInstanceManager(opts: {
       const instance = need(id)
       const from = instance.appVersion
       if (instance.enabled === false) return { ok: false, changed: false, from, to: upgradeOpts.to?.trim() ?? '', detail: `the instance is disabled — run ocrc remote set ${id} --enabled true first, then upgrade` }
-      const explicit = upgradeOpts.to?.trim()
-      const latest = explicit ? undefined : await latestPublishedPack()
-      const decision = decideUpgrade({
-        from,
-        to: explicit,
-        latest: latest ? (latest.ok ? { version: latest.pack.version } : { error: latest.error }) : undefined,
-      })
-      if (decision.action === 'refuse') {
-        return { ok: false, changed: false, from, to: decision.to, detail: decision.detail }
-      }
-      // The engine follows the channel too (nobody should hand-edit a pin per
-      // upgrade). Target = max(installed/effective pin, npm channel latest),
-      // **upgrade-only, never downgrade**; after install the instance's own
-      // compatibility endpoint (the up engine gate) judges whether this engine
-      // suits this app. An app no-op does not short-circuit engine follow-up:
-      // when the app is latest but the engine lags, install just the engine and
-      // restart to load it.
-      const engineLatest = await latestEngineVersion()
-      const run = planUpgradeRun({
-        decision,
-        engineCurrent: instance.engineVersion,
-        enginePin: resolveEnginePin(),
-        engineLatest: engineLatest.ok ? engineLatest.version : undefined,
-      })
-      if (run.kind === 'refuse' || run.kind === 'noop') {
-        return { ok: run.kind === 'noop', changed: false, from, to: run.to, detail: run.detail }
+      let run: Exclude<UpgradeRun, { kind: 'refuse' | 'noop' }>
+      let engineLatest: LatestEngineResult
+      let engineOnlyMode = false
+      if (upgradeOpts.engineOnly === true) {
+        if (upgradeOpts.to?.trim()) {
+          return { ok: false, changed: false, from, to: '', detail: 'engineOnly upgrade cannot be combined with an explicit target version — writing nothing' }
+        }
+        if (upgradeOpts.keepOld === true) {
+          return { ok: false, changed: false, from, to: from, detail: 'engineOnly upgrade cannot be combined with keepOld — writing nothing' }
+        }
+        const latest = await latestPublishedPack({ bust: true })
+        if (!latest.ok) {
+          return { ok: false, changed: false, from, to: from, detail: `cannot verify the channel's latest OpenChamber pack (${latest.error}) — writing nothing` }
+        }
+        if (latest.pack.version !== from) {
+          return { ok: false, changed: false, from, to: from, detail: `OpenChamber channel latest is ${latest.pack.version}, but this record is pinned to ${from} — upgrade OpenChamber instead; writing nothing` }
+        }
+        engineLatest = await latestEngineVersion({ bust: true })
+        if (!engineLatest.ok) {
+          return { ok: false, changed: false, from, to: from, detail: `cannot read the latest OpenCode version (${engineLatest.error}) — writing nothing` }
+        }
+        const decision = decideUpgrade({ from, to: from })
+        if (decision.action === 'refuse') {
+          return { ok: false, changed: false, from, to: decision.to, detail: decision.detail }
+        }
+        if (!instance.engineVersion) {
+          return { ok: false, changed: false, from, to: from, detail: 'remote OpenCode version is not recorded in the store pin — run "Check updates" or a full upgrade instead; writing nothing' }
+        }
+        const planned = planUpgradeRun({
+          decision,
+          engineCurrent: instance.engineVersion,
+          enginePin: resolveEnginePin(),
+          engineLatest: engineLatest.version,
+        })
+        if (planned.kind === 'refuse') {
+          return { ok: false, changed: false, from, to: planned.to, detail: planned.detail }
+        }
+        if (planned.kind === 'noop') {
+          return {
+            ok: false,
+            changed: false,
+            from,
+            to: from,
+            detail: `OpenCode is already at channel latest (${engineLatest.version}) per the store pin (${instance.engineVersion}); if the remote machine reports an older version, run "Check updates" to reconcile the record`,
+          }
+        }
+        if (planned.kind !== 'engine-only') {
+          return { ok: false, changed: false, from, to: from, detail: `engineOnly upgrade resolved unexpected kind ${planned.kind} — writing nothing` }
+        }
+        engineOnlyMode = true
+        run = planned
+        pushLog(id, `engine-only upgrade: ${instance.engineVersion} → ${run.engineTo}`)
+      } else {
+        const explicit = upgradeOpts.to?.trim()
+        const latest = explicit ? undefined : await latestPublishedPack()
+        const decision = decideUpgrade({
+          from,
+          to: explicit,
+          latest: latest ? (latest.ok ? { version: latest.pack.version } : { error: latest.error }) : undefined,
+        })
+        if (decision.action === 'refuse') {
+          return { ok: false, changed: false, from, to: decision.to, detail: decision.detail }
+        }
+        // The engine follows the channel too (nobody should hand-edit a pin per
+        // upgrade). Target = max(installed/effective pin, npm channel latest),
+        // **upgrade-only, never downgrade**; after install the instance's own
+        // compatibility endpoint (the up engine gate) judges whether this engine
+        // suits this app. An app no-op does not short-circuit engine follow-up:
+        // when the app is latest but the engine lags, install just the engine and
+        // restart to load it.
+        engineLatest = await latestEngineVersion()
+        const planned = planUpgradeRun({
+          decision,
+          engineCurrent: instance.engineVersion,
+          enginePin: resolveEnginePin(),
+          engineLatest: engineLatest.ok ? engineLatest.version : undefined,
+        })
+        if (planned.kind === 'refuse' || planned.kind === 'noop') {
+          return { ok: planned.kind === 'noop', changed: false, from, to: planned.to, detail: planned.detail }
+        }
+        run = planned
       }
       const to = run.to
       if (run.kind !== 'engine-only' && !(await packReleaseAvailable(to))) {
@@ -2709,13 +2769,13 @@ export function createRemoteInstanceManager(opts: {
       // panel service is long-lived but the instance may have been started by
       // someone else. A real ssh health measurement is what counts.
       const wasOnline = rt(id).state === 'online' || (await remoteHealth(instance).catch(() => '000')) === '200'
-      if (run.kind === 'engine-only' || run.kind === 'app+engine') {
+      if (!engineOnlyMode && (run.kind === 'engine-only' || run.kind === 'app+engine')) {
         pushLog(id, `engine follows the channel: ${instance.engineVersion ?? '(unset)'} → ${run.engineTo}${engineLatest.ok ? '' : ' (channel probe failed; keeping the effective pin)'}`)
       }
       if (run.kind === 'app' || run.kind === 'app+engine') {
         pushLog(id, `upgrade: ${from} → ${to} (old version slots cleaned automatically on success; --keep-old keeps them)`)
         opts.store.update(id, { appVersion: to })
-      } else {
+      } else if (!engineOnlyMode) {
         pushLog(id, `OpenChamber is already ${to} — installing only the engine, not reinstalling the app`)
       }
       // engine-only/app+engine carry the channel target; app (engine already
@@ -2736,6 +2796,9 @@ export function createRemoteInstanceManager(opts: {
       // remain and rollback is the way back. A sweep failure does not overturn
       // the upgrade verdict — manual `ocrc remote prune <id>` can always catch up.
       const sweep = async (): Promise<string> => {
+        if (run.kind === 'engine-only') {
+          return '; OpenChamber unchanged (old version slots untouched)'
+        }
         if (upgradeOpts.keepOld) {
           pushLog(id, '--keep-old: keeping old version slots (rollback / prune still available)')
           return '; old version slots kept per --keep-old'

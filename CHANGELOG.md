@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > renamed to `ocrc` (new `panel.id`) in the same convergence, so pre-rename installs must be
 > uninstalled and reinstalled. Early-version details remain in git history only.
 
+## [0.27.8] - 2027-01-02
+
+### Added
+
+- Discoverable in-row upgrade buttons in the card's `Details` disclosure for both OpenChamber and OpenCode, plus an OpenCode-only menu entry (`Upgrade OpenCode to Y`) when only the OpenCode engine trails the channel. OpenChamber app upgrade and OpenCode engine-only upgrade open distinct itemized confirmation modals (`role="alertdialog"`) showing version transitions and old-version-slot impact; engine-only upgrades send `{ engineOnly: true }`, omit the rollback switch, and never touch OpenChamber version slots.
+- Dedicated `size="lg"` management dialogs (`role="dialog"`) for **Config & credentials** (`Config diff & sync`), **OpenChamber extensions**, and **OpenChamber preferences**, entered from three single-line compact summary rows (`Manage`) at the bottom of each server card. Zero SSH runs on mount; first open auto-fetches once and lifts fetched state and drafted edits onto per-card state so closing and reopening preserves selections without redundant SSH.
+- Explicit pending-deletions preview row inside Config diff's `"What this sync will do"` summary block, covering checked remote files and config keys in singular/plural/zero forms across both locales.
+- Panel-wide single-dialog exclusivity across servers, monotonic sequence guards (`configDiffSeqRef`, `extGateSeqRef`, `prefsGateSeqRef`), kind-guarded async completions, and inline `.oc-modal-confirm` destructive-plan confirmation blocks inside scrollable `.oc-modal-body` (with zero nested alertdialogs).
+
+### Changed
+
+- Replaced dense run-on upgrade/remove confirmation prose with itemized KV tables (`.oc-modal-kv`) and bordered option blocks (`.oc-modal-block`), upgraded dialog headings to proportional `calc(15rem / 14)` (`600`), softened the modal scrim to `rgba(0, 0, 0, 0.32)` paired with `backdrop-filter: blur(calc(2rem / 14))`, and added a stacked narrow-viewport (`<= 460px`) fallback for diff trees so management dialogs render without horizontal overflow at `354×640`.
+- Hardened `KitModal` accessibility: consolidated Escape handling into a single document-level listener, added `tabIndex={-1}` fallback when every footer button is disabled, enforced `e.preventDefault()` first in the Tab trap with full disabled/aria-disabled/tabindex=-1/hidden/inert filtering and deterministic `current === -1` handling, and guarded focus restoration against disabled or detached triggers.
+- Kept management dialog `Refresh` / `Refresh list` / `Refresh plan` buttons write-lock exempt while disarming stale armed confirmations on refresh or checkbox/grant edits.
+
+### Fixed
+
+- Fixed modal CSS cascade against SDK `.oc-sdk-popup` rules injected after `guest.css` using compound `.oc-sdk-popup.oc-modal` specificity, overlay flexbox centering + `box-sizing: border-box` width clamping (eliminating `.oc-in` transform jumps and `100vw` width math), scoped footer right-alignment (`.oc-modal-footer > .oc-row`), and scoped switch width override (`.oc-modal-block .oc-sdk-check[role='switch']`).
+- Fixed core upgrade safety bugs: `decideUpgrade` now refuses explicit downgrades (`to < from`) via numeric semver comparison pointing to `rollback`; `bridge.ts` skips `sweep()` / `manager.prune()` on `engine-only` upgrades so OpenChamber version slots stay untouched; and `engineOnly: true` busts channel caches, refuses with zero writes if channel latest moved ahead of `appVersion`, refuses store-pin `noop` divergence explicitly, and refuses incompatible `to`/`keepOld` combinations.
+- Fixed the panel's OpenChamber upgrade eligibility check to use numeric semver-newer (`isNewerSemver`) instead of `!==`, preventing false upgrade prompts when a local pin is newer than the channel.
+
 ## [0.27.7] - 2026-12-30
 
 ### Added

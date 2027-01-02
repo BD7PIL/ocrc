@@ -13,12 +13,6 @@
       "category": "cjk/cjk-run",
       "count": 2,
       "reason": "same react-dom library-level RegExp range endpoint characters as the panel bundle; generated bundle bytes"
-    },
-    {
-      "path": "extensions/ocrc/panel/main.js",
-      "category": "process-terms/internal-codename",
-      "count": 2,
-      "reason": "react-dom minifier-assigned letter+digit function identifiers word-bound exactly like the banned internal-codename shape; generated bundle bytes, upstream-owned names"
     }
   ]
 }

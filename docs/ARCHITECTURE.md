@@ -336,7 +336,7 @@ shape (facts observed in upstream sources, not endorsements):
 - **The sync whitelist stays closed.** `INSTANCE_SYNC_ENTRIES` (the six
   `~/.config/opencode` entries), `syncScope`, and their tripwire tests are not
   touched by this feature: extension sync and preference carry are separate
-  surfaces with their own commands, ops, panel cards and tests.
+  surfaces with their own commands, ops, panel management rows and dialogs, and tests.
 - **No control-side writes.** `~/.config/openchamber/**` is read-only on the
   control side; extension sync never copies `extensions.json` and preference
   carry writes only remote copies (settings filtered through the blacklist in

@@ -530,6 +530,23 @@ describe('upgrade target decision (channel latest)', () => {
   it('neither to nor channel information → refuse', () => {
     expect(decideUpgrade({ from: '2.3.3' }).action).toBe('refuse')
   })
+
+  it('explicit downgrade (to < from) refuses with zero writes and points to rollback', () => {
+    const d = decideUpgrade({ from: '2.5.0', to: '2.3.3' })
+    expect(d.action).toBe('refuse')
+    if (d.action === 'refuse') {
+      expect(d.to).toBe('2.5.0')
+      expect(d.detail).toContain('cannot downgrade from 2.5.0 to 2.3.3')
+      expect(d.detail).toContain('rollback')
+    }
+  })
+
+  it('multi-digit semver compares numerically (2.10.0 > 2.9.0 is an upgrade, not a lexicographical downgrade)', () => {
+    expect(decideUpgrade({ from: '2.9.0', to: '2.10.0' })).toEqual({ action: 'upgrade', to: '2.10.0' })
+    const down = decideUpgrade({ from: '2.10.0', to: '2.9.0' })
+    expect(down.action).toBe('refuse')
+    expect(decideUpgrade({ from: '2.10.0', to: '2.10.0' }).action).toBe('noop')
+  })
 })
 
 describe('cold-state recognition', () => {

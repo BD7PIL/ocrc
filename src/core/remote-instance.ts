@@ -18,6 +18,7 @@
  *     (`Failed to start OpenCode: OpenCode 1.18.31 is installed…`).
  *   · **Paths are pinned absolute** — no PATH resolution anywhere.
  */
+import { compareSemver } from './remote-common.js'
 import type { SshAuthMode, SshAuthSpec } from './ssh-askpass.js'
 
 export interface RemoteInstance extends SshAuthSpec {
@@ -403,6 +404,9 @@ export function decideUpgrade(o: {
   }
   if (o.from === target) {
     return { action: 'noop', to: target, detail: `already on this version: ${target}` }
+  }
+  if (/^\d+\.\d+\.\d+$/.test(o.from) && /^\d+\.\d+\.\d+$/.test(target) && compareSemver(target, o.from) < 0) {
+    return { action: 'refuse', to: o.from, detail: `cannot downgrade from ${o.from} to ${target} — writing nothing; use rollback to revert to an older version` }
   }
   return { action: 'upgrade', to: target }
 }

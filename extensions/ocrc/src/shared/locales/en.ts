@@ -308,18 +308,30 @@ export const en = {
   disabledHint: (id: string) => 'Instance disabled — run ocrc remote set ' + id + ' --enabled true first, then start or check',
 
   // Upgrade + remove confirmations
+  upgradeAction: 'Upgrade',
+  upgradeEngineAction: 'Upgrade OpenCode',
+  upgradeEngineTo: (v: string) => 'Upgrade OpenCode to ' + v,
   upgradeConfirmTitle: (v: string) => 'Upgrade to ' + v + '?',
-  upgradeSlotKeep: 'the old version slot is kept — roll back to the old version if something breaks',
-  upgradeSlotClean: 'the old version slot is cleaned up automatically',
-  upgradeConfirmBody: (slotNote: string, pinned: string, engineNote: string) => 'Writes to the remote machine (after a successful upgrade ' + slotNote + '); an instance online before the upgrade restarts automatically to load the new version. Pinned version on this machine: ' + pinned + '.' + engineNote,
-  upgradeEngineFollowTo: (v: string) => ' OpenCode will follow the channel to ' + v + ' (never downgrades).',
-  upgradeEngineLatest: ' OpenCode follows the channel (unmoved when already the latest).',
+  upgradeEngineConfirmTitle: (v: string) => 'Upgrade OpenCode to ' + v + '?',
+  upgradeConfirmBtn: (v: string) => 'Confirm upgrade to ' + v,
+  upgradeEngineConfirmBtn: (v: string) => 'Confirm OpenCode upgrade to ' + v,
+  upgradeLead: 'Writes to the remote machine; an online instance restarts automatically to load the new version.',
+  upgradeLeadEngineOnly: 'Installs the newer OpenCode engine on the remote machine; an online instance restarts automatically to load it. OpenChamber version does not change and old version slots stay untouched.',
+  upgradeKvTransition: (from: string, to: string) => from + ' -> ' + to,
+  upgradeKvUnchanged: (v: string) => v + ' (unchanged)',
+  upgradeKvSlot: 'Old version slot',
+  upgradeSlotKeepShort: 'Kept — roll back to the old version if something breaks',
+  upgradeSlotCleanShort: 'Cleaned up automatically after a successful upgrade',
+  upgradeSlotNotTouched: 'Untouched (OpenChamber version does not change)',
+  upgradeEngineLatestShort: 'Follows channel (unchanged when already latest)',
+  upgradeEngineFollowShort: (v: string) => v + ' (follows channel, never downgrades)',
+  upgradeOptionHead: 'Rollback option',
   keepOldSwitch: 'Keep old version slot',
   keepOldOn: 'After a successful upgrade the old version slot is kept — roll back to the old version if something breaks',
   keepOldOff: 'Off by default: after a successful upgrade the old version slot is cleaned up automatically; on keeps it (equivalent to CLI upgrade --keep-old)',
-  upgradeConfirmBtn: (v: string) => 'Confirm upgrade to ' + v,
   removeTitle: 'Remove this server?',
   removeBody: 'Only deletes this controller-side record; the instance on the remote machine is stopped first (~/.ocrc/remote untouched).',
+  removeKvInstance: 'Remote instance',
   removeConfirm: 'Confirm removal',
   /** Remove popup, optional remote-cleanup zone (checkbox enabled immediately,
    *  victims fetched lazily on first toggle-on). */
@@ -374,13 +386,15 @@ export const en = {
    *  row is gone). */
   installPopupTitle: 'Confirm install on this machine?',
 
-  /** Extensions sync popup — destructive plans only (a safe plan runs
-   *  directly after its gate read; the popup never opens on a failed read). */
+  /** Inline destructive-plan confirmation inside the Extensions management
+   *  dialog (safe plans close the dialog and run directly after the gate read;
+   *  the confirmation panel never opens on a failed read). */
   extPopupTitle: (n: number) => 'Sync ' + String(n) + (n === 1 ? ' extension' : ' extensions') + ' to the remote?',
   extPopupHead: 'What this sync will do (read-only plan):',
   extPopupNeverRegistry: 'extensions.json is never copied.',
 
-  /** Preferences carry popup — destructive plans only (same gate rule). */
+  /** Inline destructive-plan confirmation inside the Preferences management
+   *  dialog (same gate rule). */
   prefsPopupTitle: (n: number) => 'Carry ' + String(n) + (n === 1 ? ' preference file' : ' preference files') + ' to the remote?',
   prefsPopupHead: 'What this carry will do (read-only plan):',
   prefsPopupBackupNote: 'Remote originals are backed up first; the write is atomic (staged, then renamed into place).',
@@ -403,8 +417,8 @@ export const en = {
   detailsTitle: 'Details',
   detailsSummary: 'Ports · OpenCode · runtime · network · last result (with two connection switches)',
   upgradableTo: (v: string) => 'Upgradable to ' + v,
-  upgradableSub: 'Channel latest — the entry lives in the "···" menu under "Upgrade to"',
-  engineUpgradeSub: 'Judged by the measured remote version, never downgrades',
+  upgradableSub: 'Channel latest — upgrade here or from the "···" menu',
+  engineUpgradeSub: 'Judged by the measured remote version, never downgrades — upgrade here or from the "···" menu',
   engineUpgradeTitleAttr: (v: string) => 'Upgradability is judged by the measured remote OpenCode version (' + v + '); controller-side upgrades never downgrade',
   authConclusionTitle: 'Where the conclusion comes from and how fresh it is',
   authConclusionSub: 'The credentials row reads the most recent probe (the list does not re-contact the remote machine, so it may be stale; re-probe live via "Check updates" in the menu while stopped); "Sync credentials" copies the local auth.json to the remote (written owner-readable 0600) and OpenCode applies it at runtime immediately.',
@@ -484,7 +498,14 @@ export const en = {
   copyLabel: 'Copy',
   copySecretHint: 'Used when opening the remote UI in a browser; the copy is the address + password on two lines.',
 
-  // Config diff + sync card
+  // Config diff + sync card & management dialog
+  closeLabel: 'Close',
+  manageLabel: 'Manage',
+  configRowTitle: 'Config & credentials',
+  configDialogTitle: 'Config diff & sync',
+  configSummaryUnread: 'Diff & sync · ~/.config/opencode · auth.json',
+  configLoading: 'Reading config diff from the remote machine…',
+  configLoadFailed: 'Could not read config diff',
   configTitle: 'Config diff (controller ↔ the remote machine\'s ~/.config/opencode)',
   configSummary: (pushN: number, docTail: string, pullN: number, authWord: string) => 'Push ' + String(pushN) + docTail + ' · Pull ' + String(pullN) + ' · Credentials ' + authWord,
   configDocTail: ' + config document',
@@ -506,6 +527,14 @@ export const en = {
   syncPreviewHead: 'What this sync will do',
   pushLead: 'Push',
   pullLead: 'Pull',
+  configDeleteLead: 'Delete',
+  configDeleteSummary: (files: number, keys: number): string => {
+    const parts: string[] = []
+    if (files > 0) parts.push(String(files) + (files === 1 ? ' remote file' : ' remote files'))
+    if (keys > 0) parts.push(String(keys) + (keys === 1 ? ' config key' : ' config keys'))
+    if (parts.length === 0) return 'Nothing queued for deletion'
+    return parts.join(', ') + (files > 0 ? ' — remote files are backed up first' : ' — removed during config merge')
+  },
   rowStep: 'Step',
   pushFilesTitle: (n: number, docTail: string) => String(n) + ' checked file(s)' + docTail,
   configDocNamed: (basename: string) => ' + config document ' + basename,
@@ -539,7 +568,6 @@ export const en = {
   noteUnknownRegion: 'The sync leaves them alone; the remote machine lacks the file-fingerprint tool (sha256sum) — install it and retry',
   keyDeleteHead: 'Config key deletions (checked = deleted)',
   notesHead: 'Notes',
-  actionsHead: 'Actions',
   resultLine: (word: string, detail: string) => word + ': ' + detail,
   syncOk: 'OK',
   syncFail: 'Failed',
@@ -648,12 +676,15 @@ export const en = {
   upgradeFailed: 'Upgrade did not pass',
   stopFailed: 'Stop did not pass',
 
-  // Extensions sync card
+  // Extensions sync management row & dialog
   extTitle: 'OpenChamber extensions',
   extHint: 'Sync extensions installed on this machine to the remote OpenChamber through its own extension API (extensions.json is never copied).',
   extSummary: (local: number, installed: number) => String(local) + (local === 1 ? ' local extension, ' : ' local extensions, ') + String(installed) + ' installed on the remote',
+  extLoading: 'Reading remote extensions…',
   extRefresh: 'Refresh list',
   extSyncBtn: (n: number) => 'Sync selected extensions (' + String(n) + ')',
+  extConfirmArmBtn: (n: number) => 'Confirm sync (' + String(n) + ' changing)',
+  extConfirmLockNote: 'Another write is running on this machine — wait for it to finish before confirming.',
   extCarryGrants: 'Carry the control side\'s approved grants',
   extGrants: (list: string) => 'grants: ' + list,
   extGrantsNotCarried: 'grants not carried',
@@ -665,25 +696,27 @@ export const en = {
   extOcrcNote: 'This is the control-side panel extension; skipped by default. Select it explicitly to push a copy to the remote.',
   extNone: 'No control-side extensions found in ~/.config/openchamber/extensions.json',
   extUnknown: 'Remote extension state unknown',
-  /** SubCard resting summary (nothing fetched yet — "not read", never
-   *  "unknown"): distinct from extUnknown, which stays the per-entry state
-   *  word for an unrecognized state value. */
+  /** Card management summary row text before the first read ("not read",
+   *  never "unknown"): distinct from extUnknown, which stays the per-entry
+   *  state word for an unrecognized state value. */
   extSummaryUnread: 'Remote extensions not read yet',
   busyExtSync: 'Sync extensions',
 
-  // Preferences carry card
+  // Preferences carry management row & dialog
   prefsTitle: 'OpenChamber preferences',
   prefsHint: 'Copy the control-side openchamber preference files to the remote (~/.config/openchamber). settings.json is merged with the remote and filtered through the credential list; preferences.json merges fields; routing.json and plugin-switches.json overwrite with the local copy. Remote files are backed up first.',
   prefsSummary: (n: number) => String(n) + (n === 1 ? ' control-side file' : ' control-side files'),
+  prefsLoading: 'Reading remote preferences…',
   prefsRefresh: 'Refresh plan',
   prefsSyncBtn: (n: number) => 'Sync preferences (' + String(n) + ')',
+  prefsConfirmArmBtn: (n: number) => 'Confirm sync (' + String(n) + (n === 1 ? ' overwrite)' : ' overwrites)'),
   prefsStateNew: 'new on the remote',
   prefsStateSame: 'same as the remote',
   prefsStateChanged: 'will overwrite',
   prefsStateMerged: (n: number) => 'settings will update ' + String(n) + (n === 1 ? ' key' : ' keys'),
   prefsStateMissing: 'missing locally',
   prefsStateUnknown: 'remote state unknown',
-  /** SubCard resting summary (nothing fetched yet) — see extSummaryUnread. */
+  /** Card management summary row text before the first read — see extSummaryUnread. */
   prefsSummaryUnread: 'Remote preferences not read yet',
   busyPrefs: 'Sync preferences',
 } as const

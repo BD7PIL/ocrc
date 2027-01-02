@@ -279,18 +279,30 @@ export const zhCN: Wordlist = {
   disabledHint: (id: string) => '实例已停用——先运行 ocrc remote set ' + id + ' --enabled true 启用，再启动或检查',
 
   // 升级与移除确认
+  upgradeAction: '升级',
+  upgradeEngineAction: '升级 OpenCode',
+  upgradeEngineTo: (v: string) => '升级 OpenCode 到 ' + v,
   upgradeConfirmTitle: (v: string) => '升级到 ' + v + '？',
-  upgradeSlotKeep: '保留旧版本槽位——出问题可回退到旧版',
-  upgradeSlotClean: '自动清理旧版本槽位',
-  upgradeConfirmBody: (slotNote: string, pinned: string, engineNote: string) => '会在远程机器写盘（升级成功后' + slotNote + '），升级前在线的实例升级后自动重启装载新版。这台现在的锁定版本：' + pinned + '。' + engineNote,
-  upgradeEngineFollowTo: (v: string) => 'OpenCode 将跟随渠道到 ' + v + '（只升不降）。',
-  upgradeEngineLatest: 'OpenCode 跟随渠道（已是最新时不动）。',
+  upgradeEngineConfirmTitle: (v: string) => '升级 OpenCode 到 ' + v + '？',
+  upgradeConfirmBtn: (v: string) => '确认升级到 ' + v,
+  upgradeEngineConfirmBtn: (v: string) => '确认升级 OpenCode 到 ' + v,
+  upgradeLead: '会在远程机器写盘；升级前在线的实例升级后自动重启装载新版。',
+  upgradeLeadEngineOnly: '仅在远程机器安装新版 OpenCode；升级前在线的实例升级后自动重启装载。OpenChamber 版本不变，旧版本槽位不触碰。',
+  upgradeKvTransition: (from: string, to: string) => from + ' -> ' + to,
+  upgradeKvUnchanged: (v: string) => v + '（不变）',
+  upgradeKvSlot: '旧版本槽位',
+  upgradeSlotKeepShort: '保留——出问题可回退到旧版',
+  upgradeSlotCleanShort: '升级成功后自动清理',
+  upgradeSlotNotTouched: '不触碰（OpenChamber 版本不变）',
+  upgradeEngineLatestShort: '跟随渠道（已是最新时不动）',
+  upgradeEngineFollowShort: (v: string) => v + '（跟随渠道，只升不降）',
+  upgradeOptionHead: '回退选项',
   keepOldSwitch: '保留旧版本槽位',
   keepOldOn: '升级成功后保留旧版本槽位——出问题可回退到旧版',
   keepOldOff: '默认关闭：升级成功后自动清理旧版本槽位；打开则保留（CLI upgrade --keep-old 等价）',
-  upgradeConfirmBtn: (v: string) => '确认升级到 ' + v,
   removeTitle: '移除这台服务器？',
   removeBody: '只删控制端的这条记录；远程机器上的实例会先被停掉（~/.ocrc/remote 不动）。',
+  removeKvInstance: '远程实例',
   removeConfirm: '确认移除',
   removeCleanupSwitch: '同时清理远程机器上的旧版本目录',
   removeCleanupUnavailable: '无法读取远程——不提供清理；仅删除这条记录。',
@@ -328,10 +340,12 @@ export const zhCN: Wordlist = {
 
   installPopupTitle: '确认在这台机器上安装？',
 
+  // 扩展管理对话框内的破坏性计划确认区（安全计划在 gate 读取后直接关窗执行；读失败不打开）
   extPopupTitle: (n: number) => '确认把 ' + String(n) + ' 个扩展同步到远程？',
   extPopupHead: '本次同步将执行（只读计划）：',
   extPopupNeverRegistry: 'extensions.json 不搬运。',
 
+  // 偏好管理对话框内的破坏性计划确认区（同上 gate 规则）
   prefsPopupTitle: (n: number) => '确认把 ' + String(n) + ' 份偏好文件搬到远程？',
   prefsPopupHead: '本次搬运将执行（只读计划）：',
   prefsPopupBackupNote: '远程原文件会先备份；写入是原子的（先落暂存，再原地改名生效）。',
@@ -348,8 +362,8 @@ export const zhCN: Wordlist = {
   detailsTitle: '详情',
   detailsSummary: '端口 · OpenCode · 运行时 · 联网 · 上次结果（含两个连接开关）',
   upgradableTo: (v: string) => '可升级到 ' + v,
-  upgradableSub: '渠道最新——入口在「···」菜单的「升级到」',
-  engineUpgradeSub: '按远程机器实测版本判断，只升不降',
+  upgradableSub: '渠道最新——可在此直接升级，或在「···」菜单操作',
+  engineUpgradeSub: '按远程机器实测版本判断，只升不降——可在此直接升级，或在「···」菜单操作',
   engineUpgradeTitleAttr: (v: string) => '按远程机器实测 OpenCode 版本（' + v + '）判断可升级；控制端升级只升不降，不会自动降级',
   authConclusionTitle: '结论的取材与时效',
   authConclusionSub: '凭据行读最近一次探测的结论（列表不重新连远程机器，可能已过时；停着时在菜单「检查更新」里现测）；「同步凭据」把本机 auth.json 拷到远程（写成仅属主可读的 0600 文件），OpenCode 运行时立即生效。',
@@ -429,7 +443,14 @@ export const zhCN: Wordlist = {
   copyLabel: '复制',
   copySecretHint: '在浏览器里打开远程界面时用；复制 = 地址 + 密码两行。',
 
-  // 配置差异与同步卡
+  // 配置差异与同步管理行与对话框
+  closeLabel: '关闭',
+  manageLabel: '管理',
+  configRowTitle: '配置与凭据',
+  configDialogTitle: '配置差异与同步',
+  configSummaryUnread: '差异与同步 · ~/.config/opencode · auth.json',
+  configLoading: '正在读取远程配置差异…',
+  configLoadFailed: '无法读取配置差异',
   configTitle: '配置差异（控制端 ↔ 远程机器的 ~/.config/opencode）',
   configSummary: (pushN: number, docTail: string, pullN: number, authWord: string) => '推送 ' + String(pushN) + docTail + ' · 拉回 ' + String(pullN) + ' · 凭据 ' + authWord,
   configDocTail: ' + 配置文档',
@@ -451,6 +472,14 @@ export const zhCN: Wordlist = {
   syncPreviewHead: '这次同步将执行',
   pushLead: '推送',
   pullLead: '拉回',
+  configDeleteLead: '删除',
+  configDeleteSummary: (files: number, keys: number): string => {
+    const parts: string[] = []
+    if (files > 0) parts.push(String(files) + ' 个远程文件')
+    if (keys > 0) parts.push(String(keys) + ' 个配置项')
+    if (parts.length === 0) return '无待删除项'
+    return parts.join('、') + (files > 0 ? '——删除前会先备份远程文件' : '——将在合并配置时移除')
+  },
   rowStep: '步骤',
   pushFilesTitle: (n: number, docTail: string) => String(n) + ' 个勾选文件' + docTail,
   configDocNamed: (basename: string) => ' + 配置文档 ' + basename,
@@ -484,7 +513,6 @@ export const zhCN: Wordlist = {
   noteUnknownRegion: '同步不会动它们；远程机器缺文件指纹工具（sha256sum），装好后重试',
   keyDeleteHead: '配置项删除（勾选才会删）',
   notesHead: '说明',
-  actionsHead: '动作',
   resultLine: (word: string, detail: string) => word + '：' + detail,
   syncOk: '成功',
   syncFail: '失败',
@@ -593,12 +621,15 @@ export const zhCN: Wordlist = {
   upgradeFailed: '升级未通过',
   stopFailed: '停止未通过',
 
-  // 扩展同步卡
+  // 扩展同步管理行与对话框
   extTitle: 'OpenChamber 扩展',
   extHint: '通过远程 OpenChamber 自己的扩展 API，把本机已装的扩展同步过去（不搬运 extensions.json 本身）。',
   extSummary: (local: number, installed: number) => '本机 ' + String(local) + ' 个扩展，远程已装 ' + String(installed) + ' 个',
+  extLoading: '正在读取远程扩展…',
   extRefresh: '刷新列表',
   extSyncBtn: (n: number) => '同步所选扩展（' + String(n) + '）',
+  extConfirmArmBtn: (n: number) => '确认同步（' + String(n) + ' 项变更）',
+  extConfirmLockNote: '这台机器正在执行另一个写操作——完成前先等待再确认。',
   extCarryGrants: '沿用控制端已批准的授权',
   extGrants: (list: string) => '授权：' + list,
   extGrantsNotCarried: '不沿用授权',
@@ -610,21 +641,25 @@ export const zhCN: Wordlist = {
   extOcrcNote: '这是控制端面板扩展——默认不勾选；显式勾选才会推一份到远程。',
   extNone: '~/.config/openchamber/extensions.json 里没有本机扩展',
   extUnknown: '远程扩展状态未知',
+  // 卡片管理摘要行未读取时的文案（「尚未读取」，区别于单条目的「远程扩展状态未知」）
   extSummaryUnread: '尚未读取远程扩展',
   busyExtSync: '同步扩展',
 
-  // 偏好搬运卡
+  // 偏好搬运管理行与对话框
   prefsTitle: 'OpenChamber 偏好',
   prefsHint: '把控制端的 openchamber 偏好文件搬到远程（~/.config/openchamber）：settings.json 与远程合并并过滤黑名单；preferences.json 按字段合并；routing.json 与 plugin-switches.json 用本机原样覆盖。远程原文件会先备份。',
   prefsSummary: (n: number) => '控制端 ' + String(n) + ' 份文件',
+  prefsLoading: '正在读取远程偏好…',
   prefsRefresh: '刷新计划',
   prefsSyncBtn: (n: number) => '同步偏好（' + String(n) + '）',
+  prefsConfirmArmBtn: (n: number) => '确认同步（覆盖 ' + String(n) + ' 份）',
   prefsStateNew: '将新建',
   prefsStateSame: '与远程相同',
   prefsStateChanged: '将覆盖',
   prefsStateMerged: (n: number) => 'settings 将更新 ' + String(n) + ' 键',
   prefsStateMissing: '本地缺',
   prefsStateUnknown: '远程状态未知',
+  // 卡片管理摘要行未读取时的文案（同上）
   prefsSummaryUnread: '尚未读取远程偏好',
   busyPrefs: '同步偏好',
 }

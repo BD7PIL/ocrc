@@ -1032,13 +1032,13 @@ the same — it **never** pretends to be an empty list.
 
 ```bash
 npm install && npm run build      # CLI (tsc); zero runtime dependencies
-npm test                          # 904 tests (the instance line; 1 runtime-conditional skip)
+npm test                          # 915 tests (the instance line; 1 runtime-conditional skip)
 npm run typecheck && npm run typecheck:tests
 npm run preflight                 # before committing (lint/doc links + rebuild the ocrc extension +
                                   # three typechecks + CLI/extension suites + coverage floor +
                                   # guest/style gates + artifact staging)
 
-npm --prefix extensions/ocrc test          # extension suite, 240 tests (includes en/zh-CN rendering assertions)
+npm --prefix extensions/ocrc test          # extension suite, 323 tests (includes en/zh-CN rendering assertions)
 bash scripts/accept-remote-instance.sh --target user@host   # real-peer end-to-end acceptance
 ```
 

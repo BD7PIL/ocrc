@@ -54,9 +54,11 @@ export type RemoteInstanceOp =
   | { op: 'patch'; id: string; payload: Partial<RemoteInstance> }
   | { op: 'plan'; id: string }
   | { op: 'apply'; id: string; payload?: { confirm?: boolean; force?: boolean } }
-  /** Upgrade to the channel-latest version (payload.to pins an explicit one);
-   *  writes to the peer host, so the panel must confirm first. */
-  | { op: 'upgrade'; id: string; payload?: { to?: string; keepOld?: boolean } }
+  /** Upgrade to the channel-latest version (payload.to pins an explicit one;
+   *  payload.engineOnly upgrades only the OpenCode engine while keeping
+   *  OpenChamber unchanged); writes to the peer host, so the panel must confirm
+   *  first. */
+  | { op: 'upgrade'; id: string; payload?: { to?: string; keepOld?: boolean; engineOnly?: boolean } }
   /** Start or reuse. When spares are missing, the bridge side automatically
    *  runs the same push as apply first — that step writes to the peer host,
    *  and payload.confirm === true is the panel's explicit consent to that
@@ -632,7 +634,17 @@ export function createRemoteInstanceOps({
           const inst = store.get(op.id)
           if (!inst) return { status: 404, body: { error: 'no such instance' } }
           if (inst.enabled === false) return { status: 409, body: { error: `instance is disabled — run ocrc remote set ${op.id} --enabled true first, then upgrade` } }
-          const to = typeof op.payload?.to === 'string' ? op.payload.to.trim() : ''
+          const engineOnly = op.payload?.engineOnly
+          if (engineOnly !== undefined && typeof engineOnly !== 'boolean') {
+            return { status: 400, body: { error: 'invalid engineOnly: expected a boolean' } }
+          }
+          if (engineOnly === true && op.payload?.to !== undefined) {
+            return { status: 400, body: { error: 'engineOnly cannot be combined with an explicit target version' } }
+          }
+          if (engineOnly === true && op.payload?.keepOld === true) {
+            return { status: 400, body: { error: 'engineOnly cannot be combined with keepOld' } }
+          }
+          const to = !engineOnly && typeof op.payload?.to === 'string' ? op.payload.to.trim() : ''
           if (to && !/^\d+\.\d+\.\d+$/.test(to)) {
             return { status: 400, body: { error: `invalid to: ${to} (expected x.y.z)` } }
           }
@@ -655,8 +667,9 @@ export function createRemoteInstanceOps({
             const bytes = createJobProgress()
             job.progress = bytes.progress
             return manager.upgrade(op.id, {
-              ...(to ? { to } : {}),
-              ...(op.payload?.keepOld === true ? { keepOld: true } : {}),
+              ...(engineOnly
+                ? { engineOnly: true }
+                : { ...(to ? { to } : {}), ...(op.payload?.keepOld === true ? { keepOld: true } : {}) }),
               onStep: (key, phase) => {
                 applyStepEvent(job, key, phase)
                 bytes.onStep(key, phase)

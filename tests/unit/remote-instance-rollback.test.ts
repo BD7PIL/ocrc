@@ -48,7 +48,12 @@ const world = vi.hoisted(() => ({
   pruneQuietFail: false,
   /** Switches for the channel gates and push results (upgrade/apply branch coverage). */
   packAvailable: true,
+  packLatestVersion: '2.11.0',
+  packLatestError: false,
+  engineLatestVersion: '2.6.4',
   engineLatestError: false,
+  packBustCalls: [] as Array<{ bust?: boolean } | undefined>,
+  engineBustCalls: [] as Array<{ bust?: boolean } | undefined>,
   provisionOk: true,
   runtimeMissing: false,
   /** Egress proxy read from the instance process env (up egress-policy alignment branch). */
@@ -155,10 +160,17 @@ vi.mock('../../src/core/app-pack-registry.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/core/app-pack-registry.js')>()
   return {
     ...actual,
-    latestPublishedPack: async () => ({ ok: true as const, pack: { version: '2.11.0', tag: 'ocrc-openchamber-pack-2.11.0' } }),
-    latestEngineVersion: async () => world.engineLatestError
-      ? ({ ok: false as const, error: 'registry HTTP 503' })
-      : ({ ok: true as const, version: '2.6.4' }),
+    latestPublishedPack: async (opts?: { bust?: boolean }) => {
+      world.packBustCalls.push(opts)
+      if (world.packLatestError) return { ok: false as const, error: 'GitHub HTTP 503' }
+      return { ok: true as const, pack: { version: world.packLatestVersion, tag: `ocrc-openchamber-pack-${world.packLatestVersion}` } }
+    },
+    latestEngineVersion: async (opts?: { bust?: boolean }) => {
+      world.engineBustCalls.push(opts)
+      return world.engineLatestError
+        ? ({ ok: false as const, error: 'registry HTTP 503' })
+        : ({ ok: true as const, version: world.engineLatestVersion })
+    },
     packReleaseAvailable: async () => world.packAvailable,
   }
 })
@@ -179,7 +191,12 @@ beforeEach(() => {
   world.pruneRmCode = 0
   world.pruneQuietFail = false
   world.packAvailable = true
+  world.packLatestVersion = '2.11.0'
+  world.packLatestError = false
+  world.engineLatestVersion = '2.6.4'
   world.engineLatestError = false
+  world.packBustCalls = []
+  world.engineBustCalls = []
   world.provisionOk = true
   world.runtimeMissing = false
   world.instanceProxy = 'none'
@@ -1037,6 +1054,152 @@ describe('adjacent branches, part two: up reuse alignment, forced apply push, st
       expect(live.online).toBe(true)
       expect(live.version).toBe('2.11.0')
     } finally { m.dispose() }
+  })
+
+  it('engine-only upgrade never calls prune and leaves OpenChamber version slots untouched even when keepOld is falsy', async () => {
+    // Offline path: old slot stays untouched and no prune rm command runs.
+    const offline = tempManager('2.11.0')
+    offline.store.update(offline.id, { engineVersion: '2.0.32' })
+    world.slots = ['2.5.1', '2.11.0']
+    world.appVersions.set('2.11.0', '2.11.0')
+    const pruneSpyOff = vi.spyOn(offline.m, 'prune')
+    try {
+      const r = await offline.m.upgrade(offline.id, { to: '2.11.0' })
+      expect(r.ok, r.detail).toBe(true)
+      expect(r.changed).toBe(true)
+      expect(r.detail).toContain('OpenChamber unchanged (old version slots untouched)')
+      expect(pruneSpyOff).not.toHaveBeenCalled()
+      expect(world.slots).toEqual(['2.5.1', '2.11.0'])
+      expect(world.commands.some((c) => c.includes('rm -rf -- "'))).toBe(false)
+      expect(offline.store.get(offline.id)?.appVersion).toBe('2.11.0')
+      expect(offline.store.get(offline.id)?.engineVersion).toBe('2.6.4')
+    } finally { pruneSpyOff.mockRestore(); offline.m.dispose() }
+
+    // Online-restart path: restarts to load the engine and still never sweeps slots.
+    const online = tempManager('2.11.0')
+    online.store.update(online.id, { engineVersion: '2.0.32' })
+    world.slots = ['2.5.1', '2.11.0']
+    world.appVersions.set('2.11.0', '2.11.0')
+    world.health = '200'
+    simulator = await startPeerSimulator(online.localPort, '2.11.0')
+    const pruneSpyOn = vi.spyOn(online.m, 'prune')
+    try {
+      const r = await online.m.upgrade(online.id, { to: '2.11.0' })
+      expect(r.ok, r.detail).toBe(true)
+      expect(r.changed).toBe(true)
+      expect(r.detail).toContain('OpenChamber unchanged (old version slots untouched)')
+      expect(world.stops).toBe(1)
+      expect(world.serveStarts).toBe(1)
+      expect(pruneSpyOn).not.toHaveBeenCalled()
+      expect(world.slots).toEqual(['2.5.1', '2.11.0'])
+      expect(world.commands.some((c) => c.includes('rm -rf -- "'))).toBe(false)
+    } finally { pruneSpyOn.mockRestore(); online.m.dispose() }
+  })
+
+  it('engineOnly upgrade busts channel caches and refuses with zero writes when channel moved ahead of from or from is malformed', async () => {
+    // Channel moved ahead of pinned appVersion: must bust pack cache and refuse before touching OpenChamber.
+    const a = tempManager('2.10.0')
+    a.store.update(a.id, { engineVersion: '2.0.32' })
+    world.packLatestVersion = '2.11.0'
+    world.engineLatestVersion = '2.6.4'
+    world.slots = ['2.10.0']
+    try {
+      const moved = await a.m.upgrade(a.id, { engineOnly: true })
+      expect(moved.ok).toBe(false)
+      expect(moved.changed).toBe(false)
+      expect(moved.detail).toContain('OpenChamber channel latest is 2.11.0')
+      expect(moved.detail).toContain('pinned to 2.10.0')
+      expect(moved.detail).toContain('writing nothing')
+      expect(world.packBustCalls).toEqual([{ bust: true }])
+      expect(world.provisionEngineRequests).toEqual([])
+      expect(a.store.get(a.id)?.appVersion).toBe('2.10.0')
+      expect(a.store.get(a.id)?.engineVersion).toBe('2.0.32')
+    } finally { a.m.dispose() }
+
+    // Malformed `from` with matching channel string: busts both caches, hits decideUpgrade({ from, to: from }), refuses with zero writes.
+    world.packBustCalls = []
+    world.engineBustCalls = []
+    const b = tempManager('not-a-semver')
+    b.store.update(b.id, { engineVersion: '2.0.32' })
+    world.packLatestVersion = 'not-a-semver'
+    world.engineLatestVersion = '2.6.4'
+    try {
+      const malformed = await b.m.upgrade(b.id, { engineOnly: true })
+      expect(malformed.ok).toBe(false)
+      expect(malformed.changed).toBe(false)
+      expect(malformed.detail).toBe('illegal target version: not-a-semver (x.y.z expected)')
+      expect(world.packBustCalls).toEqual([{ bust: true }])
+      expect(world.engineBustCalls).toEqual([{ bust: true }])
+      expect(world.provisionEngineRequests).toEqual([])
+    } finally { b.m.dispose() }
+  })
+
+  it('engineOnly upgrade refuses store-pin noop, missing engineVersion, and incompatible to/keepOld options with zero writes', async () => {
+    // Store pin already equals channel latest: must refuse explicitly rather than silent ok:true.
+    const a = tempManager('2.11.0')
+    a.store.update(a.id, { engineVersion: '2.6.4' })
+    world.packLatestVersion = '2.11.0'
+    world.engineLatestVersion = '2.6.4'
+    try {
+      const pinMatch = await a.m.upgrade(a.id, { engineOnly: true })
+      expect(pinMatch.ok).toBe(false)
+      expect(pinMatch.changed).toBe(false)
+      expect(pinMatch.detail).toContain('OpenCode is already at channel latest (2.6.4) per the store pin (2.6.4)')
+      expect(pinMatch.detail).toContain('Check updates')
+      expect(world.provisionEngineRequests).toEqual([])
+    } finally { a.m.dispose() }
+
+    // Missing instance.engineVersion, explicit to, or keepOld: all refuse with zero writes.
+    const b = tempManager('2.11.0')
+    world.packLatestVersion = '2.11.0'
+    world.engineLatestVersion = '2.6.4'
+    world.packBustCalls = []
+    world.engineBustCalls = []
+    try {
+      const missingPin = await b.m.upgrade(b.id, { engineOnly: true })
+      expect(missingPin.ok).toBe(false)
+      expect(missingPin.changed).toBe(false)
+      expect(missingPin.detail).toContain('not recorded in the store pin')
+      expect(missingPin.detail).toContain('writing nothing')
+
+      const withTo = await b.m.upgrade(b.id, { engineOnly: true, to: '2.11.0' })
+      expect(withTo.ok).toBe(false)
+      expect(withTo.changed).toBe(false)
+      expect(withTo.detail).toContain('cannot be combined with an explicit target version')
+
+      const withKeepOld = await b.m.upgrade(b.id, { engineOnly: true, keepOld: true })
+      expect(withKeepOld.ok).toBe(false)
+      expect(withKeepOld.changed).toBe(false)
+      expect(withKeepOld.detail).toContain('cannot be combined with keepOld')
+
+      expect(world.provisionEngineRequests).toEqual([])
+    } finally { b.m.dispose() }
+  })
+
+  it('engineOnly upgrade succeeds when channel matches appVersion and engine pin lags, leaving appVersion and slots untouched', async () => {
+    const { m, store, id } = tempManager('2.11.0')
+    store.update(id, { engineVersion: '2.0.27' })
+    world.packLatestVersion = '2.11.0'
+    world.engineLatestVersion = '2.6.4'
+    world.provisionEchoEngine = true
+    world.slots = ['2.5.1', '2.11.0']
+    world.appVersions.set('2.11.0', '2.11.0')
+    const pruneSpy = vi.spyOn(m, 'prune')
+    try {
+      const r = await m.upgrade(id, { engineOnly: true })
+      expect(r.ok, r.detail).toBe(true)
+      expect(r.changed).toBe(true)
+      expect(r.from).toBe('2.11.0')
+      expect(r.to).toBe('2.11.0')
+      expect(r.detail).toContain('OpenChamber unchanged (old version slots untouched)')
+      expect(world.packBustCalls).toEqual([{ bust: true }])
+      expect(world.engineBustCalls).toEqual([{ bust: true }])
+      expect(world.provisionEngineRequests).toEqual(['2.6.4'])
+      expect(pruneSpy).not.toHaveBeenCalled()
+      expect(store.get(id)?.appVersion).toBe('2.11.0')
+      expect(store.get(id)?.engineVersion).toBe('2.6.4')
+      expect(world.slots).toEqual(['2.5.1', '2.11.0'])
+    } finally { pruneSpy.mockRestore(); m.dispose() }
   })
 })
 

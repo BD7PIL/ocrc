@@ -189,7 +189,7 @@ Linux.
 
 ```bash
 npm install && npm run build         # CLI (tsc) — no runtime dependencies
-npm test                             # 904 tests (the instance line; 1 runtime-conditional skip)
+npm test                             # 915 tests (the instance line; 1 runtime-conditional skip)
 npm run test:coverage && npm run check:coverage
                                      # coverage gate: floors pinned in scripts/coverage-baseline.json
                                      # (global + src/cli/ + the bootstrap sequencer). Only raise a
@@ -217,7 +217,7 @@ edit `src/` without rebuilding and CI's dist check fails.
 > pure TypeScript transpiled at publish time.
 
 ```bash
-npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 240 tests
+npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 323 tests
 bash scripts/accept-remote-instance.sh --target user@host   # end-to-end acceptance on a real peer
 ```
 

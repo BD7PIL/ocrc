@@ -508,6 +508,30 @@ describe('remote-instance ops', () => {
     expect(manager.upgrade).toHaveBeenCalledWith('user@h', { to: '2.5.0', keepOld: true, onStep: expect.any(Function), onProgress: expect.any(Function) })
   })
 
+  it('upgrade engineOnly forwards engineOnly: true (without to or keepOld) and seeds step/byte hooks', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const started = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { engineOnly: true } })
+    expect(started.status).toBe(202)
+    await waitJob(ops, (started.body as { jobId: string }).jobId)
+    expect(manager.upgrade).toHaveBeenCalledWith('user@h', { engineOnly: true, onStep: expect.any(Function), onProgress: expect.any(Function) })
+  })
+
+  it('upgrade rejects non-boolean engineOnly or engineOnly combined with to / keepOld with HTTP 400', async () => {
+    const manager = makeManager()
+    const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })
+    const badType = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { engineOnly: 'yes' as unknown as boolean } })
+    expect(badType.status).toBe(400)
+    expect((badType.body as { error: string }).error).toContain('invalid engineOnly')
+    const withTo = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { engineOnly: true, to: '2.5.0' } })
+    expect(withTo.status).toBe(400)
+    expect((withTo.body as { error: string }).error).toContain('explicit target version')
+    const withKeepOld = await ops.handle({ op: 'upgrade', id: 'user@h', payload: { engineOnly: true, keepOld: true } })
+    expect(withKeepOld.status).toBe(400)
+    expect((withKeepOld.body as { error: string }).error).toContain('keepOld')
+    expect(manager.upgrade).not.toHaveBeenCalled()
+  })
+
   it('up passes the panel write-consent as yes (the confirm handshake)', async () => {
     const manager = makeManager()
     const ops = createRemoteInstanceOps({ store: makeStore([instance()]), manager })

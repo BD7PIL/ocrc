@@ -217,7 +217,7 @@ edit `src/` without rebuilding and CI's dist check fails.
 > pure TypeScript transpiled at publish time.
 
 ```bash
-npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 323 tests
+npm --prefix extensions/ocrc run typecheck && npm --prefix extensions/ocrc test   # 325 tests
 bash scripts/accept-remote-instance.sh --target user@host   # end-to-end acceptance on a real peer
 ```
 

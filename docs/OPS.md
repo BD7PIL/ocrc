@@ -1038,7 +1038,7 @@ npm run preflight                 # before committing (lint/doc links + rebuild 
                                   # three typechecks + CLI/extension suites + coverage floor +
                                   # guest/style gates + artifact staging)
 
-npm --prefix extensions/ocrc test          # extension suite, 323 tests (includes en/zh-CN rendering assertions)
+npm --prefix extensions/ocrc test          # extension suite, 325 tests (includes en/zh-CN rendering assertions)
 bash scripts/accept-remote-instance.sh --target user@host   # real-peer end-to-end acceptance
 ```
 

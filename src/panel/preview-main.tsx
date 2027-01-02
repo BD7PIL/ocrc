@@ -102,8 +102,10 @@ const applyJobReply = (landsDone: boolean) => {
   return { job: { state: 'done', result: { ok: true, detail: 'runtime: pushed; OpenCode: pushed 2.6.4; OpenChamber: pushed 2.11.0' }, steps: applyStepsDone }, logTail: ['install complete'] }
 }
 
-/** Extensions card fixture: one installed (resource-monitor) + the
- *  control-side ocrc panel extension absent on the remote (default unchecked). */
+/** Extensions fixture: one installed (resource-monitor), one version-differs
+ *  (prompt-palette), plus the control-side ocrc panel extension absent on the
+ *  remote (default unchecked). Card shows "3 local extensions, 2 installed on
+ *  the remote" and destructive dry-run covers multiple items. */
 const EXT_LIST = {
   ok: true,
   notes: [],
@@ -119,7 +121,17 @@ const EXT_LIST = {
       remoteGrants: ['service'], disabled: false, state: 'installed',
     },
     {
-      id: 'ocrc', name: 'OCRC', version: '0.27.4', source: 'git',
+      id: 'prompt-palette', name: 'Prompt Palette', version: '0.9.2', source: 'git',
+      path: '/home/demo/.config/openchamber/extensions/prompt-palette', grants: ['ui'], defaultSelected: true,
+      remote: {
+        id: 'prompt-palette', name: 'Prompt Palette', version: '0.8.0', enabled: true,
+        path: '/home/demo/.ocrc/extensions/prompt-palette',
+        capabilities: { requested: ['ui'], granted: [] },
+      },
+      remoteGrants: [], disabled: false, state: 'differs',
+    },
+    {
+      id: 'ocrc', name: 'OCRC', version: '0.27.8', source: 'git',
       path: '/home/demo/.config/openchamber/extensions/ocrc', grants: ['service'], defaultSelected: false,
       remoteGrants: [], disabled: false, state: 'absent',
     },
@@ -128,15 +140,56 @@ const EXT_LIST = {
 
 const EXT_SYNC = {
   ok: true,
-  detail: 'sync-extensions: 1 installed, 1 unchanged',
+  detail: 'sync-extensions: 2 installed, 1 unchanged',
   notes: [],
   results: [
     { id: 'resource-monitor', version: '1.6.0', action: 'unchanged' },
-    { id: 'ocrc', version: '0.27.4', action: 'installed' },
+    { id: 'prompt-palette', version: '0.9.2', action: 'updated', detail: 'would update 0.8.0 -> 0.9.2' },
+    { id: 'ocrc', version: '0.27.8', action: 'installed' },
   ],
 }
 
-/** Preferences card fixture: settings merged (counts), preferences changed,
+const EXT_SYNC_DRY_RUN = {
+  ok: true,
+  detail: 'dry run: 1 unchanged, 2 would install/update',
+  notes: [],
+  results: [
+    { id: 'resource-monitor', version: '1.6.0', action: 'unchanged' },
+    { id: 'prompt-palette', version: '0.9.2', action: 'updated', detail: 'would update 0.8.0 -> 0.9.2' },
+    { id: 'ocrc', version: '0.27.8', action: 'installed', detail: 'would install v0.27.8' },
+  ],
+}
+
+/** Config diff fixture covering add, change, peerOnly, key deletions,
+ *  ignore rules, sync entries/scope, credentials, and configChanged plan. */
+const CONFIG_DIFF = {
+  localDir: '/home/demo/.config/opencode',
+  add: ['skills/review-helper/SKILL.md', 'agents/reviewer.md'],
+  change: ['opencode.json', 'skills/deploy-check/SKILL.md'],
+  same: ['AGENTS.md', 'commands/release.md'],
+  peerOnly: ['agents/legacy-helper.md', 'skills/old-playbook/check.md'],
+  unknown: [],
+  auth: { local: true, peer: false },
+  ignore: { patterns: ['**/__pycache__/', '**/node_modules/**'], filtered: 3 },
+  syncEntries: ['opencode.json', 'skills', 'agents', 'commands', 'plugins'],
+  syncScope: { plugins: 'skip' },
+  plan: {
+    basename: 'opencode.json',
+    configChanged: true,
+    files: ['opencode.json', 'skills/review-helper/SKILL.md', 'agents/reviewer.md'],
+    deletes: [],
+    keyDeletes: { requested: [], removed: [] },
+    keyDeleteCandidates: [{ collection: 'mcp', key: 'stale-local-bridge' }],
+    managedPlugins: [],
+    droppedManagedKeys: [],
+    secretsReplaced: [],
+    baseUrlRewrites: [],
+    shadowed: ['model'],
+    notes: ['Remote config is merged cleanly; provider credentials remain on the controller.'],
+  },
+}
+
+/** Preferences fixture: settings merged (counts), preferences changed,
  *  routing and plugin-switches new on the remote. */
 const PREFS_INFO = {
   ok: true,
@@ -149,6 +202,14 @@ const PREFS_INFO = {
   ],
 }
 
+const PREFS_SYNC_DRY_RUN = {
+  ok: true,
+  detail: 'dry run',
+  wrote: [],
+  notes: [],
+  plan: PREFS_INFO.files,
+}
+
 const PREFS_SYNC = {
   ok: true,
   detail: 'synced 4 file(s): settings.json, preferences.json, routing.json, plugin-switches.json; backup: /home/demo/.ocrc/backups/openchamber-prefs/2026-12-28T20-00-00-000Z',
@@ -158,15 +219,25 @@ const PREFS_SYNC = {
 }
 
 const request = async (_path: string, _method = 'GET', body?: unknown) => {
-  const op = (body as { op?: string } | undefined)?.op
-  const resolve = (body as { resolve?: string } | undefined)?.resolve
+  const req = body as { op?: string; resolve?: string; payload?: { dryRun?: boolean } } | undefined
+  const op = req?.op
+  const resolve = req?.resolve
+  const dryRun = req?.payload?.dryRun === true
   const applyScenario = scenario === 'apply-progress' || scenario === 'apply-progress-done'
+  const engineOnlyScenario = scenario === 'upgrade-engine-modal'
   // The apply-progress scenarios need the never-installed card (the primary
   // button is "check & install" only on a machine without our engine); the
-  // other scenarios keep the installed online row.
+  // engine-only scenario keeps OpenChamber on channel latest while OpenCode lags;
+  // the other scenarios keep the installed online row with both trailing.
   const row = applyScenario
     ? { ...ROW, status: { state: 'unknown', url: 'http://127.0.0.1:4610', detail: 'never checked yet' } }
-    : ROW
+    : engineOnlyScenario
+      ? {
+          ...ROW,
+          appVersion: '2.11.0',
+          status: { ...ROW.status, app: '2.11.0', engine: { ...ROW.status.engine, version: '2.0.27' } },
+        }
+      : ROW
   const payload = op === 'list' ? { instances: [row] }
     : op === 'plan' ? PLAN
     : op === 'sshidentities' && addFormScenario
@@ -177,16 +248,15 @@ const request = async (_path: string, _method = 'GET', body?: unknown) => {
                 : scenario === 'add-form-empty' ? [] : ADDFORM_SSH_CANDIDATES.slice(0, 6),
             })
       : op === 'sshidentities' ? { candidates: SSH_CANDIDATES }
-    // latestPack is injected (the same shape the ops tests inject): without
-    // it the channel-latest lookup never resolves, the "Upgrade to X" menu
-    // item never renders and the upgrade-modal scenario cannot be driven.
-    : op === 'defaults' ? { instancePort: 2610, localPort: 4610, latestPack: { version: '2.11.0' } }
+    // latestPack + engineLatest are injected (the same shapes the ops tests inject).
+    : op === 'defaults' ? { instancePort: 2610, localPort: 4610, latestPack: { version: '2.11.0' }, engineLatest: { version: '2.7.0' } }
+    : op === 'configdiff' ? CONFIG_DIFF
     : op === 'apply' ? { jobId: 'job-apply-preview' }
     : op === 'job' && applyScenario ? applyJobReply(scenario === 'apply-progress-done')
     : op === 'extlist' ? EXT_LIST
-    : op === 'extsync' ? EXT_SYNC
+    : op === 'extsync' ? (dryRun ? EXT_SYNC_DRY_RUN : EXT_SYNC)
     : op === 'prefsinfo' ? PREFS_INFO
-    : op === 'prefssync' ? PREFS_SYNC
+    : op === 'prefssync' ? (dryRun ? PREFS_SYNC_DRY_RUN : PREFS_SYNC)
     : {}
   return { status: 200, body: JSON.stringify(payload) }
 }
@@ -207,6 +277,16 @@ const buttonByText = (texts: string[]): HTMLElement | null => {
   return null
 }
 
+const buttonInTestId = (testId: string, texts: string[]): HTMLElement | null => {
+  const container = document.querySelector(`[data-testid="${testId}"]`)
+  if (!container) return null
+  for (const t of texts) {
+    const b = [...container.querySelectorAll('button')].find((x) => x.textContent?.includes(t))
+    if (b) return b
+  }
+  return null
+}
+
 const click = (el: HTMLElement | null) => { el?.click() }
 
 const scenario = new URLSearchParams(location.search).get('scenario') ?? ''
@@ -221,6 +301,21 @@ if (theme === 'dark') {
   document.documentElement.dataset.ocTheme = 'dark'
 }
 
+if (scenario === 'plain' || scenario === '') {
+  setTimeout(() => {
+    document.documentElement.dataset.previewReady = scenario || 'plain'
+  }, 300)
+}
+
+if (scenario === 'upgrade-details') {
+  setTimeout(() => {
+    click(buttonByText(labels((w) => w.detailsTitle)))
+    setTimeout(() => {
+      document.documentElement.dataset.previewReady = 'upgrade-details'
+    }, 250)
+  }, 400)
+}
+
 if (scenario === 'remove-modal') {
   // "···" menu → Remove server → the alert dialog opens.
   setTimeout(() => {
@@ -233,18 +328,69 @@ if (scenario === 'remove-modal') {
 }
 
 if (scenario === 'upgrade-modal') {
-  // Check (plan) first so the upgrade item exists, then "···" menu → upgrade
-  // (the item carries the target version in its label in both locales).
+  // Expand Details, then press the in-row OpenChamber Upgrade button.
   setTimeout(() => {
-    click(buttonByText(labels((w) => w.checkAndInstall)))
+    click(buttonByText(labels((w) => w.detailsTitle)))
     setTimeout(() => {
-      click(buttonByText(labels((w) => w.moreLabel)))
-      setTimeout(() => {
-        click(buttonByText(['2.11.0']))
-        document.documentElement.dataset.previewReady = 'upgrade-modal'
-      }, 250)
-    }, 900)
-  }, 500)
+      const exact = labels((w) => w.upgradeAction)
+      const btn = [...document.querySelectorAll('button')].find((x) => exact.includes(x.textContent?.trim() ?? ''))
+        ?? buttonByText(['2.11.0'])
+      click(btn ?? null)
+      document.documentElement.dataset.previewReady = 'upgrade-modal'
+    }, 250)
+  }, 400)
+}
+
+if (scenario === 'upgrade-engine-modal') {
+  // Expand Details on the engine-only row variant, then press "Upgrade OpenCode".
+  setTimeout(() => {
+    click(buttonByText(labels((w) => w.detailsTitle)))
+    setTimeout(() => {
+      click(buttonByText(labels((w) => w.upgradeEngineAction)))
+      document.documentElement.dataset.previewReady = 'upgrade-engine-modal'
+    }, 250)
+  }, 400)
+}
+
+if (scenario === 'configdiff-dialog') {
+  setTimeout(() => {
+    click(buttonInTestId(`mgmt-row-config-${ROW.id}`, labels((w) => w.manageLabel)))
+    setTimeout(() => {
+      document.documentElement.dataset.previewReady = 'configdiff-dialog'
+    }, 350)
+  }, 400)
+}
+
+if (scenario === 'extensions-dialog' || scenario === 'extensions-dialog-armed') {
+  setTimeout(() => {
+    click(buttonInTestId(`mgmt-row-ext-${ROW.id}`, labels((w) => w.manageLabel)))
+    setTimeout(() => {
+      if (scenario === 'extensions-dialog-armed') {
+        click(buttonByText(labels((w) => w.extSyncBtn(2))))
+        setTimeout(() => {
+          document.documentElement.dataset.previewReady = 'extensions-dialog-armed'
+        }, 350)
+      } else {
+        document.documentElement.dataset.previewReady = 'extensions-dialog'
+      }
+    }, 350)
+  }, 400)
+}
+
+if (scenario === 'prefs-dialog' || scenario === 'prefs-dialog-armed') {
+  setTimeout(() => {
+    click(buttonInTestId(`mgmt-row-prefs-${ROW.id}`, labels((w) => w.manageLabel)))
+    setTimeout(() => {
+      if (scenario === 'prefs-dialog-armed') {
+        click(buttonByText(labels((w) => w.prefsSyncBtn(4))))
+        setTimeout(() => {
+          document.documentElement.dataset.previewReady = 'prefs-dialog-armed'
+        }, 350)
+      } else {
+        document.documentElement.dataset.previewReady = 'prefs-dialog'
+      }
+    }, 350)
+  }, 400)
 }
 
 if (scenario === 'edit-alias') {
@@ -280,26 +426,6 @@ if (scenario === 'apply-progress' || scenario === 'apply-progress-done') {
         document.documentElement.dataset.previewReady = scenario
       }, 400)
     }, 500)
-  }, 500)
-}
-
-if (scenario === 'extensions-card' || scenario === 'prefs-card') {
-  // The SubCards render collapsed and never fetch until explicitly asked:
-  // expand the head, then press the refresh button so the card shows data.
-  const titlePicker = scenario === 'extensions-card'
-    ? (w: typeof en | typeof zhCN) => w.extTitle
-    : (w: typeof en | typeof zhCN) => w.prefsTitle
-  const refreshPicker = scenario === 'extensions-card'
-    ? (w: typeof en | typeof zhCN) => w.extRefresh
-    : (w: typeof en | typeof zhCN) => w.prefsRefresh
-  setTimeout(() => {
-    click(buttonByText(labels(titlePicker)))
-    setTimeout(() => {
-      click(buttonByText(labels(refreshPicker)))
-      setTimeout(() => {
-        document.documentElement.dataset.previewReady = scenario
-      }, 300)
-    }, 300)
   }, 500)
 }
 

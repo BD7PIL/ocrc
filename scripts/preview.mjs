@@ -1,32 +1,33 @@
 /**
  * Local visual preview for the panel (dev tool, not part of the build).
  *
- *   node scripts/preview.mjs [port]
+ *   node extensions/ocrc/scripts/preview.mjs [port]
  *
  * Serves the real panel sources through vite's dev server and mounts
  * RemoteInstance with in-memory fixtures (the same shapes the panel tests
  * use — no host app and no network involved). Pick a state with ?scenario=:
  *
- *   remove-modal   opens the "···" menu and picks Remove server (alert dialog)
- *   upgrade-modal  runs a check, then picks the upgrade item (alert dialog)
- *   edit-alias     opens the edit form and presses the alias candidate (the
- *                  key quick-pick's alias-in-force marker, 0.27.3)
- *   apply-progress install with the live step track (0.27.4, engine installing)
- *   apply-progress-done  the same install after the job lands done
- *   extensions-card  expand the OpenChamber extensions SubCard and refresh it
- *   prefs-card       expand the OpenChamber preferences SubCard and refresh it
- *   add-form-default the add-server form (key mode) with the quick-pick list
- *                    (the ssh auto-fill preview batch)
- *   add-form-picked  the same form after selecting the V93000VM alias row:
- *                    linked chip + the four prefilled fields (host/user/port/
- *                    key path)
- *   add-form-filter  10 candidates: the filter input plus a typed filter
- *                    mid-state (host substring)
- *   add-form-empty   the form's honest no-~/.ssh/config line
- *   (no scenario)  plain card list
+ *   plain                   resting server card with 3 compact management rows
+ *   upgrade-details         Details expanded with both OpenChamber & OpenCode upgrade rows
+ *   upgrade-modal           app+engine upgrade alertdialog (itemized KV + switch block)
+ *   upgrade-engine-modal    engine-only upgrade alertdialog (OpenChamber unchanged, switch hidden)
+ *   remove-modal            "···" menu -> Remove server alertdialog
+ *   configdiff-dialog       Config diff & sync management dialog (size="lg")
+ *   extensions-dialog       Extensions management dialog (size="lg", 3 rows loaded)
+ *   extensions-dialog-armed Extensions dialog after destructive dry-run (inline confirm + armed footer)
+ *   prefs-dialog            Preferences management dialog (size="lg", 4 rows loaded)
+ *   prefs-dialog-armed      Preferences dialog after destructive dry-run (inline confirm + armed footer)
+ *   edit-alias              edit form with linked alias chip + prefilled fields
+ *   apply-progress          install with live step track (engine installing)
+ *   apply-progress-done     the same install after the job lands done
+ *   add-form-default        add-server form (key mode) with the quick-pick list
+ *   add-form-picked         same form after selecting the V93000VM alias row
+ *   add-form-filter         10 candidates: filter input plus typed host mid-state
+ *   add-form-empty          form's honest no-~/.ssh/config line
  *
  * Add `&theme=dark` to any URL for the dark host token table.
- * Point a browser at the printed URL and take screenshots from there.
+ * Verify every scenario at BOTH `354×640` (narrow panel width) and `~900px`
+ * desktop width, in light and dark themes.
  */
 import { createServer } from 'vite'
 import { dirname, join } from 'node:path'
@@ -42,16 +43,21 @@ const server = await createServer({
 })
 await server.listen()
 
-console.log('preview ready:')
-console.log(`  plain         http://localhost:${port}/scripts/preview.html`)
-console.log(`  remove modal  http://localhost:${port}/scripts/preview.html?scenario=remove-modal`)
-console.log(`  upgrade modal http://localhost:${port}/scripts/preview.html?scenario=upgrade-modal`)
-console.log(`  edit alias    http://localhost:${port}/scripts/preview.html?scenario=edit-alias`)
-console.log(`  apply progress      http://localhost:${port}/scripts/preview.html?scenario=apply-progress`)
-console.log(`  apply progress done http://localhost:${port}/scripts/preview.html?scenario=apply-progress-done`)
-console.log(`  extensions card     http://localhost:${port}/scripts/preview.html?scenario=extensions-card  (add &theme=dark for dark)`)
-console.log(`  prefs card          http://localhost:${port}/scripts/preview.html?scenario=prefs-card  (add &theme=dark for dark)`)
-console.log(`  add form default    http://localhost:${port}/scripts/preview.html?scenario=add-form-default  (add &theme=dark for dark)`)
-console.log(`  add form picked     http://localhost:${port}/scripts/preview.html?scenario=add-form-picked  (add &theme=dark for dark)`)
-console.log(`  add form filter     http://localhost:${port}/scripts/preview.html?scenario=add-form-filter  (add &theme=dark for dark)`)
-console.log(`  add form empty      http://localhost:${port}/scripts/preview.html?scenario=add-form-empty  (add &theme=dark for dark)`)
+console.log('preview ready (verify at 354x640 and ~900px, light and &theme=dark):')
+console.log(`  plain                   http://localhost:${port}/scripts/preview.html?scenario=plain`)
+console.log(`  upgrade-details         http://localhost:${port}/scripts/preview.html?scenario=upgrade-details`)
+console.log(`  upgrade-modal           http://localhost:${port}/scripts/preview.html?scenario=upgrade-modal`)
+console.log(`  upgrade-engine-modal    http://localhost:${port}/scripts/preview.html?scenario=upgrade-engine-modal`)
+console.log(`  remove-modal            http://localhost:${port}/scripts/preview.html?scenario=remove-modal`)
+console.log(`  configdiff-dialog       http://localhost:${port}/scripts/preview.html?scenario=configdiff-dialog`)
+console.log(`  extensions-dialog       http://localhost:${port}/scripts/preview.html?scenario=extensions-dialog`)
+console.log(`  extensions-dialog-armed http://localhost:${port}/scripts/preview.html?scenario=extensions-dialog-armed`)
+console.log(`  prefs-dialog            http://localhost:${port}/scripts/preview.html?scenario=prefs-dialog`)
+console.log(`  prefs-dialog-armed      http://localhost:${port}/scripts/preview.html?scenario=prefs-dialog-armed`)
+console.log(`  edit-alias              http://localhost:${port}/scripts/preview.html?scenario=edit-alias`)
+console.log(`  apply-progress          http://localhost:${port}/scripts/preview.html?scenario=apply-progress`)
+console.log(`  apply-progress-done     http://localhost:${port}/scripts/preview.html?scenario=apply-progress-done`)
+console.log(`  add-form-default        http://localhost:${port}/scripts/preview.html?scenario=add-form-default  (add &theme=dark for dark)`)
+console.log(`  add-form-picked         http://localhost:${port}/scripts/preview.html?scenario=add-form-picked  (add &theme=dark for dark)`)
+console.log(`  add-form-filter         http://localhost:${port}/scripts/preview.html?scenario=add-form-filter  (add &theme=dark for dark)`)
+console.log(`  add-form-empty          http://localhost:${port}/scripts/preview.html?scenario=add-form-empty  (add &theme=dark for dark)`)

@@ -841,6 +841,67 @@ fieldset.oc-scope-entry { border: 0; padding: 0; margin: 0; min-inline-size: 0; 
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
+.oc-row-action { flex: 0 0 auto; display: inline-flex; align-items: center; }
+
+/* Compact 1-line card management summary rows (Config & credentials,
+   OpenChamber extensions, OpenChamber preferences). Each row stays strictly
+   one line by default with a right-aligned Manage button; post-action results
+   render as an optional compact line below when the management dialog is closed. */
+.oc-mgmt-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-top: 1px solid var(--interactive-border, transparent);
+  padding-top: calc(4rem / 14);
+}
+.oc-mgmt-row {
+  display: flex;
+  align-items: center;
+  gap: calc(8rem / 14);
+  min-width: 0;
+  padding: calc(4rem / 14) calc(2rem / 14);
+}
+.oc-mgmt-row + .oc-mgmt-row {
+  border-top: 1px solid var(--interactive-border, transparent);
+}
+.oc-mgmt-main {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2rem / 14);
+  flex: 1 1 0;
+  min-width: 0;
+}
+.oc-mgmt-line {
+  display: flex;
+  align-items: baseline;
+  gap: calc(4rem / 14);
+  min-width: 0;
+}
+.oc-mgmt-title {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--surface-foreground, inherit);
+}
+.oc-mgmt-sep {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--surface-muted-foreground, inherit);
+}
+.oc-mgmt-summary {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--surface-muted-foreground, inherit);
+}
+.oc-mgmt-result {
+  font-size: 11px;
+  color: var(--surface-muted-foreground, inherit);
+  min-width: 0;
+}
+.oc-mgmt-action {
+  flex: 0 0 auto;
+}
 
 /* ── RM-tier overrides for SDK inline text (body prefix raises specificity) ─────
    On first mount the kit appends the SDK stylesheet (oc-sdk-ui-style) to
@@ -872,6 +933,7 @@ body .oc-sdk-trigger { font-size: 12px; }
 body .oc-sdk-option { font-size: 12px; }
 body .oc-sdk-option-hint { font-size: 11px; }
 body .oc-sdk-check-label { font-size: 12px; }
+body .oc-sdk-check-desc { font-size: 11px; }
 body .oc-sdk-tab { font-size: 12px; }
 body .oc-sdk-tab-count { font-size: 11px; }
 body .oc-sdk-row-lead {
@@ -921,52 +983,305 @@ body .oc-sdk-separator { font-size: 11px; }
   }
 }
 
-/* Modal confirm (alertdialog, APG pattern). The scrim is a fixed translucent
-   black — the sanctioned literal (scripts/check-style-tokens.mjs,
-   MODAL_SCRIM table): a scrim must be dark in both themes to lift the dialog
-   off the page; a surface token at partial opacity only works for one theme
-   (the 0.27.1 "grey fog" attempt proved exactly that). Esc and Cancel
-   dismiss; initial focus sits on the least destructive action.
+/* Modal shell (confirm alertdialogs and management dialogs, APG pattern).
+   The scrim is a fixed translucent black paired with a 2px backdrop blur — the
+   sanctioned literal (scripts/check-style-tokens.mjs, MODAL_SCRIM table): a
+   scrim must be dark in both themes to lift the dialog off the page, while
+   backdrop blur separates the elevated dialog without crushing the backdrop.
 
-   0.27.3 — host design language: the dialog rides the SDK's floating popup
-   layer (.oc-sdk-popup) and no longer paints over it. The popup's own themed
-   block carries the whole float look (elevated background, hairline
-   --oc-sdk-float-edge ring, 12px float radius, --oc-sdk-float shadow), so
-   .oc-modal only adds centering, width and the panel's RM density rhythm
-   (card padding 12px, in-card gap 8px — the same tier as .oc-card). The
-   title keeps the region-title convention via its oc-card-title class
-   (13px/600) — the old 1rem/600 override fought both that tier and the kit. */
-.oc-modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); }
-.oc-modal {
+   Cascade & layout contract: the kit appends `<style id="oc-sdk-ui-style">`
+   to `<head>` AFTER `guest.css` on first mount. Compound `.oc-sdk-popup.oc-modal`
+   (0,2,0) beats SDK `.oc-sdk-popup` (0,1,0) so padding/gap/overflow/width/
+   max-height stay governed here while surface/radius/hairline/shadow remain
+   owned by `.oc-sdk-popup` untouched. Overlay flexbox centering replaces
+   `translate(-50%, -50%)` so `.oc-in`'s `translateY` entrance never jumps,
+   and overlay `box-sizing: border-box` padding clamps dialog widths to
+   `100vw - 32px` on desktop and `100vw - 24px` under 460px (no `100vw` math).
+   Footer right-alignment is scoped strictly to `.oc-modal-footer > .oc-row`
+   so body spinners and toolbars never inherit right alignment. Dialog titles
+   use proportional `calc(15rem / 14)` (600) above the RM card-title tier;
+   Escape, initial focus (footer's first enabled button with dialog fallback),
+   Tab trap, and safe focus restore live in KitModal. */
+.oc-modal-overlay {
   position: fixed;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  z-index: 60;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(16rem / 14);
+  background: rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(calc(2rem / 14));
+}
+
+.oc-sdk-popup.oc-modal {
+  position: relative;
+  left: auto;
+  top: auto;
+  transform: none;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  min-width: 0;
+  width: min(calc(460rem / 14), 100%);
+  max-width: 100%;
+  max-height: calc(100vh - calc(32rem / 14));
+}
+
+.oc-sdk-popup.oc-modal.oc-modal-lg {
+  width: min(calc(680rem / 14), 100%);
+  max-width: 100%;
+  max-height: min(84vh, calc(100vh - calc(32rem / 14)));
+}
+
+.oc-modal-head {
+  flex: 0 0 auto;
+  padding: calc(16rem / 14) calc(20rem / 14) calc(12rem / 14);
+  border-bottom: 1px solid var(--interactive-border, transparent);
+}
+
+.oc-modal-head-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: calc(12rem / 14);
+  min-width: 0;
+}
+
+.oc-modal-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.oc-modal-head-action {
+  flex: 0 0 auto;
+}
+
+.oc-modal-title {
+  margin: 0;
+  font-size: calc(15rem / 14);
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--surface-elevated-foreground, inherit);
+}
+
+.oc-modal-subtitle {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--surface-muted-foreground, inherit);
+  overflow-wrap: anywhere;
+}
+
+.oc-modal-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: calc(16rem / 14) calc(20rem / 14);
+  display: flex;
+  flex-direction: column;
+  gap: calc(12rem / 14);
+}
+
+.oc-modal-foot {
+  flex: 0 0 auto;
+  padding: calc(12rem / 14) calc(20rem / 14) calc(16rem / 14);
+  border-top: 1px solid var(--interactive-border, transparent);
+}
+
+.oc-modal-footer {
+  display: block;
+}
+
+/* Scoped strictly to footer rows (fixes the 0.27.7 `.oc-modal .oc-row` leak
+   that right-aligned body spinners and toolbars). */
+.oc-modal-footer > .oc-row {
+  justify-content: flex-end;
+  gap: calc(8rem / 14);
+}
+
+.oc-modal-footer > .oc-row.oc-modal-footer-split {
+  justify-content: space-between;
+  align-items: flex-start;
+  row-gap: calc(8rem / 14);
+}
+
+/* Muted sub-blocks inside modal bodies carry a host hairline border so they
+   stay separated from the elevated dialog plane in dark mode too (where
+   #1b1918 elevated and #0e0c0b muted sit close in low-light displays). */
+.oc-modal-block {
   display: flex;
   flex-direction: column;
   gap: calc(8rem / 14);
   padding: calc(12rem / 14);
-  /* min() keeps the 440 design px but clamps to the viewport (minus the box's
-     own padding on both sides) — at the 354px acceptance width the fixed
-     width would overflow. */
-  width: min(calc(440rem / 14), calc(100% - 24rem / 14));
-  max-height: calc(100vh - 24rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  min-width: 0;
 }
-/* Title = one tier above the body (host card-title tier 13px/600 is the
-   region-title convention; the dialog title reads as a card title of its
-   own). The actions row right-aligns: destructive confirms keep the primary
-   escape hatch (Cancel) on the left, exactly like the pre-modal banner. */
-.oc-modal-title { margin: 0; }
-/* Narrow viewports: the body scrolls when a tall body meets a short viewport —
-   title and action row stay visible (the actions are the modal's exit; hiding
-   them would trap the user inside the dialog). */
-.oc-modal-body { min-width: 0; overflow: auto; }
-.oc-modal .oc-row { justify-content: flex-end; }
-/* Footer slot wrapper: transparent to layout (the slot's own .oc-row keeps the
-   modal's flex rhythm); it exists so the initial-focus contract has a stable
-   query root ("the footer's first control = the cancel side"), never a generic
-   first-button scan of the whole dialog. */
-.oc-modal-footer { display: contents; }
+
+.oc-modal-block-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--surface-muted-foreground, inherit);
+}
+
+/* Scope width override strictly to switches (role="switch") so checkboxes
+   keep full-row click targets while standalone switches stay left-aligned
+   and never stretch across the dialog width. */
+.oc-modal-block .oc-sdk-check[role='switch'] {
+  width: auto;
+  max-width: 100%;
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.oc-modal-kv {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8rem / 14);
+  margin: 0;
+  padding: calc(12rem / 14);
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  min-width: 0;
+}
+
+.oc-modal-kv-row {
+  display: grid;
+  grid-template-columns: calc(84rem / 14) minmax(0, 1fr);
+  gap: calc(8rem / 14);
+  align-items: baseline;
+  min-width: 0;
+}
+
+.oc-modal-kv-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--surface-muted-foreground, inherit);
+}
+
+.oc-modal-kv-value {
+  font-size: 12px;
+  color: var(--surface-foreground, inherit);
+  overflow-wrap: anywhere;
+}
+
+/* Inline destructive-plan confirmation box: rendered as the FIRST content
+   child inside scrollable .oc-modal-body (never in .oc-modal-foot). */
+.oc-modal-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8rem / 14);
+  padding: calc(12rem / 14);
+  border: 1px solid var(--status-warning, #886914);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  background: var(--surface-muted, transparent);
+  min-width: 0;
+}
+
+.oc-modal-confirm-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-warning, #886914);
+}
+
+/* Body action bar for Config diff (lives inside .oc-modal-body under trees). */
+.oc-modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8rem / 14);
+  padding-top: calc(4rem / 14);
+  min-width: 0;
+}
+
+.oc-modal-actions > .oc-row {
+  justify-content: flex-end;
+  gap: calc(8rem / 14);
+}
+
+/* Structured checklist rows for Extensions & Preferences dialogs. */
+.oc-mgmt-item-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--interactive-border, transparent);
+  border-radius: calc(var(--radius, 9px) - 2px);
+  overflow: hidden;
+}
+
+.oc-mgmt-item-row {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  padding: calc(8rem / 14) calc(12rem / 14);
+  min-width: 0;
+}
+
+.oc-mgmt-item-row + .oc-mgmt-item-row {
+  border-top: 1px solid var(--interactive-border, transparent);
+}
+
+.oc-mgmt-item-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(8rem / 14);
+  min-width: 0;
+}
+
+.oc-mgmt-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(6rem / 14);
+  padding-left: calc(22rem / 14);
+  min-width: 0;
+}
+
+@media (max-width: 460px) {
+  .oc-modal-overlay { padding: calc(12rem / 14); }
+  .oc-modal-head { padding: calc(14rem / 14) calc(16rem / 14) calc(10rem / 14); }
+  .oc-modal-body { padding: calc(12rem / 14) calc(16rem / 14); }
+  .oc-modal-foot { padding: calc(10rem / 14) calc(16rem / 14) calc(14rem / 14); }
+  .oc-modal-kv-row { grid-template-columns: minmax(0, 1fr); gap: calc(2rem / 14); }
+
+  /* Compact stacked fallback for diff trees: zero horizontal overflow at 354px.
+     Key-deletion rows render an empty .oc-diff-type span — hiding :empty
+     prevents reserving a dead column-2 cell. */
+  .oc-diff-row,
+  .oc-diff-row.oc-diff-cols-add,
+  .oc-diff-row.oc-diff-cols-change,
+  .oc-diff-row.oc-diff-cols-peer {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: calc(4rem / 14);
+    column-gap: calc(6rem / 14);
+  }
+  .oc-diff-path { grid-column: 1 / 2; min-width: 0; }
+  .oc-diff-type { grid-column: 2 / 3; justify-self: end; }
+  .oc-diff-type:empty { display: none; }
+  .oc-diff-row:has(.oc-diff-type:empty) .oc-diff-path { grid-column: 1 / -1; }
+  .oc-diff-ctl {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    row-gap: calc(4rem / 14);
+    max-width: 100%;
+    min-width: 0;
+  }
+  .oc-diff-row.oc-diff-cols-add .oc-diff-ctl:empty { display: none; }
+  .oc-diff-ctl .oc-seg-track { max-width: 100%; }
+  .oc-diff-ctl .oc-seg-btn { padding: calc(2rem / 14) calc(6rem / 14); }
+}
 
 /* Byte-weighted progress (operation console): one thin bar under the active
    step row, segment-scoped. The fill animates transform only (scaleX) on the

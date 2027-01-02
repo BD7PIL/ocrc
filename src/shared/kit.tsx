@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import {
   mountBadge, mountBanner, mountButton, mountCheckbox, mountEmpty, mountMenu,
   mountSeparator, mountSpinner, mountSwitch, mountTabs, mountTextField,
@@ -155,33 +155,38 @@ export function SubCard(props: {
  * construction — a contract of this component).
  */
 /**
- * Minimal confirm dialog, WAI-ARIA APG alert-dialog shape: role="alertdialog"
- * over a fixed overlay (the background is non-interactive for the dialog's
- * lifetime), Escape and the cancel action dismiss, initial focus lands on the
- * least-destructive action and returns to the trigger on close. The box rides
- * the SDK's own floating popup layer (.oc-sdk-popup) and paints nothing over
- * it — edge/shadow/radius/background are the host float language as-is;
- * .oc-modal (guest.css) adds only centering, width and the panel's RM density
- * rhythm. No local colors anywhere.
+ * Modal dialog shell supporting both confirm gates (`size="sm"`, default
+ * `role="alertdialog"`) and larger management workspaces (`size="lg"`,
+ * default `role="dialog"`).
  *
- * Generalized shell (0.27.7): the footer is a slot. Without one the compat
- * path renders the historical Cancel/Confirm pair (the two modals that predate
- * the shell keep working unchanged); popups with richer footers (a confirm
- * that carries its own loading/guard state, a three-button layout) pass
- * `footer` and keep the cancel-side control first in it — that order IS the
- * focus contract: initial focus resolves to the footer's first control (the
- * cancel side), never "the first button in DOM order" of the whole dialog
- * (bodies render kit checkboxes before the footer, and a generic first-button
- * query would land focus on one of them). `busy` keeps cancel alive while the
- * confirm side works (preparation reads are read-only — aborting stays safe).
- * The Tab trap enumerates light-DOM `button/input/[tabindex]` — kit checkboxes
- * and switches paint real controls into `span.oc-kit`, which a button-only
- * query never saw — and cycles; controls it cannot reach (kit internals inside
- * a shadow root, if a host ever uses one) keep native Tab order and rely on
- * the scrim being non-interactive for the dialog's lifetime.
+ * Surface/radius/hairline/shadow come from the SDK's `.oc-sdk-popup` layer;
+ * compound `.oc-sdk-popup.oc-modal` in `guest.css` beats SDK rules appended
+ * after `guest.css` to enforce pinned header/footer, scrollable body,
+ * overlay-padding width clamping (no `100vw` math), proportional `calc(15rem/14)`
+ * heading tier, and flexbox centering (no `translate` conflict with `.oc-in`).
+ *
+ * Accessibility & focus contract:
+ *   - Single document-level `Escape` listener (works even if focus sits on
+ *     `document.body` after a focused control unmounts, never double-fires).
+ *   - Initial focus lands on `.oc-modal-footer button:not(:disabled)` (always
+ *     `Close` or `Cancel`, never a `headerAction` or body input), falling back
+ *     to the `tabIndex={-1}` dialog element when every footer button is disabled.
+ *   - Tab trap always calls `preventDefault()` first so focus cannot escape
+ *     even with zero enabled children, filters disabled/aria-disabled/tabindex=-1/
+ *     hidden/inert elements, and handles `current === -1` deterministically.
+ *   - On unmount, focus restores to the opener only if still connected and
+ *     enabled (skipping disabled/detached triggers safely falls back to body).
  */
 export function KitModal(props: {
   title: string
+  /** Optional secondary line rendered beneath the title inside `.oc-modal-head`. */
+  subtitle?: ReactNode
+  /** Optional right-aligned header control (e.g. Refresh), outside `.oc-modal-footer`. */
+  headerAction?: ReactNode
+  /** `'sm'` (confirm gate, default) or `'lg'` (management dialog, `.oc-modal-lg`). */
+  size?: 'sm' | 'lg'
+  /** Defaults to `'alertdialog'` for `'sm'` and `'dialog'` for `'lg'`. */
+  role?: 'alertdialog' | 'dialog'
   body: ReactNode
   /** Footer slot. Absent → the compat Cancel/Confirm pair below. */
   footer?: ReactNode
@@ -198,57 +203,93 @@ export function KitModal(props: {
   confirmTitle?: string
 }) {
   const titleId = useId()
+  const subtitleId = useId()
   const bodyId = useId()
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const overlayRef = useRef<HTMLDivElement | null>(null)
   const restoreRef = useRef<Element | null>(null)
 
+  const onCancelRef = useRef(props.onCancel)
+  onCancelRef.current = props.onCancel
+
   useEffect(() => {
     restoreRef.current = document.activeElement
     // Initial focus: the least-destructive action — by contract the footer's
-    // FIRST control (the cancel side sits first in every footer this panel
-    // builds; the compat pair below renders Cancel first). Never a generic
-    // "first button in the dialog": popup bodies mount kit controls before the
-    // footer, and focusing one of those on open reads as a misfire.
-    const footer = dialogRef.current?.querySelector('.oc-modal-footer')
-    footer?.querySelector<HTMLElement>('button')?.focus()
-    return () => { (restoreRef.current as HTMLElement | null)?.focus?.() }
+    // first enabled control (`Close` or `Cancel`), never a header action or
+    // body input. Falls back to the dialog itself (`tabIndex={-1}`) when every
+    // footer button is disabled.
+    const footerBtn = dialogRef.current
+      ?.querySelector<HTMLElement>('.oc-modal-footer button:not(:disabled)')
+    if (footerBtn) footerBtn.focus()
+    else dialogRef.current?.focus()
+    return () => {
+      const target = restoreRef.current
+      if (
+        target instanceof HTMLElement
+        && target.isConnected
+        && !target.hasAttribute('disabled')
+        && target.getAttribute('aria-disabled') !== 'true'
+      ) {
+        target.focus()
+      }
+    }
   }, [])
 
-  // Click-to-dismiss: a document-level listener (no handler on the overlay
-  // element itself — a click handler on a static div is an a11y anti-pattern
-  // the recommended lint rules reject). Only a click whose target IS the
-  // scrim dismisses; clicks inside the dialog never reach it as target.
-  const onCancelRef = useRef(props.onCancel)
-  onCancelRef.current = props.onCancel
+  // Single document-level Escape listener + scrim click-to-dismiss: no React
+  // onKeyDown Escape branch (prevents double-firing) and no static-div click
+  // handler. Escape still works when focus sits on document.body after a
+  // focused control unmounts.
   useEffect(() => {
     const el = overlayRef.current
-    if (!el) return
     const onDocumentClick = (e: MouseEvent) => {
-      if (e.target === el) onCancelRef.current()
+      if (el && e.target === el) onCancelRef.current()
+    }
+    const onDocumentKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onCancelRef.current()
+      }
     }
     document.addEventListener('click', onDocumentClick)
-    return () => document.removeEventListener('click', onDocumentClick)
+    document.addEventListener('keydown', onDocumentKeyDown)
+    return () => {
+      document.removeEventListener('click', onDocumentClick)
+      document.removeEventListener('keydown', onDocumentKeyDown)
+    }
   }, [])
 
-  const onKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation()
-      props.onCancel()
-      return
-    }
-    if (e.key === 'Tab') {
-      // Cycle every focusable the dialog light DOM exposes — buttons AND the
-      // kit's painted inputs (checkbox/switch/text field), disabled ones
-      // excluded — so focus never leaves the dialog while it is open.
-      const focusables = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button, input, [tabindex]') ?? [])
-        .filter((el) => !el.hasAttribute('disabled'))
+  useEffect(() => {
+    const dlg = dialogRef.current
+    if (!dlg) return
+    const onDialogKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
+      // Always preventDefault first so focus can never escape the dialog even
+      // when zero enabled focusables exist.
+      e.preventDefault()
+      const focusables = Array.from(
+        dlg.querySelectorAll<HTMLElement>(
+          'button, input, textarea, select, [tabindex]',
+        ),
+      ).filter((el) => {
+        if (el.hasAttribute('disabled')) return false
+        if (el.getAttribute('aria-disabled') === 'true') return false
+        if (el.getAttribute('tabindex') === '-1') return false
+        if (el.tabIndex < 0) return false
+        if (el instanceof HTMLInputElement && el.type === 'hidden') return false
+        if (el.closest('[inert]') !== null) return false
+        return true
+      })
       if (focusables.length === 0) return
       const current = focusables.indexOf(document.activeElement as HTMLElement)
-      e.preventDefault()
-      focusables[(current + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length].focus()
+      if (current === -1) {
+        focusables[e.shiftKey ? focusables.length - 1 : 0]?.focus()
+        return
+      }
+      focusables[(current + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length]?.focus()
     }
-  }
+    dlg.addEventListener('keydown', onDialogKeyDown)
+    return () => dlg.removeEventListener('keydown', onDialogKeyDown)
+  }, [])
 
   const footerNode = props.footer ?? (
     // Compat pair: Cancel (the escape hatch) left, destructive confirm right —
@@ -267,21 +308,63 @@ export function KitModal(props: {
     </div>
   )
 
+  const size = props.size ?? 'sm'
+  const role = props.role ?? (size === 'lg' ? 'dialog' : 'alertdialog')
+  const hasSubtitle = props.subtitle !== undefined && props.subtitle !== null && props.subtitle !== false
+  const hasHeadBar = hasSubtitle || (props.headerAction !== undefined && props.headerAction !== null && props.headerAction !== false)
+  const dialogClass = size === 'lg' ? 'oc-sdk-popup oc-modal oc-modal-lg oc-in' : 'oc-sdk-popup oc-modal oc-in'
+
+  const dialogProps = {
+    'aria-modal': 'true' as const,
+    'aria-labelledby': titleId,
+    'aria-describedby': hasSubtitle ? `${subtitleId} ${bodyId}` : bodyId,
+    tabIndex: -1,
+    className: dialogClass,
+  }
+
   return (
     <div ref={overlayRef} className="oc-modal-overlay">
-      <div
-        ref={dialogRef}
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={bodyId}
-        className="oc-sdk-popup oc-modal oc-in"
-        onKeyDown={onKeyDown}
-      >
-        <h2 id={titleId} className="oc-card-title oc-modal-title">{props.title}</h2>
-        <div id={bodyId} className="oc-modal-body">{props.body}</div>
-        <div className="oc-modal-footer">{footerNode}</div>
-      </div>
+      {role === 'dialog' ? (
+        <div ref={dialogRef} role="dialog" {...dialogProps}>
+          <div className="oc-modal-head">
+            {hasHeadBar ? (
+              <div className="oc-modal-head-bar">
+                <div className="oc-modal-head-text">
+                  <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+                  {hasSubtitle ? <p id={subtitleId} className="oc-modal-subtitle">{props.subtitle}</p> : null}
+                </div>
+                {props.headerAction ? <div className="oc-modal-head-action">{props.headerAction}</div> : null}
+              </div>
+            ) : (
+              <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+            )}
+          </div>
+          <div id={bodyId} className="oc-modal-body">{props.body}</div>
+          <div className="oc-modal-foot">
+            <div className="oc-modal-footer">{footerNode}</div>
+          </div>
+        </div>
+      ) : (
+        <div ref={dialogRef} role="alertdialog" {...dialogProps}>
+          <div className="oc-modal-head">
+            {hasHeadBar ? (
+              <div className="oc-modal-head-bar">
+                <div className="oc-modal-head-text">
+                  <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+                  {hasSubtitle ? <p id={subtitleId} className="oc-modal-subtitle">{props.subtitle}</p> : null}
+                </div>
+                {props.headerAction ? <div className="oc-modal-head-action">{props.headerAction}</div> : null}
+              </div>
+            ) : (
+              <h2 id={titleId} className="oc-modal-title">{props.title}</h2>
+            )}
+          </div>
+          <div id={bodyId} className="oc-modal-body">{props.body}</div>
+          <div className="oc-modal-foot">
+            <div className="oc-modal-footer">{footerNode}</div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

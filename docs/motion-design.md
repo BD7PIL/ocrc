@@ -84,9 +84,9 @@ written in the `guest.css` comment), then add it to `MOTION_TABLE` in
 | Surface | Motion | Rule / fingerprint tier |
 | --- | --- | --- |
 | Server-card list (history) | zero entrance animation | rule 1 |
-| Nested cards (check result / pairing / diff / logs / password / LAN wrap-up) | fade+rise 150ms, newly mounted only | rule 4; control-state 150ms `cubic-bezier(.4,0,.2,1)` |
+| Nested cards (check result / pairing / logs / password / LAN wrap-up / Sync scope) | fade+rise 150ms, newly mounted only | rule 4; control-state 150ms `cubic-bezier(.4,0,.2,1)` |
 | Banners (card-level error / console failure / pairing failure / peer-log failure) | fade+rise 150ms, newly mounted only | same |
-| Confirm blocks (install / upgrade / remove) | fade+rise 150ms, newly mounted only | same |
+| Confirm modals & management dialogs (install / upgrade / remove / cleanup / config diff / extensions / prefs) | fade+rise 150ms, newly mounted only (flexbox-centered overlay, no `translate(-50%,-50%)` conflict with `.oc-in`) | same |
 | Operation console ↔ result chip | in-place transition inside a persistent container (no unmount+mount); the chip mounts fade+rise 150ms; reopening expands instantly | rule 5 |
 | Console log block expand/collapse | height transition 0.2s ease-out (grid `0fr↔1fr`) — the transition sits on the base class, so expand (0fr→1fr) and collapse (1fr→0fr) ride the **same** 0.2s transition; no "instant collapse" special case; failure auto-expand rides the same transition | rule 7's exception: layout-type, the only one, tier = kit progress-bar 200ms |
 | List skeleton shimmer | 1.4s linear slow left→right sweep; stops under reduced-motion | rule 3 (no host anchor, stated honestly) |

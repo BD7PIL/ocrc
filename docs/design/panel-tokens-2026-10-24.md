@@ -49,8 +49,8 @@ theme definition).
 
 | Dimension | Rule | Guest spelling |
 | --- | --- | --- |
-| Color | hex/rgb/named only as the fallback of a whitelisted token, and the value = the default theme's (light) live value (currently the 4 status colors: error `#b7493f` / warning `#886914` / success `#517734` / info `#2c6ebd`) | `var(--status-success, #517734)`; `transparent/currentColor/inherit` keywords unrestricted |
-| Font size | relative `rem` or `len()` geometry only | `1rem` (= the guest root size = the host UI font size); `calc(12rem / 14)` (= SDK `len(12)`; 12px at the default 14px root). The guest's own floor is 12px; the installed SDK's kit itself has 11px values (e.g. `.oc-sdk-badge`'s `len(11)`) — so "11px does not exist in the system" is false; the guest just never invents one. No px, no `--text-*` |
+| Color | hex/rgb/named only as the fallback of a whitelisted token, and the value = the default theme's (light) live value (currently the 4 status colors: error `#b7493f` / warning `#886914` / success `#517734` / info `#2c6ebd`), plus the single sanctioned modal scrim literal `rgba(0, 0, 0, 0.32)` (paired with `backdrop-filter: blur(calc(2rem / 14))`) | `var(--status-success, #517734)`; `transparent/currentColor/inherit` keywords unrestricted |
+| Font size | relative `rem` or `len()` geometry (`calc(Nrem / 14)`) or the RM density-tier px whitelist (`11px` / `12px` / `13px`) | `1rem` (= the guest root size = the host UI font size); `calc(12rem / 14)` (= SDK `len(12)`); dialog titles use proportional `calc(15rem / 14)` (`15px` at the default 14px root, accepted by `FONT_SIZE_OK`); no other px literals, no `--text-*` |
 | Spacing / box sizes | no px literals; scales with the host font size (guards "text grows, boxes don't") | `calc(Nrem / 14)`; exemptions: hairline widths ≤1px, `--radius` fallback and `calc(var(--radius) ± Npx)` offsets, `@media` viewport assertions |
 | Duration / easing | constant table (off-table fails; anchor new values against the host motion fingerprint first) | control states `150ms ease-out` (or `ease-in-out`, = `--transition-fast`); popups `251ms` linear() spring in / `110ms ease-in` out; layout morph `280ms`/`294ms` `cubic-bezier(.22,1,.36,1)` or linear(). Note: `--oc-motion-*` is **not injected into the guest** — write the in-table literals only |
 
@@ -92,11 +92,14 @@ shape as ours, so the density comparison is direct.
   font-size token. The host's `applyHostReady` inlines a font-size on `html`;
   the body-level rule wins for everything inside body, which is how the
   panel keeps its density while still inheriting host colors/fonts.
-- Tier table: card/region titles `13px/600`; rows and body text `12px`;
+- Tier table: card/region titles `13px/600`; dialog titles `calc(15rem / 14)` (`15px/600` at the 14px root, proportional to host UI scale); rows and body text `12px`;
   notes / labels / footnotes / quiet text / counts `11px`; mono details and
   logs `11px/1.35`; chips and buttons `11–12px`.
-- px literals are allowed **only** in these tiers; the font-size whitelist in
-  `scripts/check-style-tokens.mjs` (11/12/13) rejects anything else. Spacing
+- Modal scrim: `rgba(0, 0, 0, 0.32)` paired with `backdrop-filter: blur(calc(2rem / 14))`
+  (the single sanctioned scrim literal in `scripts/check-style-tokens.mjs` `MODAL_SCRIM`,
+  lifting the elevated dialog cleanly in both light and dark themes).
+- px literals are allowed **only** in the RM body/heading tiers (`11px`/`12px`/`13px`); the font-size whitelist in
+  `scripts/check-style-tokens.mjs` rejects anything outside those three values and `FONT_SIZE_OK` (`rem` / `calc(Nrem / 14)`). Spacing
   and box sizing still scale via `rem`/`len()` with the host font size.
 - Colors, radii and the mono font all keep coming from host `--oc-*` tokens;
   the tier changes font sizes only.

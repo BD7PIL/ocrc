@@ -124,13 +124,14 @@ const LIGHT_FALLBACK = {
 }
 
 /* ── Modal scrim (this file's own additions, second table) ─────────────────
- * The alert-dialog overlay is a translucent black scrim. This is the one
+ * The modal overlay is a translucent black scrim paired with a subtle 2px
+ * backdrop blur (`backdrop-filter: blur(calc(2rem / 14))`). This is the one
  * sanctioned exception to rule 2: a scrim must be dark in BOTH themes to lift
  * the dialog off the page (a surface token at partial opacity only works for
- * one theme — the 0.27.1 attempt proved exactly that), and the industry
- * band for modal scrims is black at ~40-50% (GitLab Pajamas / GNOME HIG /
- * NN/g all land there). Only this exact normalized literal is allowed. */
-const MODAL_SCRIM = 'rgba(0, 0, 0, 0.45)'
+ * one theme — the 0.27.1 attempt proved exactly that), while 32% opacity plus
+ * blur separates the elevated dialog cleanly without crushing the backdrop.
+ * Only this exact normalized literal is allowed. */
+const MODAL_SCRIM = 'rgba(0, 0, 0, 0.32)'
 const normalizeColorText = (s) => s.replace(/\s+/g, '').toLowerCase()
 
 /* ── Duration/easing constant table (off-table → fail) ──────────────────── */
@@ -1105,9 +1106,10 @@ const FONT_SIZE_OK = /^(?:\d*\.?\d+rem|calc\(\s*\d*\.?\d+rem\s*\/\s*14\s*\))$/
 /* Resource-Monitor density-tier px whitelist (the panel's density baseline):
  * the whole panel type scale follows the Resource-Monitor style — absolute
  * px, not host font-size tokens (baseline 12px/1.4, card/region titles 13px,
- * notes/footnotes/chips 11px, rows/buttons 12px). Only the three tiers the
- * panel actually uses are allowed; anything outside the whitelist is
- * rejected. The rationale and the per-element mapping live in
+ * notes/footnotes/chips 11px, rows/buttons 12px; dialog titles use the
+ * proportional `calc(15rem / 14)` accepted by FONT_SIZE_OK above). Only the
+ * three tiers the panel actually uses are allowed here; anything outside the
+ * whitelist is rejected. The rationale and the per-element mapping live in
  * docs/design/panel-tokens-2026-10-24.md. */
 const RM_FONT_PX = new Set(['11px', '12px', '13px'])
 const checkFontSizeValue = (where, raw) => {

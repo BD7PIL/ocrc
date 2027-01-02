@@ -456,6 +456,10 @@ tsx('tsx-g-r11-vendor-ok', "export const WAG = () => <div style={{ WebkitAnimati
 tsx('tsx-r11-ws-transa', 'export const WS = () => (', '  <div style={{')
 tsx('tsx-r11-ws-trans', '    transition:', "      'opacity 999ms ease-in',", '  }} />', ')')
 tsx('tsx-r11-ws-trans-ok', 'export const WSO = () => (', '  <div style={{', '    transition:', "      'opacity 150ms ease-out',", '  }} />', ')')
+// Modal scrim (0.32 + blur passes; retired 0.45 fails) and proportional dialog title (calc(15rem / 14) passes; raw 15px fails)
+css('css-g-modal-scrim-title', '.oc-modal-overlay { background: rgba(0, 0, 0, 0.32); backdrop-filter: blur(calc(2rem / 14)); } .oc-modal-title { font-size: calc(15rem / 14); }')
+css('css-s-old-scrim', '.oc-modal-overlay { background: rgba(0, 0, 0, 0.45); }')
+css('css-s-raw-15px', '.oc-modal-title { font-size: 15px; }')
 
 const lineOf = (marker: string): number => {
   // The sample line directly follows its marker comment line (css()/tsx() push the marker
@@ -643,6 +647,8 @@ const EXPECT_FAILS: Array<[string, string, RegExp]> = [
   ['css-s-r11-vendor-trans', CSS_FILE, /duration 999ms is not in the constant table/],
   ['tsx-s-r11-vendor-anim', TSX_FILE, /infinite is only allowed for oc-shimmer/],
   ['tsx-r11-ws-trans', TSX_FILE, /duration 999ms is not in the constant table/],
+  ['css-s-old-scrim', CSS_FILE, /color function/],
+  ['css-s-raw-15px', CSS_FILE, /font-size violates the contract/],
 ]
 
 /** The expected violation location set (file:line) — the violation lines in the output must
